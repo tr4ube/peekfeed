@@ -4515,6 +4515,7 @@ ${SHARED_VIEWER_JS}
             return { aborted: true, complete: false, totalAdded, overflowed: true };
           }
 
+          const prevCursor = cursor;
           const isPlainObject =
             Boolean(payload) &&
             typeof payload === "object" &&
@@ -4528,7 +4529,12 @@ ${SHARED_VIEWER_JS}
             typeof payload.nextCursor === "number" &&
             Number.isInteger(payload.nextCursor) &&
             payload.nextCursor >= 0;
-          if (!hasValidHistoryPage) {
+          const hasValidCursorProgress =
+            hasValidHistoryPage &&
+            (payload.events.length > 0
+              ? payload.nextCursor > prevCursor
+              : payload.nextCursor >= prevCursor);
+          if (!hasValidCursorProgress) {
             return {
               aborted: !rebuildSnapshot,
               complete: false,
@@ -4690,8 +4696,7 @@ ${SHARED_VIEWER_JS}
             }
           }
 
-          const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
-          const prevCursor = cursor;
+          const nextCursor = payload.nextCursor;
           if (nextCursor > cursor) {
             cursor = nextCursor;
           }
@@ -4713,7 +4718,6 @@ ${SHARED_VIEWER_JS}
           if (
             hasMore === false ||
             freshEvents.length === 0 ||
-            nextCursor <= prevCursor ||
             (boundarySeq !== null && cursor >= boundarySeq)
           ) {
             reachedEnd = true;

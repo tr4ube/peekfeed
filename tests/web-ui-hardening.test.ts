@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import type { SubagentStatus } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { SubagentTracker } from "../src/core/subagent.ts";
@@ -1379,7 +1380,9 @@ describe("Web UI Hardening regressions", () => {
           };
         }
         if (url.startsWith("/api/stream/events")) {
-          const events = serverWidened
+          const afterMatch = /afterSeq=(\d+)/.exec(url);
+          const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+          const allEvents = serverWidened
             ? [
                 // Older revision of sub_1 (seq 2) must NOT overwrite latest revision (seq 5)
                 { id: "sub_1", seq: 2, kind: "subagent_summary", ts: 200, payload: { title: "old rev" }, redactions: [] },
@@ -1415,7 +1418,9 @@ describe("Web UI Hardening regressions", () => {
                 },
               ]
             : [];
-          return { ok: true, status: 200, json: async () => ({ events, nextCursor: 7 }) };
+          const events = allEvents.filter((e) => e.seq > afterSeq);
+          const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+          return { ok: true, status: 200, json: async () => ({ events, nextCursor }) };
         }
         return { ok: true, status: 200, json: async () => ({}) };
       },
@@ -2334,11 +2339,22 @@ describe("Web UI Hardening regressions", () => {
               }),
             };
           }
+          if (url.includes("afterSeq=500")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page2Restricted,
+                nextCursor: 501,
+                disclosureLevel: "activity_plus_chat",
+              }),
+            };
+          }
           return {
             ok: true,
             status: 200,
             json: async () => ({
-              events: page2Restricted,
+              events: [],
               nextCursor: 501,
               disclosureLevel: "activity_plus_chat",
             }),
@@ -2382,17 +2398,22 @@ describe("Web UI Hardening regressions", () => {
           };
         }
         if (url.startsWith("/api/stream/events")) {
+          const afterMatch = /afterSeq=(\d+)/.exec(url);
+          const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
           finalPageStarted = true;
           await finalPageHold;
+          const allEvents = [
+            { id: "bk_1", seq: 1, kind: "activity", ts: 1001, payload: { toolName: "bash", summary: "Backlog 1" }, redactions: { count: 0, categories: [] } },
+            { id: "bk_2", seq: 2, kind: "activity", ts: 1002, payload: { toolName: "bash", summary: "Backlog 2" }, redactions: { count: 0, categories: [] } },
+          ];
+          const events = allEvents.filter((e) => e.seq > afterSeq);
+          const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
           return {
             ok: true,
             status: 200,
             json: async () => ({
-              events: [
-                { id: "bk_1", seq: 1, kind: "activity", ts: 1001, payload: { toolName: "bash", summary: "Backlog 1" }, redactions: { count: 0, categories: [] } },
-                { id: "bk_2", seq: 2, kind: "activity", ts: 1002, payload: { toolName: "bash", summary: "Backlog 2" }, redactions: { count: 0, categories: [] } },
-              ],
-              nextCursor: 2,
+              events,
+              nextCursor,
               disclosureLevel: "activity_plus_chat",
               disclosure: { level: "activity_plus_chat", includeRawStdout: false },
               disclosureRevision: 3,
@@ -2492,18 +2513,23 @@ describe("Web UI Hardening regressions", () => {
           };
         }
         if (url.startsWith("/api/stream/events")) {
+          const afterMatch = /afterSeq=(\d+)/.exec(url);
+          const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
           return {
             ok: true,
             status: 200,
             json: async () => {
               jsonParseStarted = true;
               await jsonParseHold;
+              const allEvents = [
+                { id: "jp_1", seq: 1, kind: "activity", ts: 2001, payload: { toolName: "bash", summary: "Backlog 1" }, redactions: { count: 0, categories: [] } },
+                { id: "jp_2", seq: 2, kind: "activity", ts: 2002, payload: { toolName: "bash", summary: "Backlog 2" }, redactions: { count: 0, categories: [] } },
+              ];
+              const events = allEvents.filter((e) => e.seq > afterSeq);
+              const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
               return {
-                events: [
-                  { id: "jp_1", seq: 1, kind: "activity", ts: 2001, payload: { toolName: "bash", summary: "Backlog 1" }, redactions: { count: 0, categories: [] } },
-                  { id: "jp_2", seq: 2, kind: "activity", ts: 2002, payload: { toolName: "bash", summary: "Backlog 2" }, redactions: { count: 0, categories: [] } },
-                ],
-                nextCursor: 2,
+                events,
+                nextCursor,
                 disclosureLevel: "activity_plus_chat",
                 disclosure: { level: "activity_plus_chat", includeRawStdout: false },
                 disclosureRevision: 4,
@@ -3656,11 +3682,25 @@ describe("Web UI Hardening regressions", () => {
                 }),
               };
             }
+            if (url.includes("afterSeq=500")) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: page2,
+                  nextCursor: 501,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+                  disclosureRevision: rev,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
             return {
               ok: true,
               status: 200,
               json: async () => ({
-                events: page2,
+                events: [],
                 nextCursor: 501,
                 disclosureLevel: "activity_plus_chat",
                 disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
@@ -4309,9 +4349,11 @@ describe("Web UI Hardening regressions", () => {
           };
         }
         if (url.startsWith("/api/stream/events")) {
+          const afterMatch = /afterSeq=(\d+)/.exec(url);
+          const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
           eventsFetches += 1;
           // If a destructive resync ever occurs after initial boot, the early item would be lost!
-          const events = serverEvictedEarlyHistory
+          const allEvents = serverEvictedEarlyHistory
             ? [
                 {
                   id: "ev_recent_only",
@@ -4340,12 +4382,14 @@ describe("Web UI Hardening regressions", () => {
                   redactions: { count: 0, categories: [] },
                 },
               ];
+          const events = allEvents.filter((e) => e.seq > afterSeq);
+          const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
           return {
             ok: true,
             status: 200,
             json: async () => ({
               events,
-              nextCursor: 2,
+              nextCursor,
               disclosureLevel: fullDisclosure.level,
               disclosure: fullDisclosure,
               disclosureRevision: revision,
@@ -6454,5 +6498,579 @@ describe("Web UI Hardening regressions", () => {
       expect(h.api.getState().received.length, tc.label).toBe(504);
       expect(h.api.getState().received.some((e) => e.id === "p2_inv_504"), tc.label).toBe(true);
     }
+  });
+
+  test("Astra R10-1: timed-out matched bind poll retries against real launcher without 404, while expiring at expiresAt and failing closed on consent/identity change", async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-retry-"));
+    const workspaceDir = join(tmpRoot, "repo");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    writeFileSync(join(workspaceDir, "README.md"), "# synthetic bind retry fixture\n");
+
+    const writeJsonl = (filePath: string, updatedAt: number, ...records: unknown[]) => {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, records.map((r) => JSON.stringify(r) + "\n").join(""));
+      utimesSync(filePath, updatedAt / 1000, updatedAt / 1000);
+      return filePath;
+    };
+    const claudeRec = (uuid: string, text: string) => ({
+      type: "assistant",
+      uuid,
+      cwd: workspaceDir,
+      timestamp: Date.now(),
+      message: { content: text },
+    });
+    const appendClaudeBindExec = (filePath: string, nonce: string, command: string, callId: string) => {
+      appendFileSync(
+        filePath,
+        JSON.stringify({
+          type: "assistant",
+          uuid: `exec-${callId}`,
+          cwd: workspaceDir,
+          timestamp: Date.now(),
+          message: { content: [{ type: "tool_use", id: callId, name: "Bash", input: { command } }] },
+        }) +
+          "\n" +
+          JSON.stringify({
+            type: "user",
+            uuid: `res-${callId}`,
+            cwd: workspaceDir,
+            timestamp: Date.now(),
+            message: { content: [{ type: "tool_result", tool_use_id: callId, content: `${nonce}\n` }] },
+          }) +
+          "\n",
+      );
+    };
+
+    // Part A: Real PeekfeedLauncherServer + real picker pollNonceBind() E2E:
+    // Poll #1 matches on the server, then its response body stalls past the 5s client deadline;
+    // Poll #2 retries the same nonce against the live launcher and retrieves the cached match (not 404).
+    const claudeDir = join(tmpRoot, "claude-projects");
+    const now = Date.now();
+    const s1 = writeJsonl(join(claudeDir, "proj", "bind-1.jsonl"), now, claudeRec("b1", "Session One"));
+    const s2 = writeJsonl(join(claudeDir, "proj", "bind-2.jsonl"), now - 5_000, claudeRec("b2", "Session Two"));
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      renderHtml: renderLauncherPickerHtml,
+      disableControlFile: true,
+      consentConfigDir: join(tmpRoot, "consents-a"),
+      discoverOptions: {
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: join(tmpRoot, "empty-codex"),
+        includeDefaultAgentDirs: false,
+      },
+    });
+    activeLauncher = launcher;
+    const addr = await launcher.start();
+    const html = await (await fetch(`${addr.localUrl}/`)).text();
+
+    let bindPollAttempts = 0;
+    let poll1Status = 0;
+    let poll2Status = 0;
+    let poll1Signal: AbortSignal | undefined;
+    let resolveStalledPoll1Body!: (data: unknown) => void;
+    const stalledPoll1Body = new Promise<unknown>((r) => {
+      resolveStalledPoll1Body = r;
+    });
+    let bearerHeader = "";
+    let issuedNonce = "";
+    let issuedCommand = "";
+
+    const h = createPickerHarness({
+      html,
+      hash: `#bootstrap=${encodeURIComponent(addr.bootstrapToken)}`,
+      useFakeTimeouts: true,
+      fetchImpl: async (url, init) => {
+        const hdrs: Record<string, string> = {
+          Origin: addr.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+          ...((init?.headers as Record<string, string>) ?? {}),
+        };
+        if (hdrs.Authorization) bearerHeader = hdrs.Authorization;
+        const res = await fetch(`${addr.localUrl}${url}`, {
+          method: init?.method ?? "GET",
+          headers: hdrs,
+          body: init?.body,
+        });
+        const realBody = await res.json();
+        if (url === "/api/launcher/bind" && res.ok) {
+          issuedNonce = String((realBody as { nonce: string }).nonce);
+          issuedCommand = String((realBody as { command: string }).command);
+        }
+        if (url.startsWith("/api/launcher/bind/")) {
+          bindPollAttempts += 1;
+          if (bindPollAttempts === 1) {
+            poll1Status = res.status;
+            poll1Signal = init?.signal ?? undefined;
+            return {
+              ok: res.ok,
+              status: res.status,
+              json: () => stalledPoll1Body,
+            };
+          }
+          poll2Status = res.status;
+        }
+        return {
+          ok: res.ok,
+          status: res.status,
+          json: async () => realBody,
+        };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(h.api.getState().authState).toBe("ready");
+
+    h.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(issuedNonce).toMatch(/^pf-bind-/);
+    expect(h.api.getState().activeNonce).toBe(issuedNonce);
+
+    // Execute the bind command in session 1 BEFORE poll #1 so poll #1 matches on the server
+    appendClaudeBindExec(s1, issuedNonce, issuedCommand, "call-stall-1");
+
+    const poll1Timers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 1500);
+    expect(poll1Timers).toHaveLength(1);
+    h.timeoutCallbacks.delete(poll1Timers[0]![0]);
+    poll1Timers[0]![1].fn();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Server matched on poll #1 (200), but client res.json() is stalled waiting on deadline timer
+    expect(bindPollAttempts).toBe(1);
+    expect(poll1Status).toBe(200);
+    expect(poll1Signal?.aborted).toBe(false);
+    const deadlineTimers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 5000);
+    expect(deadlineTimers).toHaveLength(1);
+
+    // Fire the 5000ms deadline timer -> aborts poll #1 and schedules 1500ms retry
+    h.timeoutCallbacks.delete(deadlineTimers[0]![0]);
+    deadlineTimers[0]![1].fn();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(poll1Signal?.aborted).toBe(true);
+    expect(h.api.getState().activeNonce).toBe(issuedNonce);
+
+    // Even if >64KB of transcript output is appended after poll #1 (pushing echo <nonce> past the
+    // 64KB tail scan window), the cached match MUST still be retrievable while identity is intact.
+    appendFileSync(s1, JSON.stringify(claudeRec("pad-after-match", "x".repeat(70 * 1024))) + "\n");
+
+    const retryTimers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 1500);
+    expect(retryTimers).toHaveLength(1);
+    h.timeoutCallbacks.delete(retryTimers[0]![0]);
+    retryTimers[0]![1].fn();
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Retry retrieves the cached match (200) instead of 404 and selects session 1!
+    expect(bindPollAttempts).toBe(2);
+    expect(poll2Status).toBe(200);
+    expect(h.api.getState().activeNonce).toBeNull();
+    expect(h.api.getState().explicitlySelectedKey).toBeTruthy();
+    expect(h.getEl("nonce-status-text").textContent).toContain("対象セッションを特定しました");
+    resolveStalledPoll1Body({ matched: true, status: "matched" });
+
+    // Part B: File identity change (inode swap) after cached match MUST fail closed with 409 (and evict nonce).
+    const getHeaders = {
+      Origin: addr.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+      Authorization: bearerHeader,
+    };
+    const postHeaders = {
+      ...getHeaders,
+      "Content-Type": "application/json",
+    };
+    const swapBindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(swapBindRes.status).toBe(200);
+    const swapBind = (await swapBindRes.json()) as { nonce: string; command: string };
+    appendClaudeBindExec(s1, swapBind.nonce, swapBind.command, "call-inode-swap");
+
+    const swapMatch1 = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(swapBind.nonce)}`, {
+      headers: getHeaders,
+    });
+    expect(swapMatch1.status).toBe(200);
+    expect((await swapMatch1.json()) as { matched: boolean }).toMatchObject({ matched: true });
+
+    // Replace s1 with a different inode via atomic rename
+    const s1Replacement = join(claudeDir, "proj", "bind-1-replacement.jsonl");
+    writeFileSync(s1Replacement, JSON.stringify(claudeRec("swapped", "Replaced file")) + "\n");
+    renameSync(s1Replacement, s1);
+
+    const swapMatch2 = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(swapBind.nonce)}`, {
+      headers: getHeaders,
+    });
+    expect(swapMatch2.status).toBe(409);
+    expect(await swapMatch2.json()).toMatchObject({ error: "incomplete_bind_scan" });
+    const swapMatch3 = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(swapBind.nonce)}`, {
+      headers: getHeaders,
+    });
+    expect(swapMatch3.status).toBe(404);
+
+    // Part C: Consent revocation after cached match MUST fail closed (409 on disk revoke / 404 on API revoke).
+    await launcher.close();
+    activeLauncher = undefined;
+
+    const agDir = join(tmpRoot, "ag-brain");
+    const ag1 = writeJsonl(
+      join(agDir, "conv-a", ".system_generated", "logs", "transcript.jsonl"),
+      Date.now(),
+      { type: "USER_INPUT", content: "Inspect README" },
+      { type: "PLANNER_RESPONSE", content: "Reading", tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "README.md") } }] },
+    );
+    writeJsonl(
+      join(agDir, "conv-b", ".system_generated", "logs", "transcript.jsonl"),
+      Date.now() - 4_000,
+      { type: "USER_INPUT", content: "Inspect README 2" },
+      { type: "PLANNER_RESPONSE", content: "Reading", tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "README.md") } }] },
+    );
+
+    const consentStore = new DirectoryConsentStore({ configDir: join(tmpRoot, "consents-c") });
+    const grant = consentStore.grant("antigravity", agDir);
+    const agLauncher = new PeekfeedLauncherServer({
+      workspaceDir,
+      renderHtml: renderLauncherPickerHtml,
+      disableControlFile: true,
+      consentStore,
+      bindTtlMs: 140,
+      discoverOptions: {
+        claudeProjectsDir: join(tmpRoot, "empty-claude-c"),
+        codexSessionsDir: join(tmpRoot, "empty-codex-c"),
+        includeDefaultAgentDirs: false,
+      },
+    });
+    activeLauncher = agLauncher;
+    const agAddr = await agLauncher.start();
+    const agBoot = (await (
+      await fetch(`${agAddr.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: agAddr.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ bootstrap: agAddr.bootstrapToken }),
+      })
+    ).json()) as { sessionBearer: string };
+    const agGetHeaders = {
+      Origin: agAddr.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+      Authorization: `Bearer ${agBoot.sessionBearer}`,
+    };
+    const agPostHeaders = { ...agGetHeaders, "Content-Type": "application/json" };
+
+    const agSessions = (await (
+      await fetch(`${agAddr.localUrl}/api/launcher/sessions`, { headers: agGetHeaders })
+    ).json()) as { ambiguous: boolean; ambiguousPins: string[] };
+    expect(agSessions.ambiguous).toBe(true);
+    expect(agSessions.ambiguousPins).toHaveLength(2);
+
+    const appendAgBindExec = (filePath: string, nonce: string, command: string, callId: string) => {
+      appendFileSync(
+        filePath,
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          content: "Running bind",
+          tool_calls: [{ id: callId, name: "run_command", args: { CommandLine: command } }],
+        }) +
+          "\n" +
+          JSON.stringify({
+            type: "TOOL_RESPONSE",
+            tool_call_id: callId,
+            name: "run_command",
+            exitCode: 0,
+            output: `${nonce}\n`,
+          }) +
+          "\n",
+      );
+    };
+
+    // Part C1: Cached match expires strictly after original expiresAt (returns 410 then 404).
+    const expBind = (await (
+      await fetch(`${agAddr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: agPostHeaders,
+        body: JSON.stringify({}),
+      })
+    ).json()) as { nonce: string; command: string; expiresAt: number };
+    appendAgBindExec(ag1, expBind.nonce, expBind.command, "ag-exp-1");
+    const expPoll1 = await fetch(`${agAddr.localUrl}/api/launcher/bind/${encodeURIComponent(expBind.nonce)}`, {
+      headers: agGetHeaders,
+    });
+    expect(expPoll1.status).toBe(200);
+    expect(await expPoll1.json()).toMatchObject({ matched: true, status: "matched" });
+
+    // Immediate retry before expiresAt retrieves cached match
+    const expPoll2 = await fetch(`${agAddr.localUrl}/api/launcher/bind/${encodeURIComponent(expBind.nonce)}`, {
+      headers: agGetHeaders,
+    });
+    expect(expPoll2.status).toBe(200);
+    expect(await expPoll2.json()).toMatchObject({ matched: true, status: "matched" });
+
+    // Wait past expiresAt -> MUST expire with 410 and delete the cached entry
+    await Bun.sleep(170);
+    const expPoll3 = await fetch(`${agAddr.localUrl}/api/launcher/bind/${encodeURIComponent(expBind.nonce)}`, {
+      headers: agGetHeaders,
+    });
+    expect(expPoll3.status).toBe(410);
+    const expPoll4 = await fetch(`${agAddr.localUrl}/api/launcher/bind/${encodeURIComponent(expBind.nonce)}`, {
+      headers: agGetHeaders,
+    });
+    expect(expPoll4.status).toBe(404);
+
+    // Part C2: External consent revocation on cached match MUST fail closed with 409 consent_revoked.
+    const revBind = (await (
+      await fetch(`${agAddr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: agPostHeaders,
+        body: JSON.stringify({}),
+      })
+    ).json()) as { nonce: string; command: string };
+    appendAgBindExec(ag1, revBind.nonce, revBind.command, "ag-rev-1");
+    const revPoll1 = await fetch(`${agAddr.localUrl}/api/launcher/bind/${encodeURIComponent(revBind.nonce)}`, {
+      headers: agGetHeaders,
+    });
+    expect(revPoll1.status).toBe(200);
+    expect(await revPoll1.json()).toMatchObject({ matched: true, status: "matched" });
+
+    // Revoke directly in consentStore (simulating disk/external revocation) before retry
+    consentStore.revoke(grant.id);
+    const revPoll2 = await fetch(`${agAddr.localUrl}/api/launcher/bind/${encodeURIComponent(revBind.nonce)}`, {
+      headers: agGetHeaders,
+    });
+    expect(revPoll2.status).toBe(409);
+    expect(await revPoll2.json()).toMatchObject({ error: "consent_revoked" });
+  });
+
+  test("Astra R10-2: fetchAuthorizedBacklog rejects nonempty non-advancing or backwards-cursor history pages without committing partial disclosure resync, while empty terminal page completes normally", async () => {
+    const page1Events = Array.from({ length: 500 }, (_, i) => ({
+      id: `p1_rep_${i + 1}`,
+      seq: i + 1,
+      kind: "activity",
+      ts: 20_000 + i + 1,
+      payload: { toolName: "bash", summary: `Page 1 step ${i + 1}` },
+      redactions: { count: 0, categories: [] },
+    }));
+    const page2Events = [501, 502, 503, 504].map((seq) => ({
+      id: `p2_rep_${seq}`,
+      seq,
+      kind: "activity",
+      ts: 20_000 + seq,
+      payload: { toolName: "bash", summary: `Page 2 step ${seq}` },
+      redactions: { count: 0, categories: [] },
+    }));
+
+    const invalidCursorPage2Cases: Array<{ label: string; body: Record<string, unknown> }> = [
+      {
+        label: "repeated nonempty page 1 with nextCursor === prevCursor (500)",
+        body: {
+          events: page1Events,
+          nextCursor: 500,
+          disclosureLevel: "activity_plus_chat",
+          disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+          disclosureRevision: 2,
+          allowedGuestViews: ["all", "chat_only", "activity_only"],
+        },
+      },
+      {
+        label: "repeated nonempty page 1 with nextCursor === 500 and hasMore: false",
+        body: {
+          events: page1Events,
+          nextCursor: 500,
+          hasMore: false,
+          disclosureLevel: "activity_plus_chat",
+          disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+          disclosureRevision: 2,
+          allowedGuestViews: ["all", "chat_only", "activity_only"],
+        },
+      },
+      {
+        label: "nonempty page with backwards nextCursor < prevCursor (499)",
+        body: {
+          events: page1Events.slice(0, 10),
+          nextCursor: 499,
+          disclosureLevel: "activity_plus_chat",
+          disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+          disclosureRevision: 2,
+          allowedGuestViews: ["all", "chat_only", "activity_only"],
+        },
+      },
+      {
+        label: "empty page with backwards nextCursor < prevCursor (499)",
+        body: {
+          events: [],
+          nextCursor: 499,
+          disclosureLevel: "activity_plus_chat",
+          disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+          disclosureRevision: 2,
+          allowedGuestViews: ["all", "chat_only", "activity_only"],
+        },
+      },
+    ];
+
+    for (const tc of invalidCursorPage2Cases) {
+      let serveInvalidPage2 = true;
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (url.includes("afterSeq=0")) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: page1Events,
+                  nextCursor: 500,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 2,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            if (url.includes("afterSeq=500")) {
+              if (serveInvalidPage2) {
+                return { ok: true, status: 200, json: async () => tc.body };
+              }
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: page2Events,
+                  nextCursor: 504,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 2,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [],
+                nextCursor: 504,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_rep_page", "tok_rep_page");
+      h.api.setDisclosureLevel("activity_plus_chat");
+      h.scheduledTimeouts.length = 0;
+
+      // Snapshot mode MUST reject the non-advancing/backwards page via invalidPage without committing partial events
+      const snapRes = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch, {
+        rebuildSnapshot: true,
+        replaceSameSeq: true,
+      });
+      expect(snapRes.complete, tc.label).toBe(false);
+      expect(snapRes.failed, tc.label).toBe(true);
+      expect(snapRes.invalidPage, tc.label).toBe(true);
+      expect(snapRes.aborted, tc.label).toBe(false);
+      expect(h.api.getState().received.length, tc.label).toBe(0);
+
+      // Non-snapshot mode MUST also reject as failed/invalidPage/aborted
+      const initRes = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch);
+      expect(initRes.complete, tc.label).toBe(false);
+      expect(initRes.failed, tc.label).toBe(true);
+      expect(initRes.invalidPage, tc.label).toBe(true);
+      expect(initRes.aborted, tc.label).toBe(true);
+
+      // End-to-end resyncAfterDisclosureChange MUST NOT commit partial 1..500 snapshot and MUST schedule retry
+      h.api.getState().received.length = 0;
+      h.scheduledTimeouts.length = 0;
+      await h.api.resyncAfterDisclosureChange();
+      expect(h.api.getState().received.length, tc.label).toBe(0);
+      expect(h.api.getState().disclosureResyncPending, tc.label).toBe(true);
+      const retryTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 300);
+      expect(retryTimer, tc.label).toBeDefined();
+
+      // Once page 2 returns advancing events 501..504 followed by empty terminal page, retry commits full 504-event snapshot
+      serveInvalidPage2 = false;
+      retryTimer!.fn();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(h.api.getState().disclosureResyncPending, tc.label).toBe(false);
+      expect(h.api.getState().received.length, tc.label).toBe(504);
+      expect(h.api.getState().received.some((e) => e.id === "p2_rep_504"), tc.label).toBe(true);
+    }
+
+    // Valid empty terminal page { events: [], nextCursor: 500 } MUST still complete normally!
+    const hEmpty = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 2,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          if (url.includes("afterSeq=0")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page1Events,
+                nextCursor: 500,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: 500,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 2,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+    hEmpty.api.setGuestAuth("g_term_page", "tok_term_page");
+    hEmpty.api.setDisclosureLevel("activity_plus_chat");
+    const termSnap = await hEmpty.api.fetchAuthorizedBacklog(hEmpty.api.getState().syncEpoch, {
+      rebuildSnapshot: true,
+      replaceSameSeq: true,
+    });
+    expect(termSnap.complete).toBe(true);
+    expect(termSnap.failed).toBeUndefined();
+    expect(termSnap.invalidPage).toBeUndefined();
+    expect(hEmpty.api.getState().received.length).toBe(500);
+    expect(hEmpty.api.getState().received[499]?.id).toBe("p1_rep_500");
   });
 });

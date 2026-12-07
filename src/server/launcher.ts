@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,6 +96,8 @@ export interface LauncherServerOptions {
   verifyRetryDelayMs?: number;
   /** Optional override for bootstrap token TTL in ms (default 60_000). */
   bootstrapTtlMs?: number;
+  /** Optional override for nonce bind TTL in ms (default 60_000). */
+  bindTtlMs?: number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
   onShareStarted?: (info: ActiveShareSummary) => void;
@@ -185,6 +187,7 @@ interface ActiveBindRecord {
   command: string;
   candidates: PinnedCandidate[];
   expiresAt: number;
+  matched?: PinnedCandidate;
 }
 
 interface RunningShare {
@@ -557,6 +560,7 @@ export class PeekfeedLauncherServer {
   private readonly consentStore: DirectoryConsentStore;
   private readonly pinSecret: Buffer;
   private readonly bootstrapTtlMs: number;
+  private readonly bindTtlMs: number;
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
 
@@ -613,6 +617,7 @@ export class PeekfeedLauncherServer {
     this.controlSecret = randomBytes(32).toString("hex");
     this.pinSecret = randomBytes(32);
     this.bootstrapTtlMs = options.bootstrapTtlMs ?? BOOTSTRAP_TTL_MS;
+    this.bindTtlMs = options.bindTtlMs ?? BIND_TTL_MS;
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
     this.initialBootstrapToken = this.mintBootstrapToken().token;
@@ -1004,6 +1009,71 @@ export class PeekfeedLauncherServer {
     }
   }
 
+  /**
+   * Revalidates a bind candidate's file and workspace identity on disk without leaking an open fd.
+   * Used to fail closed when retrieving a cached bind match on poll retry.
+   */
+  private verifyBindCandidateIdentity(candidate: PinnedCandidate): boolean {
+    const { session } = candidate;
+    if (session.resolvable === false) {
+      return false;
+    }
+    let fd: number | undefined;
+    try {
+      if (realpathSync.native(session.sourceLocation) !== session.sourceLocation) {
+        return false;
+      }
+      fd = openSync(
+        session.sourceLocation,
+        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+      );
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.nlink === 0) {
+        return false;
+      }
+      if (session.dev !== undefined && st.dev !== session.dev) {
+        return false;
+      }
+      if (session.ino !== undefined && st.ino !== session.ino) {
+        return false;
+      }
+      const pathStat = lstatSync(session.sourceLocation);
+      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0) {
+        return false;
+      }
+      if (pathStat.dev !== st.dev || pathStat.ino !== st.ino) {
+        return false;
+      }
+      if (realpathSync.native(session.sourceLocation) !== session.sourceLocation) {
+        return false;
+      }
+      if (session.resolvedWorkspaceDir) {
+        const wsReal = realpathSync.native(session.resolvedWorkspaceDir);
+        const wsStat = statSync(wsReal);
+        if (!wsStat.isDirectory()) {
+          return false;
+        }
+        if (session.wsDev !== undefined && wsStat.dev !== session.wsDev) {
+          return false;
+        }
+        if (session.wsIno !== undefined && wsStat.ino !== session.wsIno) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   private async stopActiveShare(): Promise<void> {
     const share = this.active;
     if (!share) return;
@@ -1369,6 +1439,7 @@ export class PeekfeedLauncherServer {
           previous.sidecar.stopAndTerminate("share_replaced");
         }
         this.active = prepared;
+        this.activeBinds.clear();
         const summary = summarizeShare(prepared, this.localUrl);
 
         if (previous) {
@@ -1978,7 +2049,7 @@ export class PeekfeedLauncherServer {
         }
         const nonce = generateBindNonce();
         const command = formatBindCommand(nonce);
-        const expiresAt = Date.now() + BIND_TTL_MS;
+        const expiresAt = Date.now() + this.bindTtlMs;
         this.activeBinds.set(nonce, { nonce, command, candidates, expiresAt });
         sendJson(res, 200, { nonce, command, expiresAt, candidateCount: candidates.length });
         return;
@@ -1987,21 +2058,31 @@ export class PeekfeedLauncherServer {
       const bindGetMatch = pathname.match(/^\/api\/launcher\/bind\/([^/]+)$/);
       if (method === "GET" && bindGetMatch) {
         const nonce = decodeURIComponent(bindGetMatch[1]!);
+        const now = Date.now();
         const record = this.activeBinds.get(nonce);
         if (!record) {
+          this.pruneExpiredState();
           sendJson(res, 404, { error: "Bind nonce not found" });
           return;
         }
-        if (record.expiresAt <= Date.now()) {
+        if (record.expiresAt <= now) {
           this.activeBinds.delete(nonce);
+          this.pruneExpiredState();
           sendJson(res, 410, { error: "Bind nonce expired" });
           return;
         }
-        // M8: Revalidate Antigravity consent & pinned dev/ino before every scan.
+        // M8: Revalidate Antigravity consent & pinned dev/ino before every scan or cached match retrieval.
         for (const c of record.candidates) {
           if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
             this.activeBinds.delete(nonce);
             sendJson(res, 409, { error: "consent_revoked" });
+            return;
+          }
+        }
+        if (record.matched) {
+          if (!record.candidates.every((c) => this.verifyBindCandidateIdentity(c))) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "incomplete_bind_scan" });
             return;
           }
         }
@@ -2016,11 +2097,33 @@ export class PeekfeedLauncherServer {
               candidate: c,
             })),
           );
+          if (record.matched) {
+            if (matched && matched.candidate !== record.matched) {
+              this.activeBinds.delete(nonce);
+              sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+              return;
+            }
+            sendJson(res, 200, {
+              status: "matched",
+              matched: true,
+              pin: record.matched.pin,
+              id: record.matched.session.id,
+              identityHash: record.matched.identityHash,
+            });
+            return;
+          }
           if (!matched) {
             sendJson(res, 200, { status: "pending", matched: false });
             return;
           }
-          this.activeBinds.delete(nonce);
+          if (!this.verifyBindCandidateIdentity(matched.candidate)) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "incomplete_bind_scan" });
+            return;
+          }
+          // Retain the matched result until original nonce expiry (or revocation/consumption)
+          // so a timed-out client poll retry retrieves the match instead of 404.
+          record.matched = matched.candidate;
           sendJson(res, 200, {
             status: "matched",
             matched: true,
