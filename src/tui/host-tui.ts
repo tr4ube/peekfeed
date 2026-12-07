@@ -141,13 +141,18 @@ export class HostTerminalTui {
     this.render();
     this.timer = setInterval(() => this.render(), 1000);
 
+    let stopped = false;
     return () => {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
       if (this.timer) {
         clearInterval(this.timer);
         this.timer = undefined;
       }
       process.stdin.off("data", onKey);
-      if (process.stdin.isTTY) {
+      if (process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
         process.stdin.setRawMode(false);
       }
     };

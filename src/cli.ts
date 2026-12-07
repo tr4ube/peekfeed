@@ -22,7 +22,7 @@ import {
   type StreamFreshness,
 } from "./core/model.ts";
 import { SharedStreamSession } from "./core/stream.ts";
-import { appendUrlPath, quotePosixShellArg } from "./core/url.ts";
+import { appendUrlPath, formatSafeUrlForLog, quotePosixShellArg } from "./core/url.ts";
 import {
   resolveLocalHostConnection,
   servePublisherMcpOverStdio,
@@ -394,8 +394,29 @@ export function createShutdownHandler(options: {
       return inFlight;
     }
     const attempt = (async () => {
-      options.beforeCleanup?.();
-      await options.cleanup();
+      const errors: Error[] = [];
+      const pushError = (err: unknown) => {
+        errors.push(err instanceof Error ? err : new Error(String(err)));
+      };
+      try {
+        options.beforeCleanup?.();
+      } catch (err) {
+        pushError(err);
+      }
+      try {
+        await options.cleanup();
+      } catch (err) {
+        pushError(err);
+      }
+      if (errors.length === 1) {
+        throw errors[0]!;
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(
+          errors,
+          `Shutdown failed: ${errors.map((e) => e.message).join("; ")}`,
+        );
+      }
       completed = true;
       options.onSuccess?.();
     })().catch((err) => {
@@ -1048,13 +1069,35 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   const shutdownController = createShareShutdownController({
     beforeCleanup: () => {
-      transportTracker.abortStartup(new Error("Share shutdown requested"));
-      if (expiryWatcher) {
-        clearInterval(expiryWatcher);
-        expiryWatcher = undefined;
+      const errors: Error[] = [];
+      const runStep = (fn: () => void) => {
+        try {
+          fn();
+        } catch (err) {
+          errors.push(err instanceof Error ? err : new Error(String(err)));
+        }
+      };
+      runStep(() => transportTracker.abortStartup(new Error("Share shutdown requested")));
+      runStep(() => {
+        if (expiryWatcher) {
+          clearInterval(expiryWatcher);
+          expiryWatcher = undefined;
+        }
+      });
+      runStep(() => {
+        const tuiStop = stopTui;
+        stopTui = undefined;
+        tuiStop?.();
+      });
+      if (errors.length === 1) {
+        throw errors[0]!;
       }
-      stopTui?.();
-      stopTui = undefined;
+      if (errors.length > 1) {
+        throw new AggregateError(
+          errors,
+          `Pre-cleanup failed: ${errors.map((e) => e.message).join("; ")}`,
+        );
+      }
     },
     cleanup: cleanupResources,
     isAborted: () => transportTracker.signal.aborted,
@@ -1494,27 +1537,35 @@ async function runWatch(
   }
 }
 
-async function runMcp(
+export interface RunMcpIo {
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+  log?: (message: string) => void;
+}
+
+export async function runMcp(
   shareUrl: string | undefined,
   flags: Record<string, string | boolean>,
-): Promise<void> {
+  io: RunMcpIo = {},
+): Promise<{ close: () => void }> {
   if (!shareUrl) {
     throw new Error("Usage: peekfeed mcp <share-url>");
   }
+  const log = io.log ?? ((m: string) => console.error(m));
   const guestName = getStringFlag(flags, "name") ?? "MCP Agent";
   const agentName = getStringFlag(flags, "agent") ?? "mcp-client";
   let guestToken = getStringFlag(flags, "token");
 
   if (!guestToken) {
-    const approved = await knockAndWaitForApproval(shareUrl, guestName, agentName, (m) =>
-      console.error(m),
-    );
+    const approved = await knockAndWaitForApproval(shareUrl, guestName, agentName, log);
     guestToken = approved.guestToken;
   }
 
   const client = new RemoteHttpStreamClient(shareUrl, guestToken);
-  console.error(`[peekfeed] Read-only MCP stdio server ready for ${sanitizeTerminalText(shareUrl)}`);
-  serveMcpOverStdio(client);
+  log(
+    `[peekfeed] Read-only MCP stdio server ready for ${sanitizeTerminalText(formatSafeUrlForLog(shareUrl))}`,
+  );
+  return serveMcpOverStdio(client, io.input, io.output);
 }
 
 async function runPicker(flags: Record<string, string | boolean>): Promise<void> {

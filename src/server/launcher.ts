@@ -66,6 +66,7 @@ const COMPLETED_START_TTL_MS = 5 * 60_000;
 const MAX_COMPLETED_STARTS = 32;
 const VERIFY_PUBLIC_ATTEMPTS = 3;
 const DEFAULT_VERIFY_RETRY_DELAY_MS = 2_000;
+const MAX_PUBLIC_INFO_BYTES = MAX_BODY_BYTES;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -283,6 +284,58 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     return value as Record<string, unknown>;
   }
   return undefined;
+}
+
+async function readBoundedResponseText(
+  res: Response,
+  maxBytes: number,
+  onOversize?: () => void,
+): Promise<string> {
+  const contentLength = res.headers.get("content-length");
+  if (contentLength !== null) {
+    const trimmed = contentLength.trim();
+    if (/^\d+$/.test(trimmed) && Number(trimmed) > maxBytes) {
+      onOversize?.();
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Response body exceeds ${maxBytes} bytes`);
+    }
+  }
+
+  if (!res.body) {
+    return "";
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        onOversize?.();
+        await reader.cancel().catch(() => {});
+        throw new Error(`Response body exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(combined);
 }
 
 async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
@@ -1332,13 +1385,21 @@ export class PeekfeedLauncherServer {
       try {
         const res = await fetcher(targetUrl, {
           method: "GET",
+          redirect: "error",
           signal: attemptController.signal,
         });
-        if (res.ok) {
-          const data = (await res.json()) as { streamId?: unknown };
+        if (res.ok && !res.redirected) {
+          const rawText = await readBoundedResponseText(
+            res,
+            MAX_PUBLIC_INFO_BYTES,
+            () => attemptController.abort(new Error("Public info response too large")),
+          );
+          const data = JSON.parse(rawText) as { streamId?: unknown };
           if (data && data.streamId === expectedStreamId) {
             return true;
           }
+        } else {
+          await res.body?.cancel().catch(() => {});
         }
       } catch {
         // Retry until attempts exhausted.

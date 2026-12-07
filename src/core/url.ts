@@ -24,6 +24,23 @@ export function normalizeBaseUrl(rawUrl: string): string {
 }
 
 /**
+ * Formats an HTTP(S) URL for logs/banners by keeping only the scheme + host (+ optional port),
+ * omitting userinfo, path, query string, and fragment so routing tokens or signatures never leak.
+ */
+export function formatSafeUrlForLog(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const url = new URL(trimmed);
+    if ((url.protocol === "http:" || url.protocol === "https:") && url.origin !== "null") {
+      return url.origin;
+    }
+  } catch {
+    // Fall through to redacted placeholder for malformed or non-HTTP(S) URLs.
+  }
+  return "[redacted-url]";
+}
+
+/**
  * POSIX single-quotes a shell argument so metacharacters like `&`, `?`, `;`, `$`, spaces,
  * and quotes are passed literally without shell interpretation.
  */

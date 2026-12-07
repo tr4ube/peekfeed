@@ -28,9 +28,10 @@ import {
   createShutdownHandler,
   createTransportStartupTracker,
   knockAndWaitForApproval,
+  runMcp,
 } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
-import { appendUrlPath, normalizeBaseUrl, quotePosixShellArg } from "../src/core/url.ts";
+import { appendUrlPath, formatSafeUrlForLog, normalizeBaseUrl, quotePosixShellArg } from "../src/core/url.ts";
 import { RemoteHttpStreamClient } from "../src/mcp/server.ts";
 import { handleHostControlRoute, PeekfeedSidecarServer } from "../src/server/http.ts";
 import { publishHostMetadata } from "../src/server/host-meta.ts";
@@ -8099,5 +8100,642 @@ describe("Astra re-review regression tests (multi-line arg arrays, spaced quoted
     expect(isAbsolutePathEntry(".", "linux")).toBe(false);
     expect(isAbsolutePathEntry("./bin", "linux")).toBe(false);
     expect(isAbsolutePathEntry("", "linux")).toBe(false);
+  });
+});
+
+describe("Astra PR #26 review hardening (TUI shutdown, verifyPublicInfo, MCP banner)", () => {
+  test("Finding 1: beforeCleanup failure still tears down transport, both HTTP listeners, and metadata, and aggregates errors", async () => {
+    // Case A: beforeCleanup throws (e.g. terminal raw-mode restore error), while resource cleanup succeeds.
+    const sessionA = new SharedStreamSession({
+      id: "s-before-cleanup-a",
+      title: "BeforeCleanup failure case A",
+      admissionMode: "auto",
+      disclosure: { level: "all" },
+    });
+    const guestA = new PeekfeedSidecarServer({
+      session: sessionA,
+      port: 0,
+      hostToken: "synth-host-token-bc-a",
+      listenerMode: "guest_only",
+    });
+    const hostA = new PeekfeedSidecarServer({
+      session: sessionA,
+      port: 0,
+      hostToken: "synth-host-token-bc-a",
+      listenerMode: "combined",
+      guestSidecar: guestA,
+    });
+    const guestStartedA = await guestA.start();
+    const hostStartedA = await hostA.start();
+
+    let metaRemovesA = 0;
+    let transportClosesA = 0;
+    let beforeCallsA = 0;
+    let successCallsA = 0;
+    const failureErrorsA: Error[] = [];
+    let removeMetaA: (() => void) | undefined = () => {
+      metaRemovesA += 1;
+    };
+    let transportA: { mode: "local_tunnel"; publicUrl: string; close: () => Promise<void> } | undefined = {
+      mode: "local_tunnel",
+      publicUrl: "https://before-cleanup-a.example.test",
+      close: async () => {
+        transportClosesA += 1;
+      },
+    };
+    let stopTuiA: (() => void) | undefined = () => {
+      beforeCallsA += 1;
+      throw new Error("synthetic setRawMode EIO");
+    };
+
+    try {
+      const shutdownA = createShutdownHandler({
+        beforeCleanup: () => {
+          const stop = stopTuiA;
+          stopTuiA = undefined;
+          stop?.();
+        },
+        cleanup: () =>
+          cleanupShareResources({
+            getRemoveHostMetadata: () => removeMetaA,
+            clearRemoveHostMetadata: () => {
+              removeMetaA = undefined;
+            },
+            stopSidecars: () => {
+              guestA.stopAndTerminate("stream_stopped");
+              hostA.stopAndTerminate("stream_stopped");
+            },
+            getAdapterStops: () => [],
+            setAdapterStops: () => {},
+            getTransportHandle: () => transportA,
+            clearTransportHandle: () => {
+              transportA = undefined;
+            },
+            closeGuestSidecar: () => guestA.close(),
+            closeHostServer: () => hostA.close(),
+          }),
+        onSuccess: () => {
+          successCallsA += 1;
+        },
+        onFailure: (err) => {
+          failureErrorsA.push(err);
+        },
+      });
+
+      await expect(shutdownA()).rejects.toThrow(/synthetic setRawMode EIO/);
+      expect(beforeCallsA).toBe(1);
+      // Even though beforeCleanup threw, transport, metadata, and BOTH HTTP listeners MUST be torn down!
+      expect(transportClosesA).toBe(1);
+      expect(transportA).toBeUndefined();
+      expect(metaRemovesA).toBe(1);
+      expect(removeMetaA).toBeUndefined();
+      await expect(fetch(`${guestStartedA.localUrl}/api/info`)).rejects.toThrow();
+      await expect(fetch(`${hostStartedA.localUrl}/api/info`)).rejects.toThrow();
+      expect(successCallsA).toBe(0);
+      expect(failureErrorsA).toHaveLength(1);
+
+      // Next signal does not re-invoke the cleared failing TUI callback and completes cleanly.
+      await shutdownA();
+      expect(beforeCallsA).toBe(1);
+      expect(successCallsA).toBe(1);
+    } finally {
+      await guestA.close().catch(() => {});
+      await hostA.close().catch(() => {});
+    }
+
+    // Case B: BOTH beforeCleanup and cleanup fail -> errors are aggregated into AggregateError and retry works.
+    let transportClosesB = 0;
+    let metaRemovesB = 0;
+    let guestClosesB = 0;
+    let hostClosesB = 0;
+    let beforeFailedOnce = false;
+    let removeMetaB: (() => void) | undefined = () => {
+      metaRemovesB += 1;
+    };
+    let transportB: { mode: "local_tunnel"; publicUrl: string; close: () => Promise<void> } | undefined = {
+      mode: "local_tunnel",
+      publicUrl: "https://before-cleanup-b.example.test",
+      close: async () => {
+        transportClosesB += 1;
+        if (transportClosesB === 1) {
+          throw new Error("synthetic tunnel teardown failure");
+        }
+      },
+    };
+    const failureErrorsB: Error[] = [];
+    let successCallsB = 0;
+
+    const shutdownB = createShutdownHandler({
+      beforeCleanup: () => {
+        if (!beforeFailedOnce) {
+          beforeFailedOnce = true;
+          throw new Error("synthetic terminal restore failure");
+        }
+      },
+      cleanup: () =>
+        cleanupShareResources({
+          getRemoveHostMetadata: () => removeMetaB,
+          clearRemoveHostMetadata: () => {
+            removeMetaB = undefined;
+          },
+          stopSidecars: () => {},
+          getAdapterStops: () => [],
+          setAdapterStops: () => {},
+          getTransportHandle: () => transportB,
+          clearTransportHandle: () => {
+            transportB = undefined;
+          },
+          closeGuestSidecar: async () => {
+            guestClosesB += 1;
+          },
+          closeHostServer: async () => {
+            hostClosesB += 1;
+          },
+        }),
+      onSuccess: () => {
+        successCallsB += 1;
+      },
+      onFailure: (err) => {
+        failureErrorsB.push(err);
+      },
+    });
+
+    let caughtB: unknown;
+    try {
+      await shutdownB();
+    } catch (err) {
+      caughtB = err;
+    }
+
+    expect(caughtB).toBeInstanceOf(AggregateError);
+    const agg = caughtB as AggregateError;
+    expect(agg.errors).toHaveLength(2);
+    expect(agg.message).toContain("synthetic terminal restore failure");
+    expect(agg.message).toContain("synthetic tunnel teardown failure");
+    expect(failureErrorsB).toHaveLength(1);
+    expect(failureErrorsB[0]).toBe(agg);
+    expect(transportClosesB).toBe(1);
+    expect(metaRemovesB).toBe(1);
+    expect(guestClosesB).toBe(1);
+    expect(hostClosesB).toBe(1);
+    expect(successCallsB).toBe(0);
+
+    // Retry succeeds cleanly once transport close recovers.
+    await shutdownB();
+    expect(transportClosesB).toBe(2);
+    expect(transportB).toBeUndefined();
+    expect(successCallsB).toBe(1);
+  });
+
+  test("Finding 1b: HostTerminalTui stop callback is idempotent when setRawMode(false) throws", () => {
+    const session = new SharedStreamSession({
+      id: "s-tui-idempotent",
+      title: "TUI stop idempotency",
+      admissionMode: "manual",
+    });
+    const tui = new HostTerminalTui({
+      session,
+      shareUrl: "https://tui-stop.example.test",
+      hostUiUrl: "http://127.0.0.1:41234",
+      onStop: () => {},
+      copyToClipboard: () => true,
+    });
+
+    const stdinIsTtyDesc = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    const stdoutIsTtyDesc = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    const stdinSetRawModeDesc = Object.getOwnPropertyDescriptor(process.stdin, "setRawMode");
+    const stdinResumeDesc = Object.getOwnPropertyDescriptor(process.stdin, "resume");
+    const stdinSetEncodingDesc = Object.getOwnPropertyDescriptor(process.stdin, "setEncoding");
+    const originalWrite = process.stdout.write;
+
+    const rawModeCalls: boolean[] = [];
+    const beforeListeners = process.stdin.listenerCount("data");
+
+    try {
+      Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+      Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+      Object.defineProperty(process.stdin, "setRawMode", {
+        value: (mode: boolean) => {
+          rawModeCalls.push(mode);
+          if (!mode) {
+            throw new Error("synthetic tty EIO on restore");
+          }
+          return process.stdin;
+        },
+        configurable: true,
+      });
+      Object.defineProperty(process.stdin, "resume", {
+        value: () => process.stdin,
+        configurable: true,
+      });
+      Object.defineProperty(process.stdin, "setEncoding", {
+        value: () => process.stdin,
+        configurable: true,
+      });
+      process.stdout.write = (() => true) as typeof process.stdout.write;
+
+      const stop = tui.start();
+      expect(rawModeCalls).toEqual([true]);
+      expect(process.stdin.listenerCount("data")).toBe(beforeListeners + 1);
+
+      // First stop() detaches the listener and surfaces the setRawMode(false) error.
+      expect(() => stop()).toThrow(/synthetic tty EIO on restore/);
+      expect(rawModeCalls).toEqual([true, false]);
+      expect(process.stdin.listenerCount("data")).toBe(beforeListeners);
+
+      // Subsequent stop() is a safe no-op and does not invoke setRawMode(false) again.
+      expect(() => stop()).not.toThrow();
+      expect(rawModeCalls).toEqual([true, false]);
+    } finally {
+      process.stdout.write = originalWrite;
+      const restoreProp = (target: object, key: string, desc: PropertyDescriptor | undefined) => {
+        if (desc) {
+          Object.defineProperty(target, key, desc);
+        } else {
+          delete (target as Record<string, unknown>)[key];
+        }
+      };
+      restoreProp(process.stdin, "isTTY", stdinIsTtyDesc);
+      restoreProp(process.stdout, "isTTY", stdoutIsTtyDesc);
+      restoreProp(process.stdin, "setRawMode", stdinSetRawModeDesc);
+      restoreProp(process.stdin, "resume", stdinResumeDesc);
+      restoreProp(process.stdin, "setEncoding", stdinSetEncodingDesc);
+    }
+  });
+
+  test("Finding 2a: launcher verifyPublicInfo rejects HTTP 3xx redirects without following to target origin", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "pf-verify-redir-"));
+    let expectedStreamId = "";
+    let targetHits = 0;
+    let redirectHits = 0;
+
+    const targetServer = createServer((req, res) => {
+      targetHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ streamId: expectedStreamId }));
+    });
+    await new Promise<void>((r) => targetServer.listen(0, "127.0.0.1", () => r()));
+    const targetAddr = targetServer.address();
+    if (!targetAddr || typeof targetAddr === "string") throw new Error("Expected numeric port");
+    const targetOrigin = `http://127.0.0.1:${targetAddr.port}`;
+
+    let redirectStatus = 302;
+    const redirectServer = createServer((req, res) => {
+      redirectHits += 1;
+      res.writeHead(redirectStatus, { Location: `${targetOrigin}/api/info` });
+      res.end();
+    });
+    await new Promise<void>((r) => redirectServer.listen(0, "127.0.0.1", () => r()));
+    const redirAddr = redirectServer.address();
+    if (!redirAddr || typeof redirAddr === "string") throw new Error("Expected numeric port");
+    const redirectOrigin = `http://127.0.0.1:${redirAddr.port}`;
+
+    let tunnelClosed = 0;
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: tempDir,
+      port: 0,
+      disableControlFile: true,
+      consentConfigDir: join(tempDir, "consent"),
+      renderHtml: () => "<html></html>",
+      verifyRetryDelayMs: 0,
+      tunnelFactory: async ({ streamId }) => {
+        expectedStreamId = streamId;
+        return {
+          mode: "local_tunnel",
+          publicUrl: redirectOrigin,
+          close: async () => {
+            tunnelClosed += 1;
+          },
+        };
+      },
+      // Intentionally omit publicInfoFetcher so real fetch() runs with redirect: "error".
+    });
+
+    try {
+      const started = await launcher.start();
+      const origin = started.localUrl;
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      for (const [idx, code] of ([301, 302, 307, 308] as const).entries()) {
+        redirectStatus = code;
+        const startRes = await fetch(`${origin}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            Origin: origin,
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId: `33333333-3333-4333-8333-33333333330${idx}`,
+            target: { kind: "demo" },
+            online: true,
+          }),
+        });
+        expect(startRes.status).toBe(502);
+        const errBody = (await startRes.json()) as { error?: string; code?: string };
+        expect(errBody.code ?? errBody.error).toBe("tunnel_unverified");
+      }
+
+      expect(redirectHits).toBeGreaterThanOrEqual(4);
+      expect(targetHits).toBe(0);
+      expect(tunnelClosed).toBe(4);
+    } finally {
+      await launcher.close().catch(() => {});
+      await new Promise<void>((r) => redirectServer.close(() => r()));
+      await new Promise<void>((r) => targetServer.close(() => r()));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 2b: launcher verifyPublicInfo enforces 64 KiB body cap without buffering unbounded streams", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "pf-verify-cap-"));
+    let expectedStreamId = "";
+    const observedRedirects: Array<RequestRedirect | undefined> = [];
+
+    // Subcase 1: Chunked/streaming response exceeding 64 KiB (would emit 128 x 4 KiB = 512 KiB).
+    let streamChunksPulled = 0;
+    let streamCancelledCount = 0;
+    let fetchCalls = 0;
+    const launcherStream = new PeekfeedLauncherServer({
+      workspaceDir: tempDir,
+      port: 0,
+      disableControlFile: true,
+      consentConfigDir: join(tempDir, "consent-stream"),
+      renderHtml: () => "<html></html>",
+      verifyRetryDelayMs: 0,
+      tunnelFactory: async ({ streamId }) => {
+        expectedStreamId = streamId;
+        return {
+          mode: "local_tunnel",
+          publicUrl: "https://oversized-stream.example.test",
+          close: async () => {},
+        };
+      },
+      publicInfoFetcher: async (_url, init) => {
+        fetchCalls += 1;
+        observedRedirects.push(init?.redirect);
+        let chunkIdx = 0;
+        const totalChunks = 128;
+        const padChunk = new TextEncoder().encode("a".repeat(4096));
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            streamChunksPulled += 1;
+            if (chunkIdx === 0) {
+              controller.enqueue(new TextEncoder().encode('{"pad":"'));
+            } else if (chunkIdx < totalChunks - 1) {
+              controller.enqueue(padChunk);
+            } else {
+              controller.enqueue(
+                new TextEncoder().encode(`","streamId":${JSON.stringify(expectedStreamId)}}`),
+              );
+              controller.close();
+            }
+            chunkIdx += 1;
+          },
+          cancel() {
+            streamCancelledCount += 1;
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    // Subcase 2: Oversized Content-Length header rejected before pulling any chunk.
+    let declaredLenChunksPulled = 0;
+    let declaredLenCancelled = 0;
+    const launcherContentLength = new PeekfeedLauncherServer({
+      workspaceDir: tempDir,
+      port: 0,
+      disableControlFile: true,
+      consentConfigDir: join(tempDir, "consent-cl"),
+      renderHtml: () => "<html></html>",
+      verifyRetryDelayMs: 0,
+      tunnelFactory: async ({ streamId }) => {
+        expectedStreamId = streamId;
+        return {
+          mode: "local_tunnel",
+          publicUrl: "https://oversized-cl.example.test",
+          close: async () => {},
+        };
+      },
+      publicInfoFetcher: async () => {
+        const body = new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              declaredLenChunksPulled += 1;
+              controller.enqueue(
+                new TextEncoder().encode(JSON.stringify({ streamId: expectedStreamId })),
+              );
+              controller.close();
+            },
+            cancel() {
+              declaredLenCancelled += 1;
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        return new Response(body, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(2 * 1024 * 1024),
+          },
+        });
+      },
+    });
+
+    try {
+      // Run Subcase 1
+      const started1 = await launcherStream.start();
+      const boot1 = await fetch(`${started1.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: started1.localUrl,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started1.bootstrapToken }),
+      });
+      const { sessionBearer: bearer1 } = (await boot1.json()) as { sessionBearer: string };
+      const start1 = await fetch(`${started1.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Origin: started1.localUrl,
+          Authorization: `Bearer ${bearer1}`,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "44444444-4444-4444-8444-444444444441",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      });
+      expect(start1.status).toBe(502);
+      expect(observedRedirects.length).toBeGreaterThan(0);
+      expect(observedRedirects.every((r) => r === "error")).toBe(true);
+      expect(streamCancelledCount).toBe(fetchCalls);
+      // 64 KiB / 4 KiB = 16 chunks (+ header chunk + 1 overflow chunk = <= 18 chunks per attempt),
+      // far below the 128 chunks that an unbounded res.json() would buffer.
+      expect(streamChunksPulled).toBeLessThanOrEqual(fetchCalls * 20);
+
+      // Run Subcase 2
+      const started2 = await launcherContentLength.start();
+      const boot2 = await fetch(`${started2.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: started2.localUrl,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started2.bootstrapToken }),
+      });
+      const { sessionBearer: bearer2 } = (await boot2.json()) as { sessionBearer: string };
+      const start2 = await fetch(`${started2.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Origin: started2.localUrl,
+          Authorization: `Bearer ${bearer2}`,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "44444444-4444-4444-8444-444444444442",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      });
+      expect(start2.status).toBe(502);
+      expect(declaredLenChunksPulled).toBe(0);
+      expect(declaredLenCancelled).toBe(3);
+    } finally {
+      await launcherStream.close().catch(() => {});
+      await launcherContentLength.close().catch(() => {});
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 3: runMcp omits query, fragment, path, and userinfo credentials from stderr while preserving routing query on HTTP requests", async () => {
+    expect(
+      formatSafeUrlForLog(
+        "https://alice:synth-pass@tunnel.example.test:8443/s/secret-route?token=synth-q&sig=synth-s#frag=synth-f",
+      ),
+    ).toBe("https://tunnel.example.test:8443");
+    expect(formatSafeUrlForLog("http://127.0.0.1:41234/?route=abc#secret")).toBe(
+      "http://127.0.0.1:41234",
+    );
+    expect(formatSafeUrlForLog("not-a-valid-url?token=synth-q#frag=synth-f")).toBe("[redacted-url]");
+    expect(formatSafeUrlForLog("file:///tmp/secret?token=synth-q")).toBe("[redacted-url]");
+
+    const receivedRequests: Array<{ url: string; auth: string | undefined }> = [];
+    const server = createServer((req, res) => {
+      receivedRequests.push({
+        url: req.url ?? "",
+        auth: req.headers.authorization,
+      });
+      if (
+        req.url ===
+          "/prefix/api/stream/status?route=team-alpha&sig=synthetic-query-cred-777" &&
+        req.headers.authorization === "Bearer synthetic-guest-tok-999"
+      ) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            streamId: "s-mcp-banner-test",
+            title: "Synthetic MCP Banner Test",
+            state: "active",
+            disclosure: { level: "activity_plus_chat" },
+            latestSeq: 3,
+            activeFiles: [],
+            subagents: [],
+          }),
+        );
+        return;
+      }
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Missing expected routing query or auth" }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+
+    const shareUrl = `http://127.0.0.1:${addr.port}/prefix?route=team-alpha&sig=synthetic-query-cred-777#hash=synthetic-frag-cred-888`;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let stdoutBuf = "";
+    output.on("data", (chunk: Buffer | string) => {
+      stdoutBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+
+    const stderrLines: string[] = [];
+    const originalConsoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      stderrLines.push(args.map((a) => String(a)).join(" "));
+    };
+
+    let mcpHandle: { close: () => void } | undefined;
+    try {
+      mcpHandle = await runMcp(
+        shareUrl,
+        { token: "synthetic-guest-tok-999" },
+        { input, output },
+      );
+
+      input.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        })}\n`,
+      );
+
+      // Wait for the JSON-RPC response line.
+      const deadline = Date.now() + 3000;
+      while (!stdoutBuf.includes("\n") && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const stderrOutput = stderrLines.join("\n");
+      expect(stderrOutput).toContain(`http://127.0.0.1:${addr.port}`);
+      expect(stderrOutput).not.toContain("synthetic-query-cred-777");
+      expect(stderrOutput).not.toContain("synthetic-frag-cred-888");
+      expect(stderrOutput).not.toContain("synthetic-guest-tok-999");
+      expect(stderrOutput).not.toContain("route=team-alpha");
+      expect(stderrOutput).not.toContain("/prefix");
+
+      expect(receivedRequests).toEqual([
+        {
+          url: "/prefix/api/stream/status?route=team-alpha&sig=synthetic-query-cred-777",
+          auth: "Bearer synthetic-guest-tok-999",
+        },
+      ]);
+
+      const rpcResp = JSON.parse(stdoutBuf.trim()) as {
+        id: number;
+        result?: { content?: Array<{ text?: string }> };
+      };
+      expect(rpcResp.id).toBe(1);
+      expect(rpcResp.result?.content?.[0]?.text).toContain("s-mcp-banner-test");
+    } finally {
+      console.error = originalConsoleError;
+      mcpHandle?.close();
+      input.end();
+      output.end();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });
