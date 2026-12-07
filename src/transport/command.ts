@@ -22,6 +22,10 @@ export interface CommandTunnelOptions {
   spawnImpl?: typeof spawn;
   /** @internal Optional custom `process.kill` implementation (for deterministic unit tests). */
   processKillImpl?: typeof process.kill;
+  /** @internal Optional platform override (for deterministic cross-platform unit tests). */
+  isWindows?: boolean;
+  /** @internal Optional custom Windows `taskkill` implementation (for deterministic unit tests). */
+  taskkillImpl?: (pid: number) => Promise<TaskkillResult>;
   /** Optional SIGTERM grace window (ms) before escalating to SIGKILL during teardown. */
   termGraceMs?: number;
   /** Optional post-SIGKILL wait window (ms) before failing teardown. */
@@ -70,13 +74,15 @@ async function waitForGroupGone(
   pid: number,
   timeoutMs: number,
   killProcess: typeof process.kill = process.kill,
+  isRetired?: () => boolean,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (isGroupAlive(pid, killProcess)) {
+  while (true) {
+    if (isRetired?.()) return true;
+    if (!isGroupAlive(pid, killProcess)) return true;
     if (Date.now() >= deadline) return false;
     await sleep(POLL_MS);
   }
-  return true;
 }
 
 function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
@@ -85,11 +91,17 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
       resolveDone();
       return;
     }
-    const timer = setTimeout(resolveDone, timeoutMs);
-    child.once("exit", () => {
+    const onExit = () => {
       clearTimeout(timer);
       resolveDone();
-    });
+    };
+    const timer = setTimeout(() => {
+      if (typeof child.off === "function") {
+        child.off("exit", onExit);
+      }
+      resolveDone();
+    }, timeoutMs);
+    child.once("exit", onExit);
   });
 }
 
@@ -133,6 +145,7 @@ export interface TerminateOptions {
   processKillImpl?: typeof process.kill;
   termGraceMs?: number;
   killWaitMs?: number;
+  hasExited?: () => boolean;
   markGroupGone?: () => void;
 }
 
@@ -148,71 +161,161 @@ export async function terminate(
   const termGraceMs = opts.termGraceMs ?? TERM_GRACE_MS;
   const killWaitMs = opts.killWaitMs ?? KILL_WAIT_MS;
   const pid = child.pid;
-  const leaderGoneAtStart = child.exitCode !== null || !!child.signalCode;
+  // Require pid > 1 so POSIX kill(-pid, ...) can never target -1 (all user processes).
+  const canSignalPid = pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+  const leaderGoneAtStart =
+    Boolean(opts.hasExited?.()) || child.exitCode !== null || Boolean(child.signalCode);
+  let sawExit = leaderGoneAtStart;
+  let groupConfirmedGone = groupKnownGone();
+
+  const markGroupGone = () => {
+    groupConfirmedGone = true;
+    opts.markGroupGone?.();
+  };
+
+  const isGroupRetired = (): boolean => groupConfirmedGone || groupKnownGone();
+
+  const hasChildExited = (): boolean =>
+    sawExit ||
+    Boolean(opts.hasExited?.()) ||
+    child.exitCode !== null ||
+    Boolean(child.signalCode);
+
+  const onExit = () => {
+    sawExit = true;
+    if (!isWindows && canSignalPid && !isGroupRetired() && !isGroupAlive(pid, killProcess)) {
+      markGroupGone();
+    }
+  };
+  const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (code !== null || signal !== null) {
+      onExit();
+    }
+  };
+  const canListen = typeof child.on === "function" && typeof child.off === "function";
+  if (canListen) {
+    child.on("exit", onExit);
+    child.on("close", onClose);
+  }
 
   try {
-    if (isWindows) {
+    if (isWindows && canSignalPid) {
       // Always attempt the tree kill: the leader may have exited while descendants survive.
-      const res = pid !== undefined ? await taskkill(pid) : { code: null as number | null };
+      const res = await taskkill(pid);
       if (res.code !== 0) {
         // Re-read leader state: it may have exited while taskkill was running.
-        const leaderGone = child.exitCode !== null || !!child.signalCode;
+        const leaderGone = hasChildExited();
+        const taskkillReason = res.error
+          ? `error: ${res.error.message}`
+          : `exit code ${res.code}`;
         if (!leaderGone) {
-          // Tree kill failed with a live leader: fall back to killing it and wait for exit.
+          // Tree kill failed with a live leader: perform best-effort leader cleanup, then still
+          // fail closed because descendant tunnel subprocesses may survive a failed tree kill.
+          let fallbackKillError: unknown;
           try {
             child.kill();
-          } catch {
-            // ignore
+          } catch (err) {
+            if (!isErrnoCode(err, "ESRCH")) {
+              fallbackKillError = err;
+            }
           }
           await waitForExit(child, termGraceMs);
-          if (child.exitCode === null && !child.signalCode) {
+          if (!hasChildExited()) {
+            const cause = res.error ?? fallbackKillError;
             throw new TunnelTerminationError(
-              "Failed to terminate tunnel process: leader did not exit",
-              res.error ? { cause: res.error } : undefined,
+              `Failed to terminate tunnel process tree (taskkill ${taskkillReason}): leader did not exit after fallback kill`,
+              cause ? { cause } : undefined,
             );
           }
+          throw new TunnelTerminationError(
+            `Failed to confirm tunnel process tree termination (taskkill ${taskkillReason}): leader exited after fallback kill, but descendant subprocesses may still be running`,
+            res.error ? { cause: res.error } : undefined,
+          );
         } else if (res.code !== TASKKILL_NOT_FOUND) {
           // Leader already exited; "not found" (128) means the tree is gone, anything else is real.
           throw new TunnelTerminationError(
-            `Failed to terminate tunnel process tree (taskkill ${res.error ? `error: ${res.error.message}` : `exit code ${res.code}`})`,
+            `Failed to terminate tunnel process tree (taskkill ${taskkillReason})`,
             res.error ? { cause: res.error } : undefined,
           );
         }
       }
-    } else if (pid !== undefined) {
-      // Spawned detached: pid is the owned pgid, so signal the whole group even if the
-      // shell leader already exited (descendants may outlive it). The only skip is when the
-      // group was observed fully gone at leader exit, which avoids signalling a recycled pgid.
-      if (!groupKnownGone()) {
+    } else if (!isWindows && canSignalPid) {
+      // Spawned detached: pid is the owned pgid only while the shell leader is still alive.
+      // Once the leader exits, a surviving descendant could exit and the OS could recycle the
+      // numeric PGID, so only non-destructive probes (signal 0) are allowed — never SIGTERM/SIGKILL.
+      const ensureGroupOwnershipOrProbeGone = (priorError?: unknown): boolean => {
+        if (isGroupRetired()) {
+          if (priorError) {
+            throw new TunnelTerminationError(
+              `Failed to terminate tunnel process group (pid=${pid}): ${
+                priorError instanceof Error ? priorError.message : String(priorError)
+              }`,
+              { cause: priorError },
+            );
+          }
+          return true;
+        }
+        if (!hasChildExited()) {
+          return false;
+        }
+        if (!isGroupAlive(pid, killProcess)) {
+          markGroupGone();
+          if (priorError) {
+            throw new TunnelTerminationError(
+              `Failed to terminate tunnel process group (pid=${pid}): ${
+                priorError instanceof Error ? priorError.message : String(priorError)
+              }`,
+              { cause: priorError },
+            );
+          }
+          return true;
+        }
+        throw new TunnelTerminationError(
+          `Cannot safely terminate tunnel process group (pgid=${pid}): leader already exited and process group ownership can no longer be verified`,
+          priorError ? { cause: priorError } : undefined,
+        );
+      };
+
+      if (!ensureGroupOwnershipOrProbeGone()) {
         const termRes = sendGroupSignal(pid, "SIGTERM", killProcess);
         if (termRes.esrch) {
-          opts.markGroupGone?.();
+          markGroupGone();
         } else if (
           termRes.error ||
-          !(await waitForGroupGone(pid, termGraceMs, killProcess))
+          !(await waitForGroupGone(pid, termGraceMs, killProcess, isGroupRetired))
         ) {
-          const killRes = sendGroupSignal(pid, "SIGKILL", killProcess);
-          if (killRes.esrch) {
-            opts.markGroupGone?.();
-          } else {
-            const signalError = killRes.error ?? termRes.error;
-            if (signalError) {
-              throw new TunnelTerminationError(
-                `Failed to terminate tunnel process group (pid=${pid}): ${
-                  signalError instanceof Error ? signalError.message : String(signalError)
-                }`,
-                { cause: signalError },
-              );
+          if (!ensureGroupOwnershipOrProbeGone(termRes.error)) {
+            const killRes = sendGroupSignal(pid, "SIGKILL", killProcess);
+            if (killRes.esrch) {
+              markGroupGone();
+              if (termRes.error) {
+                throw new TunnelTerminationError(
+                  `Failed to terminate tunnel process group (pid=${pid}): ${
+                    termRes.error instanceof Error ? termRes.error.message : String(termRes.error)
+                  }`,
+                  { cause: termRes.error },
+                );
+              }
+            } else {
+              const signalError = killRes.error ?? termRes.error;
+              if (signalError) {
+                throw new TunnelTerminationError(
+                  `Failed to terminate tunnel process group (pid=${pid}): ${
+                    signalError instanceof Error ? signalError.message : String(signalError)
+                  }`,
+                  { cause: signalError },
+                );
+              }
+              if (!(await waitForGroupGone(pid, killWaitMs, killProcess, isGroupRetired))) {
+                throw new TunnelTerminationError(
+                  `Failed to terminate tunnel process group (pid=${pid}): process group survived SIGKILL`,
+                );
+              }
+              markGroupGone();
             }
-            if (!(await waitForGroupGone(pid, killWaitMs, killProcess))) {
-              throw new TunnelTerminationError(
-                `Failed to terminate tunnel process group (pid=${pid}): process group survived SIGKILL`,
-              );
-            }
-            opts.markGroupGone?.();
           }
         } else {
-          opts.markGroupGone?.();
+          markGroupGone();
         }
       }
     } else if (!leaderGoneAtStart) {
@@ -227,7 +330,7 @@ export async function terminate(
         }
       }
       await exited;
-      if (child.exitCode === null && !child.signalCode) {
+      if (!hasChildExited()) {
         try {
           child.kill("SIGKILL");
         } catch (err) {
@@ -236,7 +339,7 @@ export async function terminate(
           }
         }
         await waitForExit(child, killWaitMs);
-        if (child.exitCode === null && !child.signalCode) {
+        if (!hasChildExited()) {
           throw new TunnelTerminationError(
             signalError
               ? `Failed to terminate tunnel process: ${signalError instanceof Error ? signalError.message : String(signalError)}`
@@ -247,6 +350,10 @@ export async function terminate(
       }
     }
   } finally {
+    if (canListen) {
+      child.off("exit", onExit);
+      child.off("close", onClose);
+    }
     destroyStdio(child);
   }
 }
@@ -303,39 +410,43 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
     const spawnFn = this.options.spawnImpl ?? spawn;
     const killProcess = this.options.processKillImpl ?? process.kill;
+    const isWindows = this.options.isWindows ?? IS_WINDOWS;
 
     const child = spawnFn(command, {
       shell: true,
       // POSIX: own process group so close()/failure can signal the shell AND its children.
-      detached: !IS_WINDOWS,
+      detached: !isWindows,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    // POSIX: the group is owned from spawn time (pgid === child.pid). Record whether it was
-    // already fully gone when the leader exited, so a much later close() never signals a
-    // recycled pgid; otherwise close() keeps signalling the group until it is verified gone.
+    // POSIX: the group is owned while the detached shell leader is alive (pgid === child.pid).
+    // Record leader exit and whether the group was already confirmed gone at exit so a later
+    // close() never probes a retired PGID or signals a potentially recycled PGID.
+    const pid = child.pid;
+    const canSignalPid =
+      pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+    let childExited = child.exitCode !== null || Boolean(child.signalCode);
     let groupGone = false;
     const groupKnownGone = () => groupGone;
     const markGroupGone = () => {
       groupGone = true;
     };
     const terminateOpts: TerminateOptions = {
+      isWindows,
+      taskkill: this.options.taskkillImpl,
       processKillImpl: this.options.processKillImpl,
       termGraceMs: this.options.termGraceMs,
       killWaitMs: this.options.killWaitMs,
+      hasExited: () => childExited,
       markGroupGone,
     };
-    if (
-      !IS_WINDOWS &&
-      (child.exitCode !== null || Boolean(child.signalCode)) &&
-      child.pid !== undefined &&
-      !isGroupAlive(child.pid, killProcess)
-    ) {
+    if (!isWindows && childExited && canSignalPid && !isGroupAlive(pid, killProcess)) {
       groupGone = true;
     }
     child.once("exit", () => {
-      if (!IS_WINDOWS && child.pid !== undefined && !isGroupAlive(child.pid, killProcess)) {
+      childExited = true;
+      if (!isWindows && canSignalPid && !groupGone && !isGroupAlive(pid, killProcess)) {
         groupGone = true;
       }
     });

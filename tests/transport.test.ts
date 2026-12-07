@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess, spawn } from "node:child_process";
 import { SharedStreamSession } from "../src/core/stream.ts";
-import { terminate } from "../src/transport/command.ts";
+import { terminate, TunnelTerminationError } from "../src/transport/command.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import {
   CloudflareTunnelAdapter,
@@ -217,7 +217,7 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
     }
   });
 
-  posixTest("early wrapper exit leaves no orphaned grandchild", async () => {
+  posixTest("early wrapper exit with surviving grandchild fails closed instead of signaling unverified PGID", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
     const childPidFile = join(dir, "child.pid");
     let childPid = 0;
@@ -226,16 +226,26 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
         commandTemplate: `sleep 30 & echo $! > '${childPidFile}'; exit 3`,
         startupTimeoutMs: 5000,
       });
-      await expect(adapter.start({ localPort: 4173, streamId: "s-pg3" })).rejects.toThrow(/exited early/);
+      let caught: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "s-pg3" });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(TunnelTerminationError);
+      expect((caught as Error).message).toMatch(/exited early/);
+      expect((caught as Error).message).toMatch(/ownership can no longer be verified/i);
       childPid = readPid(childPidFile);
-      expect(await waitFor(() => !pidAlive(childPid), 3000)).toBe(true);
+      // Leader already exited while grandchild kept the PGID alive, so the adapter refused
+      // to send SIGTERM/SIGKILL to a potentially recycled PGID.
+      expect(pidAlive(childPid)).toBe(true);
     } finally {
       if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  posixTest("close() kills a surviving worker after startup succeeded and the wrapper exited", async () => {
+  posixTest("close() fails closed after wrapper exits with surviving worker and resolves once worker exits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
     const wrapperPidFile = join(dir, "wrapper.pid");
     const childPidFile = join(dir, "child.pid");
@@ -250,11 +260,29 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
 
       const wrapperPid = readPid(wrapperPidFile);
       childPid = readPid(childPidFile);
-      expect(await waitFor(() => !pidAlive(wrapperPid), 3000)).toBe(true);
+      // Wait until the shell leader is actually reaped (ESRCH, not merely an unreaped zombie)
+      // so the child exit callback has run and PGID ownership is no longer pinned by the leader.
+      expect(
+        await waitFor(() => {
+          try {
+            process.kill(wrapperPid, 0);
+            return false;
+          } catch (err) {
+            return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+          }
+        }, 3000),
+      ).toBe(true);
+      await new Promise((r) => setTimeout(r, 25));
       expect(pidAlive(childPid)).toBe(true);
 
-      await handle.close();
+      // Wrapper leader exited while worker survived: close() must not signal an unverified PGID.
+      await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+      expect(pidAlive(childPid)).toBe(true);
+
+      // Once the worker exits (group returns ESRCH), retrying close() resolves cleanly.
+      process.kill(childPid, "SIGKILL");
       expect(await waitFor(() => !pidAlive(childPid), 3000)).toBe(true);
+      await expect(handle.close()).resolves.toBeUndefined();
     } finally {
       if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
       rmSync(dir, { recursive: true, force: true });
@@ -349,9 +377,300 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     expect(killed).toEqual([]);
   });
 
-  test("leader alive + taskkill failure falls back to child.kill()", async () => {
+  test("leader alive + taskkill failure falls back to child.kill() and still rejects with TunnelTerminationError", async () => {
     const { child, killed } = fakeChild(false);
-    await terminate(child, () => false, win(async () => ({ code: null, error: new Error("boom") })));
+    const boom = new Error("boom");
+    let caught: unknown;
+    try {
+      await terminate(child, () => false, win(async () => ({ code: null, error: boom })));
+    } catch (err) {
+      caught = err;
+    }
     expect(killed).toEqual(["kill"]);
+    expect(caught).toBeInstanceOf(TunnelTerminationError);
+    expect((caught as Error).message).toMatch(/taskkill/);
+    expect((caught as Error).cause).toBe(boom);
+  });
+
+  test("CommandTunnelAdapter Windows close() rejects with TunnelTerminationError when taskkill fails even if child.kill() succeeds", async () => {
+    const pid = 54321;
+    const child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let exitCode: number | null = null;
+    let killCalls = 0;
+    Object.defineProperty(child, "pid", { value: pid });
+    Object.defineProperty(child, "stdout", { value: stdout });
+    Object.defineProperty(child, "stderr", { value: stderr });
+    Object.defineProperty(child, "exitCode", { get: () => exitCode });
+    Object.defineProperty(child, "signalCode", { get: () => null });
+    child.kill = (() => {
+      killCalls += 1;
+      exitCode = 1;
+      queueMicrotask(() => child.emit("exit", 1, null));
+      return true;
+    }) as ChildProcess["kill"];
+
+    const taskkillError = new Error("taskkill access denied");
+    let taskkillAttempt = 0;
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      isWindows: true,
+      taskkillImpl: async (targetPid) => {
+        expect(targetPid).toBe(pid);
+        taskkillAttempt += 1;
+        if (taskkillAttempt === 1) {
+          return { code: null, error: taskkillError };
+        }
+        return { code: 128 };
+      },
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stdout.write("Forwarding https://win-taskkill-fail.example.test\n");
+        }, 10);
+        return child;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "win-taskkill-1" });
+    let closeErr: unknown;
+    try {
+      await handle.close();
+    } catch (err) {
+      closeErr = err;
+    }
+    expect(killCalls).toBe(1);
+    expect(closeErr).toBeInstanceOf(TunnelTerminationError);
+    expect((closeErr as Error).message).toMatch(/taskkill/);
+    expect((closeErr as Error).cause).toBe(taskkillError);
+
+    // Rejection is not cached: once taskkill confirms tree not found (128), retry resolves cleanly.
+    await expect(handle.close()).resolves.toBeUndefined();
+    expect(taskkillAttempt).toBe(2);
+  });
+
+  test("CommandTunnelAdapter Windows close() rejects with TunnelTerminationError on non-zero taskkill exit code even when child.kill() succeeds", async () => {
+    const pid = 54322;
+    const child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let exitCode: number | null = null;
+    let killCalls = 0;
+    Object.defineProperty(child, "pid", { value: pid });
+    Object.defineProperty(child, "stdout", { value: stdout });
+    Object.defineProperty(child, "stderr", { value: stderr });
+    Object.defineProperty(child, "exitCode", { get: () => exitCode });
+    Object.defineProperty(child, "signalCode", { get: () => null });
+    child.kill = (() => {
+      killCalls += 1;
+      exitCode = 1;
+      queueMicrotask(() => child.emit("exit", 1, null));
+      return true;
+    }) as ChildProcess["kill"];
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      isWindows: true,
+      taskkillImpl: async () => ({ code: 1 }),
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stdout.write("Forwarding https://win-taskkill-exit1.example.test\n");
+        }, 10);
+        return child;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "win-taskkill-2" });
+    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(killCalls).toBe(1);
+  });
+});
+
+describe("CommandTunnelAdapter POSIX PGID ownership & reuse safety (injected probe)", () => {
+  const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+    const err = new Error(message) as NodeJS.ErrnoException;
+    err.code = code;
+    return err;
+  };
+
+  test("retires PGID confirmed gone at exit and never signals or probes a recycled PGID", async () => {
+    const pid = 615151;
+    let groupPresent = true;
+    const killLog: Array<{ target: number; signal: string | number | undefined }> = [];
+    let childKillCalls = 0;
+
+    const child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let exitCode: number | null = null;
+    Object.defineProperty(child, "pid", { value: pid });
+    Object.defineProperty(child, "stdout", { value: stdout });
+    Object.defineProperty(child, "stderr", { value: stderr });
+    Object.defineProperty(child, "exitCode", { get: () => exitCode });
+    Object.defineProperty(child, "signalCode", { get: () => null });
+    child.kill = (() => {
+      childKillCalls += 1;
+      return true;
+    }) as ChildProcess["kill"];
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      isWindows: false,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        killLog.push({ target, signal });
+        if (target === -pid && groupPresent) {
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process group");
+      }) as typeof process.kill,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stdout.write("Forwarding https://cmd-pgid-clean.example.test\n");
+        }, 10);
+        return child;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "cmd-pgid-clean" });
+    groupPresent = false;
+    exitCode = 0;
+    child.emit("exit", 0, null);
+    expect(killLog).toEqual([{ target: -pid, signal: 0 }]);
+
+    // OS recycles the numeric PGID before close().
+    groupPresent = true;
+    killLog.length = 0;
+
+    await expect(handle.close()).resolves.toBeUndefined();
+    await expect(handle.close()).resolves.toBeUndefined();
+    expect(killLog).toEqual([]);
+    expect(childKillCalls).toBe(0);
+  });
+
+  test("never sends SIGTERM/SIGKILL to a recycled PGID on delayed close() after shell exits with surviving descendant", async () => {
+    const pid = 615152;
+    let groupPresent = true;
+    const killLog: Array<{ target: number; signal: string | number | undefined }> = [];
+    let childKillCalls = 0;
+
+    const child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let exitCode: number | null = null;
+    Object.defineProperty(child, "pid", { value: pid });
+    Object.defineProperty(child, "stdout", { value: stdout });
+    Object.defineProperty(child, "stderr", { value: stderr });
+    Object.defineProperty(child, "exitCode", { get: () => exitCode });
+    Object.defineProperty(child, "signalCode", { get: () => null });
+    child.kill = (() => {
+      childKillCalls += 1;
+      return true;
+    }) as ChildProcess["kill"];
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      isWindows: false,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        killLog.push({ target, signal });
+        if (target === -pid && groupPresent) {
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process group");
+      }) as typeof process.kill,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stdout.write("Forwarding https://cmd-pgid-recycled.example.test\n");
+        }, 10);
+        return child;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "cmd-pgid-recycled" });
+    // Shell exits while descendant keeps PGID alive -> exit probe sees alive, groupGone stays false.
+    exitCode = 0;
+    child.emit("exit", 0, null);
+    expect(killLog).toEqual([{ target: -pid, signal: 0 }]);
+
+    // Descendant later exits and OS recycles the numeric PGID for an unrelated process group.
+    killLog.length = 0;
+    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(killLog.every((entry) => entry.signal === 0)).toBe(true);
+    expect(
+      killLog.some(
+        (entry) => entry.target === -pid && (entry.signal === "SIGTERM" || entry.signal === "SIGKILL"),
+      ),
+    ).toBe(false);
+    expect(childKillCalls).toBe(0);
+
+    // Once non-destructive probe confirms ESRCH, close() resolves cleanly and retires PGID.
+    groupPresent = false;
+    killLog.length = 0;
+    await expect(handle.close()).resolves.toBeUndefined();
+    expect(killLog).toEqual([{ target: -pid, signal: 0 }]);
+
+    // Subsequent OS reuse after retirement triggers zero probes or signals.
+    groupPresent = true;
+    killLog.length = 0;
+    await expect(handle.close()).resolves.toBeUndefined();
+    expect(killLog).toEqual([]);
+  });
+
+  test("never escalates to SIGKILL on a potentially recycled PGID when shell leader exits during termGraceMs", async () => {
+    const pid = 615153;
+    const killLog: Array<{ target: number; signal: string | number | undefined }> = [];
+
+    const child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let exitCode: number | null = null;
+    Object.defineProperty(child, "pid", { value: pid });
+    Object.defineProperty(child, "stdout", { value: stdout });
+    Object.defineProperty(child, "stderr", { value: stderr });
+    Object.defineProperty(child, "exitCode", { get: () => exitCode });
+    Object.defineProperty(child, "signalCode", { get: () => null });
+    child.kill = (() => true) as ChildProcess["kill"];
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      isWindows: false,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        killLog.push({ target, signal });
+        if (target === -pid && signal === "SIGTERM") {
+          // Shell leader exits upon SIGTERM while a descendant (or later recycled group) keeps -pid alive.
+          exitCode = 0;
+          queueMicrotask(() => child.emit("exit", 0, null));
+        }
+        if (target === -pid) {
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process");
+      }) as typeof process.kill,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stdout.write("Forwarding https://cmd-pgid-escalate.example.test\n");
+        }, 10);
+        return child;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "cmd-pgid-escalate" });
+    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(killLog.some((entry) => entry.target === -pid && entry.signal === "SIGTERM")).toBe(true);
+    expect(killLog.some((entry) => entry.target === -pid && entry.signal === "SIGKILL")).toBe(false);
   });
 });
