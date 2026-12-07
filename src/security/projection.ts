@@ -12,7 +12,23 @@ import {
 import { MAX_ATTACHMENTS_PER_EVENT } from "../core/scope.ts";
 import { PathSourceBlocklist, type BlocklistOptions } from "./blocklist.ts";
 import { EnvLiteralMasker } from "./env-masker.ts";
-import { scrubLocalPaths, scrubSecretsAndPii } from "./scrubber.ts";
+import { scrubSecretsAndPii } from "./scrubber.ts";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isSpeakerKind(value: unknown): value is EventSpeaker["kind"] {
+  return value === "human" || value === "agent" || value === "bot" || value === "subagent";
+}
+
+function isChangeType(value: unknown): value is "create" | "modify" | "delete" | "rename" {
+  return value === "create" || value === "modify" || value === "delete" || value === "rename";
+}
+
+function isSubagentStatus(value: unknown): value is "running" | "done" | "failed" {
+  return value === "running" || value === "done" || value === "failed";
+}
 
 export interface RedactionPipelineOptions {
   envLiterals?: readonly string[];
@@ -107,6 +123,9 @@ export class RedactionPipeline {
     disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
     acc?: RedactionAccumulator,
   ): string {
+    if (typeof input !== "string") {
+      return "";
+    }
     if (!input) {
       return input;
     }
@@ -209,9 +228,12 @@ export class RedactionPipeline {
     }
 
     const acc = new RedactionAccumulator();
-    const safeEventId = this.redactIdentifier(rawEvent.id, disclosure, acc);
-    const clean = (value: string | undefined): string | undefined =>
-      value === undefined ? undefined : this.redactText(value, disclosure, acc);
+    const safeEventId =
+      typeof rawEvent.id === "string" ? this.redactIdentifier(rawEvent.id, disclosure, acc) : "";
+    const clean = (value: unknown): string | undefined =>
+      typeof value === "string" ? this.redactText(value, disclosure, acc) : undefined;
+    const cleanRequired = (value: unknown, fallback = ""): string =>
+      typeof value === "string" ? this.redactText(value, disclosure, acc) : fallback;
     const cleanPath = (filePath: string): string => {
       return this.redactText(filePath, disclosure, acc);
     };
@@ -226,7 +248,7 @@ export class RedactionPipeline {
             ts: rawEvent.ts,
             kind: "goal_update",
             payload: {
-              goal: this.redactText(rawEvent.goal, disclosure, acc),
+              goal: cleanRequired(rawEvent.goal, ""),
             },
             redactions: acc.toReport(),
           },
@@ -262,9 +284,9 @@ export class RedactionPipeline {
             ts: rawEvent.ts,
             kind: "activity",
             payload: {
-              toolName: this.redactText(rawEvent.toolName, disclosure, acc),
-              summary: this.redactText(rawEvent.summary, disclosure, acc),
-              filePath: rawEvent.filePath === undefined ? undefined : cleanPath(rawEvent.filePath),
+              toolName: cleanRequired(rawEvent.toolName, "tool"),
+              summary: cleanRequired(rawEvent.summary, ""),
+              filePath: typeof rawEvent.filePath === "string" ? cleanPath(rawEvent.filePath) : undefined,
               command: clean(rawEvent.command),
               diffSummary: clean(rawEvent.diffSummary),
               diffPatch: clean(rawEvent.diffPatch),
@@ -297,8 +319,8 @@ export class RedactionPipeline {
             ts: rawEvent.ts,
             kind: "file_change",
             payload: {
-              filePath: cleanPath(rawEvent.filePath),
-              changeType: rawEvent.changeType,
+              filePath: cleanRequired(rawEvent.filePath, ""),
+              changeType: isChangeType(rawEvent.changeType) ? rawEvent.changeType : "modify",
               diffSummary: clean(rawEvent.diffSummary),
               diffPatch: clean(rawEvent.diffPatch),
               rawFileContent,
@@ -312,60 +334,79 @@ export class RedactionPipeline {
       case "message": {
         // system / developer already dropped in Stage 1
         const safeRole = rawEvent.role === "user" ? "user" : "assistant";
-        const speaker: EventSpeaker = rawEvent.speaker
+        const defaultSpeakerName = safeRole === "user" ? "user" : "assistant";
+        const defaultSpeakerKind: EventSpeaker["kind"] = safeRole === "user" ? "human" : "agent";
+        const rawSpeaker = rawEvent.speaker as unknown;
+        const speakerObj = isRecord(rawSpeaker) ? rawSpeaker : undefined;
+        const speaker: EventSpeaker = speakerObj
           ? {
-              name: this.redactText(rawEvent.speaker.name, disclosure, acc),
-              kind: rawEvent.speaker.kind,
+              name: cleanRequired(speakerObj.name, defaultSpeakerName),
+              kind: isSpeakerKind(speakerObj.kind) ? speakerObj.kind : defaultSpeakerKind,
               id:
-                rawEvent.speaker.id === undefined
-                  ? undefined
-                  : this.redactIdentifier(rawEvent.speaker.id, disclosure, acc),
+                typeof speakerObj.id === "string"
+                  ? this.redactIdentifier(speakerObj.id, disclosure, acc)
+                  : undefined,
             }
           : {
-              name: safeRole === "user" ? "user" : "assistant",
-              kind: safeRole === "user" ? "human" : "agent",
+              name: defaultSpeakerName,
+              kind: defaultSpeakerKind,
             };
 
-        const text = this.redactText(rawEvent.text, disclosure, acc);
+        const text = cleanRequired(rawEvent.text, "");
         let attachments: ProjectedAttachment[] | undefined;
-        if (rawEvent.attachments && rawEvent.attachments.length > 0) {
-          const safeAttachments: ProjectedAttachment[] = [];
-          const accepted: { attachment: ProjectedAttachment; encoded: string }[] = [];
-          for (const att of rawEvent.attachments.slice(0, MAX_ATTACHMENTS_PER_EVENT)) {
-            if (
-              this.blocklist.isBlockedPath(att.name) ||
-              (att.sourcePath && this.blocklist.isBlockedPath(att.sourcePath))
-            ) {
-              acc.add("blocked_path");
-              continue;
+        if (rawEvent.attachments !== undefined) {
+          if (!Array.isArray(rawEvent.attachments)) {
+            acc.add("blocked_path");
+          } else if (rawEvent.attachments.length > 0) {
+            const safeAttachments: ProjectedAttachment[] = [];
+            const accepted: { attachment: ProjectedAttachment; encoded: string }[] = [];
+            const limit = Math.min(rawEvent.attachments.length, MAX_ATTACHMENTS_PER_EVENT);
+            for (let i = 0; i < limit; i += 1) {
+              const att = rawEvent.attachments[i] as unknown;
+              if (!isRecord(att)) {
+                acc.add("blocked_path");
+                continue;
+              }
+              const rawName = att.name;
+              const rawSourcePath = att.sourcePath;
+              if (
+                typeof rawName !== "string" ||
+                this.blocklist.isBlockedPath(rawName) ||
+                (rawSourcePath !== undefined &&
+                  (typeof rawSourcePath !== "string" || this.blocklist.isBlockedPath(rawSourcePath)))
+              ) {
+                acc.add("blocked_path");
+                continue;
+              }
+              const id = randomUUID();
+              const encoded = att.dataBase64;
+              // Bound input length first, including padding and ignored base64 characters.
+              const withinLimit = typeof encoded === "string" && encoded.length > 0 &&
+                encoded.length <= 4 * Math.ceil(MAX_ATTACHMENT_BYTES / 3) &&
+                Buffer.byteLength(encoded, "base64") <= MAX_ATTACHMENT_BYTES;
+              const shared = withinLimit && disclosure.attachmentPolicy === "auto_share";
+              const rawSummary = typeof att.summary === "string" ? att.summary : att.altText;
+              const attachment: ProjectedAttachment = {
+                id,
+                name: this.redactText(rawName, disclosure, acc),
+                mimeType: this.sanitizeMimeType(att.mimeType, disclosure, acc),
+                kind: att.kind === "image" ? "image" : "file",
+                summary: clean(rawSummary),
+                shared,
+                url: shared ? `/api/stream/attachments/${id}` : undefined,
+              };
+              safeAttachments.push(attachment);
+              if (withinLimit && ctx.onAttachment) {
+                accepted.push({ attachment, encoded });
+              }
             }
-            const id = randomUUID();
-            const encoded = att.dataBase64;
-            // Bound input length first, including padding and ignored base64 characters.
-            const withinLimit = typeof encoded === "string" && encoded.length > 0 &&
-              encoded.length <= 4 * Math.ceil(MAX_ATTACHMENT_BYTES / 3) &&
-              Buffer.byteLength(encoded, "base64") <= MAX_ATTACHMENT_BYTES;
-            const shared = withinLimit && disclosure.attachmentPolicy === "auto_share";
-            const attachment: ProjectedAttachment = {
-              id,
-              name: this.redactText(att.name, disclosure, acc),
-              mimeType: this.sanitizeMimeType(att.mimeType, disclosure, acc),
-              kind: att.kind,
-              summary: clean(att.summary ?? att.altText),
-              shared,
-              url: shared ? `/api/stream/attachments/${id}` : undefined,
-            };
-            safeAttachments.push(attachment);
-            if (withinLimit && ctx.onAttachment) {
-              accepted.push({ attachment, encoded });
+            // Decode one at a time after the whole message passes projection.
+            for (const { attachment, encoded } of accepted) {
+              ctx.onAttachment!(attachment, decodeAttachment(encoded));
             }
-          }
-          // Decode one at a time after the whole message passes projection.
-          for (const { attachment, encoded } of accepted) {
-            ctx.onAttachment!(attachment, decodeAttachment(encoded));
-          }
-          if (safeAttachments.length > 0) {
-            attachments = safeAttachments;
+            if (safeAttachments.length > 0) {
+              attachments = safeAttachments;
+            }
           }
         }
 
@@ -389,25 +430,38 @@ export class RedactionPipeline {
 
       case "subagent_event": {
         const safeTouchedFiles: string[] = [];
-        for (const filePath of rawEvent.touchedFiles ?? []) {
-          if (this.blocklist.isBlockedPath(filePath)) {
+        const rawTouchedFiles = rawEvent.touchedFiles as unknown;
+        if (rawTouchedFiles !== undefined) {
+          if (!Array.isArray(rawTouchedFiles)) {
             acc.add("blocked_path");
           } else {
-            safeTouchedFiles.push(cleanPath(filePath));
+            for (let i = 0; i < rawTouchedFiles.length; i += 1) {
+              const filePath = rawTouchedFiles[i];
+              if (typeof filePath !== "string" || this.blocklist.isBlockedPath(filePath)) {
+                acc.add("blocked_path");
+              } else {
+                safeTouchedFiles.push(cleanPath(filePath));
+              }
+            }
           }
         }
 
-        const safeChildId = this.redactIdentifier(rawEvent.childId, disclosure, acc);
+        const safeChildId =
+          typeof rawEvent.childId === "string"
+            ? this.redactIdentifier(rawEvent.childId, disclosure, acc)
+            : "";
         const safeParentChildId =
-          rawEvent.parentChildId === undefined
-            ? undefined
-            : this.redactIdentifier(rawEvent.parentChildId, disclosure, acc);
-        const safeParentEventId = this.redactIdentifier(rawEvent.parentEventId, disclosure, acc);
+          typeof rawEvent.parentChildId === "string"
+            ? this.redactIdentifier(rawEvent.parentChildId, disclosure, acc)
+            : undefined;
+        const safeParentEventId =
+          typeof rawEvent.parentEventId === "string"
+            ? this.redactIdentifier(rawEvent.parentEventId, disclosure, acc)
+            : "";
 
         const isTrackExpanded =
           disclosure.includeSubagentLogs ||
-          (ctx.expandedSubagentIds?.has(rawEvent.childId) ?? false) ||
-          (ctx.expandedSubagentIds?.has(safeChildId) ?? false);
+          (safeChildId !== "" && (ctx.expandedSubagentIds?.has(safeChildId) ?? false));
         const logsHidden = !isTrackExpanded;
         // Never expose subagent conversation transcripts under activity_only (Logs only).
         const transcript =
@@ -427,8 +481,8 @@ export class RedactionPipeline {
               parentEventId: safeParentEventId,
               parentChildId: safeParentChildId,
               childId: safeChildId,
-              title: this.redactText(rawEvent.title, disclosure, acc),
-              status: rawEvent.status,
+              title: cleanRequired(rawEvent.title, "subagent"),
+              status: isSubagentStatus(rawEvent.status) ? rawEvent.status : "running",
               touchedFiles: safeTouchedFiles,
               summary: clean(rawEvent.summary),
               logsHidden,

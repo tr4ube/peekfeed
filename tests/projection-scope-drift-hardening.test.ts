@@ -18,6 +18,7 @@ import {
   MAX_ATTACHMENTS_PER_EVENT,
   sliceEventsForScope,
 } from "../src/core/scope.ts";
+import { SharedStreamSession } from "../src/core/stream.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 
 const tempDirs: string[] = [];
@@ -213,6 +214,147 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
       expect(res.event.redactions.count).toBeGreaterThanOrEqual(1);
       expect(res.event.redactions.categories).toContain(tc.category);
     }
+  });
+
+  test("handles malformed non-string toolName, speaker.id, and text fields from parseGenericEventLine without throwing", () => {
+    const rawLines = [
+      JSON.stringify({
+        id: "bad-tool",
+        ts: 400,
+        kind: "tool_call",
+        toolName: 123,
+        summary: 456,
+        command: 789,
+        diffSummary: false,
+        diffPatch: { bad: true },
+        rawStdout: 101,
+        rawFileContent: 202,
+      }),
+      JSON.stringify({
+        id: "bad-speaker-id",
+        ts: 401,
+        kind: "message",
+        role: "assistant",
+        speaker: { name: "helper", kind: "bot", id: 987654 },
+        text: "Still readable",
+      }),
+      JSON.stringify({
+        id: "bad-speaker-fields",
+        ts: 402,
+        kind: "message",
+        role: "user",
+        speaker: { name: 42, kind: 99, id: { nested: true } },
+        text: 12345,
+        attachments: [
+          null,
+          { id: "a1", name: 123, mimeType: "image/png", kind: "image" },
+          { id: "a2", name: "ok.png", mimeType: "image/png", kind: "image", sourcePath: 123 },
+          { id: "a3", name: "good.png", mimeType: 42, kind: "bad", summary: 99, altText: "clean alt" },
+        ],
+      }),
+      JSON.stringify({
+        id: "bad-goal",
+        ts: 403,
+        kind: "goal_update",
+        goal: 123,
+      }),
+      JSON.stringify({
+        id: "bad-subagent",
+        ts: 404,
+        kind: "subagent_event",
+        parentEventId: 1,
+        childId: 2,
+        title: 3,
+        status: 4,
+        touchedFiles: [7, "src/ok.ts"],
+        summary: 5,
+        rawTranscript: 6,
+        rawToolLog: 8,
+      }),
+      JSON.stringify({
+        id: "valid-after-bad",
+        ts: 405,
+        kind: "message",
+        role: "assistant",
+        speaker: { name: "helper", kind: "bot", id: "bot-1" },
+        text: "Subsequent valid record",
+      }),
+    ];
+
+    const parsedEvents = rawLines.map((line, idx) => {
+      const ev = parseGenericEventLine(line, idx + 1);
+      expect(ev).not.toBeNull();
+      return ev!;
+    });
+
+    // Direct RedactionPipeline projection must never throw on malformed fields.
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+      includeRawFileContent: true,
+      includeSubagentLogs: true,
+    };
+    const projectedTool = pipeline.project(parsedEvents[0]!, 1, rawDisclosure);
+    expect(projectedTool.status).toBe("emitted");
+    if (projectedTool.status !== "emitted" || projectedTool.event.kind !== "activity") {
+      throw new Error("Expected activity event");
+    }
+    expect(projectedTool.event.payload.toolName).toBe("tool");
+    expect(projectedTool.event.payload.summary).toBe("");
+    expect(projectedTool.event.payload.command).toBeUndefined();
+    expect(projectedTool.event.payload.rawStdout).toBeUndefined();
+    expect(projectedTool.event.payload.rawFileContent).toBeUndefined();
+
+    const projectedSpeakerId = pipeline.project(parsedEvents[1]!, 2, rawDisclosure);
+    expect(projectedSpeakerId.status).toBe("emitted");
+    if (projectedSpeakerId.status !== "emitted" || projectedSpeakerId.event.kind !== "chat") {
+      throw new Error("Expected chat event");
+    }
+    expect(projectedSpeakerId.event.payload.speaker).toEqual({
+      name: "helper",
+      kind: "bot",
+      id: undefined,
+    });
+    expect(projectedSpeakerId.event.payload.text).toBe("Still readable");
+
+    const projectedBadSpeaker = pipeline.project(parsedEvents[2]!, 3, rawDisclosure);
+    expect(projectedBadSpeaker.status).toBe("emitted");
+    if (projectedBadSpeaker.status !== "emitted" || projectedBadSpeaker.event.kind !== "chat") {
+      throw new Error("Expected chat event");
+    }
+    expect(projectedBadSpeaker.event.payload.speaker).toEqual({
+      name: "user",
+      kind: "human",
+      id: undefined,
+    });
+    expect(projectedBadSpeaker.event.payload.text).toBe("");
+    expect(projectedBadSpeaker.event.payload.attachments).toHaveLength(1);
+    expect(projectedBadSpeaker.event.payload.attachments![0]!.name).toBe("good.png");
+    expect(projectedBadSpeaker.event.payload.attachments![0]!.summary).toBe("clean alt");
+
+    // SharedStreamSession ingestion must process the whole batch without aborting before valid records.
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "generic-history" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: rawDisclosure,
+    });
+    const results = parsedEvents.map((ev) => session.ingest(ev));
+    expect(results.every((r) => r.status === "emitted")).toBe(true);
+
+    const emitted = session.getHostPreviewEvents();
+    expect(emitted.map((e) => e.id)).toEqual([
+      "bad-tool",
+      "bad-speaker-id",
+      "bad-speaker-fields",
+      "bad-goal",
+      "bad-subagent",
+      "valid-after-bad",
+    ]);
+    const finalEvent = emitted.at(-1)!;
+    expect(finalEvent.kind).toBe("chat");
+    if (finalEvent.kind !== "chat") throw new Error("Expected chat");
+    expect(finalEvent.payload.text).toBe("Subsequent valid record");
+    expect(finalEvent.payload.speaker.id).toBe("bot-1");
   });
 });
 
@@ -435,6 +577,184 @@ describe("scope evaluation attachment sourcePath and non-finite cutoff hardening
       ),
     ).toEqual({ allowed: false, reason: "repo_mismatch" });
     expect(elementAccesses).toBe(0);
+  });
+
+  test("evaluateScope, SharedStreamSession.ingest, and previewEvent fail closed without throwing on malformed attachments and paths", () => {
+    const scope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "/work/app" },
+    };
+
+    const malformedEvents: RawAgentEvent[] = [
+      JSON.stringify({
+        id: "att-null",
+        ts: 100,
+        kind: "message",
+        role: "assistant",
+        text: "null attachment",
+        context: { repoPath: "/work/app" },
+        attachments: [null],
+      }),
+      JSON.stringify({
+        id: "att-numeric-source",
+        ts: 101,
+        kind: "message",
+        role: "assistant",
+        text: "numeric attachment sourcePath",
+        context: { repoPath: "/work/app" },
+        attachments: [{ id: "a1", name: "img.png", mimeType: "image/png", kind: "image", sourcePath: 123 }],
+      }),
+      JSON.stringify({
+        id: "att-non-array",
+        ts: 102,
+        kind: "message",
+        role: "assistant",
+        text: "non-array attachments",
+        context: { repoPath: "/work/app" },
+        attachments: "not-an-array",
+      }),
+      JSON.stringify({
+        id: "fc-numeric-path",
+        ts: 103,
+        kind: "file_change",
+        filePath: 123,
+        changeType: "modify",
+        context: { repoPath: "/work/app" },
+      }),
+      JSON.stringify({
+        id: "tc-numeric-path",
+        ts: 104,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read",
+        filePath: 456,
+        context: { repoPath: "/work/app" },
+      }),
+      JSON.stringify({
+        id: "tc-null-path",
+        ts: 105,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read",
+        filePath: null,
+        context: { repoPath: "/work/app" },
+      }),
+      JSON.stringify({
+        id: "ctx-numeric-repo",
+        ts: 106,
+        kind: "message",
+        role: "assistant",
+        text: "numeric repoPath",
+        context: { repoPath: 42 },
+      }),
+      JSON.stringify({
+        id: "ctx-numeric-source",
+        ts: 107,
+        kind: "file_change",
+        filePath: "/work/app/src/ok.ts",
+        changeType: "modify",
+        context: { repoPath: "/work/app", sourcePath: 99 },
+      }),
+      JSON.stringify({
+        id: "ctx-extra-non-string",
+        ts: 108,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read",
+        filePath: "/work/app/src/ok.ts",
+        context: { repoPath: "/work/app", extraPaths: ["/work/app/src/ok.ts", 7] },
+      }),
+      JSON.stringify({
+        id: "ctx-extra-non-array",
+        ts: 109,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read",
+        filePath: "/work/app/src/ok.ts",
+        context: { repoPath: "/work/app", extraPaths: "/work/app/src/ok.ts" },
+      }),
+      JSON.stringify({
+        id: "sub-touched-non-string",
+        ts: 110,
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Sub",
+        status: "done",
+        touchedFiles: ["/work/app/src/ok.ts", 7],
+        context: { repoPath: "/work/app" },
+      }),
+      JSON.stringify({
+        id: "sub-touched-non-array",
+        ts: 111,
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Sub",
+        status: "done",
+        touchedFiles: 7,
+        context: { repoPath: "/work/app" },
+      }),
+      JSON.stringify({
+        id: "ctx-non-object",
+        ts: 112,
+        kind: "file_change",
+        filePath: "/work/app/src/ok.ts",
+        changeType: "modify",
+        context: "not-an-object",
+      }),
+    ].map((line, idx) => {
+      const ev = parseGenericEventLine(line, idx + 1);
+      expect(ev).not.toBeNull();
+      return ev!;
+    });
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "scope-malformed" },
+      scope,
+    });
+
+    for (const ev of malformedEvents) {
+      expect(evaluateScope(ev, scope)).toEqual({ allowed: false, reason: "repo_mismatch" });
+      expect(session.previewEvent(ev)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+      expect(session.ingest(ev)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    }
+
+    // Speaker filter also handles numeric speaker.id / speaker.name without throwing.
+    const speakerScope: StreamScope = {
+      kind: "channel",
+      cutoff: { mode: "all" },
+      filter: { speakers: ["alice"] },
+    };
+    const numericSpeakerMsg = parseGenericEventLine(
+      JSON.stringify({
+        id: "m-num-speaker",
+        ts: 113,
+        kind: "message",
+        role: "assistant",
+        speaker: { name: 123, kind: "bot", id: 456 },
+        text: "hello",
+      }),
+      99,
+    )!;
+    expect(evaluateScope(numericSpeakerMsg, speakerScope)).toEqual({
+      allowed: false,
+      reason: "speaker_mismatch",
+    });
+
+    // Valid event after malformed ones is ingested cleanly.
+    const validEvent: RawAgentEvent = {
+      id: "m-valid-after-malformed",
+      ts: 120,
+      kind: "message",
+      role: "assistant",
+      text: "Valid message",
+      context: { repoPath: "/work/app" },
+    };
+    expect(session.previewEvent(validEvent).status).toBe("emitted");
+    expect(session.ingest(validEvent).status).toBe("emitted");
+    expect(session.getHostPreviewEvents().map((e) => e.id)).toEqual(["m-valid-after-malformed"]);
   });
 
   test("from_now and time_window cutoffs fail closed on NaN and non-finite timestamps or bounds", () => {

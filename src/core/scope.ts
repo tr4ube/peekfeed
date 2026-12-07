@@ -66,8 +66,12 @@ function detectPathFlavor(input: string, relativeFlavor: PathFlavor): PathFlavor
   return relativeFlavor;
 }
 
-function parseAndResolvePath(input: string, relativeFlavor: PathFlavor = "win32"): ResolvedPath | null {
-  if (!input || input.includes("\0")) {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseAndResolvePath(input: unknown, relativeFlavor: PathFlavor = "win32"): ResolvedPath | null {
+  if (typeof input !== "string" || !input || input.includes("\0")) {
     return null;
   }
 
@@ -223,28 +227,63 @@ export function isPathWithin(targetPath: string, baseDir: string, relativeTo?: s
 /**
  * Paths the event explicitly publishes content for (tool target, changed file, files a
  * subagent touched). When any are present, EVERY one must be inside the scope.
+ * Returns `null` when any defined target field has a malformed runtime type (fail closed).
  */
-function collectExplicitTargets(event: RawAgentEvent): string[] {
-  if (event.kind === "tool_call" && event.filePath) {
-    return [event.filePath];
+function collectExplicitTargets(event: RawAgentEvent): string[] | null {
+  if (event.kind === "tool_call") {
+    if (event.filePath === undefined) {
+      return [];
+    }
+    return typeof event.filePath === "string" ? [event.filePath] : null;
   }
   if (event.kind === "file_change") {
-    return [event.filePath];
+    return typeof event.filePath === "string" ? [event.filePath] : null;
   }
-  if (event.kind === "subagent_event" && event.touchedFiles && event.touchedFiles.length > 0) {
-    return [...event.touchedFiles];
+  if (event.kind === "subagent_event") {
+    const touched = event.touchedFiles as unknown;
+    if (touched === undefined) {
+      return [];
+    }
+    if (!Array.isArray(touched)) {
+      return null;
+    }
+    const paths: string[] = [];
+    for (let i = 0; i < touched.length; i += 1) {
+      const entry = touched[i];
+      if (typeof entry !== "string") {
+        return null;
+      }
+      paths.push(entry);
+    }
+    return paths;
   }
   return [];
 }
 
-/** Session-level context paths, used only for events without explicit file targets. */
-function collectContextPaths(event: RawAgentEvent): string[] {
-  const paths: string[] = [];
-  if (event.context?.repoPath) {
-    paths.push(event.context.repoPath);
+/**
+ * Session-level context paths, used only for events without explicit file targets.
+ * Returns `null` when `context` or any defined `repoPath` / `sourcePath` is malformed (fail closed).
+ */
+function collectContextPaths(event: RawAgentEvent): string[] | null {
+  const rawContext = event.context as unknown;
+  if (rawContext === undefined) {
+    return [];
   }
-  if (event.context?.sourcePath) {
-    paths.push(event.context.sourcePath);
+  if (!isRecord(rawContext)) {
+    return null;
+  }
+  const paths: string[] = [];
+  if (rawContext.repoPath !== undefined) {
+    if (typeof rawContext.repoPath !== "string" || rawContext.repoPath === "") {
+      return null;
+    }
+    paths.push(rawContext.repoPath);
+  }
+  if (rawContext.sourcePath !== undefined) {
+    if (typeof rawContext.sourcePath !== "string" || rawContext.sourcePath === "") {
+      return null;
+    }
+    paths.push(rawContext.sourcePath);
   }
   return paths;
 }
@@ -277,7 +316,7 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
   }
 
   // An incomplete observed-path list can never be verified, so it fails closed under ANY scope.
-  if (event.context?.observedPathsOverflowed) {
+  if (isRecord(event.context) && event.context.observedPathsOverflowed) {
     return { allowed: false, reason: "repo_mismatch" };
   }
 
@@ -288,32 +327,52 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
 
   if (filter.repoPath) {
     const repoFilter = filter.repoPath;
-    if (
-      event.kind === "message" &&
-      event.attachments &&
-      event.attachments.length > MAX_ATTACHMENTS_PER_EVENT
-    ) {
+    if (event.kind === "message" && event.attachments !== undefined) {
+      if (!Array.isArray(event.attachments) || event.attachments.length > MAX_ATTACHMENTS_PER_EVENT) {
+        return { allowed: false, reason: "repo_mismatch" };
+      }
+    }
+
+    const contextPaths = collectContextPaths(event);
+    if (contextPaths === null) {
       return { allowed: false, reason: "repo_mismatch" };
     }
+
     // Explicit file targets decide on their own: an in-scope session must never publish an
     // out-of-scope file, so ALL targets must be contained (relative ones are resolved against
     // the event's own repo root, failing closed without one). Session context paths are only
     // a fallback for events that name no file.
     const explicitTargets = collectExplicitTargets(event);
+    if (explicitTargets === null) {
+      return { allowed: false, reason: "repo_mismatch" };
+    }
+
     const eventRoot = event.context?.repoPath;
     // Every additional observed path (extra directories/files from a multi-start call) and
     // every message attachment sourcePath must be contained as well (overflow is rejected above).
-    if (event.context?.extraPaths) {
-      for (const p of event.context.extraPaths) {
-        if (!isPathWithin(p, repoFilter, eventRoot)) {
+    if (event.context && event.context.extraPaths !== undefined) {
+      const extraPaths = event.context.extraPaths as unknown;
+      if (!Array.isArray(extraPaths)) {
+        return { allowed: false, reason: "repo_mismatch" };
+      }
+      for (let i = 0; i < extraPaths.length; i += 1) {
+        const p = extraPaths[i];
+        if (typeof p !== "string" || !isPathWithin(p, repoFilter, eventRoot)) {
           return { allowed: false, reason: "repo_mismatch" };
         }
       }
     }
-    if (event.kind === "message" && event.attachments) {
-      for (const att of event.attachments) {
+    if (event.kind === "message" && event.attachments !== undefined) {
+      for (let i = 0; i < event.attachments.length; i += 1) {
+        const att = event.attachments[i] as unknown;
+        if (!isRecord(att)) {
+          return { allowed: false, reason: "repo_mismatch" };
+        }
         const sourcePath = att.sourcePath;
-        if (sourcePath !== undefined && !isPathWithin(sourcePath, repoFilter, eventRoot)) {
+        if (
+          sourcePath !== undefined &&
+          (typeof sourcePath !== "string" || !isPathWithin(sourcePath, repoFilter, eventRoot))
+        ) {
           return { allowed: false, reason: "repo_mismatch" };
         }
       }
@@ -321,41 +380,51 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     const matched =
       explicitTargets.length > 0
         ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot))
-        : collectContextPaths(event).some((p) => isPathWithin(p, repoFilter));
+        : contextPaths.some((p) => isPathWithin(p, repoFilter));
     if (!matched) {
       return { allowed: false, reason: "repo_mismatch" };
     }
   }
 
+  const eventContext = isRecord(event.context) ? event.context : undefined;
+
   if (filter.branch) {
-    if (event.context?.branch !== filter.branch) {
+    if (eventContext?.branch !== filter.branch) {
       return { allowed: false, reason: "branch_mismatch" };
     }
   }
 
   if (filter.topicTag) {
-    if (event.context?.topicTag !== filter.topicTag) {
+    if (eventContext?.topicTag !== filter.topicTag) {
       return { allowed: false, reason: "topic_mismatch" };
     }
   }
 
   if (filter.channelId) {
-    if (event.context?.channelId !== filter.channelId) {
+    if (eventContext?.channelId !== filter.channelId) {
       return { allowed: false, reason: "channel_mismatch" };
     }
   }
 
   if (filter.threadId) {
-    if (event.context?.threadId !== filter.threadId) {
+    if (eventContext?.threadId !== filter.threadId) {
       return { allowed: false, reason: "thread_mismatch" };
     }
   }
 
   if (filter.speakers && filter.speakers.length > 0 && event.kind === "message") {
     const allowedSet = new Set(filter.speakers.map((s) => s.toLowerCase()));
-    const speakerName = (event.speaker?.name ?? event.role).toLowerCase();
-    const speakerId = event.speaker?.id?.toLowerCase();
-    if (!allowedSet.has(speakerName) && (!speakerId || !allowedSet.has(speakerId))) {
+    const rawSpeaker = event.speaker as unknown;
+    const speakerObj = isRecord(rawSpeaker) ? rawSpeaker : undefined;
+    const rawSpeakerName =
+      typeof speakerObj?.name === "string"
+        ? speakerObj.name
+        : typeof event.role === "string"
+          ? event.role
+          : undefined;
+    const speakerName = rawSpeakerName?.toLowerCase();
+    const speakerId = typeof speakerObj?.id === "string" ? speakerObj.id.toLowerCase() : undefined;
+    if ((!speakerName || !allowedSet.has(speakerName)) && (!speakerId || !allowedSet.has(speakerId))) {
       return { allowed: false, reason: "speaker_mismatch" };
     }
   }

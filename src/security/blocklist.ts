@@ -156,6 +156,9 @@ export class PathSourceBlocklist {
   }
 
   isBlockedPath(filePath: string): boolean {
+    if (typeof filePath !== "string") {
+      return true;
+    }
     if (!filePath.trim()) {
       return false;
     }
@@ -181,7 +184,7 @@ export class PathSourceBlocklist {
    * Scans freeform command/tool strings for tokens referencing blocked paths or artifacts.
    */
   containsBlockedPathReference(text: string): boolean {
-    if (!text.trim()) {
+    if (typeof text !== "string" || !text.trim()) {
       return false;
     }
     const tokens = text.match(/[^\s"'`<>|;&()]+/g) ?? [];
@@ -202,17 +205,32 @@ export class PathSourceBlocklist {
   }
 
   checkEvent(event: RawAgentEvent): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
+    const rawContext = event.context as unknown;
+    if (
+      rawContext !== undefined &&
+      (rawContext === null || typeof rawContext !== "object" || Array.isArray(rawContext))
+    ) {
+      return { blocked: true, reason: "blocked_path" };
+    }
     if (event.context?.observedPathsOverflowed) {
       return { blocked: true, reason: "blocked_path" };
     }
-    if (event.context?.repoPath && this.isBlockedPath(event.context.repoPath)) {
+    if (event.context && event.context.repoPath !== undefined && this.isBlockedPath(event.context.repoPath)) {
       return { blocked: true, reason: "blocked_path" };
     }
-    if (event.context?.sourcePath && this.isBlockedPath(event.context.sourcePath)) {
+    if (event.context && event.context.sourcePath !== undefined && this.isBlockedPath(event.context.sourcePath)) {
       return { blocked: true, reason: "blocked_path" };
     }
-    if (event.context?.extraPaths?.some((path) => this.isBlockedPath(path))) {
-      return { blocked: true, reason: "blocked_path" };
+    if (event.context && event.context.extraPaths !== undefined) {
+      const extraPaths = event.context.extraPaths as unknown;
+      if (!Array.isArray(extraPaths)) {
+        return { blocked: true, reason: "blocked_path" };
+      }
+      for (let i = 0; i < extraPaths.length; i += 1) {
+        if (this.isBlockedPath(extraPaths[i] as string)) {
+          return { blocked: true, reason: "blocked_path" };
+        }
+      }
     }
 
     if (event.kind === "message") {
@@ -230,10 +248,10 @@ export class PathSourceBlocklist {
     }
 
     if (event.kind === "tool_call") {
-      if (event.filePath && this.isBlockedPath(event.filePath)) {
+      if (event.filePath !== undefined && this.isBlockedPath(event.filePath)) {
         return { blocked: true, reason: "blocked_path" };
       }
-      if (event.command && this.containsBlockedPathReference(event.command)) {
+      if (event.command !== undefined && this.containsBlockedPathReference(event.command)) {
         return { blocked: true, reason: "blocked_path" };
       }
       return { blocked: false };
