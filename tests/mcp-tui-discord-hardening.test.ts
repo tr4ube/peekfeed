@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import type { ChildProcess, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -22,6 +24,7 @@ import {
   buildEndpointUrl,
   createTokenScrubber,
   handleMcpJsonRpcRequest,
+  LocalGuestStreamClient,
   MAX_MCP_TOOL_OUTPUT_BYTES,
   MAX_REMOTE_ERROR_BYTES,
   MAX_REMOTE_RESPONSE_BYTES,
@@ -36,6 +39,7 @@ import {
 import { DEFAULT_HOST_FILE } from "../src/server/host-meta.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
+import { CommandTunnelAdapter } from "../src/transport/command.ts";
 import { HostTerminalTui } from "../src/tui/host-tui.ts";
 import {
   deriveDefaultContextUrl,
@@ -3586,6 +3590,7 @@ describe("PR #28 Astra re-review regression tests", () => {
   test("standalone share rejects invalid tunnel URL before writing host.json and terminates detached tunnel", async () => {
     const workDir = mkdtempSync(resolve(tmpdir(), "peekfeed-bad-tunnel-"));
     const pidFile = join(workDir, "tunnel.pid");
+    const pgidFile = join(workDir, "tunnel.pgid");
     const fakeTunnelScript = join(workDir, "fake-tunnel.ts");
     writeFileSync(
       fakeTunnelScript,
@@ -3598,11 +3603,26 @@ describe("PR #28 Astra re-review regression tests", () => {
       "utf8",
     );
 
+    const readPositiveSafePid = (filePath: string): number | undefined => {
+      if (!existsSync(filePath)) return undefined;
+      try {
+        const parsed = Number(readFileSync(filePath, "utf8").trim());
+        return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
     let tunnelPid: number | undefined;
+    let tunnelPgid: number | undefined;
     try {
       const cliPath = resolve(import.meta.dir, "../src/cli.ts");
-      const tunnelCmd = `bun run '${fakeTunnelScript}' '${pidFile}' {port}`;
-      const proc = Bun.spawn(
+      const tunnelCmd =
+        process.platform === "win32"
+          ? `bun run '${fakeTunnelScript}' '${pidFile}' {port}`
+          : `echo $$ > '${pgidFile}'; bun run '${fakeTunnelScript}' '${pidFile}' {port}`;
+      proc = Bun.spawn(
         ["bun", "run", cliPath, "share", "--demo", "--no-tui", "--json", "--tunnel-cmd", tunnelCmd],
         {
           cwd: workDir,
@@ -3616,7 +3636,7 @@ describe("PR #28 Astra re-review regression tests", () => {
         proc.exited,
         new Promise<number>((_, reject) => {
           timeoutId = setTimeout(() => {
-            proc.kill();
+            proc?.kill();
             reject(new Error("CLI share hung after invalid tunnel URL"));
           }, 10_000);
         }),
@@ -3630,15 +3650,16 @@ describe("PR #28 Astra re-review regression tests", () => {
       expect(existsSync(join(workDir, DEFAULT_HOST_FILE))).toBe(false);
 
       expect(existsSync(pidFile)).toBe(true);
-      tunnelPid = Number(readFileSync(pidFile, "utf8").trim());
-      expect(Number.isSafeInteger(tunnelPid) && tunnelPid > 0).toBe(true);
+      tunnelPid = readPositiveSafePid(pidFile);
+      tunnelPgid = readPositiveSafePid(pgidFile);
+      expect(tunnelPid).toBeDefined();
 
       // Verify the detached tunnel child process was terminated cleanly.
       const waitDeadUntil = Date.now() + 2_000;
       let stillAlive = true;
       while (Date.now() < waitDeadUntil) {
         try {
-          process.kill(tunnelPid, 0);
+          process.kill(tunnelPid!, 0);
           await new Promise((r) => setTimeout(r, 50));
         } catch {
           stillAlive = false;
@@ -3647,11 +3668,31 @@ describe("PR #28 Astra re-review regression tests", () => {
       }
       expect(stillAlive).toBe(false);
     } finally {
-      if (tunnelPid) {
-        try {
-          process.kill(tunnelPid, "SIGKILL");
-        } catch {
-          // already terminated
+      try {
+        proc?.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      tunnelPid ??= readPositiveSafePid(pidFile);
+      tunnelPgid ??= readPositiveSafePid(pgidFile);
+      if (process.platform !== "win32") {
+        for (const pgid of new Set([tunnelPgid, tunnelPid])) {
+          if (pgid && pgid !== process.pid) {
+            try {
+              process.kill(-pgid, "SIGKILL");
+            } catch {
+              // process group already terminated
+            }
+          }
+        }
+      }
+      for (const pid of new Set([tunnelPid, tunnelPgid])) {
+        if (pid && pid !== process.pid) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // already terminated
+          }
         }
       }
       rmSync(workDir, { recursive: true, force: true });
@@ -4077,5 +4118,269 @@ describe("PR #28 Astra re-review regression tests", () => {
     expect(goalBody.endsWith("…")).toBe(true);
     expect(goalBody).toBe(`${"a".repeat(98)}…`);
     expect(goalBody).not.toMatch(/\\…$/);
+  });
+
+  test("watch scrubs DEL-split and ANSI-split guest bearer tokens on non-2xx HTTP error responses", async () => {
+    const guestToken = "DUMMY_WATCH_HTTP_ERR_TOKEN_99";
+    const delSplit = `${guestToken.slice(0, 10)}\x7f${guestToken.slice(10)}`;
+    const ansiSplit = `${guestToken.slice(0, 14)}\x1b[31m${guestToken.slice(14)}`;
+
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (url.pathname === "/api/knock") {
+        res.end(
+          JSON.stringify({
+            guestId: "g-watch-err",
+            guestToken,
+            state: "approved",
+          }),
+        );
+        return;
+      }
+      if (url.pathname === "/api/stream/events") {
+        res.statusCode = 403;
+        res.end(
+          JSON.stringify({
+            error: `Forbidden for ${delSplit} and ${ansiSplit}`,
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      // 1. Direct fetchWatchEvents scrubs after terminal sanitization.
+      let directErr: Error | undefined;
+      try {
+        await fetchWatchEvents(baseUrl, guestToken, { afterSeq: 0, limit: 10 });
+      } catch (err) {
+        directErr = err as Error;
+      }
+      expect(directErr).toBeDefined();
+      expect(directErr?.message).toContain("peekfeed remote error (403):");
+      expect(directErr?.message).toContain("[REDACTED]");
+      expect(directErr?.message).not.toContain(guestToken);
+      expect(directErr?.message).not.toContain("\x7f");
+      expect(directErr?.message).not.toContain("\x1b");
+
+      // 2. End-to-end CLI `watch` exits non-zero without printing the reassembled token to stderr.
+      const proc = Bun.spawn(["bun", "run", "src/cli.ts", "watch", baseUrl], {
+        cwd: resolve(import.meta.dir, ".."),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const exitCode = await Promise.race([
+        proc.exited,
+        new Promise<number>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            proc.kill("SIGKILL");
+            reject(new Error("CLI watch hung on non-2xx HTTP error"));
+          }, 8_000);
+        }),
+      ]).finally(() => {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+      });
+
+      const stderrText = await new Response(proc.stderr).text();
+      expect(exitCode).not.toBe(0);
+      expect(stderrText).toContain("peekfeed remote error (403):");
+      expect(stderrText).toContain("[REDACTED]");
+      expect(stderrText).not.toContain(guestToken);
+      expect(stderrText).not.toContain("\x7f");
+      expect(stderrText).not.toContain("\x1b");
+    } finally {
+      await close();
+    }
+  });
+
+  test("CommandTunnelAdapter preserves query strings without leading slash and trailing slashes in query values", async () => {
+    const runAdapterWithLine = async (line: string): Promise<string> => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+
+      const spawnStub = (() => {
+        setTimeout(() => stdout.write(`${line}\n`), 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-query-route" });
+      await handle.close();
+      return handle.publicUrl;
+    };
+
+    const queryOnlyUrl = await runAdapterWithLine(
+      "Forwarding https://tunnel.example.test?route=eu1 -> http://127.0.0.1:4173",
+    );
+    expect(queryOnlyUrl).toBe("https://tunnel.example.test/?route=eu1");
+
+    const trailingSlashQueryUrl = await runAdapterWithLine(
+      "Forwarding https://tunnel.example.test/share?route=team/ -> http://127.0.0.1:4173",
+    );
+    expect(trailingSlashQueryUrl).toBe("https://tunnel.example.test/share?route=team/");
+
+    const trailingPathAndQuerySlashUrl = await runAdapterWithLine(
+      "Forwarding https://tunnel.example.test/share/?route=team/ -> http://127.0.0.1:4173",
+    );
+    expect(trailingPathAndQuerySlashUrl).toBe("https://tunnel.example.test/share?route=team/");
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Tunnel Routing Preservation",
+    });
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    sidecar.setPublicBaseUrl(queryOnlyUrl);
+    expect(sidecar.shareUrl).toBe("https://tunnel.example.test/?route=eu1");
+    sidecar.setPublicBaseUrl(trailingSlashQueryUrl);
+    expect(sidecar.shareUrl).toBe("https://tunnel.example.test/share?route=team/");
+  });
+
+  test("normalizePublicBaseUrl rejects credentials, unsupported protocols, and fragments in constructor and setPublicBaseUrl", () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Public Base URL Hardening",
+    });
+
+    const invalidCases: Array<{ url: string; pattern: RegExp }> = [
+      { url: "https://user:dummy@example.test/share", pattern: /credentials/i },
+      { url: "https://user@example.test/share", pattern: /credentials/i },
+      { url: "https://:dummy@example.test/share", pattern: /credentials/i },
+      { url: "javascript:alert(1)", pattern: /http or https/i },
+      { url: "ftp://example.test/share", pattern: /http or https/i },
+      { url: "file:///etc/hosts", pattern: /http or https/i },
+      { url: "https://example.test/share#frag", pattern: /fragment/i },
+      { url: "https://example.test/share#", pattern: /fragment/i },
+      { url: "not-a-valid-url", pattern: /valid http/i },
+    ];
+
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    sidecar.setPublicBaseUrl("https://valid.example.test/share/?route=eu1");
+    expect(sidecar.shareUrl).toBe("https://valid.example.test/share?route=eu1");
+
+    for (const { url, pattern } of invalidCases) {
+      expect(
+        () => new PeekfeedSidecarServer({ session, port: 0, publicBaseUrl: url }),
+      ).toThrow(pattern);
+      expect(() => sidecar.setPublicBaseUrl(url)).toThrow(pattern);
+    }
+
+    // Rejected updates must fail closed and leave the previously valid publicBaseUrl intact.
+    expect(sidecar.shareUrl).toBe("https://valid.example.test/share?route=eu1");
+  });
+
+  test("peek_recent_events rejects unsafe, negative, and non-integer afterSeq before calling client", async () => {
+    let clientCalls = 0;
+    const emptyPageClient: ReadOnlyStreamClient = {
+      getStatus: () => VALID_STATUS_SNAPSHOT,
+      getRecentEvents: () => {
+        clientCalls += 1;
+        return [];
+      },
+      getDiffSummary: () => [],
+      searchEvents: () => [],
+    };
+
+    const invalidAfterSeqs: unknown[] = [
+      9007199254740992, // Number.MAX_SAFE_INTEGER + 1
+      -1,
+      1.5,
+      Number.POSITIVE_INFINITY,
+      Number.NaN,
+      "5",
+      null,
+    ];
+
+    for (const [idx, badAfterSeq] of invalidAfterSeqs.entries()) {
+      const resp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: `unsafe-afterseq-${idx}`,
+          method: "tools/call",
+          params: {
+            name: "peek_recent_events",
+            arguments: { afterSeq: badAfterSeq, limit: 10 },
+          },
+        },
+        emptyPageClient,
+      );
+      const result = resp?.result as {
+        isError?: boolean;
+        content?: Array<{ text: string }>;
+        structuredContent?: unknown;
+      };
+      expect(result?.isError).toBe(true);
+      expect(result?.structuredContent).toBeUndefined();
+      expect(result?.content?.[0]?.text).toMatch(/afterSeq.*non-negative safe integer/i);
+    }
+    expect(clientCalls).toBe(0);
+
+    // Safe boundary values succeed on an empty page and echo a safe integer nextCursor.
+    for (const safeAfterSeq of [0, Number.MAX_SAFE_INTEGER]) {
+      const resp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: `safe-afterseq-${safeAfterSeq}`,
+          method: "tools/call",
+          params: {
+            name: "peek_recent_events",
+            arguments: { afterSeq: safeAfterSeq, limit: 10 },
+          },
+        },
+        emptyPageClient,
+      );
+      const result = resp?.result as {
+        isError?: boolean;
+        structuredContent?: { events: unknown[]; nextCursor: number };
+      };
+      expect(result?.isError).toBe(false);
+      expect(result?.structuredContent?.events).toEqual([]);
+      expect(result?.structuredContent?.nextCursor).toBe(safeAfterSeq);
+      expect(Number.isSafeInteger(result?.structuredContent?.nextCursor)).toBe(true);
+    }
+    expect(clientCalls).toBe(2);
+
+    // Direct stream clients and fetchWatchEvents also reject unsafe afterSeq before making requests.
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+    });
+    const guest = session.knock({ guestName: "MCP Guest", agentName: "test" });
+    const localClient = new LocalGuestStreamClient(session, guest.guestId);
+    expect(() => localClient.getRecentEvents({ afterSeq: 9007199254740992 })).toThrow(
+      /afterSeq.*non-negative safe integer/i,
+    );
+
+    const remoteClient = new RemoteHttpStreamClient("http://127.0.0.1:1", "DUMMY_TOKEN");
+    await expect(remoteClient.getRecentEvents({ afterSeq: 9007199254740992 })).rejects.toThrow(
+      /afterSeq.*non-negative safe integer/i,
+    );
+    await expect(
+      fetchWatchEvents("http://127.0.0.1:1", "DUMMY_TOKEN", {
+        afterSeq: 9007199254740992,
+        limit: 10,
+      }),
+    ).rejects.toThrow(/afterSeq.*non-negative safe integer/i);
   });
 });

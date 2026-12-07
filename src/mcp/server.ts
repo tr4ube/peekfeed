@@ -50,10 +50,7 @@ export class LocalGuestStreamClient implements ReadOnlyStreamClient {
   }
 
   getRecentEvents(options?: { afterSeq?: number; limit?: number }): ProjectedStreamEvent[] {
-    const afterSeq =
-      typeof options?.afterSeq === "number" && Number.isFinite(options.afterSeq)
-        ? Math.max(0, Math.floor(options.afterSeq))
-        : undefined;
+    const afterSeq = parseOptionalAfterSeq(options?.afterSeq);
     const limit =
       typeof options?.limit === "number" && Number.isFinite(options.limit)
         ? Math.min(MAX_RECENT_EVENTS_LIMIT, Math.max(1, Math.floor(options.limit)))
@@ -70,6 +67,16 @@ export class LocalGuestStreamClient implements ReadOnlyStreamClient {
   searchEvents(query: string): ProjectedStreamEvent[] {
     return this.session.searchEventsForGuest(this.guestId, query).slice(0, MAX_SEARCH_EVENTS);
   }
+}
+
+function parseOptionalAfterSeq(raw: unknown): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new Error("afterSeq must be a non-negative safe integer");
+  }
+  return raw;
 }
 
 const DEFAULT_REMOTE_TIMEOUT_MS = 15_000;
@@ -866,10 +873,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     afterSeq?: number;
     limit?: number;
   }): Promise<ProjectedStreamEvent[]> {
-    const afterSeq =
-      typeof options?.afterSeq === "number" && Number.isFinite(options.afterSeq)
-        ? Math.max(0, Math.floor(options.afterSeq))
-        : undefined;
+    const afterSeq = parseOptionalAfterSeq(options?.afterSeq);
     const limit =
       typeof options?.limit === "number" && Number.isFinite(options.limit)
         ? Math.min(MAX_RECENT_EVENTS_LIMIT, Math.max(1, Math.floor(options.limit)))
@@ -1093,10 +1097,7 @@ export async function handleMcpJsonRpcRequest(
           break;
         }
         case "peek_recent_events": {
-          const afterSeq =
-            typeof args.afterSeq === "number" && Number.isFinite(args.afterSeq)
-              ? Math.max(0, Math.floor(args.afterSeq))
-              : undefined;
+          const afterSeq = parseOptionalAfterSeq(args.afterSeq);
           const limit =
             typeof args.limit === "number" && Number.isFinite(args.limit)
               ? Math.min(MAX_RECENT_EVENTS_LIMIT, Math.max(1, Math.floor(args.limit)))

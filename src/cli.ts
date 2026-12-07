@@ -92,6 +92,11 @@ export function isValidWatchSeq(seq: unknown): seq is number {
   return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0;
 }
 
+function sanitizeAndScrubToken(value: string, token: string): string {
+  const scrub = (text: string): string => (token ? text.split(token).join("[REDACTED]") : text);
+  return scrub(sanitizeTerminalText(scrub(value)));
+}
+
 /**
  * JSON.stringify leaves DEL and C1 controls (U+007F–U+009F, e.g. CSI \x9b, OSC \x9d)
  * as raw characters. Escape them as \uXXXX so the line stays valid JSON that decodes
@@ -364,9 +369,7 @@ export async function knockAndWaitForApproval(
     guestToken: string;
     state: string;
   };
-  const scrub = (value: string) =>
-    guestToken ? value.split(guestToken).join("[REDACTED]") : value;
-  const sanitizeAndScrub = (value: string) => scrub(sanitizeTerminalText(scrub(value)));
+  const sanitizeAndScrub = (value: string) => sanitizeAndScrubToken(value, guestToken);
 
   if (state === "approved") {
     log(`[peekfeed] Auto-approved! Connected as "${sanitizeTerminalText(guestName)}".`);
@@ -387,12 +390,13 @@ export async function knockAndWaitForApproval(
       });
     } catch (err) {
       if (err instanceof Error) {
-        if (guestToken && err.message.includes(guestToken)) {
-          throw new Error(scrub(err.message));
+        const safeMessage = sanitizeAndScrub(err.message);
+        if (safeMessage !== err.message) {
+          throw new Error(safeMessage);
         }
         throw err;
       }
-      throw new Error(scrub(String(err)));
+      throw new Error(sanitizeAndScrub(String(err)));
     }
     if (!statusRes.ok) {
       try {
@@ -1077,10 +1081,14 @@ export async function fetchWatchEvents(
   guestToken: string,
   options: { afterSeq: number; limit: number; timeoutMs?: number },
 ): Promise<ProjectedStreamEvent[]> {
-  const afterSeq =
-    typeof options.afterSeq === "number" && Number.isFinite(options.afterSeq)
-      ? Math.max(0, Math.floor(options.afterSeq))
-      : 0;
+  if (
+    typeof options.afterSeq !== "number" ||
+    !Number.isSafeInteger(options.afterSeq) ||
+    options.afterSeq < 0
+  ) {
+    throw new Error("afterSeq must be a non-negative safe integer");
+  }
+  const afterSeq = options.afterSeq;
   const limit =
     typeof options.limit === "number" && Number.isFinite(options.limit)
       ? Math.min(200, Math.max(1, Math.floor(options.limit)))
@@ -1095,7 +1103,7 @@ export async function fetchWatchEvents(
     afterSeq: String(afterSeq),
     limit: String(limit),
   });
-  const scrub = (text: string) => (guestToken ? text.split(guestToken).join("[REDACTED]") : text);
+  const sanitizeAndScrub = (text: string) => sanitizeAndScrubToken(text, guestToken);
 
   let res: Response;
   try {
@@ -1109,12 +1117,13 @@ export async function fetchWatchEvents(
     });
   } catch (err) {
     if (err instanceof Error) {
-      if (guestToken && err.message.includes(guestToken)) {
-        throw new Error(scrub(err.message));
+      const safeMessage = sanitizeAndScrub(err.message);
+      if (safeMessage !== err.message) {
+        throw new Error(safeMessage);
       }
       throw err;
     }
-    throw new Error(scrub(String(err)));
+    throw new Error(sanitizeAndScrub(String(err)));
   }
 
   if (!res.ok) {
@@ -1131,7 +1140,7 @@ export async function fetchWatchEvents(
       }
       // ignore body parse failure
     }
-    throw new Error(`peekfeed remote error (${res.status}): ${scrub(detail)}`);
+    throw new Error(`peekfeed remote error (${res.status}): ${sanitizeAndScrub(detail)}`);
   }
 
   let rawText: string;
@@ -1182,25 +1191,30 @@ async function runWatch(
 
   let cursor = 0;
 
-  while (true) {
-    const events = await fetchWatchEvents(shareUrl, guestToken, { afterSeq: cursor, limit: 50 });
-    for (const ev of events) {
-      if (
-        ev &&
-        typeof ev === "object" &&
-        !Array.isArray(ev) &&
-        isValidWatchSeq((ev as { seq?: unknown }).seq) &&
-        (ev as { seq: number }).seq > cursor
-      ) {
-        cursor = (ev as { seq: number }).seq;
+  try {
+    while (true) {
+      const events = await fetchWatchEvents(shareUrl, guestToken, { afterSeq: cursor, limit: 50 });
+      for (const ev of events) {
+        if (
+          ev &&
+          typeof ev === "object" &&
+          !Array.isArray(ev) &&
+          isValidWatchSeq((ev as { seq?: unknown }).seq) &&
+          (ev as { seq: number }).seq > cursor
+        ) {
+          cursor = (ev as { seq: number }).seq;
+        }
+        if (asJson) {
+          console.log(stringifySafeJsonLine(ev));
+        } else {
+          console.log(formatWatchEventLine(ev, scrubWatchToken));
+        }
       }
-      if (asJson) {
-        console.log(stringifySafeJsonLine(ev));
-      } else {
-        console.log(formatWatchEventLine(ev, scrubWatchToken));
-      }
+      await new Promise((r) => setTimeout(r, 1000));
     }
-    await new Promise((r) => setTimeout(r, 1000));
+  } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    throw new Error(sanitizeAndScrubToken(rawMessage, guestToken));
   }
 }
 
@@ -1222,9 +1236,14 @@ async function runMcp(
     guestToken = approved.guestToken;
   }
 
-  const client = new RemoteHttpStreamClient(shareUrl, guestToken);
-  console.error(`[peekfeed] Read-only MCP stdio server ready for ${sanitizeTerminalText(shareUrl)}`);
-  serveMcpOverStdio(client);
+  try {
+    const client = new RemoteHttpStreamClient(shareUrl, guestToken);
+    console.error(`[peekfeed] Read-only MCP stdio server ready for ${sanitizeTerminalText(shareUrl)}`);
+    serveMcpOverStdio(client);
+  } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    throw new Error(sanitizeAndScrubToken(rawMessage, guestToken));
+  }
 }
 
 async function runPicker(flags: Record<string, string | boolean>): Promise<void> {

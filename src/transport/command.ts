@@ -1,7 +1,22 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
-const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s"'<>]*)?/i;
+const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:[/?#][^\s"'<>]*)?/i;
+
+function normalizeMatchedTunnelUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return rawUrl;
+  }
+  if (parsed.username || parsed.password || parsed.hash || rawUrl.includes("#")) {
+    return rawUrl;
+  }
+  const strippedPath = parsed.pathname.replace(/\/+$/, "");
+  const pathPart = strippedPath || (parsed.search ? "/" : "");
+  return `${parsed.origin}${pathPart}${parsed.search}`;
+}
 
 export interface CommandTunnelOptions {
   /**
@@ -242,7 +257,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         logs = (logs + text).slice(-4000);
         const m = text.match(urlPattern) ?? logs.match(urlPattern);
         if (m?.[0]) {
-          finish(null, m[0].replace(/\/+$/, ""));
+          finish(null, normalizeMatchedTunnelUrl(m[0]));
         }
       };
 

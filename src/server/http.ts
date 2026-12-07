@@ -550,10 +550,24 @@ function extractBearerToken(req: IncomingMessage, url: URL): string | undefined 
 }
 
 function normalizePublicBaseUrl(rawUrl: string): string {
-  const parsed = new URL(rawUrl);
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Public base URL must be a valid http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Public base URL must use http or https");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Public base URL must not contain credentials");
+  }
+  if (parsed.hash || rawUrl.includes("#")) {
+    throw new Error("Public base URL must not contain a fragment");
+  }
   const strippedPath = parsed.pathname.replace(/\/+$/, "");
-  const pathPart = strippedPath || (parsed.search || parsed.hash ? "/" : "");
-  return `${parsed.origin}${pathPart}${parsed.search}${parsed.hash}`;
+  const pathPart = strippedPath || (parsed.search ? "/" : "");
+  return `${parsed.origin}${pathPart}${parsed.search}`;
 }
 
 export class PeekfeedSidecarServer {
