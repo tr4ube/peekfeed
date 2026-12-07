@@ -74,7 +74,13 @@ function truncateString(value: string, maxLength: number): string {
   }
   let end = maxLength;
   const lastCode = value.charCodeAt(end - 1);
-  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+  const nextCode = value.charCodeAt(end);
+  if (
+    lastCode >= 0xd800 &&
+    lastCode <= 0xdbff &&
+    nextCode >= 0xdc00 &&
+    nextCode <= 0xdfff
+  ) {
     end -= 1;
   }
   return value.slice(0, end);
@@ -174,7 +180,7 @@ export class AdmissionController {
       const guardResult: unknown = rawBeforeInsert();
       if (isPromiseLike(guardResult)) {
         try {
-          guardResult.then(undefined, () => {});
+          guardResult.then(() => {}, () => {});
         } catch {
           // Ignore synchronous errors from custom thenables before failing closed.
         }
@@ -306,7 +312,7 @@ export class AdmissionController {
         try {
           const result: unknown = listener({ ...evicted });
           if (isPromiseLike(result)) {
-            result.then(undefined, () => {});
+            result.then(() => {}, () => {});
           }
         } catch {
           // Isolate listener errors so every eviction subscriber runs and admission completes cleanly.

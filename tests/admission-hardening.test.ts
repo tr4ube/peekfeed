@@ -255,8 +255,10 @@ describe("AdmissionController hardening", () => {
       let reentrantReplacement: GuestRecord | undefined;
       const unsubscribe = controller.onEvict(() => {
         evictionCalls += 1;
-        reentrantReplacement = controller.knock({ guestName: `EvictRefill-${evictionCalls}` });
-        controller.deny(reentrantReplacement.guestId, "reentrant_deny");
+        if (evictionCalls === 1) {
+          reentrantReplacement = controller.knock({ guestName: `EvictRefill-${evictionCalls}` });
+          controller.deny(reentrantReplacement.guestId, "reentrant_deny");
+        }
       });
 
       try {
@@ -288,8 +290,10 @@ describe("AdmissionController hardening", () => {
             {
               beforeInsert: () => {
                 guardCalls += 1;
-                guardReplacement = controller.knock({ guestName: "GuardRefill" });
-                controller.deny(guardReplacement.guestId, "guard_deny");
+                if (guardCalls === 1) {
+                  guardReplacement = controller.knock({ guestName: "GuardRefill" });
+                  controller.deny(guardReplacement.guestId, "guard_deny");
+                }
               },
             },
           ),
@@ -383,6 +387,105 @@ describe("AdmissionController hardening", () => {
         expect(controller.listAll()).toEqual([]);
       } finally {
         process.off("unhandledRejection", onUnhandledRejection);
+      }
+    });
+
+    test("passes a callable onFulfilled handler to custom thenables in beforeInsert and eviction listeners", async () => {
+      let now = 950;
+      const controller = new AdmissionController(() => now++, "manual", { maxGuests: 1 });
+
+      const unhandledRejections: unknown[] = [];
+      const uncaughtExceptions: unknown[] = [];
+      const onUnhandledRejection = (reason: unknown) => {
+        unhandledRejections.push(reason);
+      };
+      const onUncaughtException = (err: unknown) => {
+        uncaughtExceptions.push(err);
+      };
+      process.on("unhandledRejection", onUnhandledRejection);
+      process.on("uncaughtException", onUncaughtException);
+
+      let beforeInsertMicrotaskResolved = 0;
+      let beforeInsertTimerResolved = 0;
+      let evictionMicrotaskResolved = 0;
+      let evictionTimerResolved = 0;
+
+      const unsubscribeMicrotask = controller.onEvict((() => ({
+        then(resolve: (value?: unknown) => void) {
+          Promise.resolve().then(() => {
+            resolve("evict-microtask");
+            evictionMicrotaskResolved += 1;
+          });
+        },
+      })) as unknown as (guest: GuestRecord) => void);
+
+      const unsubscribeTimer = controller.onEvict((() => ({
+        then(resolve: (value?: unknown) => void) {
+          setTimeout(() => {
+            resolve("evict-timer");
+            evictionTimerResolved += 1;
+          }, 0);
+        },
+      })) as unknown as (guest: GuestRecord) => void);
+
+      try {
+        // 1. Custom thenable beforeInsert guards whose then(resolve) invokes resolve() asynchronously
+        expect(() =>
+          controller.knock(
+            { guestName: "BeforeInsertMicrotaskThenable" },
+            {
+              beforeInsert: (() => ({
+                then(resolve: (value?: unknown) => void) {
+                  Promise.resolve().then(() => {
+                    resolve("guard-microtask");
+                    beforeInsertMicrotaskResolved += 1;
+                  });
+                },
+              })) as unknown as () => void,
+            },
+          ),
+        ).toThrow(new TypeError("beforeInsert guard must be synchronous"));
+
+        expect(() =>
+          controller.knock(
+            { guestName: "BeforeInsertTimerThenable" },
+            {
+              beforeInsert: (() => ({
+                then(resolve: (value?: unknown) => void) {
+                  setTimeout(() => {
+                    resolve("guard-timer");
+                    beforeInsertTimerResolved += 1;
+                  }, 0);
+                },
+              })) as unknown as () => void,
+            },
+          ),
+        ).toThrow(new TypeError("beforeInsert guard must be synchronous"));
+
+        expect(controller.listAll()).toEqual([]);
+
+        // 2. Trigger eviction so custom thenable eviction listeners invoke resolve() on microtask & timer
+        const first = controller.knock({ guestName: "EvictableGuest" });
+        controller.deny(first.guestId, "evict_me");
+        const replacement = controller.knock({ guestName: "ReplacementGuest" });
+
+        expect(controller.getGuest(first.guestId)).toBeUndefined();
+        expect(controller.getGuest(replacement.guestId)?.guestName).toBe("ReplacementGuest");
+
+        // Flush microtasks and timers so any TypeError / unhandledRejection would surface
+        await new Promise((resolve) => setTimeout(resolve, 25));
+
+        expect(beforeInsertMicrotaskResolved).toBe(1);
+        expect(beforeInsertTimerResolved).toBe(1);
+        expect(evictionMicrotaskResolved).toBe(1);
+        expect(evictionTimerResolved).toBe(1);
+        expect(unhandledRejections).toEqual([]);
+        expect(uncaughtExceptions).toEqual([]);
+      } finally {
+        unsubscribeMicrotask();
+        unsubscribeTimer();
+        process.off("unhandledRejection", onUnhandledRejection);
+        process.off("uncaughtException", onUncaughtException);
       }
     });
 
@@ -1020,6 +1123,29 @@ describe("AdmissionController hardening", () => {
       const ansiName = "\x1b[10A\x1b[2K\x1b[31mMallory\x1b[0m\rFakeApproved";
       const gAnsi = controller.knock({ guestName: ansiName });
       expect(gAnsi.guestName).toBe(ansiName);
+    });
+
+    test("preserves a lone high surrogate at the truncation boundary while still avoiding splitting a genuine surrogate pair", () => {
+      const controller = new AdmissionController(() => 4_100);
+
+      // Lone high surrogate at index 119 followed by ordinary char 'y' must NOT be dropped
+      const loneHighFollowedByAscii = `${"x".repeat(MAX_GUEST_NAME_LENGTH - 1)}\uD800y`;
+      const gLoneHigh = controller.knock({ guestName: loneHighFollowedByAscii });
+      expect(gLoneHigh.guestName).toHaveLength(MAX_GUEST_NAME_LENGTH);
+      expect(gLoneHigh.guestName).toBe(`${"x".repeat(MAX_GUEST_NAME_LENGTH - 1)}\uD800`);
+      expect(gLoneHigh.guestName.charCodeAt(MAX_GUEST_NAME_LENGTH - 1)).toBe(0xd800);
+
+      // Lone high surrogate followed by another high surrogate (not a low surrogate) is also preserved
+      const twoHighSurrogates = `${"x".repeat(MAX_GUEST_NAME_LENGTH - 1)}\uD800\uD801`;
+      const gTwoHigh = controller.knock({ guestName: twoHighSurrogates });
+      expect(gTwoHigh.guestName).toHaveLength(MAX_GUEST_NAME_LENGTH);
+      expect(gTwoHigh.guestName.charCodeAt(MAX_GUEST_NAME_LENGTH - 1)).toBe(0xd800);
+
+      // Genuine surrogate pair spanning index 119..120 (😀 = \uD83D\uDE00) still backs off to 119
+      const genuinePairBoundary = `${"x".repeat(MAX_GUEST_NAME_LENGTH - 1)}😀`;
+      const gGenuinePair = controller.knock({ guestName: genuinePairBoundary });
+      expect(gGenuinePair.guestName).toHaveLength(MAX_GUEST_NAME_LENGTH - 1);
+      expect(gGenuinePair.guestName).toBe("x".repeat(MAX_GUEST_NAME_LENGTH - 1));
     });
 
     test("materializes truncated and trimmed oversized strings independently with exact UTF-16 code units", () => {
