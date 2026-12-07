@@ -57,7 +57,7 @@ export type T3ThreadFetcher = (
 
 const SHARED_BLOCKLIST = new PathSourceBlocklist();
 const NON_TERMINAL_STATUSES = new Set(["running", "pending", "waiting", "starting", "queued"]);
-const MAX_TEXT_CONTINUATION_PAGES = 32;
+export const MAX_TEXT_CONTINUATION_PAGES = 32;
 const MAX_DIFF_HEADER_LENGTH = 4096;
 const MAX_DIFF_GIT_SPLIT_CANDIDATES = 16;
 const MAX_DIFF_GIT_TOKENS = 32;
@@ -587,6 +587,7 @@ type T3Update = { event: RawAgentEvent; revision: string };
 
 const CHILD_THREAD_ERROR =
   "Refusing to read a delegated child thread because t3_thread_read marks child results as delivered. Share the parent thread instead.";
+const THREAD_MISMATCH_ERROR = "T3 page does not match the shared thread";
 
 function assertShareableThread(page: T3ThreadReadResult, options?: T3DeltaOptions): void {
   if (
@@ -597,10 +598,41 @@ function assertShareableThread(page: T3ThreadReadResult, options?: T3DeltaOption
   ) {
     throw new Error(CHILD_THREAD_ERROR);
   }
+
+  const rawPageThreadId = page.threadId;
+  const rawNestedThreadId = page.thread?.threadId;
+  if (rawPageThreadId != null && typeof rawPageThreadId !== "string") {
+    throw new Error(THREAD_MISMATCH_ERROR);
+  }
+  if (rawNestedThreadId != null && typeof rawNestedThreadId !== "string") {
+    throw new Error(THREAD_MISMATCH_ERROR);
+  }
+  const pageThreadId = nonEmptyString(rawPageThreadId);
+  const nestedThreadId = nonEmptyString(rawNestedThreadId);
+  if (pageThreadId && nestedThreadId && pageThreadId !== nestedThreadId) {
+    throw new Error(THREAD_MISMATCH_ERROR);
+  }
+  const expectedThreadId = nonEmptyString(options?.threadId);
+  if (expectedThreadId) {
+    if (
+      (rawPageThreadId != null && pageThreadId !== expectedThreadId) ||
+      (rawNestedThreadId != null && nestedThreadId !== expectedThreadId)
+    ) {
+      throw new Error(THREAD_MISMATCH_ERROR);
+    }
+  }
+}
+
+function isRunningItem(item: T3ThreadItem): boolean {
+  return NON_TERMINAL_STATUSES.has(item.status ?? "");
 }
 
 function isMutableItem(item: T3ThreadItem): boolean {
-  return NON_TERMINAL_STATUSES.has(item.status ?? "");
+  return isRunningItem(item) || item.textTruncated === true;
+}
+
+function qualifyThreadId(threadId: string, id: string): string {
+  return `${threadId.length}:${threadId}:${id}`;
 }
 
 function collectPageDelta(
@@ -621,8 +653,10 @@ function collectPageDelta(
   for (const item of page.items) {
     highWaterMark = Math.max(highWaterMark, item.position);
     if (item.textTruncated === true) truncatedItemIds.push(item.itemId);
-    if (isMutableItem(item)) {
+    if (isRunningItem(item)) {
       runningItemIds.push(item.itemId);
+    }
+    if (isMutableItem(item)) {
       firstMutablePosition = Math.min(firstMutablePosition, item.position);
     }
 
@@ -894,21 +928,22 @@ export class T3IngestState {
     for (const { event, revision } of delta.updates) {
       state.baseline.delete(event.id);
       state.baseline.set(event.id, revision);
-      // Namespace event and subagent IDs in unpinned multi-thread push mode so distinct threads never collide.
+      // Namespace event and subagent IDs in unpinned multi-thread push mode with an injective
+      // length-prefixed encoding so distinct (threadId, id) pairs can never collide.
       if (!namespaceIds) {
         updates.push(event);
       } else if (event.kind === "subagent_event") {
         updates.push({
           ...event,
-          id: `${threadId}::${event.id}`,
-          childId: `${threadId}::${event.childId}`,
-          parentEventId: `${threadId}::${event.parentEventId}`,
+          id: qualifyThreadId(threadId, event.id),
+          childId: qualifyThreadId(threadId, event.childId),
+          parentEventId: qualifyThreadId(threadId, event.parentEventId),
           ...(event.parentChildId !== undefined
-            ? { parentChildId: `${threadId}::${event.parentChildId}` }
+            ? { parentChildId: qualifyThreadId(threadId, event.parentChildId) }
             : {}),
         });
       } else {
-        updates.push({ ...event, id: `${threadId}::${event.id}` });
+        updates.push({ ...event, id: qualifyThreadId(threadId, event.id) });
       }
     }
     trimMapToMax(state.baseline, MAX_TRACKED_ITEMS_PER_THREAD);
@@ -984,10 +1019,10 @@ export class T3ThreadAdapter implements PublisherAdapter {
     }
 
     let fullText = item.text ?? "";
-    let offset: number | null | undefined = item.nextTextOffset;
+    let offset: number = item.nextTextOffset;
     let pages = 0;
 
-    while (typeof offset === "number" && pages < MAX_TEXT_CONTINUATION_PAGES) {
+    while (pages < MAX_TEXT_CONTINUATION_PAGES) {
       if (signal?.aborted) throw new Error("T3 thread read aborted");
       pages += 1;
       const cont = unwrapT3ThreadRead(await this.fetcher(
@@ -1002,16 +1037,19 @@ export class T3ThreadAdapter implements PublisherAdapter {
       assertShareableThread(cont, this.options);
       const chunkItem = cont.items.find((it) => it.itemId === item.itemId);
       if (!chunkItem || typeof chunkItem.text !== "string") {
-        break;
+        return { ...item, text: fullText, textTruncated: true, nextTextOffset: offset };
       }
       fullText += chunkItem.text;
-      if (!chunkItem.textTruncated || typeof chunkItem.nextTextOffset !== "number" || chunkItem.nextTextOffset <= offset) {
-        break;
+      if (!chunkItem.textTruncated) {
+        return { ...item, text: fullText, textTruncated: false, nextTextOffset: null };
+      }
+      if (typeof chunkItem.nextTextOffset !== "number" || chunkItem.nextTextOffset <= offset) {
+        return { ...item, text: fullText, textTruncated: true, nextTextOffset: offset };
       }
       offset = chunkItem.nextTextOffset;
     }
 
-    return { ...item, text: fullText, textTruncated: false, nextTextOffset: null };
+    return { ...item, text: fullText, textTruncated: true, nextTextOffset: offset };
   }
 
   private async readDelta(
@@ -1032,13 +1070,13 @@ export class T3ThreadAdapter implements PublisherAdapter {
       const page = unwrapT3ThreadRead(await this.fetcher({ threadId, environmentId, afterPosition }, signal));
       assertShareableThread(page, this.options);
 
-      applyPageMutableItems(mutablePositions, page.items, overflowTracker);
       const items: T3ThreadItem[] = [];
       for (const item of page.items) {
         positions.delete(item.itemId);
         positions.set(item.itemId, item.position);
-        items.push(isMutableItem(item) ? item : await this.hydrateTruncatedText(item, signal));
+        items.push(isRunningItem(item) ? item : await this.hydrateTruncatedText(item, signal));
       }
+      applyPageMutableItems(mutablePositions, items, overflowTracker, undefined, page.items);
       const delta = collectPageDelta({ ...page, items }, baseline, afterPosition, threadId, Date.now());
       highWaterMark = Math.max(highWaterMark, delta.highWaterMark);
       for (const update of delta.updates) {

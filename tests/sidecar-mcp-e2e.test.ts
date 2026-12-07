@@ -78,9 +78,9 @@ describe("Host push ingest", () => {
       const events = await new RemoteHttpStreamClient(localUrl, guestToken).getRecentEvents();
       const guestPayload = JSON.stringify(events);
       expect(events.map((event) => event.id)).toEqual([
-        "thread:synthetic::reply",
-        "thread:synthetic::tool",
-        "thread:synthetic::reply",
+        "16:thread:synthetic:reply",
+        "16:thread:synthetic:tool",
+        "16:thread:synthetic:reply",
       ]);
       expect(guestPayload).toContain("[REDACTED:ENV]");
       expect(guestPayload).toContain("[REDACTED:HOME]/workspace/src/index.ts");

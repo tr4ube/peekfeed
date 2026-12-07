@@ -425,13 +425,24 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     assertPinnedIdentity(stat, session);
 
     let handoff: AntigravityHistoryHandoff | undefined;
-    if (session.startOffset === undefined && candidate) {
-      const expectedDev = session.pinnedDev ?? candidate.dev;
-      const expectedIno = session.pinnedIno ?? candidate.ino;
-      if (candidate.path !== path || stat.dev !== expectedDev || stat.ino !== expectedIno) {
-        throw new SourceLostError("Antigravity transcript identity changed after history read");
+    let startOffset = session.startOffset;
+    if (startOffset === undefined && candidate) {
+      const candidateMatchesFile =
+        candidate.path === path && stat.dev === candidate.dev && stat.ino === candidate.ino;
+      if (candidateMatchesFile) {
+        handoff = candidate;
+        startOffset = candidate.offset;
+      } else {
+        const callerRepinnedAway =
+          (session.pinnedDev !== undefined && session.pinnedDev !== candidate.dev) ||
+          (session.pinnedIno !== undefined && session.pinnedIno !== candidate.ino);
+        if (!callerRepinnedAway) {
+          throw new SourceLostError("Antigravity transcript identity changed after history read");
+        }
+        // Caller explicitly refreshed the descriptor pins to a replacement file after rotation;
+        // discard the stale handoff and start fresh from byte 0 rather than applying the old offset/parser.
+        startOffset = 0;
       }
-      handoff = candidate;
     }
 
     const pinnedDev = session.pinnedDev ?? handoff?.dev ?? stat.dev;
@@ -442,7 +453,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev,
       pinnedIno,
-      startOffset: session.startOffset ?? handoff?.offset,
+      startOffset,
     });
     try {
       if (!sameFile(lstatSync(path), stat)) {

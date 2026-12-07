@@ -13,6 +13,7 @@ import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
 import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import {
   MAX_OBSERVED_DIFF_PATHS,
+  MAX_TEXT_CONTINUATION_PAGES,
   MAX_TRACKED_ITEMS_PER_THREAD,
   parseT3ThreadItems,
   reduceT3ThreadPage,
@@ -166,6 +167,333 @@ describe("T3 thread adapter hardening", () => {
       kind: "message",
       text: "keep-prefix",
     });
+  });
+
+  test("Bug 1b: rejects conflicting top-level threadId on both ordinary and continuation pages without appending foreign text", async () => {
+    // 1. Continuation page returning same itemId under a different top-level threadId (nested thread.threadId).
+    const foreignNestedContFetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-1") {
+        return {
+          thread: { threadId: "other-top-level-thread" },
+          items: [
+            threadItem(1, {
+              itemId: "msg-1",
+              type: "assistant_message",
+              text: " FOREIGN SECRET SUFFIX",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      return {
+        thread: { threadId: "shared-top-level-thread" },
+        items: [
+          threadItem(1, {
+            itemId: "msg-1",
+            type: "assistant_message",
+            text: "Safe prefix",
+            textTruncated: true,
+            nextTextOffset: 11,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      };
+    };
+
+    const nestedContAdapter = new T3ThreadAdapter({
+      threadId: "shared-top-level-thread",
+      pollIntervalMs: POLL_MS,
+      fetcher: foreignNestedContFetcher,
+    });
+    const [nestedSession] = await nestedContAdapter.discoverSessions();
+    await expect(nestedContAdapter.readHistory(nestedSession!)).rejects.toThrow(
+      /does not match the shared thread/i,
+    );
+
+    const nestedLive: RawAgentEvent[] = [];
+    await expect(
+      nestedContAdapter.watch(nestedSession!, (ev) => nestedLive.push(ev)),
+    ).rejects.toThrow(/does not match the shared thread/i);
+    expect(nestedLive).toEqual([]);
+
+    // 2. Continuation page returning same itemId under a different top-level page.threadId.
+    const foreignTopContFetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-1") {
+        return {
+          threadId: "foreign-top-level-2",
+          items: [
+            threadItem(1, {
+              itemId: "msg-1",
+              type: "assistant_message",
+              text: " FOREIGN TOP LEVEL",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      return {
+        threadId: "shared-top-level-thread",
+        items: [
+          threadItem(1, {
+            itemId: "msg-1",
+            type: "assistant_message",
+            text: "Safe prefix",
+            textTruncated: true,
+            nextTextOffset: 11,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      };
+    };
+
+    const topContAdapter = new T3ThreadAdapter({
+      threadId: "shared-top-level-thread",
+      fetcher: foreignTopContFetcher,
+    });
+    const [topSession] = await topContAdapter.discoverSessions();
+    await expect(topContAdapter.readHistory(topSession!)).rejects.toThrow(
+      /does not match the shared thread/i,
+    );
+
+    // 3. Ordinary page returning a different top-level threadId is rejected before parsing/committing.
+    const foreignOrdinaryAdapter = new T3ThreadAdapter({
+      threadId: "shared-top-level-thread",
+      fetcher: async () => ({
+        threadId: "different-ordinary-thread",
+        items: [
+          threadItem(1, {
+            itemId: "msg-foreign",
+            type: "assistant_message",
+            text: "Should never be parsed",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      }),
+    });
+    const [ordinarySession] = await foreignOrdinaryAdapter.discoverSessions();
+    await expect(foreignOrdinaryAdapter.readHistory(ordinarySession!)).rejects.toThrow(
+      /does not match the shared thread/i,
+    );
+
+    // 4. reduceT3ThreadPage also rejects mismatched threadId and internally conflicting page/nested threadId.
+    expect(() =>
+      reduceT3ThreadPage(
+        {
+          thread: { threadId: "wrong-thread" },
+          items: [threadItem(1)],
+          hasMore: false,
+          nextPosition: 1,
+        },
+        undefined,
+        { threadId: "expected-thread" },
+      ),
+    ).toThrow(/does not match the shared thread/i);
+
+    expect(() =>
+      reduceT3ThreadPage(
+        {
+          threadId: "expected-thread",
+          thread: { threadId: "conflicting-nested-thread" },
+          items: [threadItem(1)],
+          hasMore: false,
+          nextPosition: 1,
+        },
+        undefined,
+        { threadId: "expected-thread" },
+      ),
+    ).toThrow(/does not match the shared thread/i);
+  });
+
+  test("Bug 1c: incomplete hydration keeps item unresolved so cursor stays pinned and retries on next poll", async () => {
+    let pagePolls = 0;
+    let continuationCalls = 0;
+    const seenAfterPositions: number[] = [];
+
+    const fetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-trunc") {
+        continuationCalls += 1;
+        if (continuationCalls === 1) {
+          // Poll 1: continuation transiently omits the requested item.
+          return {
+            threadId: "synthetic-retry-hydration",
+            items: [],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        // Poll 2: continuation returns the missing suffix.
+        return {
+          threadId: "synthetic-retry-hydration",
+          items: [
+            threadItem(1, {
+              itemId: "msg-trunc",
+              type: "assistant_message",
+              status: "completed",
+              text: " + recovered suffix",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+
+      pagePolls += 1;
+      const after = req.afterPosition ?? -1;
+      seenAfterPositions.push(after);
+      const all: T3ThreadItem[] = [
+        threadItem(1, {
+          itemId: "msg-trunc",
+          type: "assistant_message",
+          status: "completed",
+          text: "initial prefix",
+          textTruncated: true,
+          nextTextOffset: 14,
+        }),
+        threadItem(2, {
+          itemId: "msg-after",
+          type: "user_message",
+          status: "completed",
+          text: "Subsequent message",
+        }),
+      ];
+      const delta = all.filter((item) => item.position > after);
+      return {
+        threadId: "synthetic-retry-hydration",
+        items: delta,
+        hasMore: false,
+        nextPosition: delta.at(-1)?.position ?? null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-retry-hydration",
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+
+    // Poll 1 (readHistory): continuation omitted msg-trunc, so it emits prefix only and pins cursor at 0.
+    const history = await adapter.readHistory(session!);
+    expect(history).toMatchObject([
+      { id: "msg-trunc", kind: "message", text: "initial prefix" },
+      { id: "msg-after", kind: "message", text: "Subsequent message" },
+    ]);
+
+    // Poll 2 (watch): must re-fetch with afterPosition=0, hydrate full text, emit updated msg-trunc,
+    // NOT duplicate msg-after, and then advance cursor to 2 on poll 3!
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pagePolls >= 3 && live.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(seenAfterPositions.slice(0, 3)).toEqual([-1, 0, 2]);
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({
+        id: "msg-trunc",
+        kind: "message",
+        text: "initial prefix + recovered suffix",
+      });
+    } finally {
+      stop();
+    }
+
+    // Also verify hitting MAX_TEXT_CONTINUATION_PAGES preserves incomplete status and pins the cursor.
+    let capPolls = 0;
+    const capAfterPositions: number[] = [];
+    const capFetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-huge") {
+        const currentOffset = req.textOffset ?? 0;
+        // On poll 1, stay truncated beyond MAX_TEXT_CONTINUATION_PAGES; on poll 2, finish immediately.
+        if (capPolls === 1) {
+          return {
+            threadId: "synthetic-cap-hydration",
+            items: [
+              threadItem(5, {
+                itemId: "msg-huge",
+                type: "assistant_message",
+                status: "completed",
+                text: "x",
+                textTruncated: true,
+                nextTextOffset: currentOffset + 1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "synthetic-cap-hydration",
+          items: [
+            threadItem(5, {
+              itemId: "msg-huge",
+              type: "assistant_message",
+              status: "completed",
+              text: "-complete",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      capPolls += 1;
+      const after = req.afterPosition ?? -1;
+      capAfterPositions.push(after);
+      const item = threadItem(5, {
+        itemId: "msg-huge",
+        type: "assistant_message",
+        status: "completed",
+        text: "start",
+        textTruncated: true,
+        nextTextOffset: 5,
+      });
+      const items = item.position > after ? [item] : [];
+      return {
+        threadId: "synthetic-cap-hydration",
+        items,
+        hasMore: false,
+        nextPosition: items.at(-1)?.position ?? null,
+      };
+    };
+
+    const capAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-cap-hydration",
+      pollIntervalMs: POLL_MS,
+      fetcher: capFetcher,
+    });
+    const [capSession] = await capAdapter.discoverSessions();
+    const capHistory = await capAdapter.readHistory(capSession!);
+    expect(capHistory[0]).toMatchObject({
+      id: "msg-huge",
+      text: "start" + "x".repeat(MAX_TEXT_CONTINUATION_PAGES),
+    });
+    const capLive: RawAgentEvent[] = [];
+    const stopCap = await capAdapter.watch(capSession!, (ev) => capLive.push(ev));
+    try {
+      await until(() => capPolls >= 3 && capLive.length >= 1);
+      expect(capAfterPositions.slice(0, 3)).toEqual([-1, 4, 5]);
+      expect(capLive[0]).toMatchObject({ id: "msg-huge", text: "start-complete" });
+    } finally {
+      stopCap();
+    }
   });
 
   test("Bug 2: readDelta retains baseline across empty and partial polls without duplicate re-emission", async () => {
@@ -717,32 +1045,32 @@ describe("T3 thread adapter hardening", () => {
 
     expect(resA.updates).toMatchObject([
       {
-        id: "thread:A::sub-1",
+        id: "8:thread:A:sub-1",
         kind: "subagent_event",
-        childId: "thread:A::node:1",
-        parentEventId: "thread:A::run:shared",
+        childId: "8:thread:A:node:1",
+        parentEventId: "8:thread:A:run:shared",
       },
       {
-        id: "thread:A::sub-2",
+        id: "8:thread:A:sub-2",
         kind: "subagent_event",
-        childId: "thread:A::node:2",
-        parentEventId: "thread:A::run:shared",
-        parentChildId: "thread:A::node:1",
+        childId: "8:thread:A:node:2",
+        parentEventId: "8:thread:A:run:shared",
+        parentChildId: "8:thread:A:node:1",
       },
     ]);
     expect(resB.updates).toMatchObject([
       {
-        id: "thread:B::sub-1",
+        id: "8:thread:B:sub-1",
         kind: "subagent_event",
-        childId: "thread:B::node:1",
-        parentEventId: "thread:B::run:shared",
+        childId: "8:thread:B:node:1",
+        parentEventId: "8:thread:B:run:shared",
       },
       {
-        id: "thread:B::sub-2",
+        id: "8:thread:B:sub-2",
         kind: "subagent_event",
-        childId: "thread:B::node:2",
-        parentEventId: "thread:B::run:shared",
-        parentChildId: "thread:B::node:1",
+        childId: "8:thread:B:node:2",
+        parentEventId: "8:thread:B:run:shared",
+        parentChildId: "8:thread:B:node:1",
       },
     ]);
     // Ensure parent without parentChildId does not get a fabricated parentChildId.
@@ -759,13 +1087,91 @@ describe("T3 thread adapter hardening", () => {
     const tracks = stream.getHostPreviewStatus().subagents;
     expect(tracks).toHaveLength(2);
     expect(tracks.map((t) => t.childId).sort()).toEqual([
-      "thread:A::node:1",
-      "thread:B::node:1",
+      "8:thread:A:node:1",
+      "8:thread:B:node:1",
     ]);
-    const trackA = tracks.find((t) => t.childId === "thread:A::node:1");
-    const trackB = tracks.find((t) => t.childId === "thread:B::node:1");
-    expect(trackA?.children.map((c) => c.childId)).toEqual(["thread:A::node:2"]);
-    expect(trackB?.children.map((c) => c.childId)).toEqual(["thread:B::node:2"]);
+    const trackA = tracks.find((t) => t.childId === "8:thread:A:node:1");
+    const trackB = tracks.find((t) => t.childId === "8:thread:B:node:1");
+    expect(trackA?.children.map((c) => c.childId)).toEqual(["8:thread:A:node:2"]);
+    expect(trackB?.children.map((c) => c.childId)).toEqual(["8:thread:B:node:2"]);
+
+    // Regression: (thread "a", child "b::c") vs (thread "a::b", child "c") must NOT collide!
+    const collisionIngest = new T3IngestState();
+    const resLeft = collisionIngest.ingestPage({
+      thread: { threadId: "a" },
+      items: [
+        threadItem(1, {
+          itemId: "b::c",
+          type: "subagent",
+          subagentId: "b::c",
+          runId: "r::1",
+          title: "Left subagent",
+          status: "running",
+          text: "Left working",
+        }),
+        threadItem(2, {
+          itemId: "msg::x",
+          type: "assistant_message",
+          text: "Left message",
+        }),
+      ],
+      hasMore: false,
+      nextPosition: 2,
+    });
+    const resRight = collisionIngest.ingestPage({
+      thread: { threadId: "a::b" },
+      items: [
+        threadItem(1, {
+          itemId: "c",
+          type: "subagent",
+          subagentId: "c",
+          runId: "r::1",
+          title: "Right subagent",
+          status: "completed",
+          text: "Right done",
+        }),
+        threadItem(2, {
+          itemId: "x",
+          type: "assistant_message",
+          text: "Right message",
+        }),
+      ],
+      hasMore: false,
+      nextPosition: 2,
+    });
+
+    expect(resLeft.updates[0]).toMatchObject({
+      id: "1:a:b::c",
+      kind: "subagent_event",
+      childId: "1:a:b::c",
+      parentEventId: "1:a:r::1",
+    });
+    expect(resRight.updates[0]).toMatchObject({
+      id: "4:a::b:c",
+      kind: "subagent_event",
+      childId: "4:a::b:c",
+      parentEventId: "4:a::b:r::1",
+    });
+    expect(resLeft.updates[0]!.id).not.toBe(resRight.updates[0]!.id);
+    expect(resLeft.updates[1]!.id).not.toBe(resRight.updates[1]!.id);
+
+    const collisionStream = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "collision-check" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    for (const ev of [...resLeft.updates, ...resRight.updates]) {
+      collisionStream.ingest(ev);
+    }
+    const collisionTracks = collisionStream.getHostPreviewStatus().subagents;
+    expect(collisionTracks).toHaveLength(2);
+    expect(collisionTracks.find((t) => t.childId === "1:a:b::c")).toMatchObject({
+      title: "Left subagent",
+      status: "running",
+    });
+    expect(collisionTracks.find((t) => t.childId === "4:a::b:c")).toMatchObject({
+      title: "Right subagent",
+      status: "done",
+    });
 
     // In pinned single-thread mode, IDs remain un-namespaced.
     const pinnedIngest = new T3IngestState();
@@ -1684,5 +2090,91 @@ describe("Antigravity transcript adapter hardening", () => {
     await new Promise((resolve) => setTimeout(resolve, 35));
     expect(live).toEqual([]);
     expect(errors).toEqual([]);
+  });
+
+  test("Bug 6g: refreshing descriptor pins after rotation discards stale handoff and reads replacement file from byte 0", async () => {
+    const fixture = createFixture();
+    const filePath = join(fixture, "rotated.jsonl");
+    const oldContent =
+      JSON.stringify({ type: "USER_INPUT", content: "Original file record 1 with enough bytes to create a nonzero offset" }) +
+      "\n" +
+      JSON.stringify({ type: "USER_INPUT", content: "Original file record 2" }) +
+      "\n";
+    writeFileSync(filePath, oldContent);
+    const oldStat = statSync(filePath);
+
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+    const desc = {
+      ...AntigravityTranscriptAdapter.descriptorForFile(filePath),
+      pinnedDev: oldStat.dev,
+      pinnedIno: oldStat.ino,
+    };
+
+    const history = await adapter.readHistory(desc);
+    expect(history).toHaveLength(2);
+    const oldPrefix = history[0]!.id.replace(/-1-user$/, "");
+    expect(history[1]!.id).toBe(`${oldPrefix}-2-user`);
+
+    // Rotate transcript to a new LARGER inode whose first record sits within [0, oldStat.size).
+    const replacementPath = join(fixture, "rotated-replacement.jsonl");
+    const replacementContent =
+      JSON.stringify({ type: "USER_INPUT", content: "Replacement first line" }) +
+      "\n" +
+      JSON.stringify({ type: "USER_INPUT", content: "Replacement second line padding " + "p".repeat(120) }) +
+      "\n" +
+      JSON.stringify({ type: "USER_INPUT", content: "Replacement third line" }) +
+      "\n";
+    writeFileSync(replacementPath, replacementContent);
+    renameSync(replacementPath, filePath);
+
+    const newStat = statSync(filePath);
+    expect(newStat.ino).not.toBe(oldStat.ino);
+    expect(newStat.size).toBeGreaterThan(oldStat.size);
+
+    // Before refreshing pins, watch() must still reject the inode mismatch.
+    await expect(adapter.watch(desc, () => {})).rejects.toThrow(SourceLostError);
+
+    // Caller explicitly refreshes descriptor pins to the rotated inode and calls watch().
+    desc.pinnedDev = newStat.dev;
+    desc.pinnedIno = newStat.ino;
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      desc,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => live.length >= 3);
+      expect(errors).toEqual([]);
+      // Must read from byte 0 (including the first line!) with a fresh parser sequence starting at 1.
+      expect(live.slice(0, 3).map((ev) => (ev.kind === "message" ? ev.text : ""))).toEqual([
+        "Replacement first line",
+        "Replacement second line padding " + "p".repeat(120),
+        "Replacement third line",
+      ]);
+      const newPrefix = live[0]!.id.replace(/-1-user$/, "");
+      expect(newPrefix).not.toBe(oldPrefix);
+      expect(live.slice(0, 3).map((ev) => ev.id)).toEqual([
+        `${newPrefix}-1-user`,
+        `${newPrefix}-2-user`,
+        `${newPrefix}-3-user`,
+      ]);
+
+      // Subsequent appends to the replacement inode continue seamlessly on the new parser.
+      appendFileSync(
+        filePath,
+        JSON.stringify({ type: "USER_INPUT", content: "Replacement fourth live line" }) + "\n",
+      );
+      await until(() => live.length >= 4);
+      expect(live[3]).toMatchObject({
+        id: `${newPrefix}-4-user`,
+        kind: "message",
+        text: "Replacement fourth live line",
+      });
+    } finally {
+      stop();
+    }
   });
 });
