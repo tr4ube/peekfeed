@@ -2943,7 +2943,8 @@ ${SHARED_VIEWER_JS}
         if (u.protocol !== "http:" && u.protocol !== "https:") {
           return trimmed.replace(/\\/+$/, "");
         }
-        return u.origin + u.pathname.replace(/\\/+$/, "") + u.search + u.hash;
+        const normalizedPath = /^\\/+$/.test(u.pathname) ? "" : u.pathname;
+        return u.origin + normalizedPath + u.search + u.hash;
       } catch {
         return trimmed.replace(/\\/+$/, "");
       }

@@ -2970,8 +2970,8 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
 
     // 1. normalizeBaseUrl & appendUrlPath
     expect(normalizeBaseUrl(querySlashUrl)).toBe("https://demo.example.test?route=team/");
-    expect(normalizeBaseUrl(prefixedQuerySlashUrl)).toBe("https://demo.example.test/prefix?route=team/");
-    expect(normalizeBaseUrl("https://demo.example.test/prefix///")).toBe("https://demo.example.test/prefix");
+    expect(normalizeBaseUrl(prefixedQuerySlashUrl)).toBe("https://demo.example.test/prefix/?route=team/");
+    expect(normalizeBaseUrl("https://demo.example.test/prefix///")).toBe("https://demo.example.test/prefix///");
     expect(appendUrlPath(querySlashUrl, "/context.md")).toBe("https://demo.example.test/context.md?route=team/");
     expect(appendUrlPath(prefixedQuerySlashUrl, "/context.md")).toBe(
       "https://demo.example.test/prefix/context.md?route=team/",
@@ -3004,7 +3004,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       hostToken: "test-host-token-qslash",
       publicBaseUrl: prefixedQuerySlashUrl,
     });
-    expect(sidecar.shareUrl).toBe("https://demo.example.test/prefix?route=team/");
+    expect(sidecar.shareUrl).toBe("https://demo.example.test/prefix/?route=team/");
     sidecar.setPublicBaseUrl(querySlashUrl);
     expect(sidecar.shareUrl).toBe(querySlashUrl);
 
@@ -15844,5 +15844,238 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
     expect(msg).not.toContain("cmdBtTwo");
     expect(msg).toContain("PASSWORD=[REDACTED:SECRET]");
     expect(msg).toContain("diagnostic_reason: visible_after_bt_e2e");
+  });
+
+  test("PR26 Astra Finding 1: published URL preserves non-root trailing slash (with or without query) while sub-endpoint joins normalize slash boundaries", async () => {
+    const signedRoomUrl = "https://demo.example/room/?sig=fixture";
+    const plainRoomSlashUrl = "https://demo.example/room/";
+
+    // 1. normalizeBaseUrl preserves non-root pathnames while collapsing root-only slashes.
+    expect(normalizeBaseUrl(signedRoomUrl)).toBe(signedRoomUrl);
+    expect(normalizeBaseUrl(plainRoomSlashUrl)).toBe(plainRoomSlashUrl);
+    expect(normalizeBaseUrl("https://demo.example/")).toBe("https://demo.example");
+    expect(normalizeBaseUrl("https://demo.example///")).toBe("https://demo.example");
+
+    // 2. appendUrlPath normalizes the slash boundary without producing double slashes.
+    expect(appendUrlPath(signedRoomUrl, "/context.md")).toBe(
+      "https://demo.example/room/context.md?sig=fixture",
+    );
+    expect(appendUrlPath(signedRoomUrl, "/api/stream/status")).toBe(
+      "https://demo.example/room/api/stream/status?sig=fixture",
+    );
+    expect(appendUrlPath(plainRoomSlashUrl, "/context.md")).toBe(
+      "https://demo.example/room/context.md",
+    );
+
+    // 3. CommandTunnelAdapter advertises the exact published URL pathname + query.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => fake.stdout.write(`Ready: ${signedRoomUrl}\n`), 5);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handle = await adapter.start({ localPort: 4173, streamId: "stream-room-slash" });
+    expect(handle.publicUrl).toBe(signedRoomUrl);
+    await handle.close();
+
+    // 4. PeekfeedSidecarServer constructor and setPublicBaseUrl preserve /room/?sig=fixture.
+    const session = new SharedStreamSession({
+      id: "stream-room-slash-http",
+      title: "Room slash test",
+      admissionMode: "auto",
+      disclosure: { level: "all" },
+    });
+    const sidecar = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      hostToken: "test-host-token-room-slash",
+      publicBaseUrl: signedRoomUrl,
+    });
+    expect(sidecar.shareUrl).toBe(signedRoomUrl);
+    sidecar.setPublicBaseUrl(plainRoomSlashUrl);
+    expect(sidecar.shareUrl).toBe(plainRoomSlashUrl);
+    sidecar.setPublicBaseUrl(signedRoomUrl);
+    expect(sidecar.shareUrl).toBe(signedRoomUrl);
+
+    // 5. Discord share message & OGP tags preserve /room/?sig=fixture and join /context.md cleanly.
+    const discordMsg = formatDiscordShareMessage({
+      shareUrl: signedRoomUrl,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(discordMsg).toContain(`閲覧: ${signedRoomUrl}`);
+    expect(discordMsg).toContain("https://demo.example/room/context.md?sig=fixture");
+    expect(discordMsg).not.toContain("/room//context.md");
+
+    // 6. RemoteHttpStreamClient joins API sub-endpoints without double slashes.
+    const requestedUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requestedUrls.push(String(input));
+      return new Response(
+        JSON.stringify({
+          streamId: "stream-room-slash-http",
+          state: "active",
+          admissionMode: "auto",
+          disclosure: { level: "all", includeRawStdout: false },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+    try {
+      const client = new RemoteHttpStreamClient(signedRoomUrl, "tok-room-slash");
+      await client.getStatus();
+      expect(requestedUrls).toEqual(["https://demo.example/room/api/stream/status?sig=fixture"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 7. Browser Guest UI inline normalizeBaseUrl + appendSharePath stay consistent.
+    const html = renderGuestUiHtml({ shareUrl: signedRoomUrl });
+    const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    const normMatch = scriptBody.match(/function normalizeBaseUrl\(urlStr\) \{[\s\S]*?\n    \}/);
+    const appendMatch = scriptBody.match(
+      /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
+    );
+    expect(normMatch).not.toBeNull();
+    expect(appendMatch).not.toBeNull();
+    const browserHelpers = new Function(
+      `${normMatch![0]}\n${appendMatch![0]}\nreturn { normalizeBaseUrl, appendSharePath };`,
+    )() as {
+      normalizeBaseUrl: (u: string) => string;
+      appendSharePath: (u: string, suffix: string, extra?: string) => string;
+    };
+    expect(browserHelpers.normalizeBaseUrl(signedRoomUrl)).toBe(signedRoomUrl);
+    expect(browserHelpers.normalizeBaseUrl("https://demo.example/")).toBe("https://demo.example");
+    expect(browserHelpers.appendSharePath(signedRoomUrl, "/context.md")).toBe(
+      "https://demo.example/room/context.md?sig=fixture",
+    );
+  });
+
+  test("PR26 Astra Finding 2: CommandTunnelAdapter preserves legal URL apostrophes in unquoted and double-quoted output while closing single-quoted URLs", async () => {
+    const cases: Array<{
+      id: string;
+      chunks: string[];
+      expected: string;
+    }> = [
+      {
+        id: "s-apostrophe-unquoted",
+        chunks: ["Forwarding https://demo.example/team/o'brien\n"],
+        expected: "https://demo.example/team/o'brien",
+      },
+      {
+        id: "s-apostrophe-unquoted-trailing-period",
+        chunks: ["URL: https://demo.example/team/o'brien.\n"],
+        expected: "https://demo.example/team/o'brien",
+      },
+      {
+        id: "s-apostrophe-unquoted-slash-query",
+        chunks: ["URL: https://demo.example/team/o'brien/?sig=fixture\n"],
+        expected: "https://demo.example/team/o'brien/?sig=fixture",
+      },
+      {
+        id: "s-apostrophe-double-quoted",
+        chunks: ['"https://demo.example/team/o\'brien"\n'],
+        expected: "https://demo.example/team/o'brien",
+      },
+      {
+        id: "s-apostrophe-json-double-quoted",
+        chunks: ['{"url":"https://demo.example/team/o\'brien"}'],
+        expected: "https://demo.example/team/o'brien",
+      },
+      {
+        id: "s-apostrophe-backtick-quoted",
+        chunks: ["Ready: `https://demo.example/team/o'brien`\n"],
+        expected: "https://demo.example/team/o'brien",
+      },
+      {
+        id: "s-single-quoted-closes-cleanly",
+        chunks: ["'https://demo.example/room'\n"],
+        expected: "https://demo.example/room",
+      },
+      {
+        id: "s-single-quoted-followed-by-comma",
+        chunks: ["URL='https://demo.example/room', ready\n"],
+        expected: "https://demo.example/room",
+      },
+      {
+        id: "s-apostrophe-chunk-split-unquoted",
+        chunks: ["URL: https://demo.example/team/o'", "brien\n"],
+        expected: "https://demo.example/team/o'brien",
+      },
+      {
+        id: "s-apostrophe-chunk-split-double-quoted",
+        chunks: ['{"url":"https://demo.example/team/o\'', 'brien"}'],
+        expected: "https://demo.example/team/o'brien",
+      },
+      {
+        id: "s-single-quoted-chunk-split-before-close",
+        chunks: ["URL='https://demo.example/room", "'\n"],
+        expected: "https://demo.example/room",
+      },
+    ];
+
+    for (const { id, chunks, expected } of cases) {
+      const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: (() => {
+          chunks.forEach((chunk, idx) => {
+            setTimeout(() => fake.stdout.write(chunk), 5 + idx * 15);
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: id });
+      expect(handle.publicUrl).toBe(expected);
+      await handle.close();
+    }
+  });
+
+  test("PR26 Astra Finding 3: CommandTunnelAdapter rejects leading-hyphen streamId before spawning", async () => {
+    let spawnCount = 0;
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port} {streamId}",
+      spawnImpl: (() => {
+        spawnCount += 1;
+        throw new Error("spawn must not be called for option-like streamId");
+      }) as unknown as typeof spawn,
+    });
+
+    const optionLikeStreamIds = [
+      "-",
+      "--",
+      "-f",
+      "-remote",
+      "--config=/tmp/fixture.conf",
+      "--subdomain=evil",
+    ];
+    for (const badId of optionLikeStreamIds) {
+      await expect(adapter.start({ localPort: 4173, streamId: badId })).rejects.toThrow(
+        /Invalid streamId/,
+      );
+    }
+    expect(spawnCount).toBe(0);
+
+    // Interior hyphens remain valid.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    let seenCommand = "";
+    const okAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port} {streamId}",
+      startupTimeoutMs: 2_000,
+      spawnImpl: ((cmd: string) => {
+        seenCommand = cmd;
+        setTimeout(() => fake.stdout.write("https://demo.example/room\n"), 5);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handle = await okAdapter.start({ localPort: 4173, streamId: "room-01.alpha_2" });
+    expect(seenCommand).toBe("synthetic-tunnel --port 4173 room-01.alpha_2");
+    expect(handle.publicUrl).toBe("https://demo.example/room");
+    await handle.close();
   });
 });

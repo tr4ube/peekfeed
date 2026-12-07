@@ -11,21 +11,31 @@ import type {
 } from "./types.ts";
 
 const GENERIC_HTTPS_URL_RE =
-  /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?(?:\/[^\s"'`<>\{\}|?#\x00-\x1f\x7f]*)?(?:\?[^\s"'`<>\{\}|#\x00-\x1f\x7f]*)?(?:#[^\s"'`<>\{\}|\x00-\x1f\x7f]*)?/i;
-const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
+  /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?(?:\/[^\s"`<>\{\}|?#\x00-\x1f\x7f]*)?(?:\?[^\s"`<>\{\}|#\x00-\x1f\x7f]*)?(?:#[^\s"`<>\{\}|\x00-\x1f\x7f]*)?/i;
+const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
 const MAX_URL_CANDIDATE_CHARS = 4096;
 const MAX_STREAM_CARRY_CHARS = MAX_URL_CANDIDATE_CHARS + 256;
-const TRAILING_ALWAYS_TRIM = new Set(['"', "'", "`", "<", ">", "|", ",", ";", ".", "!", "?", ":"]);
+const TRAILING_ALWAYS_TRIM = new Set(['"', "`", "<", ">", "|", ",", ";", ".", "!", "?", ":"]);
 const QUOTE_DELIMITERS = new Set(['"', "'", "`"]);
 /**
  * Characters that cleanly delimit the end of a URL match in CLI output:
- * hard token boundaries (whitespace/newline, quotes/backtick, angle/curly brackets, pipe,
+ * hard token boundaries (whitespace/newline, double-quote/backtick, angle/curly brackets, pipe,
  * ANSI ESC or control chars), or trailing sentence/closing-bracket punctuation
  * (`.`, `!`, `?`, `:`, `,`, `;`, `)`, `]`) followed by one of those hard boundaries.
+ *
+ * Single quotes (`'`) are legal RFC 3986 sub-delimiters in URL paths/queries/fragments and
+ * are treated as a closing delimiter only when matched against an opening `'`.
  */
 const URL_DELIMITER_RE =
-  /^(?:[\s"'`<>\{\}|\x00-\x1f\x7f]|[.!?:,;)\]]+(?=[\s"'`<>\{\}|\x00-\x1f\x7f]))/;
+  /^(?:[\s"`<>\{\}|\x00-\x1f\x7f]|[.!?:,;)\]]+(?=[\s"`<>\{\}|\x00-\x1f\x7f]))/;
 const TRAILING_SOFT_PUNCT_RE = /^[.!?:,;)\]]+$/;
+
+function isUrlDelimited(trailing: string, leadingQuote: string | undefined): boolean {
+  if (leadingQuote !== undefined && trailing.startsWith(leadingQuote)) {
+    return true;
+  }
+  return URL_DELIMITER_RE.test(trailing);
+}
 
 /**
  * Strips trailing sentence/framing punctuation that may be consumed by URL patterns
@@ -1803,8 +1813,9 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             if (leadingQuote !== undefined) {
               const innerQuoteIdx = boundedRaw.indexOf(leadingQuote);
               if (innerQuoteIdx !== -1) {
-                // Custom urlPattern consumed the closing quote; stop at the quote boundary
-                // without stripping valid trailing URL punctuation from inside the quotes.
+                // Pattern consumed the matching closing quote (e.g. default regex on '...'
+                // or a custom urlPattern); stop at the quote boundary without stripping
+                // valid trailing URL punctuation from inside the quotes.
                 trimmed = boundedRaw.slice(0, innerQuoteIdx);
               } else if (!oversized && searchText[m.index + boundedRaw.length] === leadingQuote) {
                 // Explicitly quote-delimited URL ("...", '...', `...`): respect the quote
@@ -1821,7 +1832,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             const candidate = normalizeBaseUrl(trimmed);
             const matchEnd = m.index + trimmed.length;
             const trailing = searchText.slice(matchEnd);
-            if (URL_DELIMITER_RE.test(trailing)) {
+            if (isUrlDelimited(trailing, leadingQuote)) {
               finishSuccess(candidate);
               return;
             }

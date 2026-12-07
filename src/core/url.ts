@@ -1,13 +1,16 @@
 /**
- * Normalizes a base HTTP(S) URL by trimming whitespace and removing trailing slashes
- * from `url.pathname` ONLY, preserving `url.search` (including query values ending in `/`)
- * and `url.hash` verbatim.
+ * Normalizes a base HTTP(S) URL by trimming whitespace and collapsing a root-only
+ * pathname (`/` or `///`) to `""`, while preserving non-root pathnames (including
+ * meaningful trailing slashes such as `/room/`), `url.search` (including query values
+ * ending in `/`), and `url.hash` verbatim.
+ *
+ * Slash boundaries are normalized when joining sub-endpoints via `appendUrlPath`.
  *
  * Examples:
  * - normalizeBaseUrl("https://demo.example.test/") -> "https://demo.example.test"
- * - normalizeBaseUrl("https://demo.example.test/prefix/") -> "https://demo.example.test/prefix"
+ * - normalizeBaseUrl("https://demo.example.test/room/") -> "https://demo.example.test/room/"
  * - normalizeBaseUrl("https://demo.example.test?route=team/") -> "https://demo.example.test?route=team/"
- * - normalizeBaseUrl("https://demo.example.test/prefix/?route=team/") -> "https://demo.example.test/prefix?route=team/"
+ * - normalizeBaseUrl("https://demo.example.test/room/?sig=fixture") -> "https://demo.example.test/room/?sig=fixture"
  */
 export function normalizeBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -16,7 +19,7 @@ export function normalizeBaseUrl(rawUrl: string): string {
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       return trimmed.replace(/\/+$/, "");
     }
-    const normalizedPath = url.pathname.replace(/\/+$/, "");
+    const normalizedPath = /^\/+$/.test(url.pathname) ? "" : url.pathname;
     return `${url.origin}${normalizedPath}${url.search}${url.hash}`;
   } catch {
     return trimmed.replace(/\/+$/, "");
