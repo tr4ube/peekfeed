@@ -1225,7 +1225,9 @@ const PICKER_SCRIPT = `
     const BEARER_REFRESH_TIMEOUT_MS = 5000;
     const NONCE_POLL_TIMEOUT_MS = 5000;
     const LAUNCHER_READ_TIMEOUT_MS = 8000;
+    const LIVE_ADJUST_TIMEOUT_MS = 8000;
     const activeReadTimeouts = new Set();
+    const activeMutationTimeouts = new Set();
     const activeShareReadTimeouts = new Set();
     let activeShareRequestSeq = 0;
     const sessionsReadTimeouts = new Set();
@@ -1600,6 +1602,11 @@ const PICKER_SCRIPT = `
       invalidateConsentReads("Reauth required");
       for (const reqTimeout of Array.from(activeReadTimeouts)) {
         activeReadTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error("Reauth required")); } catch {}
+        reqTimeout.cleanup();
+      }
+      for (const reqTimeout of Array.from(activeMutationTimeouts)) {
+        activeMutationTimeouts.delete(reqTimeout);
         try { reqTimeout.abort(new Error("Reauth required")); } catch {}
         reqTimeout.cleanup();
       }
@@ -2936,19 +2943,68 @@ const PICKER_SCRIPT = `
       }
     }
 
+    function applyConfirmedLiveOption(kind, body) {
+      if (kind === "disclosure" && body && typeof body.level === "string") {
+        selectedOptions.level = body.level;
+      } else if (kind === "admission" && body && typeof body.mode === "string") {
+        selectedOptions.admissionMode = body.mode;
+      } else if (kind === "ttl" && body && typeof body.duration === "string") {
+        selectedOptions.ttl = body.duration;
+      }
+    }
+
+    function isLiveShareOptionApplied(kind, body, currentShare, expectedShareId, prevExpiresAt) {
+      if (!currentShare || String(currentShare.shareId || "") !== expectedShareId) {
+        return false;
+      }
+      if (kind === "disclosure" && body && typeof body.level === "string") {
+        return currentShare.disclosureLevel === body.level;
+      }
+      if (kind === "admission" && body && typeof body.mode === "string") {
+        return currentShare.admissionMode === body.mode;
+      }
+      if (kind === "ttl" && body && typeof body.duration === "string") {
+        const curExp =
+          typeof currentShare.expiresAt === "number"
+            ? currentShare.expiresAt
+            : Date.parse(String(currentShare.expiresAt || ""));
+        const prevExp =
+          typeof prevExpiresAt === "number"
+            ? prevExpiresAt
+            : Date.parse(String(prevExpiresAt || ""));
+        if (Number.isFinite(curExp)) {
+          return !Number.isFinite(prevExp) || curExp !== prevExp;
+        }
+      }
+      return false;
+    }
+
     async function updateLiveShareOption(kind, body) {
       if (!activeShare || !activeShare.shareId || isBusy || authState !== "ready") return;
+      const targetShareId = String(activeShare.shareId);
+      const prevExpiresAt = activeShare.expiresAt;
+      showBanner("");
       isBusy = true;
       invalidateActiveShareReads("Live share option update started");
       busyActionLabel = "更新中...";
       busyTargetKey = "live-opt";
       renderAll();
+      const mutationTimeout = createRequestTimeout(LIVE_ADJUST_TIMEOUT_MS, "Live share option update");
+      activeMutationTimeouts.add(mutationTimeout);
       try {
-        const url = "/api/host/shares/" + encodeURIComponent(String(activeShare.shareId)) + "/" + kind;
-        const res = await authenticatedFetch(url, {
+        const url = "/api/host/shares/" + encodeURIComponent(targetShareId) + "/" + kind;
+        const fetchOpts = {
           method: "POST",
           body: JSON.stringify(body),
-        }, true);
+        };
+        if (mutationTimeout.signal) {
+          fetchOpts.signal = mutationTimeout.signal;
+        }
+        const isCurrentMutation = () => authState === "ready" && !mutationTimeout.isAborted();
+        const res = await mutationTimeout.race(
+          authenticatedFetch(url, fetchOpts, true, isCurrentMutation),
+        );
+        mutationTimeout.cleanup();
         if (!res) return;
         if (res.status === 409) {
           showBanner("共有状態が切り替わりました。最新状態を読み込みます。", "info");
@@ -2957,12 +3013,47 @@ const PICKER_SCRIPT = `
         }
         if (!res.ok) {
           showBanner("設定の変更に失敗しました (" + res.status + ")", "error");
+          await fetchActiveShare();
           return;
         }
+        applyConfirmedLiveOption(kind, body);
         await fetchActiveShare();
       } catch {
-        showBanner("設定の変更中に通信エラーが発生しました", "error");
+        mutationTimeout.cleanup();
+        if (authState !== "ready") return;
+        const timedOut = mutationTimeout.isTimedOut();
+        const reconciled = await fetchActiveShare();
+        if (authState !== "ready") return;
+        if (reconciled) {
+          if (!activeShare || String(activeShare.shareId || "") !== targetShareId) {
+            showBanner("共有状態が切り替わりました。最新の状態を表示しています。", "info");
+          } else if (isLiveShareOptionApplied(kind, body, activeShare, targetShareId, prevExpiresAt)) {
+            applyConfirmedLiveOption(kind, body);
+            showBanner(
+              timedOut
+                ? "応答はタイムアウトしましたが、サーバー側で設定変更が反映されていました。"
+                : "通信が中断しましたが、サーバー側で設定変更が反映されていました。",
+              "info",
+            );
+          } else {
+            showBanner(
+              timedOut
+                ? "設定変更の応答がタイムアウトしました。現在の共有状態を再取得しました。"
+                : "設定の変更中に通信エラーが発生しました。現在の共有状態を再取得しました。",
+              "error",
+            );
+          }
+        } else {
+          showBanner(
+            timedOut
+              ? "設定変更の応答がタイムアウトしました。最新の共有状態を確認できませんでした。"
+              : "設定の変更中に通信エラーが発生しました",
+            "error",
+          );
+        }
       } finally {
+        activeMutationTimeouts.delete(mutationTimeout);
+        mutationTimeout.cleanup();
         isBusy = false;
         busyActionLabel = "";
         busyTargetKey = "";
@@ -3671,11 +3762,11 @@ const PICKER_SCRIPT = `
       const levelBtn = target.closest("[data-level]");
       if (levelBtn && !levelBtn.disabled) {
         const nextLevel = levelBtn.getAttribute("data-level") || "activity_plus_chat";
-        selectedOptions.level = nextLevel;
         invalidateHistoryPreview();
         if (activeShare && activeShare.shareId) {
           void updateLiveShareOption("disclosure", { level: nextLevel });
         } else {
+          selectedOptions.level = nextLevel;
           renderAll();
         }
         return;
@@ -3684,10 +3775,10 @@ const PICKER_SCRIPT = `
       const admBtn = target.closest("[data-admission]");
       if (admBtn && !admBtn.disabled) {
         const nextAdm = admBtn.getAttribute("data-admission") || "manual";
-        selectedOptions.admissionMode = nextAdm;
         if (activeShare && activeShare.shareId) {
           void updateLiveShareOption("admission", { mode: nextAdm });
         } else {
+          selectedOptions.admissionMode = nextAdm;
           renderAll();
         }
         return;
@@ -3696,10 +3787,10 @@ const PICKER_SCRIPT = `
       const ttlBtn = target.closest("[data-ttl]");
       if (ttlBtn && !ttlBtn.disabled) {
         const nextTtl = ttlBtn.getAttribute("data-ttl") || "4h";
-        selectedOptions.ttl = nextTtl;
         if (activeShare && activeShare.shareId) {
           void updateLiveShareOption("ttl", { duration: nextTtl });
         } else {
+          selectedOptions.ttl = nextTtl;
           renderAll();
         }
         return;

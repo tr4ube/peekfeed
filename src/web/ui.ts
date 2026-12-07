@@ -3190,7 +3190,6 @@ ${SHARED_VIEWER_JS}
     let activeApprovalPoll = null;
     let scheduledApprovalPoll = null;
     let approvalPollSuspendedByPagehide = null;
-    let approvalPollStoppedByBeforeunload = null;
     let activeApprovalPollAbortController = null;
     const activeTerminalInfoAbortControllers = new Set();
     let pollRearmTimer = null;
@@ -3290,7 +3289,6 @@ ${SHARED_VIEWER_JS}
 
     function clearSuspendedApprovalPoll() {
       approvalPollSuspendedByPagehide = null;
-      approvalPollStoppedByBeforeunload = null;
     }
 
     function hasActiveApprovalPollFor(targetGuestId, targetGuestToken) {
@@ -3746,8 +3744,11 @@ ${SHARED_VIEWER_JS}
       }
       return false;
     }
-    function stopLiveBackgroundTasks() {
-      cancelApprovalPoll();
+    function stopLiveBackgroundTasks(opts) {
+      const preserveApprovalPoll = Boolean(opts && opts.preserveApprovalPoll);
+      if (!preserveApprovalPoll) {
+        cancelApprovalPoll();
+      }
       clearDisclosureResyncRetry();
       clearSseReconnectTimer();
       abortActiveResync();
@@ -3774,18 +3775,11 @@ ${SHARED_VIEWER_JS}
 
     window.addEventListener("pagehide", (event) => {
       const isExplicitNonPersisted = Boolean(event && event.persisted === false);
-      const isExplicitPersisted = Boolean(event && event.persisted === true);
       let suspendedAuth = null;
       if (!isExplicitNonPersisted && !liveStarted && streamState === "active" && guestId && guestToken) {
         if (
           hasActiveApprovalPollFor(guestId, guestToken) ||
-          isApprovalPollSuspendedFor(guestId, guestToken) ||
-          (
-            isExplicitPersisted &&
-            approvalPollStoppedByBeforeunload &&
-            approvalPollStoppedByBeforeunload.guestId === guestId &&
-            approvalPollStoppedByBeforeunload.guestToken === guestToken
-          )
+          isApprovalPollSuspendedFor(guestId, guestToken)
         ) {
           suspendedAuth = { guestId, guestToken };
         }
@@ -3794,16 +3788,7 @@ ${SHARED_VIEWER_JS}
       approvalPollSuspendedByPagehide = suspendedAuth;
     });
     window.addEventListener("beforeunload", () => {
-      const stoppedAuth =
-        !liveStarted &&
-        streamState === "active" &&
-        guestId &&
-        guestToken &&
-        hasActiveApprovalPollFor(guestId, guestToken)
-          ? { guestId, guestToken }
-          : null;
-      stopLiveBackgroundTasks();
-      approvalPollStoppedByBeforeunload = stoppedAuth;
+      stopLiveBackgroundTasks({ preserveApprovalPoll: true });
     });
     window.addEventListener("pageshow", (event) => {
       const isPersisted = Boolean(event && event.persisted);

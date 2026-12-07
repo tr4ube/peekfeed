@@ -2335,6 +2335,7 @@ describe("Web UI Hardening regressions", () => {
     expect(h2.api.getState().liveStarted).toBe(true);
 
     // Case 3: Real-browser beforeunload -> pagehide ({ persisted: true }) -> pageshow ({ persisted: true }) resumes
+    // beforeunload alone does NOT abort pending approval polling; pagehide handles teardown and bfcache suspension.
     let statusCalls3 = 0;
     let hostApproved3 = false;
     let sig3: AbortSignal | undefined;
@@ -2367,18 +2368,21 @@ describe("Web UI Hardening regressions", () => {
     h3.dispatchWinEvent("beforeunload");
     await Promise.resolve();
     await Promise.resolve();
+    expect(sig3?.aborted).toBe(false);
+    h3.dispatchWinEvent("pagehide", { persisted: true });
+    await Promise.resolve();
+    await Promise.resolve();
     expect(sig3?.aborted).toBe(true);
     expect(h3.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
-    h3.dispatchWinEvent("pagehide", { persisted: true });
     hostApproved3 = true;
     h3.dispatchWinEvent("pageshow", { persisted: true });
     await new Promise((r) => setTimeout(r, 20));
     expect(statusCalls3).toBe(2);
     expect(h3.api.getState().liveStarted).toBe(true);
 
-    // Case 4: Non-persisted teardown (beforeunload alone, or pagehide { persisted: false }) stops cleanly
-    // and does NOT resume on a subsequent pageshow ({ persisted: true })
-    for (const teardown of ["beforeunload", "pagehide_non_persisted"] as const) {
+    // Case 4: Non-persisted teardown (pagehide { persisted: false }, with or without preceding beforeunload)
+    // stops cleanly and does NOT resume on a subsequent pageshow ({ persisted: true })
+    for (const teardown of ["pagehide_non_persisted", "beforeunload_then_pagehide_non_persisted"] as const) {
       let statusCallsTd = 0;
       let sigTd: AbortSignal | undefined;
       const hTd = createGuestHarness({
@@ -2400,11 +2404,11 @@ describe("Web UI Hardening regressions", () => {
       });
       await hTd.api.sendKnock("GuestTD");
       expect(statusCallsTd).toBe(1);
-      if (teardown === "beforeunload") {
+      if (teardown === "beforeunload_then_pagehide_non_persisted") {
         hTd.dispatchWinEvent("beforeunload");
-      } else {
-        hTd.dispatchWinEvent("pagehide", { persisted: false });
+        expect(sigTd?.aborted).toBe(false);
       }
+      hTd.dispatchWinEvent("pagehide", { persisted: false });
       await Promise.resolve();
       await Promise.resolve();
       expect(sigTd?.aborted).toBe(true);
@@ -15011,6 +15015,441 @@ describe("Web UI Hardening regressions", () => {
       expect(gapBar.getAttribute("data-gap-count")).toBeNull();
       expect(gapBar.getAttribute("data-gap-min")).toBe("2");
       expect(gapBar.getAttribute("data-gap-max")).toBe("4");
+    }
+  });
+
+  test("Astra PR19-1: stalled live-adjust POST times out, reconciles server-applied state, releases isBusy, and allows Stop Share", async () => {
+    const html = renderLauncherPickerHtml({
+      bootstrapMode: true,
+      workspaceName: "live-adjust-timeout-ws",
+      tunnelAvailable: false,
+    });
+
+    // Case 1: Live-adjust disclosure POST headers stall AFTER server already applied the change
+    {
+      let serverDisclosure = "activity_plus_chat";
+      let serverActive = true;
+      let activeCalls = 0;
+      let stopCalls = 0;
+      let mutationSignal: AbortSignal | undefined;
+      const initialExpiresAt = Date.now() + 3_600_000;
+
+      const makeShare = () => ({
+        shareId: "shr_stall_1",
+        title: "Synthetic Live Session",
+        agent: "claude",
+        disclosureLevel: serverDisclosure,
+        admissionMode: "manual",
+        localUrl: "http://127.0.0.1:4321/s/stall-1",
+        shareUrl: "http://127.0.0.1:4321/s/stall-1",
+        hostUiUrl: "http://127.0.0.1:4321/host/stall-1",
+        expiresAt: initialExpiresAt,
+        pendingKnocks: [],
+      });
+
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_stall_1",
+        useFakeTimeouts: true,
+        fetchImpl: async (url, init) => {
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ sessionBearer: "bearer_stall_1", expiresAt: Date.now() + 600_000 }),
+            };
+          }
+          if (url === "/api/launcher/sessions") {
+            return { ok: true, status: 200, json: async () => ({ sessions: [], ambiguous: false }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+          }
+          if (url === "/api/launcher/active") {
+            activeCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => (serverActive ? { active: true, share: makeShare(), pendingKnocks: [] } : { active: false }),
+            };
+          }
+          if (url === "/api/host/shares/shr_stall_1/disclosure") {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { level?: string };
+            // Server applies the change, then response headers stall indefinitely
+            if (parsed.level) serverDisclosure = parsed.level;
+            mutationSignal = init?.signal ?? undefined;
+            return await new Promise<never>(() => {});
+          }
+          if (url === "/api/host/shares/shr_stall_1/stop") {
+            stopCalls += 1;
+            serverActive = false;
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      for (let i = 0; i < 20 && activeCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(h.api.getState().authState).toBe("ready");
+      expect(h.api.getState().activeShare?.disclosureLevel).toBe("activity_plus_chat");
+      expect(h.api.getState().isBusy).toBe(false);
+
+      // Click [data-level="activity_only"] -> starts live-adjust POST which stalls
+      const activeCallsBefore = activeCalls;
+      const lvlBtn = makeFakeEl("button");
+      lvlBtn.setAttribute("data-level", "activity_only");
+      h.dispatchDocClick(lvlBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(h.api.getState().isBusy).toBe(true);
+      expect(h.getEl("btn-stop-share").disabled).toBe(true);
+      expect(mutationSignal).toBeDefined();
+      expect(mutationSignal!.aborted).toBe(false);
+
+      // Periodic 10s tick skips reconciliation while mutation is still in flight
+      const tick = h.intervalCallbacks.find((c) => c.ms === 10000);
+      expect(tick).toBeDefined();
+      tick!.fn();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(activeCalls).toBe(activeCallsBefore);
+
+      // Mutation deadline fires -> aborts stalled POST, reconciles server state, clears isBusy
+      const timeoutEntries = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 8000);
+      expect(timeoutEntries.length).toBe(1);
+      const [tid, timeoutEntry] = timeoutEntries[0]!;
+      h.timeoutCallbacks.delete(tid);
+      timeoutEntry.fn();
+
+      for (let i = 0; i < 30 && h.api.getState().isBusy; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      expect(mutationSignal!.aborted).toBe(true);
+      expect(h.api.getState().isBusy).toBe(false);
+      expect(h.getEl("btn-stop-share").disabled).toBe(false);
+      expect(activeCalls).toBeGreaterThan(activeCallsBefore);
+      expect(h.api.getState().activeShare?.disclosureLevel).toBe("activity_only");
+      expect(h.api.getState().selectedOptions.level).toBe("activity_only");
+      // Banner accurately reports reconciled server application (info, not error claiming failure)
+      expect(h.getEl("status-banner").classList.contains("hidden")).toBe(false);
+      expect(h.getEl("status-banner").classList.contains("info")).toBe(true);
+      expect(h.getEl("status-banner-text").textContent).toContain("反映されていました");
+
+      // Periodic refresh works again now that isBusy cleared
+      const activeBeforeTick = activeCalls;
+      tick!.fn();
+      for (let i = 0; i < 20 && activeCalls === activeBeforeTick; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(activeCalls).toBeGreaterThan(activeBeforeTick);
+
+      // Stop Share works cleanly after recovery
+      h.getEl("btn-stop-share").click();
+      for (let i = 0; i < 20 && stopCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      expect(stopCalls).toBe(1);
+      expect(h.api.getState().activeShare).toBeNull();
+      expect(h.api.getState().isBusy).toBe(false);
+    }
+
+    // Case 2: Stalled admission POST where server did NOT apply the change -> reconciles old state & reports error
+    {
+      let activeCalls = 0;
+      let stopCalls = 0;
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_stall_2",
+        useFakeTimeouts: true,
+        fetchImpl: async (url) => {
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ sessionBearer: "bearer_stall_2", expiresAt: Date.now() + 600_000 }),
+            };
+          }
+          if (url === "/api/launcher/sessions") {
+            return { ok: true, status: 200, json: async () => ({ sessions: [], ambiguous: false }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+          }
+          if (url === "/api/launcher/active") {
+            activeCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                active: true,
+                share: {
+                  shareId: "shr_stall_2",
+                  title: "Synthetic Session 2",
+                  agent: "claude",
+                  disclosureLevel: "activity_plus_chat",
+                  admissionMode: "manual",
+                  expiresAt: Date.now() + 3_600_000,
+                  pendingKnocks: [],
+                },
+                pendingKnocks: [],
+              }),
+            };
+          }
+          if (url === "/api/host/shares/shr_stall_2/admission") {
+            return await new Promise<never>(() => {});
+          }
+          if (url === "/api/host/shares/shr_stall_2/stop") {
+            stopCalls += 1;
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      for (let i = 0; i < 20 && activeCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      const admBtn = makeFakeEl("button");
+      admBtn.setAttribute("data-admission", "auto");
+      h.dispatchDocClick(admBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.api.getState().isBusy).toBe(true);
+
+      const timeoutEntries = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 8000);
+      expect(timeoutEntries.length).toBe(1);
+      const [tid, timeoutEntry] = timeoutEntries[0]!;
+      h.timeoutCallbacks.delete(tid);
+      timeoutEntry.fn();
+
+      for (let i = 0; i < 30 && h.api.getState().isBusy; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      expect(h.api.getState().isBusy).toBe(false);
+      expect(h.api.getState().activeShare?.admissionMode).toBe("manual");
+      expect(h.api.getState().selectedOptions.admissionMode).toBe("manual");
+      expect(h.getEl("status-banner").classList.contains("hidden")).toBe(false);
+      expect(h.getEl("status-banner").classList.contains("info")).toBe(false);
+
+      await h.api.stopShare();
+      expect(stopCalls).toBe(1);
+      expect(h.api.getState().activeShare).toBeNull();
+    }
+
+    // Case 3: Stalled TTL POST without AbortController where server applied updated expiresAt
+    {
+      let activeCalls = 0;
+      let serverExpiresAt = Date.now() + 14_400_000;
+      const updatedExpiresAt = Date.now() + 3_600_000;
+
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_stall_3",
+        useFakeTimeouts: true,
+        disableAbortController: true,
+        fetchImpl: async (url) => {
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ sessionBearer: "bearer_stall_3", expiresAt: Date.now() + 600_000 }),
+            };
+          }
+          if (url === "/api/launcher/sessions") {
+            return { ok: true, status: 200, json: async () => ({ sessions: [], ambiguous: false }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+          }
+          if (url === "/api/launcher/active") {
+            activeCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                active: true,
+                share: {
+                  shareId: "shr_stall_3",
+                  title: "Synthetic Session 3",
+                  agent: "claude",
+                  disclosureLevel: "activity_plus_chat",
+                  admissionMode: "manual",
+                  expiresAt: serverExpiresAt,
+                  pendingKnocks: [],
+                },
+                pendingKnocks: [],
+              }),
+            };
+          }
+          if (url === "/api/host/shares/shr_stall_3/ttl") {
+            serverExpiresAt = updatedExpiresAt;
+            return await new Promise<never>(() => {});
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      for (let i = 0; i < 20 && activeCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      const ttlBtn = makeFakeEl("button");
+      ttlBtn.setAttribute("data-ttl", "1h");
+      h.dispatchDocClick(ttlBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.api.getState().isBusy).toBe(true);
+
+      const timeoutEntries = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 8000);
+      expect(timeoutEntries.length).toBe(1);
+      const [tid, timeoutEntry] = timeoutEntries[0]!;
+      h.timeoutCallbacks.delete(tid);
+      timeoutEntry.fn();
+
+      for (let i = 0; i < 30 && h.api.getState().isBusy; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      expect(h.api.getState().isBusy).toBe(false);
+      expect(h.api.getState().activeShare?.expiresAt).toBe(updatedExpiresAt);
+      expect(h.api.getState().selectedOptions.ttl).toBe("1h");
+      expect(h.getEl("status-banner").classList.contains("info")).toBe(true);
+    }
+  });
+
+  test("Astra PR19-2: canceled navigation (beforeunload without pagehide) keeps pending guest approval poll alive until host approval", async () => {
+    // Case 1: In-flight approval poll survives canceled navigation (beforeunload without pagehide) and succeeds on host approval
+    {
+      let statusCalls = 0;
+      let hostApproved = false;
+      let firstPollSignal: AbortSignal | undefined;
+      let resolveFirstPoll!: (res: { ok: boolean; status: number; json: () => Promise<unknown> }) => void;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url, init) => {
+          if (url === "/api/knock") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ guestId: "g_stay1", guestToken: "t_stay1", state: "pending" }),
+            };
+          }
+          if (url === "/api/knock/g_stay1/status") {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              firstPollSignal = init?.signal ?? undefined;
+              return await new Promise((resolve) => {
+                resolveFirstPoll = resolve;
+              });
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: hostApproved ? "approved" : "pending",
+                streamState: "active",
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+        },
+      });
+
+      const entered = await h.api.sendKnock("GuestStayInFlight");
+      expect(entered).toBe(false);
+      expect(statusCalls).toBe(1);
+      expect(firstPollSignal?.aborted).toBe(false);
+
+      // User starts navigating away, then cancels ("Stay on page"): beforeunload fires without pagehide/pageshow
+      h.dispatchWinEvent("beforeunload");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // In-flight poll MUST NOT be aborted
+      expect(firstPollSignal?.aborted).toBe(false);
+      expect(h.api.getState().liveStarted).toBe(false);
+
+      // First poll returns pending and schedules next 1000ms poll
+      resolveFirstPoll({
+        ok: true,
+        status: 200,
+        json: async () => ({ state: "pending", streamState: "active" }),
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const retryTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 1000);
+      expect(retryTimer).toBeDefined();
+
+      // Host approves -> scheduled poll fires and transitions guest into live view
+      hostApproved = true;
+      retryTimer!.fn();
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(statusCalls).toBe(2);
+      expect(h.api.getState().liveStarted).toBe(true);
+      expect(h.getEl("knock-view").classList.contains("hidden")).toBe(true);
+      expect(h.getEl("live-view").classList.contains("hidden")).toBe(false);
+    }
+
+    // Case 2: Scheduled retry-timer approval poll survives canceled navigation (beforeunload without pagehide) and succeeds on host approval
+    {
+      let statusCalls = 0;
+      let hostApproved = false;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/knock") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ guestId: "g_stay2", guestToken: "t_stay2", state: "pending" }),
+            };
+          }
+          if (url === "/api/knock/g_stay2/status") {
+            statusCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: hostApproved ? "approved" : "pending",
+                streamState: "active",
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+        },
+      });
+
+      await h.api.sendKnock("GuestStayTimer");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(statusCalls).toBe(1);
+
+      const activeRetryBefore = h.scheduledTimeouts.filter((t) => !t.cleared && t.ms === 1000);
+      expect(activeRetryBefore).toHaveLength(1);
+
+      // Canceled navigation: beforeunload fires without pagehide/pageshow
+      h.dispatchWinEvent("beforeunload");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Retry timer MUST still be armed (not cleared by beforeunload)
+      expect(activeRetryBefore[0]!.cleared).toBe(false);
+
+      // Host approves -> timer fires -> guest enters live!
+      hostApproved = true;
+      activeRetryBefore[0]!.fn();
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(statusCalls).toBe(2);
+      expect(h.api.getState().liveStarted).toBe(true);
+      expect(h.getEl("knock-view").classList.contains("hidden")).toBe(true);
+      expect(h.getEl("live-view").classList.contains("hidden")).toBe(false);
     }
   });
 });
