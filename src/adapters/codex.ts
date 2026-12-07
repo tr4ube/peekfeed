@@ -1129,13 +1129,13 @@ export interface CodexRawLinePathEvidence {
 
 /**
  * Extract all populated directory and file-path aliases from a raw Codex rollout JSONL line,
- * anchoring relative paths against every populated directory on the record (or every active
- * session directory alias) so contradictory/escaping aliases cannot be masked by field-precedence
- * selection.
+ * anchoring relative paths against every populated directory on the record, or falling back to
+ * the matched call's retained base and the active session directory aliases.
  */
 export function extractCodexRawLinePathEvidence(
   rawLine: string,
   sessionDirs?: string | readonly string[],
+  retainedCompletionBase?: string,
 ): CodexRawLinePathEvidence {
   let parsed: unknown;
   try {
@@ -1218,19 +1218,38 @@ export function extractCodexRawLinePathEvidence(
     }
   }
 
+  addPath(retainedCompletionBase);
+  const useRetainedBase =
+    retainedCompletionBase !== undefined &&
+    resolvedDirs.length === 0 &&
+    !isValidCodexCwd(payload?.working_dir);
+  if (useRetainedBase) {
+    if (!seenSessionDirs.has(retainedCompletionBase)) activeSessionDirs.unshift(retainedCompletionBase);
+  }
   const effectiveDirs = resolvedDirs.length > 0 ? resolvedDirs : activeSessionDirs;
 
-  const rawFiles = [
-    ...collectObjectStrings(args, CODEX_FILE_PATH_KEYS),
-    ...collectObjectStrings(action, CODEX_FILE_PATH_KEYS),
-    ...collectObjectStrings(payload, CODEX_FILE_PATH_KEYS),
-  ];
-  for (const rawFile of rawFiles) {
+  const addFile = (rawFile: string): void => {
     if (isAbsolute(rawFile) || effectiveDirs.length === 0) {
       addPath(rawFile);
     } else {
       for (const baseDir of effectiveDirs) {
         addPath(resolveCallDir(rawFile, baseDir) ?? rawFile);
+      }
+    }
+  };
+  for (const rawFile of [
+    ...collectObjectStrings(args, CODEX_FILE_PATH_KEYS),
+    ...collectObjectStrings(action, CODEX_FILE_PATH_KEYS),
+    ...collectObjectStrings(payload, CODEX_FILE_PATH_KEYS),
+  ]) {
+    addFile(rawFile);
+  }
+  if (useRetainedBase) {
+    for (const files of [payload?.touchedFiles, payload?.touched_files]) {
+      if (!Array.isArray(files)) continue;
+      for (const file of files) {
+        if (typeof file === "string" && file.trim() !== "") addFile(file);
+        if (overflowed) break;
       }
     }
   }
@@ -1404,6 +1423,7 @@ export class CodexSessionParser {
   private seq = 0;
   private lastTouchedCallId: string | undefined;
   private lastTouchedCallHistorical = false;
+  private lastCompletionBase: string | undefined;
 
   constructor(options: CodexSessionParserOptions = {}) {
     this.maxPendingCalls = normalizeCodexCap(
@@ -1521,6 +1541,11 @@ export class CodexSessionParser {
 
   get currentContext(): EventContext {
     return cloneContext(this.context);
+  }
+
+  /** Extract raw path evidence for the line just parsed, including a matched completion's base. */
+  extractLastLinePathEvidence(rawLine: string): CodexRawLinePathEvidence {
+    return extractCodexRawLinePathEvidence(rawLine, this.activeSessionDirs, this.lastCompletionBase);
   }
 
   /** All distinct active session directory aliases (primary `repoPath` plus alternate `extraPaths`). */
@@ -2345,6 +2370,8 @@ export class CodexSessionParser {
       return [];
     }
 
+    const retainedDir = track.firstExplicitDir ?? call.context.repoPath ?? track.primaryDir;
+    this.lastCompletionBase = retainedDir;
     for (const observedCommand of provenance.commands) {
       recordObservedCommand(track, observedCommand.raw);
       if (track.command && !areCommandsEquivalent(track.command, observedCommand)) {
@@ -2368,7 +2395,6 @@ export class CodexSessionParser {
         call.summary = formatToolCallSummary(call.name, call.command, call.filePath);
       }
     }
-    const retainedDir = track.firstExplicitDir ?? call.context.repoPath ?? track.primaryDir;
     const startDirs = [...track.observedDirs];
     const currentDirs = this.activeSessionDirs;
     const knownDirs = [...new Set([...startDirs, ...currentDirs])];
@@ -2593,6 +2619,7 @@ export class CodexSessionParser {
       recordPath(observedDirs, startDir);
     }
     const retainedStartDir = sub.context.repoPath ?? retainedStartDirs[0];
+    this.lastCompletionBase = retainedStartDir;
     if (retainedStartDir !== undefined) {
       if (!retainedStartDirs.includes(retainedStartDir)) retainedStartDirs.push(retainedStartDir);
       recordPath(observedDirs, retainedStartDir);
@@ -2741,6 +2768,7 @@ export class CodexSessionParser {
   ): RawAgentEvent[] {
     this.lastTouchedCallId = undefined;
     this.lastTouchedCallHistorical = false;
+    this.lastCompletionBase = undefined;
     let record: CodexRolloutLine;
     try {
       record = JSON.parse(rawLine) as CodexRolloutLine;
@@ -3330,10 +3358,7 @@ export class CodexCliAdapter implements PublisherAdapter {
         if (!ctxCheck.allowed) {
           throw new WorkspaceDriftError(ctxCheck.offendingPath);
         }
-        const rawEvidence = extractCodexRawLinePathEvidence(
-          trimmed,
-          parser.activeSessionDirs,
-        );
+        const rawEvidence = parser.extractLastLinePathEvidence(trimmed);
         if (rawEvidence.overflowed) {
           throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);
         }
@@ -3765,10 +3790,7 @@ export class CodexCliAdapter implements PublisherAdapter {
               fail(new WorkspaceDriftError(ctxCheck.offendingPath));
               return;
             }
-            const rawEvidence = extractCodexRawLinePathEvidence(
-              line,
-              parser.activeSessionDirs,
-            );
+            const rawEvidence = parser.extractLastLinePathEvidence(line);
             if (rawEvidence.overflowed) {
               fail(new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH));
               return;

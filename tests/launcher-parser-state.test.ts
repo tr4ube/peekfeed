@@ -233,6 +233,90 @@ async function closeLauncher(instance: PeekfeedLauncherServer | undefined): Prom
 }
 
 describe("launcher shared history + live parser state", () => {
+  test.each([
+    { scenario: "matched completion", escapingFile: undefined, matched: true },
+    { scenario: "escaping primary file", escapingFile: "main.ts", matched: true },
+    { scenario: "escaping touched file", escapingFile: "result.ts", matched: true },
+    { scenario: "unmatched completion", escapingFile: undefined, matched: false },
+  ])("Codex launcher checks the completion base: $scenario", async ({ escapingFile, matched }) => {
+    const src = join(workspaceDir, "src");
+    const outside = join(otherWorkspaceDir, "outside.ts");
+    mkdirSync(join(src, "src"), { recursive: true });
+    writeFileSync(outside, "synthetic outside");
+    for (const path of [join(workspaceDir, "main.ts"), join(workspaceDir, "result.ts"), join(src, "src", "result.ts")]) {
+      symlinkSync(outside, path);
+    }
+    for (const file of ["main.ts", "result.ts"]) {
+      const target = join(src, file);
+      if (file === escapingFile) symlinkSync(outside, target);
+      else writeFileSync(target, "synthetic inside");
+    }
+    const now = Date.now();
+    const start = {
+      timestamp: now - 3_000,
+      type: "event_msg",
+      payload: { type: "exec_command_begin", call_id: "synthetic-call", cwd: "src" },
+    };
+    const end = {
+      timestamp: now - 2_000,
+      type: "event_msg",
+      payload: {
+        type: "exec_command_end", call_id: "synthetic-call", file_path: "main.ts", touched_files: ["result.ts"],
+      },
+    };
+    const rollout = writeJsonl(
+      join(codexDir, "rollout-completion-base.jsonl"),
+      now,
+      ...(matched ? [start] : []),
+      end,
+      // Discovery can read metadata later in the transcript. The earlier call has no session cwd.
+      { timestamp: now - 1_000, type: "session_meta", payload: { cwd: workspaceDir } },
+    );
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const pin = sessions.find((s) => s.agent === "codex")!.pin;
+    const previewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({ pin, disclosure: "activity_plus_chat" }),
+    });
+    if (!matched || escapingFile) {
+      expect(previewRes.status).toBe(422);
+      expect(await previewRes.json()).toMatchObject({ code: "workspace_drift" });
+      return;
+    }
+
+    expect(previewRes.status).toBe(200);
+    const { previewId } = (await previewRes.json()) as { previewId: string };
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    expect(share.paused).toBe(false);
+    const guest = await knockGuest(share.localUrl);
+    expect((await fetchGuestEvents(share.localUrl, guest)).map((ev) => ev.id)).toContain("codex-2:out");
+
+    // Once the call is consumed, a repeated completion has no retained base.
+    appendFileSync(rollout, JSON.stringify({ ...end, timestamp: Date.now() }) + "\n");
+    await waitFor(async () => {
+      const res = await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders });
+      const active = (await res.json()) as { share?: ActiveShareSummary };
+      return active.share?.pauseReason === "workspace_drift";
+    });
+  });
+
   test("Claude shareAll=true carries pendingTools, pendingSubagents, and lineSeq into live tailing", async () => {
     const now = Date.now();
     const sessPath = writeJsonl(

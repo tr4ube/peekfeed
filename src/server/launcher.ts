@@ -33,10 +33,7 @@ import {
   ClaudeSessionParser,
   extractClaudeRawLineWorkspacePaths,
 } from "../adapters/claude.ts";
-import {
-  CodexSessionParser,
-  extractCodexRawLinePathEvidence,
-} from "../adapters/codex.ts";
+import { CodexSessionParser } from "../adapters/codex.ts";
 import { DirectoryConsentStore } from "../adapters/consents.ts";
 import {
   analyzeDiscoveredSessions,
@@ -1836,10 +1833,7 @@ function createRecordParser(
           driftOptions,
         );
         if (!ctxCheck.allowed) return ctxCheck;
-        const rawEvidence = extractCodexRawLinePathEvidence(
-          rawLine,
-          parser.activeSessionDirs,
-        );
+        const rawEvidence = parser.extractLastLinePathEvidence(rawLine);
         if (rawEvidence.overflowed) {
           return {
             allowed: false,
