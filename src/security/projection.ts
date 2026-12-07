@@ -58,9 +58,50 @@ class RedactionAccumulator {
 
 const MAX_ATTACHMENTS_PER_EVENT = 16;
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const MAX_SUBAGENT_SUMMARY_CHARS = 220;
+const REDACTION_TOKEN_RE = /\[REDACTED(?::[A-Z0-9_]+)?\]/g;
 const FALLBACK_MIME_TYPE = "application/octet-stream";
 const RFC6838_MIME_RE =
   /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}$/;
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function firstNonEmptyLine(text: string): string | undefined {
+  return text.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim();
+}
+
+function truncateSubagentSummary(text: string, maxChars = MAX_SUBAGENT_SUMMARY_CHARS): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  let cut = Math.max(0, maxChars - 3);
+  REDACTION_TOKEN_RE.lastIndex = 0;
+  for (let match = REDACTION_TOKEN_RE.exec(text); match !== null; match = REDACTION_TOKEN_RE.exec(text)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (start < cut && end > cut) {
+      // Never slice through the middle of a [REDACTED:...] placeholder token.
+      cut = end;
+      break;
+    }
+    if (start >= cut) {
+      break;
+    }
+  }
+  if (cut >= text.length) {
+    return text;
+  }
+  if (cut > 0 && isHighSurrogate(text.charCodeAt(cut - 1)) && isLowSurrogate(text.charCodeAt(cut))) {
+    cut -= 1;
+  }
+  return `${text.slice(0, cut)}...`;
+}
 
 function decodeAttachment(encoded: string): Buffer {
   const decoded = Buffer.from(encoded, "base64");
@@ -416,6 +457,36 @@ export class RedactionPipeline {
             : clean(rawEvent.rawTranscript);
         const toolLog = logsHidden ? undefined : clean(rawEvent.rawToolLog);
 
+        let summary: string | undefined;
+        if (rawEvent.summary !== undefined) {
+          const rawFirstLine =
+            rawEvent.rawTranscript !== undefined ? firstNonEmptyLine(rawEvent.rawTranscript) : undefined;
+          if (rawFirstLine !== undefined && rawEvent.summary === rawFirstLine) {
+            // Summary matches the first line of rawTranscript: redact the complete transcript first
+            // so secrets spanning either line 1's display cutoff or line 1->2 are masked before
+            // extracting the first line and applying the display length limit.
+            const transcriptAcc = new RedactionAccumulator();
+            const fullRedactedTranscript =
+              transcript ?? this.redactText(rawEvent.rawTranscript!, disclosure, transcriptAcc);
+            const redactedFirstLine = firstNonEmptyLine(fullRedactedTranscript);
+            if (redactedFirstLine !== undefined) {
+              if (transcript === undefined && redactedFirstLine !== rawFirstLine) {
+                const lineAcc = new RedactionAccumulator();
+                this.redactText(rawFirstLine, disclosure, lineAcc);
+                if (lineAcc.count > 0) {
+                  acc.merge(lineAcc.count, Array.from(lineAcc.categories));
+                } else {
+                  acc.merge(transcriptAcc.count, Array.from(transcriptAcc.categories));
+                }
+              }
+              summary = truncateSubagentSummary(redactedFirstLine);
+            }
+          } else {
+            const redactedSummary = clean(rawEvent.summary);
+            summary = redactedSummary === undefined ? undefined : truncateSubagentSummary(redactedSummary);
+          }
+        }
+
         return {
           status: "emitted",
           event: {
@@ -430,7 +501,7 @@ export class RedactionPipeline {
               title: this.redactText(rawEvent.title, disclosure, acc),
               status: rawEvent.status,
               touchedFiles: safeTouchedFiles,
-              summary: clean(rawEvent.summary),
+              summary,
               logsHidden,
               transcript,
               toolLog,

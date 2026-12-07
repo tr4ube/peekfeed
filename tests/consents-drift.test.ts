@@ -8,6 +8,7 @@ import { basename, join, resolve } from "node:path";
 import {
   DirectoryConsentStore,
   parseLinuxProcStatStartTicks,
+  readLinuxProcessStartTicks,
   type LockIncarnationReader,
 } from "../src/adapters/consents.ts";
 import {
@@ -467,13 +468,15 @@ describe("directory consents", () => {
     expect(captureStore.hasValidConsent("antigravity", targetA)).toBe(true);
     rmSync(lockPath);
 
-    // 4. Non-Linux fallback (no bootId / no processStartTicks): live PID blocks within maxLockAgeMs,
-    //    and reclaims safely once acquiredAtMs exceeds maxLockAgeMs.
+    // 4. Unavailable incarnation lookup (non-Linux / legacy lock without start ticks):
+    //    keep a live owner's lock until exit so a paused writer can NEVER be reclaimed mid-commit
+    //    and silently restore a revoked grant when it resumes renameSync.
     let virtualNow = 1_700_000_000_000;
+    let ownerAlive = true;
     const nonLinuxReader: LockIncarnationReader = {
       getBootId: () => undefined,
       getProcessStartTicks: () => undefined,
-      isProcessAlive: () => true,
+      isProcessAlive: () => ownerAlive,
       now: () => virtualNow,
     };
     writeFileSync(
@@ -495,11 +498,286 @@ describe("directory consents", () => {
     expect(() => nonLinuxStore.revoke(grantLive.id)).toThrow(/Timed out waiting for consent store lock/);
     expect(existsSync(lockPath)).toBe(true);
 
-    // Advance virtual clock past maxLockAgeMs -> lease expires and revocation succeeds!
-    virtualNow += 5_001;
+    // Even well past maxLockAgeMs, a live owner PID MUST NOT be reclaimed.
+    virtualNow += 600_000;
+    expect(() => nonLinuxStore.revoke(grantLive.id)).toThrow(/Timed out waiting for consent store lock/);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(captureStore.hasValidConsent("antigravity", targetA)).toBe(true);
+
+    // Once the non-Linux owner PID actually exits, reclamation succeeds immediately.
+    ownerAlive = false;
     expect(nonLinuxStore.revoke(grantLive.id)?.id).toBe(grantLive.id);
     expect(captureStore.hasValidConsent("antigravity", targetA)).toBe(false);
     expect(existsSync(lockPath)).toBe(false);
+
+    // 5. Paused-writer scenario: Writer A acquires the lock without start ticks, reads the store
+    //    containing grantX, pauses after its pre-write lock verification (right before renameSync)
+    //    while virtualNow advances far past maxLockAgeMs. Writer B must NOT steal the lock and
+    //    revoke grantX mid-pause (which Writer A's subsequent renameSync would otherwise restore).
+    ownerAlive = true;
+    const grantX = captureStore.grant("antigravity", targetA);
+    let pauseHookRan = false;
+    const pausedWriterA = new DirectoryConsentStore({
+      configDir,
+      lockTimeoutMs: 500,
+      maxLockAgeMs: 500,
+      incarnationReader: nonLinuxReader,
+      beforeCommit: () => {
+        pauseHookRan = true;
+        // Advance clock far past maxLockAgeMs while Writer A is suspended right before renameSync.
+        virtualNow += 60_000;
+        const writerB = new DirectoryConsentStore({
+          configDir,
+          lockTimeoutMs: 40,
+          maxLockAgeMs: 500,
+          incarnationReader: nonLinuxReader,
+        });
+        expect(() => writerB.revoke(grantX.id)).toThrow(/Timed out waiting for consent store lock/);
+        expect(existsSync(lockPath)).toBe(true);
+      },
+    });
+    const grantY = pausedWriterA.grant("antigravity", targetB);
+    expect(pauseHookRan).toBe(true);
+    expect(captureStore.hasValidConsent("antigravity", targetA)).toBe(true);
+    expect(captureStore.hasValidConsent("antigravity", targetB)).toBe(true);
+
+    // After Writer A finishes and releases its lock, Writer B revokes grantX cleanly and permanently.
+    const writerBAfter = new DirectoryConsentStore({
+      configDir,
+      lockTimeoutMs: 500,
+      maxLockAgeMs: 500,
+      incarnationReader: nonLinuxReader,
+    });
+    expect(writerBAfter.revoke(grantX.id)?.id).toBe(grantX.id);
+    expect(captureStore.hasValidConsent("antigravity", targetA)).toBe(false);
+    expect(captureStore.hasValidConsent("antigravity", targetB)).toBe(true);
+    expect(captureStore.list().map((entry) => entry.id)).toEqual([grantY.id]);
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  test("preserves live owner lock when /proc/<pid>/stat returns EACCES or EPERM, and reclaims only on ENOENT/ESRCH", () => {
+    const root = fixture();
+    const configDir = join(root, "config");
+    const targetA = join(root, "target-a");
+    mkdirSync(configDir, { mode: 0o700 });
+    mkdirSync(targetA);
+
+    // 1. Direct unit checks on readLinuxProcessStartTicks error classification.
+    const errno = (code: string) => Object.assign(new Error(`Simulated ${code}`), { code });
+    expect(
+      readLinuxProcessStartTicks(1234, {
+        platform: "linux",
+        readFile: () => {
+          throw errno("EACCES");
+        },
+        pathExists: () => true,
+      }),
+    ).toBeUndefined();
+    expect(
+      readLinuxProcessStartTicks(1234, {
+        platform: "linux",
+        readFile: () => {
+          throw errno("EPERM");
+        },
+        pathExists: () => true,
+      }),
+    ).toBeUndefined();
+    expect(
+      readLinuxProcessStartTicks(1234, {
+        platform: "linux",
+        readFile: () => {
+          throw errno("ENOENT");
+        },
+        pathExists: () => true,
+      }),
+    ).toBeNull();
+    expect(
+      readLinuxProcessStartTicks(1234, {
+        platform: "linux",
+        readFile: () => {
+          throw errno("ESRCH");
+        },
+        pathExists: () => true,
+      }),
+    ).toBeNull();
+    expect(
+      readLinuxProcessStartTicks(1234, {
+        platform: "linux",
+        readFile: () => {
+          throw errno("ENOENT");
+        },
+        pathExists: () => false,
+      }),
+    ).toBeUndefined();
+    expect(
+      readLinuxProcessStartTicks(1234, {
+        platform: "darwin",
+        readFile: () => "1234 (proc) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 9999 0 0",
+        pathExists: () => true,
+      }),
+    ).toBeUndefined();
+
+    // 2. End-to-end DirectoryConsentStore: EACCES/EPERM reading /proc/<pid>/stat MUST NOT reclaim
+    //    a live owner's lock; ENOENT/ESRCH with procfs mounted DOES reclaim it.
+    const baseStore = new DirectoryConsentStore({ configDir });
+    const grantA = baseStore.grant("antigravity", targetA);
+    const lockPath = join(configDir, ".consents.lock");
+
+    const plantLiveLock = () => {
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: process.pid,
+          bootId: "boot-perm-1",
+          processStartTicks: "555555",
+          acquiredAtMs: Date.now() - 600_000,
+          token: "live-perm-holder",
+        }) + "\n",
+      );
+      chmodSync(lockPath, 0o600);
+    };
+
+    for (const code of ["EACCES", "EPERM"] as const) {
+      plantLiveLock();
+      const restrictedReader: LockIncarnationReader = {
+        getBootId: () => "boot-perm-1",
+        getProcessStartTicks: (pid) =>
+          readLinuxProcessStartTicks(pid, {
+            platform: "linux",
+            readFile: () => {
+              throw errno(code);
+            },
+            pathExists: () => true,
+          }),
+        isProcessAlive: () => true,
+      };
+      const store = new DirectoryConsentStore({
+        configDir,
+        lockTimeoutMs: 40,
+        incarnationReader: restrictedReader,
+      });
+      expect(() => store.revoke(grantA.id)).toThrow(/Timed out waiting for consent store lock/);
+      expect(existsSync(lockPath)).toBe(true);
+      expect(baseStore.hasValidConsent("antigravity", targetA)).toBe(true);
+      rmSync(lockPath);
+    }
+
+    for (const code of ["ENOENT", "ESRCH"] as const) {
+      const currentGrant = baseStore.grant("antigravity", targetA);
+      plantLiveLock();
+      const goneReader: LockIncarnationReader = {
+        getBootId: () => "boot-perm-1",
+        getProcessStartTicks: (pid) =>
+          readLinuxProcessStartTicks(pid, {
+            platform: "linux",
+            readFile: () => {
+              throw errno(code);
+            },
+            pathExists: () => true,
+          }),
+        isProcessAlive: () => true,
+      };
+      const store = new DirectoryConsentStore({
+        configDir,
+        lockTimeoutMs: 500,
+        incarnationReader: goneReader,
+      });
+      expect(store.revoke(currentGrant.id)?.id).toBe(currentGrant.id);
+      expect(baseStore.hasValidConsent("antigravity", targetA)).toBe(false);
+      expect(existsSync(lockPath)).toBe(false);
+    }
+  });
+
+  test("treats legacy unsafe numeric inode entries as unauthorized without bricking unrelated grants, revocation, or re-grant", () => {
+    const root = fixture();
+    const configDir = join(root, "config");
+    const legacyInoDir = join(root, "legacy-ino");
+    const legacyDevDir = join(root, "legacy-dev");
+    const validDir = join(root, "valid-dir");
+    const extraDir = join(root, "extra-dir");
+    mkdirSync(configDir, { mode: 0o700 });
+    mkdirSync(legacyInoDir);
+    mkdirSync(legacyDevDir);
+    mkdirSync(validDir);
+    mkdirSync(extraDir);
+
+    const store = new DirectoryConsentStore({ configDir });
+    const validGrant = store.grant("antigravity", validDir);
+    const storeFile = join(configDir, "consents.json");
+
+    const unsafeNumA = Number(9007199254740992n); // 2^53 (unsafe JS number)
+    const unsafeNumB = Number(9007199254740993n); // rounds to 2^53 (ambiguous!)
+    writeFileSync(
+      storeFile,
+      JSON.stringify([
+        {
+          id: "legacy-unsafe-ino",
+          agent: "antigravity",
+          realpath: legacyInoDir,
+          dev: 1,
+          ino: unsafeNumB,
+          grantedAt: 1_700_000_000_000,
+        },
+        {
+          id: "legacy-unsafe-dev",
+          agent: "antigravity",
+          realpath: legacyDevDir,
+          dev: unsafeNumA,
+          ino: 42,
+          grantedAt: 1_700_000_000_001,
+        },
+        validGrant,
+      ]) + "\n",
+    );
+    chmodSync(storeFile, 0o600);
+
+    // 1. Legacy unsafe entries are treated as unauthorized and omitted from list(), while valid entries remain intact.
+    expect(store.list()).toEqual([validGrant]);
+    expect(store.hasValidConsent("antigravity", legacyInoDir)).toBe(false);
+    expect(store.hasValidConsent("antigravity", legacyDevDir)).toBe(false);
+    expect(store.hasValidConsent("antigravity", validDir)).toBe(true);
+
+    // 2. Granting and revoking unrelated valid directories still works normally.
+    const extraGrant = store.grant("antigravity", extraDir);
+    expect(store.hasValidConsent("antigravity", extraDir)).toBe(true);
+    expect(store.list().map((g) => g.id).sort()).toEqual([validGrant.id, extraGrant.id].sort());
+    expect(store.revoke(validGrant.id)?.id).toBe(validGrant.id);
+    expect(store.hasValidConsent("antigravity", validDir)).toBe(false);
+    expect(store.list().map((g) => g.id)).toEqual([extraGrant.id]);
+
+    // 3. Explicit revocation of a legacy unsafe entry removes it cleanly.
+    const revokedLegacy = store.revoke("legacy-unsafe-dev");
+    expect(revokedLegacy?.id).toBe("legacy-unsafe-dev");
+    expect(store.revoke("legacy-unsafe-dev")).toBeUndefined();
+    const rawAfterLegacyRevoke = JSON.parse(readFileSync(storeFile, "utf8")) as Array<{ id: string }>;
+    expect(rawAfterLegacyRevoke.map((entry) => entry.id)).not.toContain("legacy-unsafe-dev");
+
+    // 4. Re-granting the legacy directory replaces the unsafe entry with a lossless identity.
+    const renewedGrant = store.grant("antigravity", legacyInoDir);
+    expect(renewedGrant.id).not.toBe("legacy-unsafe-ino");
+    expect(store.hasValidConsent("antigravity", legacyInoDir)).toBe(true);
+    expect(store.list().map((g) => g.id).sort()).toEqual([extraGrant.id, renewedGrant.id].sort());
+    const rawAfterRenew = JSON.parse(readFileSync(storeFile, "utf8")) as Array<{ id: string }>;
+    expect(rawAfterRenew.map((entry) => entry.id)).not.toContain("legacy-unsafe-ino");
+
+    // 5. Genuinely corrupt entries (negative numbers, fractional numbers, non-numeric strings) still fail closed.
+    for (const badIno of [-1, 1.5, "not-an-inode", null]) {
+      writeFileSync(
+        storeFile,
+        JSON.stringify([
+          {
+            id: "corrupt-entry",
+            agent: "antigravity",
+            realpath: validDir,
+            dev: 1,
+            ino: badIno,
+            grantedAt: 1_700_000_000_000,
+          },
+        ]) + "\n",
+      );
+      chmodSync(storeFile, 0o600);
+      expect(() => store.list()).toThrow("Invalid consent store");
+    }
   });
 });
 

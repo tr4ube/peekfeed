@@ -14539,7 +14539,8 @@ describe("Antigravity transcript adapter hardening", () => {
       }),
     ).rejects.toThrow(SourceLostError);
 
-    // 4. DirectoryConsentStore rejects unsafe numeric dev/ino in consents.json while accepting lossless decimal strings.
+    // 4. DirectoryConsentStore treats legacy unsafe numeric dev/ino as unauthorized (never bricking
+    //    the store or matching consent checks) while allowing revocation/re-grant and accepting lossless decimal strings.
     const configDir = join(fixture, "consent-cfg");
     mkdirSync(configDir, { mode: 0o700 });
     const consentFile = join(configDir, "consents.json");
@@ -14560,7 +14561,9 @@ describe("Antigravity transcript adapter hardening", () => {
     chmodSync(configDir, 0o700);
     chmodSync(consentFile, 0o600);
     const consentStore = new DirectoryConsentStore({ configDir });
-    expect(() => consentStore.list()).toThrow("Invalid consent store");
+    expect(consentStore.list()).toEqual([]);
+    expect(consentStore.hasValidConsent("antigravity", canonicalBrain)).toBe(false);
+    expect(consentStore.revoke("unsafe-grant")?.id).toBe("unsafe-grant");
 
     writeFileSync(
       consentFile,
@@ -20292,6 +20295,346 @@ describe("Antigravity transcript adapter hardening", () => {
       });
     } finally {
       stopRecovery();
+    }
+  });
+
+  test("Astra PR25 Review Follow-up 3 (Finding 4): truncated command_execution and dynamic_tool withhold text-derived command and rawStdout until complete text can be masked", async () => {
+    const cmdPrefix = "SYNTH_CMD_SPLIT_";
+    const cmdSuffix = "LITERAL_771122";
+    const fullCmdSecret = `${cmdPrefix}${cmdSuffix}`;
+    const outPrefix = "SYNTH_OUT_SPLIT_";
+    const outSuffix = "LITERAL_993344";
+    const fullOutSecret = `${outPrefix}${outSuffix}`;
+    const thread = { threadId: "synthetic-cmd-trunc-guard" };
+
+    const runningTruncCmd = threadItem(1, {
+      itemId: "cmd-split-1",
+      type: "command_execution",
+      title: "Run diagnostic command",
+      status: "running",
+      text: `$ echo ${cmdPrefix}`,
+      textTruncated: true,
+      nextTextOffset: `$ echo ${cmdPrefix}`.length,
+      updatedAt: "2026-12-08T01:10:00.000Z",
+    });
+    const completedTruncCmd = threadItem(2, {
+      itemId: "cmd-split-2",
+      type: "command_execution",
+      title: "Check output",
+      status: "completed",
+      text: `$ echo ${cmdPrefix}\noutput=${outPrefix}`,
+      textTruncated: true,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:10:01.000Z",
+    });
+    const truncatedDynTool = threadItem(3, {
+      itemId: "dyn-split-3",
+      type: "dynamic_tool",
+      title: "Run tool",
+      status: "completed",
+      text: JSON.stringify({
+        toolName: "custom_exec",
+        summary: `Exec ${cmdPrefix}`,
+        command: `run ${cmdPrefix}`,
+        output: `out ${outPrefix}`,
+      }),
+      textTruncated: true,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:10:02.000Z",
+    });
+    const truncatedBlockedCmd = threadItem(4, {
+      itemId: "cmd-blocked-4",
+      type: "command_execution",
+      title: "Inspect file",
+      status: "completed",
+      text: `$ cat .env && echo ${cmdPrefix}`,
+      textTruncated: true,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:10:03.000Z",
+    });
+    const completeCmd = threadItem(1, {
+      itemId: "cmd-split-1",
+      type: "command_execution",
+      title: "Run diagnostic command",
+      status: "completed",
+      text: `$ echo ${fullCmdSecret}\nresult=${fullOutSecret}`,
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:10:10.000Z",
+    });
+
+    // 1. Direct parseT3ThreadItems withholds all text-derived fields while textTruncated is true
+    //    and still drops commands whose truncated line 0 references a blocked artifact (.env).
+    const parsedTrunc = parseT3ThreadItems([
+      runningTruncCmd,
+      completedTruncCmd,
+      truncatedDynTool,
+      truncatedBlockedCmd,
+    ]);
+    expect(parsedTrunc).toHaveLength(3);
+    expect(parsedTrunc[0]).toMatchObject({
+      id: "cmd-split-1",
+      kind: "tool_call",
+      toolName: "command_execution",
+      summary: "Run diagnostic command",
+    });
+    expect((parsedTrunc[0] as { command?: string }).command).toBeUndefined();
+    expect((parsedTrunc[0] as { rawStdout?: string }).rawStdout).toBeUndefined();
+    expect(parsedTrunc[1]).toMatchObject({
+      id: "cmd-split-2",
+      kind: "tool_call",
+      toolName: "command_execution",
+      summary: "Check output",
+    });
+    expect((parsedTrunc[1] as { command?: string }).command).toBeUndefined();
+    expect((parsedTrunc[1] as { rawStdout?: string }).rawStdout).toBeUndefined();
+    expect(parsedTrunc[2]).toMatchObject({
+      id: "dyn-split-3",
+      kind: "tool_call",
+      toolName: "dynamic_tool",
+      summary: "Run tool",
+    });
+    expect((parsedTrunc[2] as { command?: string }).command).toBeUndefined();
+    expect((parsedTrunc[2] as { rawStdout?: string }).rawStdout).toBeUndefined();
+    expect(JSON.stringify(parsedTrunc)).not.toContain(cmdPrefix);
+    expect(JSON.stringify(parsedTrunc)).not.toContain(outPrefix);
+
+    // 2. End-to-end through PeekfeedSidecarServer /api/host/ingest/t3 push ingestion AND guest
+    //    projection with BOTH includeRawStdout: false AND includeRawStdout: true.
+    for (const includeRawStdout of [false, true]) {
+      const session = new SharedStreamSession({
+        title: `T3 cmd trunc guard (rawStdout=${includeRawStdout})`,
+        publisher: { kind: "custom" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { level: "activity_plus_chat", includeRawStdout },
+        envLiterals: [fullCmdSecret, fullOutSecret],
+      });
+      const sidecar = new PeekfeedSidecarServer({ session, t3ThreadId: thread.threadId });
+      const { localUrl } = await sidecar.start();
+      try {
+        const headers = {
+          Authorization: `Bearer ${sidecar.hostToken}`,
+          "Content-Type": "application/json",
+        };
+        const knockRes = await fetch(`${localUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: "Cmd trunc guest" }),
+        });
+        const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+        const postTrunc = await fetch(`${localUrl}/api/host/ingest/t3`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            thread,
+            items: [runningTruncCmd, completedTruncCmd, truncatedDynTool],
+            hasMore: false,
+            nextPosition: 3,
+          }),
+        });
+        expect(postTrunc.status).toBe(200);
+        expect(await postTrunc.json()).toMatchObject({
+          threadId: thread.threadId,
+          accepted: 3,
+          nextAfterPosition: 0, // pinned by running cmd-split-1 at pos 1
+          truncatedItemIds: ["cmd-split-1", "cmd-split-2", "dyn-split-3"],
+          runningItemIds: ["cmd-split-1"],
+        });
+
+        const midRes = await fetch(`${localUrl}/api/stream/events`, {
+          headers: { Authorization: `Bearer ${guestToken}` },
+        });
+        const midBody = await midRes.text();
+        expect(midBody).not.toContain(cmdPrefix);
+        expect(midBody).not.toContain(outPrefix);
+        expect(midBody).not.toContain(fullCmdSecret);
+        expect(midBody).not.toContain(fullOutSecret);
+        const midEvents = (JSON.parse(midBody) as { events: Array<{ kind: string; payload: Record<string, unknown> }> }).events;
+        expect(midEvents).toHaveLength(3);
+        for (const ev of midEvents) {
+          expect(ev.kind).toBe("activity");
+          expect(ev.payload.command).toBeUndefined();
+          expect(ev.payload.rawStdout).toBeUndefined();
+        }
+
+        // Complete untruncated command_execution arrives -> command & rawStdout are now masked cleanly.
+        const postComplete = await fetch(`${localUrl}/api/host/ingest/t3`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            thread,
+            items: [completeCmd],
+            hasMore: false,
+            nextPosition: 3,
+          }),
+        });
+        expect(postComplete.status).toBe(200);
+        expect(await postComplete.json()).toMatchObject({
+          threadId: thread.threadId,
+          accepted: 1,
+          nextAfterPosition: 3,
+          truncatedItemIds: [],
+          runningItemIds: [],
+        });
+
+        const finalRes = await fetch(`${localUrl}/api/stream/events`, {
+          headers: { Authorization: `Bearer ${guestToken}` },
+        });
+        const finalBody = await finalRes.text();
+        expect(finalBody).not.toContain(cmdPrefix);
+        expect(finalBody).not.toContain(cmdSuffix);
+        expect(finalBody).not.toContain(fullCmdSecret);
+        expect(finalBody).not.toContain(outPrefix);
+        expect(finalBody).not.toContain(outSuffix);
+        expect(finalBody).not.toContain(fullOutSecret);
+
+        const finalEvents = (JSON.parse(finalBody) as { events: Array<{ id: string; kind: string; payload: Record<string, unknown> }> }).events;
+        const completedEv = finalEvents.findLast((ev) => ev.id === "cmd-split-1");
+        expect(completedEv?.payload.command).toBe("echo [REDACTED:ENV]");
+        if (includeRawStdout) {
+          expect(completedEv?.payload.rawStdout).toBe("result=[REDACTED:ENV]");
+        } else {
+          expect(completedEv?.payload.rawStdout).toBeUndefined();
+          expect(completedEv?.payload.suppressedFields).toContain("rawStdout");
+        }
+      } finally {
+        await sidecar.close();
+      }
+    }
+  });
+
+  test("Astra PR25 Review Follow-up 3 (Finding 5): subagent summary masks complete text before display length truncation", async () => {
+    const boundarySecret = "blue meadow garden";
+    const multilineSecret = "amber valley\ncreek token";
+    const thread = { threadId: "synthetic-subagent-summary-cutoff" };
+
+    // 1. Secret spanning the exact ~217-character boundary:
+    //    "x ".repeat(104) is 208 chars, so "blue meadow garden" occupies indices 208..226.
+    const exactCutoffItem = threadItem(1, {
+      itemId: "sub-cutoff-1",
+      type: "subagent",
+      subagentId: "node:cutoff-1",
+      runId: "run:cutoff",
+      title: "Boundary Researcher",
+      status: "completed",
+      text: `${"x ".repeat(104)}${boundarySecret}\nSecond line details`,
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:15:00.000Z",
+    });
+
+    // 2. Secret spanning the ~217-char boundary followed by extra trailing text:
+    //    after masking, [REDACTED:ENV] must remain intact and trailing text truncated with "...".
+    const cutoffWithTailItem = threadItem(2, {
+      itemId: "sub-cutoff-2",
+      type: "subagent",
+      subagentId: "node:cutoff-2",
+      runId: "run:cutoff",
+      title: "Trailing Researcher",
+      status: "completed",
+      text: `${"x ".repeat(104)}${boundarySecret} ${"z".repeat(80)}`,
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:15:01.000Z",
+    });
+
+    // 3. Multi-line secret spanning line 1 -> line 2 must also be masked before line 1 is shown.
+    const multilineItem = threadItem(3, {
+      itemId: "sub-cutoff-3",
+      type: "subagent",
+      subagentId: "node:cutoff-3",
+      runId: "run:cutoff",
+      title: "Multiline Researcher",
+      status: "completed",
+      text: `${multilineSecret}\nAll checks passed`,
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:15:02.000Z",
+    });
+
+    // 4. Long benign first line without secrets is still truncated cleanly to <= 220 chars after projection.
+    const benignLongItem = threadItem(4, {
+      itemId: "sub-cutoff-4",
+      type: "subagent",
+      subagentId: "node:cutoff-4",
+      runId: "run:cutoff",
+      title: "Benign Researcher",
+      status: "completed",
+      text: `${"a".repeat(260)}\nTrailing details`,
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:15:03.000Z",
+    });
+
+    for (const includeSubagentLogs of [false, true]) {
+      const ingest = new T3IngestState();
+      const session = new SharedStreamSession({
+        title: `Subagent cutoff masking (logs=${includeSubagentLogs})`,
+        publisher: { kind: "custom" },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { level: "activity_plus_chat", includeSubagentLogs },
+        envLiterals: [boundarySecret, multilineSecret],
+      });
+
+      const page = ingest.ingestPage(
+        {
+          thread,
+          items: [exactCutoffItem, cutoffWithTailItem, multilineItem, benignLongItem],
+          hasMore: false,
+          nextPosition: 4,
+        },
+        { threadId: thread.threadId },
+      );
+      expect(page.updates).toHaveLength(4);
+      for (const ev of page.updates) {
+        session.ingest(ev);
+      }
+
+      const projected = session.getHostPreviewEvents();
+      const subagentStatus = session.getHostPreviewStatus().subagents;
+      const serialized = JSON.stringify({ events: projected, subagents: subagentStatus });
+
+      expect(serialized).not.toContain("blue mead");
+      expect(serialized).not.toContain("blue meadow");
+      expect(serialized).not.toContain("meadow garden");
+      expect(serialized).not.toContain(boundarySecret);
+      expect(serialized).not.toContain("amber valley");
+      expect(serialized).not.toContain("creek token");
+
+      const byId = new Map(
+        projected.map((ev) => [ev.id, ev]),
+      );
+      const ev1 = byId.get("sub-cutoff-1");
+      const ev2 = byId.get("sub-cutoff-2");
+      const ev3 = byId.get("sub-cutoff-3");
+      const ev4 = byId.get("sub-cutoff-4");
+      expect(ev1?.kind).toBe("subagent_summary");
+      expect(ev2?.kind).toBe("subagent_summary");
+      expect(ev3?.kind).toBe("subagent_summary");
+      expect(ev4?.kind).toBe("subagent_summary");
+
+      if (ev1?.kind === "subagent_summary") {
+        expect(ev1.payload.logsHidden).toBe(!includeSubagentLogs);
+        expect(ev1.payload.summary).toBe(`${"x ".repeat(104)}[REDACTED:ENV]`);
+        expect(ev1.redactions.categories).toContain("env_literal");
+        if (!includeSubagentLogs) {
+          expect(ev1.payload.transcript).toBeUndefined();
+        }
+      }
+      if (ev2?.kind === "subagent_summary") {
+        expect(ev2.payload.summary).toBe(`${"x ".repeat(104)}[REDACTED:ENV]...`);
+        expect(ev2.redactions.categories).toContain("env_literal");
+      }
+      if (ev3?.kind === "subagent_summary") {
+        expect(ev3.payload.summary).toBe("[REDACTED:ENV]");
+        expect(ev3.redactions.categories).toContain("env_literal");
+      }
+      if (ev4?.kind === "subagent_summary") {
+        expect(ev4.payload.summary).toBe(`${"a".repeat(217)}...`);
+        expect(ev4.payload.summary?.length).toBe(220);
+      }
     }
   });
 });

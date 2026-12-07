@@ -921,12 +921,18 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
       if (item.type === "command_execution" && /^workspace ready\.?$/i.test((item.title ?? "").trim())) {
         return;
       }
-      const payload = asRecord(decodeJson(item.payload)) ?? asRecord(decodeJson(item.text));
+      // Never derive guest-visible tool fields (payload, command, rawStdout, etc.) from
+      // truncated item.text: a secret split across the source truncation boundary would miss
+      // exact-value masking and leak its prefix through projection.
+      const isTruncated = item.textTruncated === true;
+      const payload =
+        asRecord(decodeJson(item.payload)) ??
+        (!isTruncated ? asRecord(decodeJson(item.text)) : undefined);
       const input = decodeJson(item.input ?? payload?.input);
       const args = asRecord(input);
       let commandFromText: string | undefined;
       let stdoutFromText: string | undefined;
-      if (item.type === "command_execution" && typeof item.text === "string") {
+      if (!isTruncated && item.type === "command_execution" && typeof item.text === "string") {
         const lines = item.text.split(/\r?\n/);
         if (lines[0]?.startsWith("$ ")) {
           commandFromText = lines[0].slice(2).trim() || undefined;
@@ -945,12 +951,20 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
       );
       const output =
         item.output ?? payload?.output ?? item.aggregatedOutput ?? payload?.aggregatedOutput ?? stdoutFromText;
+      const truncatedCommandLine =
+        isTruncated && item.type === "command_execution" && typeof item.text === "string"
+          ? (() => {
+              const firstLine = item.text.split(/\r?\n/, 1)[0];
+              return firstLine?.startsWith("$ ") ? firstLine.slice(2).trim() || undefined : undefined;
+            })()
+          : undefined;
       const references = [
         toolName,
         summary,
         item.title,
         filePath,
         command,
+        truncatedCommandLine,
         serialize(input),
         item.type === "dynamic_tool" && !payload ? item.text : undefined,
       ];
@@ -1016,12 +1030,14 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
       // Never derive guest-visible summary or transcript from truncated subagent text: a secret
       // split across the source truncation boundary would miss exact-value masking. When truncated,
       // emit only independently supplied metadata and omit all text-derived fields.
+      // When complete, pass the full un-truncated first line so projection applies exact-value
+      // masking and secret scrubbing BEFORE imposing any display length limit.
       const isTruncated = item.textTruncated === true;
       const text = !isTruncated && typeof item.text === "string" ? item.text.trim() : "";
       const firstLine = text.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim();
       const summary = isTruncated
         ? (explicitSummary ?? title)
-        : (firstLine ? (firstLine.length > 220 ? `${firstLine.slice(0, 217)}...` : firstLine) : (explicitSummary ?? title));
+        : (firstLine ?? explicitSummary ?? title);
       const status =
         item.status === "completed" ? "done" : item.status === "failed" ? "failed" : "running";
       const parentChildId = nonEmptyString(item.parentChildId ?? item.parentSubagentId);

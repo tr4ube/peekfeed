@@ -44,8 +44,8 @@ export interface LockIncarnationReader {
   /**
    * Returns:
    * - `string`: decimal process start time ticks for `pid`
-   * - `null`: incarnation lookup is supported on this host, and `pid` does not exist or belongs to another user
-   * - `undefined`: incarnation lookup is unavailable on this platform
+   * - `null`: incarnation lookup is supported on this host, and `pid` does not exist (`ENOENT`/`ESRCH`)
+   * - `undefined`: incarnation lookup is unavailable or inaccessible (`EACCES`/`EPERM`, unsupported platform, procfs unavailable)
    */
   getProcessStartTicks(pid: number): string | null | undefined;
   isProcessAlive?(pid: number): boolean;
@@ -56,15 +56,17 @@ export interface ConsentStoreOptions {
   configDir?: string;
   lockTimeoutMs?: number;
   staleLockMs?: number;
+  /** @deprecated Retained for API compatibility; live-PID locks are never reclaimed by age. */
   maxLockAgeMs?: number;
   incarnationReader?: LockIncarnationReader;
   /** Optional seam for testing atomic hardlink failures (EPERM/EXDEV/ENOTSUP/ENOSYS). */
   linkLockFile?: (existingPath: string, newPath: string) => void;
+  /** Optional seam invoked right after pre-write lock verification and before atomic renameSync. */
+  beforeCommit?: () => void;
 }
 
 const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_STALE_LOCK_MS = 30_000;
-const DEFAULT_MAX_LOCK_AGE_MS = 60_000;
 const MAX_LOCK_BYTES = 4096;
 const MAX_RECLAIM_GENERATIONS = 16;
 const LOCK_RETRY_MIN_MS = 5;
@@ -90,7 +92,6 @@ type StaleLockReason =
   | "dead_pid"
   | "boot_mismatch"
   | "pid_reused"
-  | "lease_expired"
   | "corrupt_expired";
 
 type InspectedLock =
@@ -134,21 +135,32 @@ export function parseLinuxProcStatStartTicks(raw: string): string | undefined {
   return startTicks && /^\d+$/.test(startTicks) ? startTicks : undefined;
 }
 
-function readLinuxProcessStartTicks(pid: number): string | null | undefined {
-  if (process.platform !== "linux") return undefined;
+export function readLinuxProcessStartTicks(
+  pid: number,
+  options?: {
+    platform?: NodeJS.Platform;
+    readFile?: (path: string, encoding: BufferEncoding) => string;
+    pathExists?: (path: string) => boolean;
+  },
+): string | null | undefined {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "linux") return undefined;
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const read = options?.readFile ?? readFileSync;
+  const checkExists = options?.pathExists ?? existsSync;
   try {
-    const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const raw = read(`/proc/${pid}/stat`, "utf8");
     return parseLinuxProcStatStartTicks(raw);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT" || code === "ESRCH") {
       // Distinguish "process exited" from "procfs not mounted".
-      return existsSync("/proc/self/stat") ? null : undefined;
+      return checkExists("/proc/self/stat") ? null : undefined;
     }
     if (code === "EACCES" || code === "EPERM") {
-      // Lock files are 0600 owned by current UID; EACCES on /proc/<pid>/stat means another user owns this PID.
-      return null;
+      // Permission denial establishes only that this reader lacks access to /proc/<pid>/stat,
+      // not that the process exited or its PID was reused.
+      return undefined;
     }
     return undefined;
   }
@@ -156,7 +168,7 @@ function readLinuxProcessStartTicks(pid: number): string | null | undefined {
 
 const DEFAULT_INCARNATION_READER: LockIncarnationReader = {
   getBootId: readLinuxBootId,
-  getProcessStartTicks: readLinuxProcessStartTicks,
+  getProcessStartTicks: (pid) => readLinuxProcessStartTicks(pid),
   isProcessAlive,
   now: () => Date.now(),
 };
@@ -477,7 +489,6 @@ function inspectLockFile(
   config: BigIntStats,
   lockPath: string,
   staleLockMs: number,
-  maxLockAgeMs: number,
   incarnation: LockIncarnationReader,
 ): InspectedLock {
   assertConfigDirUnchanged(configDir, config, "Consent config directory changed during lock inspection");
@@ -554,21 +565,15 @@ function inspectLockFile(
     if (meta.processStartTicks !== undefined) {
       const currentStartTicks = incarnation.getProcessStartTicks(meta.pid);
       if (currentStartTicks === null) {
+        return { status: "stale", dev, ino, token: meta.token, rawDigest, reason: "dead_pid" };
+      }
+      if (currentStartTicks !== undefined && currentStartTicks !== meta.processStartTicks) {
         return { status: "stale", dev, ino, token: meta.token, rawDigest, reason: "pid_reused" };
       }
-      if (currentStartTicks !== undefined) {
-        if (currentStartTicks !== meta.processStartTicks) {
-          return { status: "stale", dev, ino, token: meta.token, rawDigest, reason: "pid_reused" };
-        }
-        return { status: "alive", dev, ino, token: meta.token, rawDigest };
-      }
     }
-    // Incarnation lookup unavailable (e.g. non-Linux without /proc or legacy lock without start ticks):
-    // apply conservative max-lease safety bound so PID reuse cannot block revocation indefinitely.
-    const leaseAgeMs = nowMs - meta.acquiredAtMs;
-    if (Number.isFinite(leaseAgeMs) && leaseAgeMs >= maxLockAgeMs) {
-      return { status: "stale", dev, ino, token: meta.token, rawDigest, reason: "lease_expired" };
-    }
+    // Preserve a live owner's lock until it exits (even when start-tick incarnation lookup is
+    // unavailable or inaccessible): reclaiming a lock while its owner PID is still alive allows a
+    // paused writer to resume and overwrite a subsequent revocation with a stale snapshot.
     return { status: "alive", dev, ino, token: meta.token, rawDigest };
   }
   const ageMs = nowMs - Number(opened.mtimeMs);
@@ -584,7 +589,6 @@ function tryReclaimStaleLock(
   lockPath: string,
   stale: Extract<InspectedLock, { status: "stale" }>,
   staleLockMs: number,
-  maxLockAgeMs: number,
   incarnation: LockIncarnationReader,
   linkLockFile: (existingPath: string, newPath: string) => void,
 ): boolean {
@@ -599,7 +603,7 @@ function tryReclaimStaleLock(
     if (attempt.acquired) {
       try {
         // Re-verify the target lock still has the exact same stale identity, contents, and owner before unlinking.
-        const rechecked = inspectLockFile(configDir, config, lockPath, staleLockMs, maxLockAgeMs, incarnation);
+        const rechecked = inspectLockFile(configDir, config, lockPath, staleLockMs, incarnation);
         let reclaimed = rechecked.status === "missing";
         if (
           rechecked.status === "stale" &&
@@ -643,7 +647,7 @@ function tryReclaimStaleLock(
         }
       }
     }
-    const inspectedReclaim = inspectLockFile(configDir, config, reclaimPath, staleLockMs, maxLockAgeMs, incarnation);
+    const inspectedReclaim = inspectLockFile(configDir, config, reclaimPath, staleLockMs, incarnation);
     if (inspectedReclaim.status === "missing" || inspectedReclaim.status === "alive") {
       return false;
     }
@@ -699,14 +703,36 @@ function checkedConfigDir(path: string, create: boolean): BigIntStats | undefine
   return stat;
 }
 
-function isDirectoryConsent(value: unknown): value is DirectoryConsent {
-  if (!value || typeof value !== "object") return false;
+function isValidStoredFsIdentity(value: unknown): value is SerializableFsIdentityValue {
+  return typeof value !== "bigint" && isValidFsIdentity(value);
+}
+
+function isLegacyUnsafeFsIdentity(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    Number.isInteger(value) &&
+    !Number.isSafeInteger(value)
+  );
+}
+
+function hasLosslessFsIdentity(grant: DirectoryConsent): boolean {
+  return isValidStoredFsIdentity(grant.dev) && isValidStoredFsIdentity(grant.ino);
+}
+
+function isStoredDirectoryConsent(value: unknown): value is DirectoryConsent {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const grant = value as Partial<DirectoryConsent>;
-  return typeof grant.id === "string" && grant.agent === "antigravity" &&
-    typeof grant.realpath === "string" && isAbsolute(grant.realpath) &&
-    isValidFsIdentity(grant.dev) && isValidFsIdentity(grant.ino) &&
-    typeof grant.dev !== "bigint" && typeof grant.ino !== "bigint" &&
-    Number.isFinite(grant.grantedAt);
+  return (
+    typeof grant.id === "string" &&
+    grant.agent === "antigravity" &&
+    typeof grant.realpath === "string" &&
+    isAbsolute(grant.realpath) &&
+    (isValidStoredFsIdentity(grant.dev) || isLegacyUnsafeFsIdentity(grant.dev)) &&
+    (isValidStoredFsIdentity(grant.ino) || isLegacyUnsafeFsIdentity(grant.ino)) &&
+    Number.isFinite(grant.grantedAt)
+  );
 }
 
 export class DirectoryConsentStore {
@@ -715,9 +741,9 @@ export class DirectoryConsentStore {
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
-  private readonly maxLockAgeMs: number;
   private readonly incarnationReader: LockIncarnationReader;
   private readonly linkLockFile: (existingPath: string, newPath: string) => void;
+  private readonly beforeCommit?: () => void;
 
   constructor(options: ConsentStoreOptions = {}) {
     const xdg = process.env.XDG_CONFIG_HOME;
@@ -738,12 +764,9 @@ export class DirectoryConsentStore {
       typeof options.staleLockMs === "number" && Number.isFinite(options.staleLockMs) && options.staleLockMs >= 0
         ? options.staleLockMs
         : DEFAULT_STALE_LOCK_MS;
-    this.maxLockAgeMs =
-      typeof options.maxLockAgeMs === "number" && Number.isFinite(options.maxLockAgeMs) && options.maxLockAgeMs >= 0
-        ? options.maxLockAgeMs
-        : DEFAULT_MAX_LOCK_AGE_MS;
     this.incarnationReader = options.incarnationReader ?? DEFAULT_INCARNATION_READER;
     this.linkLockFile = options.linkLockFile ?? linkSync;
+    this.beforeCommit = options.beforeCommit;
   }
 
   list(): DirectoryConsent[] {
@@ -763,13 +786,16 @@ export class DirectoryConsentStore {
       if (path !== initial.path || statDev !== initialDev || statIno !== initialIno) {
         throw new Error("Consent directory changed during verification");
       }
-      const grants = this.listWithVerifiedConfig(config);
-      const existing = grants.find((grant) => grant.agent === agent && grant.realpath === path);
-      if (
-        existing &&
-        parseFsIdentity(existing.dev) === statDev &&
-        parseFsIdentity(existing.ino) === statIno
-      ) {
+      const grants = this.readStoredGrantsWithVerifiedConfig(config);
+      const existing = grants.find(
+        (grant) =>
+          grant.agent === agent &&
+          grant.realpath === path &&
+          hasLosslessFsIdentity(grant) &&
+          parseFsIdentity(grant.dev) === statDev &&
+          parseFsIdentity(grant.ino) === statIno,
+      );
+      if (existing) {
         return existing;
       }
       const grant: DirectoryConsent = {
@@ -780,7 +806,10 @@ export class DirectoryConsentStore {
         ino: toSerializableFsIdentityValue(statIno),
         grantedAt: Date.now(),
       };
-      this.persistWithVerifiedConfig(config, lock, [...grants.filter((entry) => entry !== existing), grant]);
+      this.persistWithVerifiedConfig(config, lock, [
+        ...grants.filter((entry) => !(entry.agent === agent && entry.realpath === path)),
+        grant,
+      ]);
       return grant;
     });
   }
@@ -789,7 +818,7 @@ export class DirectoryConsentStore {
     const existingConfig = checkedConfigDir(this.configDir, false);
     if (!existingConfig) return undefined;
     return this.withLock((config, lock) => {
-      const grants = this.listWithVerifiedConfig(config);
+      const grants = this.readStoredGrantsWithVerifiedConfig(config);
       const revoked = grants.find((grant) => grant.id === id);
       if (revoked) {
         this.persistWithVerifiedConfig(config, lock, grants.filter((grant) => grant.id !== id));
@@ -806,6 +835,7 @@ export class DirectoryConsentStore {
       return this.list().some((grant) =>
         grant.agent === agent &&
         grant.realpath === path &&
+        hasLosslessFsIdentity(grant) &&
         parseFsIdentity(grant.dev) === statDev &&
         parseFsIdentity(grant.ino) === statIno,
       );
@@ -856,7 +886,6 @@ export class DirectoryConsentStore {
         config,
         this.lockPath,
         this.staleLockMs,
-        this.maxLockAgeMs,
         this.incarnationReader,
       );
       if (inspected.status === "missing") {
@@ -872,7 +901,6 @@ export class DirectoryConsentStore {
           this.lockPath,
           inspected,
           this.staleLockMs,
-          this.maxLockAgeMs,
           this.incarnationReader,
           this.linkLockFile,
         );
@@ -894,6 +922,12 @@ export class DirectoryConsentStore {
   }
 
   private listWithVerifiedConfig(config: BigIntStats): DirectoryConsent[] {
+    // Treat legacy entries with lossy/unsafe numeric dev/ino as unauthorized while keeping
+    // unrelated valid grants readable and allowing explicit revocation or re-grant.
+    return this.readStoredGrantsWithVerifiedConfig(config).filter(hasLosslessFsIdentity);
+  }
+
+  private readStoredGrantsWithVerifiedConfig(config: BigIntStats): DirectoryConsent[] {
     let stat: BigIntStats;
     try {
       stat = lstatSync(this.filePath, { bigint: true });
@@ -924,7 +958,7 @@ export class DirectoryConsentStore {
         throw new Error("Consent store requires directory mode 0700 and file mode 0600");
       }
       const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
-      if (!Array.isArray(parsed) || !parsed.every(isDirectoryConsent)) {
+      if (!Array.isArray(parsed) || !parsed.every(isStoredDirectoryConsent)) {
         throw new Error("Invalid consent store");
       }
       return parsed;
@@ -966,6 +1000,7 @@ export class DirectoryConsentStore {
       // Recheck the destination before replacing it.
       const destination = lstatSync(this.filePath, { bigint: true, throwIfNoEntry: false });
       if (destination && !destination.isFile()) throw new Error("Consent store must be a regular file without a symlink");
+      this.beforeCommit?.();
       renameSync(temporaryFile, this.filePath);
     } finally {
       rmSync(temporaryDir, { recursive: true, force: true });
