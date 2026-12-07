@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
@@ -54,6 +55,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       offset: number;
       dev: bigint;
       ino: bigint;
+      prefixSha256: string;
       seq: number;
     }
   >();
@@ -118,11 +120,15 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         events.push(ev);
       }
     });
+    const prefixSha256 = createHash("sha256")
+      .update(content.subarray(0, handoffOffset))
+      .digest("hex");
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
       dev,
       ino,
+      prefixSha256,
       seq,
     });
     return events;
@@ -163,6 +169,8 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       pinnedDev: session.pinnedDev ?? handoff?.dev,
       pinnedIno: session.pinnedIno ?? handoff?.ino,
       startOffset: session.startOffset ?? handoff?.offset,
+      expectedPrefixSha256: handoff?.prefixSha256,
+      verifyPrefixContinuity: true,
     });
     let stopped = false;
     let starting = true;

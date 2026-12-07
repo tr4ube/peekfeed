@@ -961,6 +961,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       pinnedIno: session.pinnedIno ?? handoff?.ino ?? primedIno,
       startOffset: primedOffset ?? handoff?.offset ?? session.startOffset,
       expectedPrefixSha256: primedPrefixSha256 ?? handoff?.prefixSha256,
+      verifyPrefixContinuity: true,
     });
     let stopped = false;
     let starting = true;

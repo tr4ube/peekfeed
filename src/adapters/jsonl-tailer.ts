@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual, type Hash } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -71,7 +71,7 @@ function parseExpectedSha256Hex(hex: string): Buffer | undefined {
   return buf.length === 32 ? buf : undefined;
 }
 
-function verifyOpenFdPrefixSha256(fd: number, byteLength: number, expectedDigest: Buffer): void {
+function hashOpenFdPrefixSha256(fd: number, byteLength: number): Hash {
   const hash = createHash("sha256");
   if (byteLength > 0) {
     const chunkSize = Math.min(DEFAULT_STREAM_CHUNK_BYTES, byteLength);
@@ -95,10 +95,16 @@ function verifyOpenFdPrefixSha256(fd: number, byteLength: number, expectedDigest
       pos += n;
     }
   }
-  const actual = hash.digest();
+  return hash;
+}
+
+function verifyOpenFdPrefixSha256(fd: number, byteLength: number, expectedDigest: Buffer): Hash {
+  const hash = hashOpenFdPrefixSha256(fd, byteLength);
+  const actual = hash.copy().digest();
   if (actual.length !== expectedDigest.length || !timingSafeEqual(actual, expectedDigest)) {
     throw new SourceLostError("Source file checkpoint digest mismatch; file was rewritten in place");
   }
+  return hash;
 }
 
 /**
@@ -570,6 +576,12 @@ export interface JsonlTailerOptions {
   startOffset?: number;
   /** Expected hex SHA-256 digest of bytes `[0, startOffset)` verified on the live fd before tailing. */
   expectedPrefixSha256?: string;
+  /**
+   * Verify SHA-256 continuity of `[0, offset)` against the live fd before releasing new records
+   * (detects same-inode in-place rewrites after `watch()` has returned).
+   * Defaults to true whenever `expectedPrefixSha256` or `(pinnedDev, pinnedIno)` pinning is active.
+   */
+  verifyPrefixContinuity?: boolean;
   /** Stop with SourceLostError if file shrinks below current offset (default: true). */
   failOnShrink?: boolean;
 }
@@ -585,9 +597,13 @@ export class JsonlFileTailer {
   private readonly startFrom: "start" | "end";
   private readonly explicitStartOffset?: number;
   private readonly expectedPrefixDigest?: Buffer;
+  private readonly verifyPrefixContinuity: boolean;
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
   private offset = 0;
+  private consumedPrefixHash?: Hash;
+  private lastStatMtimeNs?: bigint;
+  private lastStatCtimeNs?: bigint;
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
   private fd?: number;
@@ -604,6 +620,9 @@ export class JsonlFileTailer {
     this.explicitStartOffset = options.startOffset;
     this.failOnShrink = options.failOnShrink ?? true;
     this.strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
+    this.verifyPrefixContinuity =
+      options.verifyPrefixContinuity ??
+      (options.expectedPrefixSha256 !== undefined || this.strictPin);
 
     if (options.pinnedDev !== undefined) {
       const parsedDev = parseExactStatId(options.pinnedDev);
@@ -711,41 +730,53 @@ export class JsonlFileTailer {
       } else {
         startOffset = this.startFrom === "start" ? 0 : fileSize;
       }
-      if (this.expectedPrefixDigest !== undefined) {
-        verifyOpenFdPrefixSha256(fd, startOffset, this.expectedPrefixDigest);
-        const postFdStat = fstatSync(fd, { bigint: true });
-        const postSize = parseExactStatSize(postFdStat.size);
-        if (
-          !postFdStat.isFile() ||
-          postFdStat.nlink === 0n ||
-          postFdStat.dev !== fdStat.dev ||
-          postFdStat.ino !== fdStat.ino ||
-          postSize === undefined ||
-          postSize < startOffset
-        ) {
-          throw new SourceLostError("Source file changed during checkpoint verification");
+      let prefixHash: Hash | undefined;
+      let verifiedStat = fdStat;
+      if (this.expectedPrefixDigest !== undefined || this.verifyPrefixContinuity) {
+        if (this.expectedPrefixDigest !== undefined) {
+          prefixHash = verifyOpenFdPrefixSha256(fd, startOffset, this.expectedPrefixDigest);
+        } else {
+          prefixHash = hashOpenFdPrefixSha256(fd, startOffset);
         }
-        let postPathStat: BigIntStats;
-        try {
-          postPathStat = lstatSync(this.filePath, { bigint: true });
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-            throw new SourceLostError("Source file disappeared during checkpoint verification");
+        if (this.expectedPrefixDigest !== undefined || startOffset > 0) {
+          const postFdStat = fstatSync(fd, { bigint: true });
+          const postSize = parseExactStatSize(postFdStat.size);
+          if (
+            !postFdStat.isFile() ||
+            postFdStat.nlink === 0n ||
+            postFdStat.dev !== fdStat.dev ||
+            postFdStat.ino !== fdStat.ino ||
+            postSize === undefined ||
+            postSize < startOffset
+          ) {
+            throw new SourceLostError("Source file changed during checkpoint verification");
           }
-          throw err;
-        }
-        if (
-          postPathStat.isSymbolicLink() ||
-          !postPathStat.isFile() ||
-          postPathStat.dev !== fdStat.dev ||
-          postPathStat.ino !== fdStat.ino
-        ) {
-          throw new SourceLostError("Source file rotated during checkpoint verification");
+          let postPathStat: BigIntStats;
+          try {
+            postPathStat = lstatSync(this.filePath, { bigint: true });
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+              throw new SourceLostError("Source file disappeared during checkpoint verification");
+            }
+            throw err;
+          }
+          if (
+            postPathStat.isSymbolicLink() ||
+            !postPathStat.isFile() ||
+            postPathStat.dev !== fdStat.dev ||
+            postPathStat.ino !== fdStat.ino
+          ) {
+            throw new SourceLostError("Source file rotated during checkpoint verification");
+          }
+          verifiedStat = postFdStat;
         }
       }
       this.pinnedDev = fdStat.dev;
       this.pinnedIno = fdStat.ino;
       this.offset = startOffset;
+      this.consumedPrefixHash = prefixHash;
+      this.lastStatMtimeNs = verifiedStat.mtimeNs;
+      this.lastStatCtimeNs = verifiedStat.ctimeNs;
       this.fd = fd;
     } catch (err) {
       this.fd = undefined;
@@ -838,11 +869,34 @@ export class JsonlFileTailer {
           this.offset = 0;
           this.pendingChunks = [];
           this.pendingBytes = 0;
+          if (this.verifyPrefixContinuity) {
+            this.consumedPrefixHash = createHash("sha256");
+          }
         }
         if (fileSize === this.offset) {
+          if (
+            this.verifyPrefixContinuity &&
+            this.offset > 0 &&
+            this.consumedPrefixHash !== undefined &&
+            (fdStat.mtimeNs !== this.lastStatMtimeNs || fdStat.ctimeNs !== this.lastStatCtimeNs)
+          ) {
+            verifyOpenFdPrefixSha256(this.fd!, this.offset, this.consumedPrefixHash.copy().digest());
+            this.lastStatMtimeNs = fdStat.mtimeNs;
+            this.lastStatCtimeNs = fdStat.ctimeNs;
+          }
           return;
         }
 
+        if (
+          this.verifyPrefixContinuity &&
+          this.offset > 0 &&
+          this.consumedPrefixHash !== undefined
+        ) {
+          verifyOpenFdPrefixSha256(this.fd!, this.offset, this.consumedPrefixHash.copy().digest());
+        }
+
+        let observedMtimeNs = fdStat.mtimeNs;
+        let observedCtimeNs = fdStat.ctimeNs;
         const readBuf = Buffer.allocUnsafe(
           Math.min(DEFAULT_STREAM_CHUNK_BYTES, fileSize - this.offset),
         );
@@ -858,11 +912,45 @@ export class JsonlFileTailer {
             throw err;
           }
           if (bytesRead <= 0) {
+            if (this.failOnShrink) {
+              failLost("Source file shrunk or reached premature EOF during live tailing");
+              return;
+            }
             break;
           }
-          this.offset += bytesRead;
+
+          const postFdStat = fstatSync(this.fd!, { bigint: true });
+          const postSize = parseExactStatSize(postFdStat.size);
+          if (
+            !postFdStat.isFile() ||
+            postFdStat.nlink === 0n ||
+            postFdStat.dev !== this.pinnedDev ||
+            postFdStat.ino !== this.pinnedIno ||
+            postSize === undefined
+          ) {
+            failLost("Source file changed during live tailing");
+            return;
+          }
+          if (this.failOnShrink && postSize < fileSize) {
+            failLost("Source file shrunk during live tailing");
+            return;
+          }
+          if (
+            this.verifyPrefixContinuity &&
+            this.offset > 0 &&
+            this.consumedPrefixHash !== undefined &&
+            (postFdStat.mtimeNs !== observedMtimeNs || postFdStat.ctimeNs !== observedCtimeNs)
+          ) {
+            verifyOpenFdPrefixSha256(this.fd!, this.offset, this.consumedPrefixHash.copy().digest());
+          }
+          observedMtimeNs = postFdStat.mtimeNs;
+          observedCtimeNs = postFdStat.ctimeNs;
+          this.lastStatMtimeNs = postFdStat.mtimeNs;
+          this.lastStatCtimeNs = postFdStat.ctimeNs;
 
           const incoming = readBuf.subarray(0, bytesRead);
+          this.consumedPrefixHash?.update(incoming);
+          this.offset += bytesRead;
           const lines: string[] = [];
           let cursor = 0;
           let nlIdx = incoming.indexOf(0x0a, cursor);
@@ -917,6 +1005,10 @@ export class JsonlFileTailer {
           }
         }
       } catch (err) {
+        if (err instanceof SourceLostError) {
+          failLost(err.message);
+          return;
+        }
         const error = err instanceof Error ? err : new Error(String(err));
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
           reportError(error);
@@ -957,6 +1049,9 @@ export class JsonlFileTailer {
     this.stopped = true;
     this.pendingChunks = [];
     this.pendingBytes = 0;
+    this.consumedPrefixHash = undefined;
+    this.lastStatMtimeNs = undefined;
+    this.lastStatCtimeNs = undefined;
     if (this.watcher) {
       this.watcher.close();
       this.watcher = undefined;

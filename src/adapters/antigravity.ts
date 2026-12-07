@@ -441,6 +441,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       offset: number;
       dev: bigint;
       ino: bigint;
+      prefixSha256: string;
       parser: AntigravitySessionParser;
     }
   >();
@@ -547,11 +548,15 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       }
       events.push(...recordEvents);
     });
+    const prefixSha256 = createHash("sha256")
+      .update(content.subarray(0, handoffOffset))
+      .digest("hex");
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
       dev,
       ino,
+      prefixSha256,
       parser,
     });
     return events;
@@ -600,69 +605,89 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       pinnedDev: expectedDev,
       pinnedIno: expectedIno,
       startOffset: session.startOffset ?? handoff?.offset,
+      expectedPrefixSha256: handoff?.prefixSha256,
+      verifyPrefixContinuity: true,
     });
-    if (!sameFile(lstatSync(path, { bigint: true }), stat)) {
-      tailer.stop();
-      throw new SourceLostError("Antigravity transcript changed before live tailing");
-    }
     let stopped = false;
     let starting = true;
     let startupError: Error | undefined;
-    const fail = (error: Error) => {
-      if (stopped) return;
-      stopped = true;
-      tailer.stop();
-      if (starting) {
-        startupError ??= error;
-        return;
-      }
-      onError?.(error);
-    };
-    const stop = tailer.start((line) => {
-      if (stopped) return;
+    let stop: (() => void) | undefined;
+    try {
+      let currentStat: BigIntStats;
       try {
-        const current = checkedSource(source, root);
-        if (current.path !== path || !sameFile(current.stat, stat)) {
-          throw new SourceLostError("Antigravity transcript changed during live tailing");
+        currentStat = lstatSync(path, { bigint: true });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          throw new SourceLostError("Antigravity transcript disappeared before live tailing");
         }
-      } catch (error) {
-        fail(error instanceof Error ? error : new Error(String(error)));
-        return;
+        throw err;
       }
-      if (canonicalWorkspaceRoot !== undefined) {
-        const rawPaths = extractAntigravityRawLinePaths(line);
-        if (rawPaths.length > 0) {
-          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
-          if (!rawCheck.allowed) {
-            fail(new WorkspaceDriftError(rawCheck.offendingPath));
+      if (!sameFile(currentStat, stat)) {
+        throw new SourceLostError("Antigravity transcript changed before live tailing");
+      }
+      const fail = (error: Error) => {
+        if (stopped) return;
+        stopped = true;
+        tailer.stop();
+        if (starting) {
+          startupError ??= error;
+          return;
+        }
+        onError?.(error);
+      };
+      stop = tailer.start((line) => {
+        if (stopped) return;
+        try {
+          const current = checkedSource(source, root);
+          if (current.path !== path || !sameFile(current.stat, stat)) {
+            throw new SourceLostError("Antigravity transcript changed during live tailing");
+          }
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+          return;
+        }
+        if (canonicalWorkspaceRoot !== undefined) {
+          const rawPaths = extractAntigravityRawLinePaths(line);
+          if (rawPaths.length > 0) {
+            const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+            if (!rawCheck.allowed) {
+              fail(new WorkspaceDriftError(rawCheck.offendingPath));
+              return;
+            }
+          }
+        }
+        const recordEvents = parser.parseLine(line);
+        if (recordEvents.length === 0) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            fail(new WorkspaceDriftError(check.offendingPath));
             return;
           }
         }
-      }
-      const recordEvents = parser.parseLine(line);
-      if (recordEvents.length === 0) return;
-      if (canonicalWorkspaceRoot !== undefined) {
-        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-        if (!check.allowed) {
-          fail(new WorkspaceDriftError(check.offendingPath));
-          return;
+        for (const event of recordEvents) {
+          if (stopped) break;
+          onEvent(event);
         }
+      }, fail);
+      starting = false;
+      // start() may detect a change in its synchronous first drain.
+      if (startupError) {
+        throw startupError;
       }
-      for (const event of recordEvents) {
-        if (stopped) break;
-        onEvent(event);
+      if (stopped) stop();
+    } catch (err) {
+      stopped = true;
+      if (stop) {
+        stop();
+      } else {
+        tailer.stop();
       }
-    }, fail);
-    starting = false;
-    // start() may detect a change in its synchronous first drain.
-    if (startupError) {
-      stop();
-      throw startupError;
+      throw err;
     }
-    if (stopped) stop();
     return () => {
       stopped = true;
-      stop();
+      stop?.();
     };
   }
 }

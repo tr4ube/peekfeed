@@ -741,6 +741,74 @@ export async function runShare(
     );
   }
 
+  // Capture ONE canonical workspace path + 64-bit (dev, ino) pin BEFORE any discovery,
+  // .env redaction literal loading, server startup, or tunnel startup so a workspace symlink
+  // swap during startup can never cause WorkspaceSensorAdapter (or any live source) to share
+  // a different directory than the one whose redaction literals were loaded.
+  let pinnedCliWorkspace:
+    | {
+        configuredDir: string;
+        canonicalRoot: string;
+        dev: bigint;
+        ino: bigint;
+      }
+    | undefined;
+  if (!isDemo) {
+    let canonicalRoot: string;
+    let wsStat: BigIntStats;
+    try {
+      canonicalRoot = canonicalizeWorkspaceRoot(workspaceDir);
+      wsStat = lstatSync(canonicalRoot, { bigint: true });
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    let recheckedReal: string;
+    try {
+      recheckedReal = realpathSync.native(workspaceDir);
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (recheckedReal !== canonicalRoot) {
+      throw new SourceLostError("Selected workspace directory changed");
+    }
+    pinnedCliWorkspace = {
+      configuredDir: workspaceDir,
+      canonicalRoot,
+      dev: wsStat.dev,
+      ino: wsStat.ino,
+    };
+  }
+
+  const verifyCliWorkspacePin = () => {
+    if (!pinnedCliWorkspace) return;
+    let configuredReal: string;
+    try {
+      configuredReal = realpathSync.native(pinnedCliWorkspace.configuredDir);
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (configuredReal !== pinnedCliWorkspace.canonicalRoot) {
+      throw new SourceLostError("Selected workspace directory changed");
+    }
+    verifyPinnedWorkspaceIdentity(
+      pinnedCliWorkspace.canonicalRoot,
+      pinnedCliWorkspace.dev,
+      pinnedCliWorkspace.ino,
+    );
+    let recheckedReal: string;
+    try {
+      recheckedReal = realpathSync.native(pinnedCliWorkspace.configuredDir);
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (recheckedReal !== pinnedCliWorkspace.canonicalRoot) {
+      throw new SourceLostError("Selected workspace directory changed");
+    }
+  };
+
   // Zero-Patch Nonce Bind: let the host agent echo a random nonce once to auto-pin its exact session log.
   if (bindMode && !sessionPath && !isDemo && !workspaceLiveOnly) {
     const nonce = generateBindNonce();
@@ -810,15 +878,31 @@ export async function runShare(
   }
 
   const now = Date.now();
-  const redactionWorkspace = boundWorkspaceDir ?? workspaceDir;
-  const envLiterals = Array.from(
-    new Set([
-      ...loadEnvLiteralsFromDirectory(workspaceDir),
-      ...(boundWorkspaceDir && boundWorkspaceDir !== workspaceDir
-        ? loadEnvLiteralsFromDirectory(boundWorkspaceDir)
-        : []),
-    ]),
-  );
+  verifyCliWorkspacePin();
+  const pinnedEnvWorkspace = pinnedCliWorkspace?.canonicalRoot ?? workspaceDir;
+  const redactionWorkspace = boundWorkspaceDir ?? pinnedEnvWorkspace;
+  const primaryEnvLiterals = loadEnvLiteralsFromDirectory(pinnedEnvWorkspace);
+  verifyCliWorkspacePin();
+  let boundEnvLiterals: string[] = [];
+  if (boundWorkspaceDir && boundWorkspaceDir !== pinnedEnvWorkspace) {
+    if (selectedSession) {
+      verifyPinnedWorkspaceIdentity(
+        boundWorkspaceDir,
+        selectedSession.wsDev,
+        selectedSession.wsIno,
+      );
+    }
+    boundEnvLiterals = loadEnvLiteralsFromDirectory(boundWorkspaceDir);
+    if (selectedSession) {
+      verifyPinnedWorkspaceIdentity(
+        boundWorkspaceDir,
+        selectedSession.wsDev,
+        selectedSession.wsIno,
+      );
+    }
+    verifyCliWorkspacePin();
+  }
+  const envLiterals = Array.from(new Set([...primaryEnvLiterals, ...boundEnvLiterals]));
   const hostToken = randomBytes(24).toString("hex");
   const effectiveAgent = workspaceLiveOnly ? "workspace" : agent;
   const publisherKind = effectiveAgent === "claude" || effectiveAgent === "codex" ? effectiveAgent : "custom";
@@ -951,6 +1035,7 @@ export async function runShare(
   };
 
   try {
+    verifyCliWorkspacePin();
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
       transportHandle = await adapter.start({ localPort: guestStarted.port, streamId: session.id });
@@ -976,6 +1061,8 @@ export async function runShare(
     } else if (tunnelMode !== "none") {
       throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
     }
+
+    verifyCliWorkspacePin();
 
     if (transportHandle) {
       guestSidecar.setPublicBaseUrl(transportHandle.publicUrl);
@@ -1017,6 +1104,7 @@ export async function runShare(
         adapterStops.push(stopT3);
       }
     } else if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
+      verifyCliWorkspacePin();
       const stopTranscript = await attachTranscriptShareSource(
         {
           agent,
@@ -1026,8 +1114,8 @@ export async function runShare(
           pinnedIno: selectedSession?.ino,
           requireCanonicalPath: selectedSession !== undefined,
           boundWorkspaceDir,
-          pinnedWsDev: selectedSession?.wsDev,
-          pinnedWsIno: selectedSession?.wsIno,
+          pinnedWsDev: selectedSession?.wsDev ?? (boundWorkspaceDir ? undefined : pinnedCliWorkspace?.dev),
+          pinnedWsIno: selectedSession?.wsIno ?? (boundWorkspaceDir ? undefined : pinnedCliWorkspace?.ino),
           workspaceRoot: redactionWorkspace,
           antigravityBrainDir: selectedSession ? antigravityBrainDir : undefined,
           pollIntervalMs: Number.isFinite(pollMs) && pollMs! > 0 ? pollMs : undefined,
@@ -1036,6 +1124,12 @@ export async function runShare(
           shareAll,
           onEvent: (ev) => {
             if (fatalAdapterError) return;
+            try {
+              verifyCliWorkspacePin();
+            } catch (err) {
+              stopShareForFatalError(err instanceof Error ? err : new SourceLostError(String(err)));
+              return;
+            }
             session.ingest(ev);
           },
           onError: reportAdapterError,
@@ -1045,54 +1139,35 @@ export async function runShare(
     }
 
     if (withWorkspace && !isDemo) {
-      const resolvedWorkspaceDir = resolve(workspaceDir);
-      let canonicalSensorRoot: string;
-      let sensorWsStat: BigIntStats;
-      try {
-        canonicalSensorRoot = canonicalizeWorkspaceRoot(resolvedWorkspaceDir);
-        sensorWsStat = lstatSync(canonicalSensorRoot, { bigint: true });
-      } catch {
+      if (!pinnedCliWorkspace) {
         throw new SourceLostError("Selected workspace directory is no longer accessible");
       }
-      if (sensorWsStat.isSymbolicLink() || !sensorWsStat.isDirectory()) {
-        throw new SourceLostError("Selected workspace directory is no longer accessible");
-      }
-      const ensureSensorWorkspacePin = () => {
-        let configuredReal: string;
-        try {
-          configuredReal = realpathSync.native(resolvedWorkspaceDir);
-        } catch {
-          throw new SourceLostError("Selected workspace directory is no longer accessible");
-        }
-        if (configuredReal !== canonicalSensorRoot) {
-          throw new SourceLostError("Selected workspace directory changed");
-        }
-        verifyPinnedWorkspaceIdentity(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino);
-      };
-      ensureSensorWorkspacePin();
+      verifyCliWorkspacePin();
+      const canonicalSensorRoot = pinnedCliWorkspace.canonicalRoot;
       const sensor = new WorkspaceSensorAdapter({
         workspaceDir: canonicalSensorRoot,
-        configuredWorkspaceDir: resolvedWorkspaceDir,
-        expectedRootDev: sensorWsStat.dev,
-        expectedRootIno: sensorWsStat.ino,
+        configuredWorkspaceDir: pinnedCliWorkspace.configuredDir,
+        expectedRootDev: pinnedCliWorkspace.dev,
+        expectedRootIno: pinnedCliWorkspace.ino,
         includePaths: !countsOnly,
       });
       const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(canonicalSensorRoot);
       if (shareAll) {
         const dirty = await sensor.readHistory(sensorDescriptor);
-        ensureSensorWorkspacePin();
+        verifyCliWorkspacePin();
         const dirtyCheck = checkRecordBatchContainment(dirty, canonicalSensorRoot);
         if (!dirtyCheck.allowed) {
           throw new WorkspaceDriftError(dirtyCheck.offendingPath);
         }
         session.ingestBatch(dirty);
       }
+      verifyCliWorkspacePin();
       const stopSensor = await sensor.watch(
         sensorDescriptor,
         (ev) => {
           if (fatalAdapterError) return;
           try {
-            ensureSensorWorkspacePin();
+            verifyCliWorkspacePin();
           } catch (err) {
             stopShareForFatalError(err instanceof Error ? err : new SourceLostError(String(err)));
             return;
@@ -1108,6 +1183,7 @@ export async function runShare(
       );
       adapterStops.push(stopSensor);
     }
+    verifyCliWorkspacePin();
     if (fatalAdapterError) {
       throw fatalAdapterError;
     }

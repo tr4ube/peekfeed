@@ -555,19 +555,32 @@ function configuredWorkspaceMatchesPin(
   }
 }
 
-function readBoundedFromOpenFd(
+export function readBoundedFromOpenFd(
   fd: number,
   maxBytes: number,
+  options?: { exactBytes?: boolean },
 ): { buffer: Buffer; bytesRead: number; sha256: string } {
-  if (maxBytes <= 0) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new SourceLostError("Source file read length is invalid");
+  }
+  const preStat = fstatSync(fd, { bigint: true });
+  const preSize = parseExactStatSize(preStat.size);
+  if (!preStat.isFile() || preStat.nlink === 0n || preSize === undefined) {
+    throw new SourceLostError("Source file is no longer accessible");
+  }
+  if (options?.exactBytes && preSize < maxBytes) {
+    throw new SourceLostError("Source file shrunk before read completed");
+  }
+  const expectedBytes = Math.min(preSize, maxBytes);
+  if (expectedBytes <= 0) {
     const empty = Buffer.alloc(0);
     return { buffer: empty, bytesRead: 0, sha256: createHash("sha256").update(empty).digest("hex") };
   }
   const chunks: Buffer[] = [];
   let total = 0;
-  const chunkSize = Math.min(64 * 1024, maxBytes);
-  while (total < maxBytes) {
-    const toRead = Math.min(chunkSize, maxBytes - total);
+  const chunkSize = Math.min(64 * 1024, expectedBytes);
+  while (total < expectedBytes) {
+    const toRead = Math.min(chunkSize, expectedBytes - total);
     const buf = Buffer.allocUnsafe(toRead);
     let n: number;
     try {
@@ -578,9 +591,24 @@ function readBoundedFromOpenFd(
       }
       throw err;
     }
-    if (n <= 0) break;
+    if (n <= 0) {
+      throw new SourceLostError("Source file shrunk or reached premature EOF during read");
+    }
     chunks.push(n === toRead ? buf : buf.subarray(0, n));
     total += n;
+  }
+  const postStat = fstatSync(fd, { bigint: true });
+  const postSize = parseExactStatSize(postStat.size);
+  if (
+    !postStat.isFile() ||
+    postStat.nlink === 0n ||
+    postStat.dev !== preStat.dev ||
+    postStat.ino !== preStat.ino ||
+    postSize === undefined ||
+    postSize < preSize ||
+    (options?.exactBytes && postSize < maxBytes)
+  ) {
+    throw new SourceLostError("Source file shrunk or changed during read");
   }
   const all = Buffer.concat(chunks, total);
   return {
@@ -1096,6 +1124,8 @@ export class PeekfeedLauncherServer {
     dev: bigint;
     ino: bigint;
     canonicalWorkspaceRoot: string;
+    wsDev: bigint;
+    wsIno: bigint;
   } {
     const { session } = candidate;
     if (
@@ -1495,7 +1525,11 @@ export class PeekfeedLauncherServer {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
               throw new HttpError(409, "stale_selection", "source_shrunk");
             }
-            const { buffer, bytesRead, sha256 } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
+            const { buffer, bytesRead, sha256 } = readBoundedFromOpenFd(
+              openFd,
+              boundPreview.maxByteOffset,
+              { exactBytes: true },
+            );
             // Bind to previewed CONTENT, not just offset/inode: same-length in-place rewrites must fail
             // BEFORE any event is ingested.
             if (bytesRead !== boundPreview.maxByteOffset || !sha256HexEqual(sha256, boundPreview.contentSha256)) {
@@ -1823,7 +1857,21 @@ export class PeekfeedLauncherServer {
           "preview_too_large",
         );
       }
-      ({ buffer, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
+      try {
+        ({ buffer, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(
+          opened.fd,
+          opened.size,
+          { exactBytes: true },
+        ));
+      } catch (err) {
+        if (err instanceof SourceLostError) {
+          throw new HttpError(409, "stale_selection", "source_changed");
+        }
+        throw err;
+      }
+      if (bytesRead !== opened.size) {
+        throw new HttpError(409, "stale_selection", "source_changed");
+      }
     } finally {
       try {
         closeSync(opened.fd);
@@ -1888,15 +1936,16 @@ export class PeekfeedLauncherServer {
 
     const redactedEvents = tempSession.getHostPreviewEvents({ limit: 500 });
     const sampleLines = redactedEvents.slice(-5).map((ev) => {
+      const payload = ev.payload as unknown as Record<string, unknown>;
       const payloadText =
-        typeof ev.payload.text === "string"
-          ? ev.payload.text
-          : typeof ev.payload.goal === "string"
-            ? ev.payload.goal
-            : typeof ev.payload.summary === "string"
-              ? ev.payload.summary
-              : typeof ev.payload.filePath === "string"
-                ? `${ev.kind}: ${ev.payload.filePath}`
+        typeof payload.text === "string"
+          ? payload.text
+          : typeof payload.goal === "string"
+            ? payload.goal
+            : typeof payload.summary === "string"
+              ? payload.summary
+              : typeof payload.filePath === "string"
+                ? `${ev.kind}: ${payload.filePath}`
                 : ev.kind;
       const singleLine = payloadText.replace(/\s+/g, " ").trim().slice(0, 180);
       return `[${ev.kind}] ${singleLine}`;

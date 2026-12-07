@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
@@ -742,6 +743,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       offset: number;
       dev: bigint;
       ino: bigint;
+      prefixSha256: string;
       parser: ClaudeSessionParser;
     }
   >();
@@ -832,11 +834,15 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       }
       events.push(...recordEvents);
     });
+    const prefixSha256 = createHash("sha256")
+      .update(content.subarray(0, handoffOffset))
+      .digest("hex");
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
       dev,
       ino,
+      prefixSha256,
       parser,
     });
     return events;
@@ -877,6 +883,8 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       pinnedDev: session.pinnedDev ?? handoff?.dev,
       pinnedIno: session.pinnedIno ?? handoff?.ino,
       startOffset: session.startOffset ?? handoff?.offset,
+      expectedPrefixSha256: handoff?.prefixSha256,
+      verifyPrefixContinuity: true,
     });
     let stopped = false;
     let starting = true;
