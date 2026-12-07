@@ -393,16 +393,17 @@ test("guest countdown follows pings and checks server status before closing an i
     disclosure: { level: "activity_plus_chat" },
   });
   const fakeFetch = async (url: string, opts?: RequestInit) => {
-    if (url === "/api/info") {
+    const parsed = new URL(url, shareUrl);
+    if (parsed.pathname === "/api/info") {
       return Response.json({ state: "active", admissionMode: "auto", remainingMs: 10_000 });
     }
-    if (url === "/api/knock") {
+    if (parsed.pathname === "/api/knock") {
       return Response.json({ guestId: "viewer", guestToken: "synthetic-guest-token", state: "approved" });
     }
-    if (url.startsWith("/api/stream/events?")) {
+    if (parsed.pathname === "/api/stream/events") {
       return Response.json({ events: [], nextCursor: 0 });
     }
-    if (url === "/api/stream/status") {
+    if (parsed.pathname === "/api/stream/status") {
       expect(new Headers(opts?.headers).get("authorization")).toBe("Bearer synthetic-guest-token");
       statusRequests++;
       return respondToStatus ? respondToStatus() : status();
