@@ -1646,7 +1646,23 @@ export function evaluateScope(
     const within = (path: string, relativeTo?: string) =>
       isPathWithin(path, repoFilter, relativeTo, workspaceRoot, options);
     const targets = explicitResult.targets;
-    if (!targets.every((path) => within(path, eventRoot))) {
+    const workspaceTargets = event.context?.workspacePathTargets;
+    if (workspaceTargets !== undefined) {
+      if (!Array.isArray(workspaceTargets)) return { allowed: false, reason: "repo_mismatch" };
+      for (const path of workspaceTargets) {
+        if (typeof path !== "string" || !within(path)) {
+          return { allowed: false, reason: "repo_mismatch" };
+        }
+      }
+    }
+    const fileTargetBase = event.context?.fileTargetBase;
+    if (fileTargetBase != null && (typeof fileTargetBase !== "string" || fileTargetBase.length === 0)) {
+      return { allowed: false, reason: "repo_mismatch" };
+    }
+    const targetBase = event.kind === "message" || fileTargetBase === undefined
+      ? eventRoot
+      : fileTargetBase ?? undefined;
+    if (!targets.every((path) => within(path, targetBase))) {
       return { allowed: false, reason: "repo_mismatch" };
     }
     const requiresSessionContext = event.kind === "message" || targets.length === 0;

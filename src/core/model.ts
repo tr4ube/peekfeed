@@ -122,6 +122,13 @@ export interface EventContext {
    * Internal-only metadata for drift and blocklist checks; never projected to viewers.
    */
   extraPaths?: string[];
+  /** Additional absolute or workspace-relative file targets. Internal-only. */
+  workspacePathTargets?: string[];
+  /**
+   * Base for relative filePath and touchedFiles values, interpreted from the workspace
+   * when relative. Null selects the workspace root. Omission uses repoPath. Internal-only.
+   */
+  fileTargetBase?: string | null;
   /**
    * Additional observed commands (e.g. withheld pre-cutoff commands or alternate shell-wrapper
    * spellings beyond `command`). Internal-only metadata for blocklist checks; never projected to viewers.

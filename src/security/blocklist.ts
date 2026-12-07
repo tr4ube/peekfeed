@@ -2031,6 +2031,11 @@ export class PathSourceBlocklist {
     return workspaceRoot;
   }
 
+  resolveFileTargetBasePath(event: RawAgentEvent, workspaceRoot = this.workspaceRoot): string | undefined {
+    const base = event.context?.fileTargetBase;
+    return base === undefined ? this.resolveEventBasePath(event, workspaceRoot) : base ?? workspaceRoot;
+  }
+
   /**
    * Checks a path against deny rules across three representations:
    * (a) original spelling (both raw literal and trimmed/tilde-expanded, preserving traversal),
@@ -2039,8 +2044,8 @@ export class PathSourceBlocklist {
    * (c) canonical destination on disk via realpath/ancestor resolution (catching symlinks to denied
    *     targets and failing closed on unverifiable filesystem errors such as EACCES/ELOOP).
    */
-  isBlockedPath(filePath: string, basePath?: string): boolean {
-    return this.isBlockedPathInternal(filePath, basePath, false);
+  isBlockedPath(filePath: string, basePath?: string, workspaceRoot = this.workspaceRoot): boolean {
+    return this.isBlockedPathInternal(filePath, basePath, false, workspaceRoot);
   }
 
   isBlockedResolvedPath(path: string, options: BlocklistResolveOptions = {}): boolean {
@@ -2542,6 +2547,21 @@ export class PathSourceBlocklist {
         }
       }
     }
+    const workspaceTargets = event.context?.workspacePathTargets;
+    if (workspaceTargets !== undefined) {
+      if (!Array.isArray(workspaceTargets)) return { blocked: true, reason: "blocked_path" };
+      for (const path of workspaceTargets) {
+        if (this.isBlockedStructuredPath(path, workspaceRoot, workspaceRoot)) {
+          return { blocked: true, reason: "blocked_path" };
+        }
+      }
+    }
+    const fileTargetBase = event.context?.fileTargetBase;
+    if (fileTargetBase != null && fileTargetBase !== event.context?.repoPath &&
+        this.isBlockedStructuredPath(fileTargetBase, workspaceRoot, workspaceRoot)) {
+      return { blocked: true, reason: "blocked_path" };
+    }
+    const fileBase = this.resolveFileTargetBasePath(event, workspaceRoot);
     const commandBases = new Set<string>();
     for (const extra of event.context?.extraPaths ?? []) {
       commandBases.add(extra);
@@ -2575,14 +2595,14 @@ export class PathSourceBlocklist {
     }
 
     if (event.kind === "file_change") {
-      if (this.isBlockedStructuredPath(event.filePath, eventBasePath, workspaceRoot)) {
+      if (this.isBlockedStructuredPath(event.filePath, fileBase, workspaceRoot)) {
         return { blocked: true, reason: "blocked_path" };
       }
       return { blocked: false };
     }
 
     if (event.kind === "tool_call") {
-      if (event.filePath !== undefined && this.isBlockedStructuredPath(event.filePath, eventBasePath, workspaceRoot)) {
+      if (event.filePath !== undefined && this.isBlockedStructuredPath(event.filePath, fileBase, workspaceRoot)) {
         return { blocked: true, reason: "blocked_path" };
       }
       if (
@@ -2601,7 +2621,7 @@ export class PathSourceBlocklist {
           return { blocked: true, reason: "blocked_path" };
         }
         for (let i = 0; i < touchedFiles.length; i += 1) {
-          if (this.isBlockedStructuredPath(touchedFiles[i], eventBasePath, workspaceRoot)) {
+          if (this.isBlockedStructuredPath(touchedFiles[i], fileBase, workspaceRoot)) {
             return { blocked: true, reason: "blocked_path" };
           }
         }

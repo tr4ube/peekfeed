@@ -2154,16 +2154,25 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
     },
   );
 
-  test("post-cutoff completion after clone resolves its file against a relative cwd once", () => {
+  test("post-cutoff completion after clone resolves all file targets against their relative cwd once", () => {
     const root = mkdtempSync(join(tmpdir(), "peekfeed-codex-relative-cutoff-"));
     const workspace = join(root, "workspace");
-    const resultPath = join(workspace, "src", "result.ts");
-    const outside = join(root, "outside.ts");
+    const relativeDir = join(workspace, "src");
+    const resultPath = join(relativeDir, "result.ts");
+    const outside = join(root, ".env");
     try {
-      mkdirSync(join(workspace, "src", "src"), { recursive: true });
+      mkdirSync(join(relativeDir, "src"), { recursive: true });
+      writeFileSync(join(relativeDir, "main.ts"), "synthetic main");
       writeFileSync(resultPath, "synthetic result");
       writeFileSync(outside, "synthetic outside target");
-      symlinkSync(outside, join(workspace, "src", "src", "result.ts"));
+      for (const path of [
+        join(workspace, "result.ts"),
+        join(relativeDir, "src", "result.ts"),
+        join(workspace, "main.ts"),
+        join(relativeDir, "src", "main.ts"),
+      ]) {
+        symlinkSync(outside, path);
+      }
       const parser = new CodexSessionParser({ sinceTs: 1_000 });
       const start = {
         type: "event_msg",
@@ -2174,17 +2183,23 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
       const end = {
         type: "event_msg",
         timestamp: 1_001,
-        payload: { type: "exec_command_end", call_id: "relative-cutoff", file_path: "result.ts", stdout: "Synthetic result" },
+        payload: {
+          type: "exec_command_end",
+          call_id: "relative-cutoff",
+          file_path: "main.ts",
+          touched_files: ["result.ts"],
+          stdout: "Synthetic result",
+        },
       };
       const [completion] = feed(parser.clone(), end);
       expect(completion).toMatchObject({
         kind: "tool_call",
-        filePath: "result.ts",
-        context: { repoPath: "src" },
+        filePath: "main.ts",
+        context: { repoPath: "src", workspacePathTargets: [join("src", "result.ts")] },
       });
-      expect(completion!.context?.extraPaths).toContain(join("src", "prior.ts"));
-      expect(completion!.context?.extraPaths).not.toContain(join("src", "result.ts"));
+      expect(completion!.context?.extraPaths).toEqual([join("src", "prior.ts"), "prior.ts"]);
       expect(verifyEventWorkspaceContainment(completion!, workspace)).toEqual({ allowed: true });
+      expect(evaluateScope(completion!, scope(workspace), { workspaceRoot: workspace })).toEqual({ allowed: true });
 
       const sessionOptions = {
         publisher: { kind: "codex" },
@@ -2193,55 +2208,117 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
         workspaceRoot: workspace,
       } as const;
       expect(new SharedStreamSession(sessionOptions).ingest(completion!)).toMatchObject({ status: "emitted" });
-      for (const extraDenyPatterns of [["src/result.ts"], ["src/prior.ts"]]) {
-        const restricted = new SharedStreamSession({
-          ...sessionOptions,
-          blocklist: { extraDenyPatterns },
-        });
+      for (const path of ["src/main.ts", "src/result.ts", "src/prior.ts"]) {
+        const blocklist = { extraDenyPatterns: [path] };
+        const restricted = new SharedStreamSession({ ...sessionOptions, blocklist });
         expect(restricted.ingest(completion!)).toEqual({ status: "dropped", reason: "blocked_path" });
+        expect(verifyEventWorkspaceContainment(completion!, workspace, {
+          blocklist: new PathSourceBlocklist(blocklist),
+        })).toMatchObject({ allowed: false, reason: "blocked_path" });
       }
+
+      // Legacy callers still get containment checks from both bases for plain extraPaths.
+      for (const extraPath of ["result.ts", join("src", "result.ts")]) {
+        expect(verifyEventWorkspaceContainment({
+          ...completion!,
+          context: { ...completion!.context, extraPaths: [extraPath] },
+        }, workspace)).toEqual({ allowed: false, reason: "workspace_drift", offendingPath: extraPath });
+      }
+
+      // A cwd learned after the start can supply the completion file's base independently of repoPath.
+      const cwdAfterStart = new CodexSessionParser({ sinceTs: 1_000 });
+      feed(cwdAfterStart, { ...start, payload: { ...start.payload, cwd: undefined, file_path: undefined } });
+      feed(cwdAfterStart, { type: "turn_context", timestamp: 1_000, payload: { cwd: "src" } });
+      const [withLaterCwd] = feed(cwdAfterStart.clone(), end);
+      expect(withLaterCwd).toMatchObject({ filePath: "main.ts", context: { fileTargetBase: "src" } });
+      expect(withLaterCwd!.context?.repoPath).toBeUndefined();
+      expect(verifyEventWorkspaceContainment(withLaterCwd!, workspace)).toEqual({ allowed: true });
+      expect(new SharedStreamSession(sessionOptions).ingest(withLaterCwd!)).toMatchObject({ status: "emitted" });
+
+      const subagent = new CodexSessionParser({ sinceTs: 1_000 });
+      feed(subagent, {
+        type: "response_item",
+        timestamp: 1_000,
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: "relative-subagent",
+          arguments: JSON.stringify({ workdir: "src" }),
+        },
+      });
+      const [subagentDone] = feed(subagent.clone(), {
+        type: "response_item",
+        timestamp: 1_001,
+        payload: {
+          type: "function_call_output",
+          call_id: "relative-subagent",
+          touched_files: ["result.ts"],
+          output: "Synthetic subagent result",
+        },
+      });
+      expect(subagentDone).toMatchObject({ status: "done", touchedFiles: [join("src", "result.ts")] });
+      expect(verifyEventWorkspaceContainment(subagentDone!, workspace)).toEqual({ allowed: true });
+      expect(new SharedStreamSession(sessionOptions).ingest(subagentDone!)).toMatchObject({ status: "emitted" });
 
       const [dotenvCompletion] = feed(parser.clone(), {
         ...end,
-        payload: { ...end.payload, file_path: ".env" },
+        payload: { ...end.payload, touched_files: [".env"] },
       });
       expect(new SharedStreamSession(sessionOptions).ingest(dotenvCompletion!)).toEqual({
         status: "dropped",
         reason: "blocked_path",
       });
 
+      // A pre-cutoff completion copy contributes its own target even when the live copy omits it.
       const noStartFile = new CodexSessionParser({ sinceTs: 1_000 });
       feed(noStartFile, { ...start, payload: { ...start.payload, file_path: undefined } });
-      const [firstFileAtCompletion] = feed(noStartFile.clone(), end);
-      expect(verifyEventWorkspaceContainment(firstFileAtCompletion!, workspace)).toEqual({ allowed: true });
-
-      // An independently observed copy of the composed path retains its original checks.
-      feed(noStartFile, { ...end, timestamp: 999 });
+      feed(noStartFile, {
+        ...end,
+        timestamp: 999,
+        payload: { ...end.payload, file_path: "earlier.ts", touched_files: [] },
+      });
       const [withPriorCopy] = feed(noStartFile.clone(), end);
-      expect(withPriorCopy!.context?.extraPaths).toContain(join("src", "result.ts"));
+      expect(withPriorCopy!.context?.workspacePathTargets).toContain(join("src", "earlier.ts"));
+      expect(new SharedStreamSession({
+        ...sessionOptions,
+        blocklist: { extraDenyPatterns: ["src/earlier.ts"] },
+      }).ingest(withPriorCopy!)).toEqual({ status: "dropped", reason: "blocked_path" });
+      symlinkSync(outside, join(relativeDir, "earlier.ts"));
+      expect(verifyEventWorkspaceContainment(withPriorCopy!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join("src", "earlier.ts"),
+      });
 
-      // The older workspace-relative evidence still matters when it matches the new display path.
+      // The earlier start's workspace-relative evidence survives even when it matches the display path.
       const [sameSpelling] = feed(parser.clone(), {
         ...end,
         payload: { ...end.payload, file_path: "src/prior.ts" },
       });
       expect(sameSpelling).toMatchObject({ kind: "tool_call", filePath: "src/prior.ts" });
-      expect(sameSpelling!.context?.extraPaths).toContain(join("src", "prior.ts"));
-      symlinkSync(outside, join(workspace, "src", "prior.ts"));
+      symlinkSync(outside, join(relativeDir, "prior.ts"));
       expect(verifyEventWorkspaceContainment(sameSpelling!, workspace)).toEqual({
         allowed: false,
         reason: "workspace_drift",
         offendingPath: join("src", "prior.ts"),
       });
 
-      rmSync(join(workspace, "src", "prior.ts"));
-      rmSync(join(workspace, "src", "src", "result.ts"));
+      rmSync(join(relativeDir, "prior.ts"));
       rmSync(resultPath);
       symlinkSync(outside, resultPath);
       expect(verifyEventWorkspaceContainment(completion!, workspace)).toEqual({
         allowed: false,
         reason: "workspace_drift",
-        offendingPath: "result.ts",
+        offendingPath: join("src", "result.ts"),
+      });
+      rmSync(resultPath);
+      writeFileSync(resultPath, "synthetic result");
+      rmSync(join(relativeDir, "main.ts"));
+      symlinkSync(outside, join(relativeDir, "main.ts"));
+      expect(verifyEventWorkspaceContainment(completion!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "main.ts",
       });
     } finally {
       rmSync(root, { recursive: true, force: true });

@@ -751,8 +751,12 @@ interface CallTrack {
   firstExplicitDir?: string;
   /** Distinct EFFECTIVE directories (implicit session cwd or explicit workdir) of all starts. */
   observedDirs: string[];
-  /** Distinct file paths any start named, each resolved against its own start's directory. */
+  /** File targets from starts and absolute file targets from completions. */
   observedFiles: string[];
+  /** Workspace-relative file targets supplied by completions. */
+  completionRelativeFiles?: string[];
+  /** First completion file, composed against its own base for historical display. */
+  primaryCompletionFile?: string;
   /** Distinct raw command spellings observed across starts/completions for this call_id. */
   observedCommands: string[];
   /** Non-empty parsed command observed for this call_id (merged across mirrored starts and exec_command_end). */
@@ -767,6 +771,7 @@ interface CallTrack {
   nameFromEligible: boolean;
   /** File path supplied by an eligible record (safe for public display). */
   eligibleFilePath?: string;
+  eligibleFileBase?: string | null;
   /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named; the lists are incomplete. */
   overflowed: boolean;
   /** True once `finishToolCall` completed this call cleanly (distinguishes ordinary rollover from incomplete eviction). */
@@ -1027,7 +1032,10 @@ function normalizeCodexCap(value: number | undefined, fallback: number): number 
 /** Add a path to one of a track's lists, flagging overflow instead of growing past the cap. */
 function recordObserved(track: CallTrack, list: string[], path: string): void {
   if (list.includes(path)) return;
-  if (track.observedDirs.length + track.observedFiles.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+  if (
+    track.observedDirs.length + track.observedFiles.length + (track.completionRelativeFiles?.length ?? 0)
+      >= MAX_OBSERVED_PATHS_PER_CALL
+  ) {
     track.overflowed = true;
     return;
   }
@@ -1048,6 +1056,7 @@ function recordObservedCommand(track: CallTrack, rawCommand: string): void {
 function cloneContext(context: EventContext): EventContext {
   const copy: EventContext = { ...context };
   if (context.extraPaths) copy.extraPaths = [...context.extraPaths];
+  if (context.workspacePathTargets) copy.workspacePathTargets = [...context.workspacePathTargets];
   if (context.extraCommands) copy.extraCommands = [...context.extraCommands];
   return copy;
 }
@@ -1480,6 +1489,7 @@ export class CodexSessionParser {
           ...track,
           observedDirs: [...track.observedDirs],
           observedFiles: [...track.observedFiles],
+          completionRelativeFiles: track.completionRelativeFiles && [...track.completionRelativeFiles],
           observedCommands: [...track.observedCommands],
           emittedEligiblePaths: track.emittedEligiblePaths && new Set(track.emittedEligiblePaths),
           emittedDatedPaths: track.emittedDatedPaths && new Set(track.emittedDatedPaths),
@@ -1597,6 +1607,7 @@ export class CodexSessionParser {
       call.track.nameFromEligible = false;
       call.track.eligibleName = undefined;
       call.track.eligibleFilePath = undefined;
+      call.track.eligibleFileBase = undefined;
     }
     for (const sub of this.pendingSubagents.values()) {
       sub.eligibleTitle = undefined;
@@ -2231,6 +2242,9 @@ export class CodexSessionParser {
     }
     // A retry carries the call's full path evidence, even when it supplies its own display fields.
     const eventContext = cloneContext(context);
+    if (track.completionRelativeFiles?.length) {
+      eventContext.workspacePathTargets = [...track.completionRelativeFiles];
+    }
     appendExtraPaths(
       eventContext,
       [...track.observedDirs, ...track.observedFiles],
@@ -2382,44 +2396,29 @@ export class CodexSessionParser {
     }
     const repoPath = track.firstExplicitDir ?? track.primaryDir;
     const fileBase = firstEndDir ?? retainedDir ?? this.context.repoPath;
-    const fileBases = [...new Set([...(fileBase === undefined ? [] : [fileBase]), ...track.observedDirs, ...currentDirs])];
+    const fileBases = new Set([fileBase, ...track.observedDirs, ...currentDirs]);
     const firstEndFile = provenance.files[0];
-    if (eligibleForMirror && firstEndFile !== undefined) {
-      track.eligibleFilePath ??= fileBase !== undefined && isAbsolute(fileBase)
-        ? (resolveCallDir(firstEndFile, fileBase) ?? firstEndFile)
-        : firstEndFile;
+    const primaryCompletionFile = resolveCallDir(firstEndFile, fileBase);
+    track.primaryCompletionFile ??= primaryCompletionFile;
+    if (eligibleForMirror && track.eligibleFilePath === undefined && primaryCompletionFile !== undefined) {
+      if (isAbsolute(primaryCompletionFile)) {
+        track.eligibleFilePath = primaryCompletionFile;
+      } else {
+        track.eligibleFilePath = firstEndFile;
+        track.eligibleFileBase = fileBase ?? null;
+      }
     }
 
-    // A relative filePath already gets checked against repoPath. Keep the composed spelling
-    // in the track for deduplication, but omit it from extraPaths if this completion supplied
-    // the only evidence for it under that base. Extra paths are also interpreted under repoPath.
-    const eligibleFilePath = track.eligibleFilePath;
-    const representedCompletionPath =
-      eligibleForMirror && !call.preShare && !track.historical &&
-      repoPath !== undefined && !isAbsolute(repoPath) && fileBase === repoPath &&
-      eligibleFilePath !== undefined && !isAbsolute(eligibleFilePath)
-        ? resolveCallDir(eligibleFilePath, repoPath)
-        : undefined;
-    let omitRepresentedCompletionPath =
-      representedCompletionPath !== undefined &&
-      !track.observedFiles.includes(representedCompletionPath) &&
-      (call.filePath ?? track.primaryFile) !== representedCompletionPath;
-    const recordCompletionFile = (path: string, rawPath: string, base: string | undefined) => {
-      if (path === representedCompletionPath && (base !== repoPath || rawPath !== eligibleFilePath)) {
-        omitRepresentedCompletionPath = false;
-      }
-      recordObserved(track, track.observedFiles, path);
+    const recordCompletionFile = (path: string): void => {
+      const files = isAbsolute(path) ? track.observedFiles : (track.completionRelativeFiles ??= []);
+      recordObserved(track, files, path);
     };
     for (const rawPath of [...provenance.files, ...provenance.touchedFiles]) {
-      const primary = resolveCallDir(rawPath, fileBase) ?? rawPath;
-      recordCompletionFile(primary, rawPath, fileBase);
-      if (provenance.files.includes(rawPath)) {
-        track.primaryFile ??= primary;
-      }
-      if (!isAbsolute(rawPath)) {
+      if (isAbsolute(rawPath)) {
+        recordCompletionFile(rawPath);
+      } else {
         for (const base of fileBases) {
-          const resolved = resolveCallDir(rawPath, base);
-          if (resolved) recordCompletionFile(resolved, rawPath, base);
+          recordCompletionFile(resolveCallDir(rawPath, base) ?? rawPath);
         }
       }
     }
@@ -2439,14 +2438,12 @@ export class CodexSessionParser {
     }
     const context = cloneContext(call.context);
     // The completion is attributed to the first explicit directory any start named (else the first
-    // start's own directory). Every other observed directory and every file beyond the primary one
-    // goes into `extraPaths`, so scope, drift and blocklist checks see ALL of them, and `sourcePath`
-    // keeps its transcript-path meaning. Built once per call, so it is O(K) in the capped set.
+    // start's own directory). Retain alternate directories and file targets for all security checks.
     const dirs = new Set<string>(track.observedDirs);
     if (track.primaryDir !== undefined) dirs.add(track.primaryDir);
     if (repoPath !== undefined) context.repoPath = repoPath;
-    // The primary file was anchored to its own start's directory when that start was parsed.
-    const rawFilePath = call.filePath ?? track.primaryFile;
+    const startFilePath = call.filePath ?? track.primaryFile;
+    const rawFilePath = startFilePath ?? track.primaryCompletionFile;
     const rawCommand = call.command ?? track.command?.raw;
     const eligibleCommand =
       command !== undefined && eligibleForMirror
@@ -2472,6 +2469,12 @@ export class CodexSessionParser {
       : eligibleForMirror && !track.historical
         ? track.eligibleFilePath
         : rawFilePath;
+    if (emittedFilePath !== undefined && !isAbsolute(emittedFilePath)) {
+      const emittedBase = eligibleForMirror && !track.historical
+        ? track.eligibleFileBase
+        : startFilePath === undefined ? null : undefined;
+      if (emittedBase !== undefined) context.fileTargetBase = emittedBase;
+    }
     const emittedCommand = call.preShare || commandConflict
       ? undefined
       : eligibleForMirror && !track.historical
@@ -2486,12 +2489,10 @@ export class CodexSessionParser {
           emittedFilePath !== call.filePath
         ? `${formatToolCallSummary(emittedName, emittedCommand, emittedFilePath)} (completed)`
         : `${call.summary} (completed)`;
-    // A relative filePath is checked against repoPath, while extraPaths are also checked
-    // against the workspace root. Keep matching relative evidence when the bases can differ.
-    const redundantExtraPath =
-      emittedFilePath !== undefined && (repoPath === undefined || isAbsolute(emittedFilePath))
-        ? emittedFilePath
-        : undefined;
+    // Matching legacy evidence can be skipped only when its base is also the same.
+    const redundantExtraPath = emittedFilePath !== undefined && (
+      isAbsolute(emittedFilePath) || (repoPath === undefined && context.fileTargetBase == null)
+    ) ? emittedFilePath : undefined;
     const extraPathSet = new Set<string>();
     for (const existing of context.extraPaths ?? []) {
       if (existing !== repoPath && existing !== redundantExtraPath) {
@@ -2501,12 +2502,18 @@ export class CodexSessionParser {
     for (const observed of dirs) {
       if (observed !== repoPath) extraPathSet.add(observed);
     }
-    const redundantCompletionPath = omitRepresentedCompletionPath ? representedCompletionPath : undefined;
     for (const observed of track.observedFiles) {
-      if (observed !== redundantExtraPath && observed !== redundantCompletionPath) extraPathSet.add(observed);
+      if (observed !== redundantExtraPath) extraPathSet.add(observed);
     }
-    if (rawFilePath !== undefined && rawFilePath !== emittedFilePath && rawFilePath !== redundantCompletionPath) {
-      extraPathSet.add(rawFilePath);
+    if (startFilePath !== undefined && startFilePath !== emittedFilePath) {
+      extraPathSet.add(startFilePath);
+    }
+    if (track.completionRelativeFiles?.length) {
+      const displayedTarget = context.fileTargetBase === undefined
+        ? undefined
+        : resolveCallDir(emittedFilePath, context.fileTargetBase ?? undefined);
+      const additionalTargets = track.completionRelativeFiles.filter((path) => path !== displayedTarget);
+      if (additionalTargets.length) context.workspacePathTargets = additionalTargets;
     }
     const extraPaths = [...extraPathSet];
     if (extraPaths.length > 0) context.extraPaths = extraPaths;
@@ -2570,9 +2577,10 @@ export class CodexSessionParser {
 
     const observedDirs: string[] = [];
     const observedFiles: string[] = [];
+    const relativeFiles = [...(context.workspacePathTargets ?? [])];
     const recordPath = (list: string[], path: string): void => {
       if (list.includes(path)) return;
-      if (observedDirs.length + observedFiles.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+      if (observedDirs.length + observedFiles.length + relativeFiles.length >= MAX_OBSERVED_PATHS_PER_CALL) {
         overflowed = true;
         return;
       }
@@ -2663,16 +2671,17 @@ export class CodexSessionParser {
     }
 
     const touchedFiles: string[] = [];
+    const recordFile = (path: string): void => recordPath(isAbsolute(path) ? observedFiles : relativeFiles, path);
     const recordCompletionPath = (rawPath: string): void => {
       const absPath = resolveCallDir(rawPath, endFileBase) ?? rawPath;
-      recordPath(observedFiles, absPath);
+      recordFile(absPath);
       if (!touchedFiles.includes(absPath) && touchedFiles.length < MAX_OBSERVED_PATHS_PER_CALL) {
         touchedFiles.push(absPath);
       }
       if (!isAbsolute(rawPath)) {
         for (const altBase of altEndFileBases) {
           const altAbs = resolveCallDir(rawPath, altBase);
-          if (altAbs) recordPath(observedFiles, altAbs);
+          if (altAbs) recordFile(altAbs);
         }
       }
     };
@@ -2687,6 +2696,7 @@ export class CodexSessionParser {
     if (repoPath !== undefined) context.repoPath = repoPath;
 
     appendExtraPaths(context, [...observedDirs, ...observedFiles]);
+    if (relativeFiles.length) context.workspacePathTargets = relativeFiles;
     overflowed ||= Boolean(context.observedPathsOverflowed);
     if (observedCommands.length > 0) context.extraCommands = observedCommands;
     if (overflowed) context.observedPathsOverflowed = true;
@@ -2697,7 +2707,13 @@ export class CodexSessionParser {
       sub.observedDirs = observedDirs;
       sub.overflowed = overflowed;
     }
-    if (touchedFiles.length > 0 && repoPath !== undefined) {
+    if (touchedFiles.some((path) => !isAbsolute(path))) {
+      context.fileTargetBase = null;
+      const additionalTargets = relativeFiles.filter((path) => !touchedFiles.includes(path));
+      if (additionalTargets.length) context.workspacePathTargets = additionalTargets;
+      else delete context.workspacePathTargets;
+    }
+    if (touchedFiles.length > 0 && repoPath !== undefined && isAbsolute(repoPath)) {
       context.extraPaths = [...(context.extraPaths ?? []), repoPath];
     }
 

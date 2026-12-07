@@ -904,6 +904,7 @@ export class RedactionPipeline {
 
       case "subagent_event": {
         const safeTouchedFiles: string[] = [];
+        const fileBase = this.blocklist.resolveFileTargetBasePath(rawEvent);
         const rawTouchedFiles = rawEvent.touchedFiles as unknown;
         if (rawTouchedFiles !== undefined) {
           if (!Array.isArray(rawTouchedFiles)) {
@@ -914,7 +915,7 @@ export class RedactionPipeline {
             if (
               typeof filePath !== "string" ||
               filePath.length === 0 ||
-              this.blocklist.isBlockedPath(filePath, eventBasePath)
+              this.blocklist.isBlockedPath(filePath, fileBase)
             ) {
               // Drop the entire subagent event when any touched file is blocked or invalid so
               // content-bearing fields (`summary`, `title`, `transcript`, `toolLog`) whose

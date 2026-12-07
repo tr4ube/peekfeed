@@ -12,7 +12,7 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { basename, dirname, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AntigravitySessionParser,
@@ -92,6 +92,7 @@ import type {
   RawToolCallEvent,
   StreamFreshness,
 } from "../core/model.ts";
+import { joinPreservingSegments } from "../core/scope.ts";
 import { isValidTimestampMs, SharedStreamSession } from "../core/stream.ts";
 import { buildEndpointUrl, readBoundedResponseText } from "../mcp/server.ts";
 import { PathSourceBlocklist } from "../security/blocklist.ts";
@@ -1110,9 +1111,7 @@ export class PreCutoffPendingTracker {
     if (blockCheck.blocked) {
       return null;
     }
-    // Preserve all internal-only extraPaths (e.g. start workspace cwd) and keep pre-cutoff
-    // filePath in extraPaths so drift/blocklist/scope checks still see them without exposing
-    // pre-cutoff path/command/summary/custom-tool-name text to guests.
+    // Keep internal path evidence, including the working directory for a withheld filePath.
     const nextContext = ev.context
       ? {
           ...ev.context,
@@ -1121,11 +1120,19 @@ export class PreCutoffPendingTracker {
       : {};
     delete nextContext.extraCommands;
     if (ev.filePath !== undefined) {
-      const extraPaths = nextContext.extraPaths ?? [];
-      if (!extraPaths.includes(ev.filePath)) {
-        extraPaths.push(ev.filePath);
+      const base = nextContext.fileTargetBase;
+      if (base !== undefined) {
+        const path = base === null || isAbsolute(ev.filePath)
+          ? ev.filePath
+          : joinPreservingSegments(base, ev.filePath);
+        nextContext.workspacePathTargets = [...new Set([...(nextContext.workspacePathTargets ?? []), path])];
+      } else {
+        const extraPaths = nextContext.extraPaths ?? [];
+        if (!extraPaths.includes(ev.filePath)) {
+          extraPaths.push(ev.filePath);
+        }
+        nextContext.extraPaths = extraPaths;
       }
-      nextContext.extraPaths = extraPaths;
     }
     const safeToolName = this.sanitizePreCutoffToolName(ev.toolName);
     const { command: _omitCommand, filePath: _omitFilePath, ...rest } = ev;
