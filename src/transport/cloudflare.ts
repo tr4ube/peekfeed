@@ -642,10 +642,14 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       let diagnostics: TunnelDiagnosticLog | undefined;
       const streamCleanups: Array<() => void> = [];
 
-      const detachProcessListeners = () => {
+      const detachStreamListeners = () => {
         for (const cleanup of streamCleanups.splice(0)) {
           cleanup();
         }
+      };
+
+      const detachProcessListeners = () => {
+        detachStreamListeners();
         child.off("error", onError);
         child.off("exit", onExit);
       };
@@ -683,8 +687,17 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           finishError(createAbortError(params.signal.reason));
           return;
         }
+        if (hasChildExited(child)) {
+          finishError(
+            new Error(
+              `cloudflared exited during startup cleanup registration (code=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}).${formatDiagnosticSuffix()}`,
+            ),
+          );
+          return;
+        }
         settled = true;
         clearStartupTimer();
+        detachProcessListeners();
         detachSignalListener();
         resolveUrl(discoveredUrl);
       };
@@ -692,7 +705,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       const finishSuccess = (url: string) => {
         if (settled || discoveredUrl !== undefined) return;
         discoveredUrl = url;
-        detachProcessListeners();
+        detachStreamListeners();
         child.stdout?.resume();
         child.stderr?.resume();
         completeStartupIfReady();
@@ -712,11 +725,11 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       };
 
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-        finishError(
-          new Error(
-            `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}).${formatDiagnosticSuffix()}`,
-          ),
-        );
+        const message =
+          discoveredUrl !== undefined
+            ? `cloudflared exited during startup cleanup registration (code=${code ?? "null"}, signal=${signal ?? "null"}).${formatDiagnosticSuffix()}`
+            : `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}).${formatDiagnosticSuffix()}`;
+        finishError(new Error(message));
       };
 
       if (registrationPromise) {

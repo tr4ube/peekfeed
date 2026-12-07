@@ -11928,7 +11928,7 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
     const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-reg-throw-"));
     try {
       const fakeBin = join(tempDir, "fake-cloudflared");
-      writeFileSync(fakeBin, "#!/bin/sh\nsleep 30\n");
+      writeFileSync(fakeBin, "#!/bin/sh\nexec sleep 30\n");
       chmodSync(fakeBin, 0o755);
 
       // Case 1: Synchronous throw with a real spawned process — child must exit BEFORE start() rejects.
@@ -12055,7 +12055,7 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
     // Case 1: Synchronous throw with a real spawned process (injected spawnImpl wrapper) — child exited before reject.
     let realChild: ChildProcess | undefined;
     const realAdapter = new CommandTunnelAdapter({
-      commandTemplate: "sleep 30",
+      commandTemplate: "exec sleep 30",
       startupTimeoutMs: 5_000,
       terminateOptions: { termGraceMs: 300, killWaitMs: 500 },
       spawnImpl: ((cmd: string, opts: Parameters<typeof realSpawn>[1]) => {
@@ -12385,7 +12385,7 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
       const fakeBin = join(tempDir, "fake-cloudflared");
       writeFileSync(
         fakeBin,
-        "#!/bin/sh\necho 'https://demo-pending-reg.trycloudflare.com' >&2\nsleep 30\n",
+        "#!/bin/sh\necho 'https://demo-pending-reg.trycloudflare.com' >&2\nexec sleep 30\n",
       );
       chmodSync(fakeBin, 0o755);
 
@@ -12516,7 +12516,7 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
       // Case 1: Real spawned process prints URL immediately, onSpawnedCleanup never settles, 50ms timeout.
       let realChild: ChildProcess | undefined;
       const realAdapter = new CommandTunnelAdapter({
-        commandTemplate: "echo https://demo-cmd-pending.example.test && sleep 30",
+        commandTemplate: "echo https://demo-cmd-pending.example.test && exec sleep 30",
         startupTimeoutMs: 50,
         terminateOptions: { termGraceMs: 300, killWaitMs: 500 },
         spawnImpl: ((cmd: string, opts: Parameters<typeof realSpawn>[1]) => {
@@ -12908,6 +12908,643 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
     } finally {
       await new Promise<void>((resolveClose) => gatewayServer.close(() => resolveClose()));
       await sidecar.close();
+    }
+  });
+});
+
+describe("Astra PR #26 second re-review regression tests (exit during pending registration, multi-word YAML diagnostics, idle Windows control-pipe peers)", () => {
+  test("Finding 1a: CloudflareTunnelAdapter rejects startup if child exits or errors while onSpawnedCleanup is still pending", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-exit-during-reg-"));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const fakeBin = join(tempDir, "fake-cloudflared");
+      writeFileSync(
+        fakeBin,
+        "#!/bin/sh\necho 'https://demo-cf-real-exit.trycloudflare.com' >&2\nexit 1\n",
+      );
+      chmodSync(fakeBin, 0o755);
+
+      // Case 1: Controlled fake child emits URL, exits (non-zero, zero, or error) while onSpawnedCleanup is pending,
+      // then registration resolves or rejects late -> start() must reject cleanly without unhandled rejections.
+      for (const scenario of [
+        { name: "exit-1-late-resolve", trigger: "exit-1", lateSettle: "resolve" },
+        { name: "exit-0-late-resolve", trigger: "exit-0", lateSettle: "resolve" },
+        { name: "exit-1-late-reject", trigger: "exit-1", lateSettle: "reject" },
+        { name: "error-late-resolve", trigger: "error", lateSettle: "resolve" },
+      ] as const) {
+        const fake = createControlledFakeChild({ pid: 63100 + scenario.name.length, exitOnTermDelayMs: 5 });
+        const adapter = new CloudflareTunnelAdapter({
+          binaryPath: fakeBin,
+          startupTimeoutMs: 2_000,
+          terminateOptions: { termGraceMs: 300, killGraceMs: 300 },
+          spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+        });
+
+        let resolveReg!: () => void;
+        let rejectReg!: (err: Error) => void;
+
+        const startResult = adapter
+          .start({
+            localPort: 4173,
+            streamId: `stream-cf-${scenario.name}`,
+            onSpawnedCleanup: (() =>
+              new Promise<void>((resolve, reject) => {
+                resolveReg = resolve;
+                rejectReg = reject;
+              })) as unknown as (cleanup: () => Promise<void>) => void,
+          })
+          .then(
+            (handle) => ({ ok: true as const, handle }),
+            (err) => ({ ok: false as const, err }),
+          );
+
+        await new Promise((r) => setTimeout(r, 10));
+        fake.stderr.write("https://demo-cf-die-during-reg.trycloudflare.com\n");
+        await new Promise((r) => setTimeout(r, 10));
+
+        if (scenario.trigger === "exit-1") {
+          fake.emitExit(1, null);
+        } else if (scenario.trigger === "exit-0") {
+          fake.emitExit(0, null);
+        } else {
+          fake.proc.emit("error", new Error("synthetic cloudflared runtime error"));
+        }
+
+        // Wait a tick so exit/error is processed while registration is still pending, then settle registration.
+        await new Promise((r) => setTimeout(r, 15));
+        if (scenario.lateSettle === "resolve") {
+          resolveReg();
+        } else {
+          rejectReg(new Error("synthetic late cf registration failure"));
+        }
+
+        const outcome = await startResult;
+        expect(outcome.ok).toBe(false);
+        const caught = outcome.ok ? undefined : outcome.err;
+        expect(caught).toBeInstanceOf(Error);
+        if (scenario.trigger === "error") {
+          expect((caught as Error).message).toMatch(/Failed to launch cloudflared: synthetic cloudflared runtime error/);
+        } else {
+          expect((caught as Error).message).toMatch(/cloudflared exited during startup cleanup registration/i);
+        }
+      }
+
+      // Case 2: Real spawned shell process prints URL and immediately exits while onSpawnedCleanup is pending.
+      let realChild: ChildProcess | undefined;
+      const realAdapter = new CloudflareTunnelAdapter({
+        binaryPath: fakeBin,
+        startupTimeoutMs: 2_000,
+        terminateOptions: { termGraceMs: 300, killGraceMs: 300 },
+        spawnImpl: ((cmd: string, args: readonly string[], opts: Parameters<typeof realSpawn>[2]) => {
+          realChild = realSpawn(cmd, args, opts);
+          return realChild;
+        }) as unknown as typeof spawn,
+      });
+
+      let resolveRealReg!: () => void;
+      const realStartResult = realAdapter
+        .start({
+          localPort: 4173,
+          streamId: "stream-cf-real-exit-reg",
+          onSpawnedCleanup: (() =>
+            new Promise<void>((resolve) => {
+              resolveRealReg = resolve;
+            })) as unknown as (cleanup: () => Promise<void>) => void,
+        })
+        .then(
+          (handle) => ({ ok: true as const, handle }),
+          (err) => ({ ok: false as const, err }),
+        );
+
+      const exitDeadline = Date.now() + 2_000;
+      while (
+        (!realChild || (realChild.exitCode === null && realChild.signalCode === null)) &&
+        Date.now() < exitDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(realChild).toBeDefined();
+      expect(realChild!.exitCode).toBe(1);
+
+      resolveRealReg();
+      const realOutcome = await realStartResult;
+      expect(realOutcome.ok).toBe(false);
+      const caughtReal = realOutcome.ok ? undefined : realOutcome.err;
+      expect(caughtReal).toBeInstanceOf(Error);
+      expect((caughtReal as Error).message).toMatch(/cloudflared exited during startup cleanup registration/i);
+
+      await new Promise((r) => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 1b: CommandTunnelAdapter rejects startup if child or supervisor exits/errors while onSpawnedCleanup is still pending", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cmd-exit-during-reg-"));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // Case 1: Direct controlled fake child emits URL, then exits/errors while onSpawnedCleanup is pending.
+      for (const scenario of [
+        { name: "exit-1-late-resolve", trigger: "exit-1", lateSettle: "resolve" },
+        { name: "exit-0-late-resolve", trigger: "exit-0", lateSettle: "resolve" },
+        { name: "exit-1-late-reject", trigger: "exit-1", lateSettle: "reject" },
+        { name: "error-late-resolve", trigger: "error", lateSettle: "resolve" },
+      ] as const) {
+        const fake = createControlledFakeChild({ pid: 63200 + scenario.name.length, exitOnTermDelayMs: 5 });
+        const adapter = new CommandTunnelAdapter({
+          commandTemplate: "synthetic-tunnel --port {port}",
+          startupTimeoutMs: 2_000,
+          terminateOptions: { termGraceMs: 300, killWaitMs: 300 },
+          spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+        });
+
+        let resolveReg!: () => void;
+        let rejectReg!: (err: Error) => void;
+        const startResult = adapter
+          .start({
+            localPort: 4173,
+            streamId: `stream-cmd-${scenario.name}`,
+            onSpawnedCleanup: (() =>
+              new Promise<void>((resolve, reject) => {
+                resolveReg = resolve;
+                rejectReg = reject;
+              })) as unknown as (cleanup: () => Promise<void>) => void,
+          })
+          .then(
+            (handle) => ({ ok: true as const, handle }),
+            (err) => ({ ok: false as const, err }),
+          );
+
+        await new Promise((r) => setTimeout(r, 10));
+        fake.stdout.write("https://demo-cmd-die-during-reg.example.test\n");
+        await new Promise((r) => setTimeout(r, 10));
+
+        if (scenario.trigger === "exit-1") {
+          fake.emitExit(1, null);
+        } else if (scenario.trigger === "exit-0") {
+          fake.emitExit(0, null);
+        } else {
+          fake.proc.emit("error", new Error("synthetic command runtime error"));
+        }
+
+        await new Promise((r) => setTimeout(r, 15));
+        if (scenario.lateSettle === "resolve") {
+          resolveReg();
+        } else {
+          rejectReg(new Error("synthetic late cmd registration failure"));
+        }
+
+        const outcome = await startResult;
+        expect(outcome.ok).toBe(false);
+        const caught = outcome.ok ? undefined : outcome.err;
+        expect(caught).toBeInstanceOf(Error);
+        if (scenario.trigger === "error") {
+          expect((caught as Error).message).toBe("synthetic command runtime error");
+        } else {
+          expect((caught as Error).message).toMatch(/Tunnel command exited during startup cleanup registration/i);
+        }
+      }
+
+      // Case 2: Real POSIX supervisor — supervised command emits URL then exits while onSpawnedCleanup is pending.
+      if (process.platform !== "win32") {
+        const markerFile = join(tempDir, "cmd-exited");
+        const posixAdapter = new CommandTunnelAdapter({
+          commandTemplate: `echo https://demo-posix-die-during-reg.example.test && sleep 0.05 && touch '${markerFile}' && exit 2`,
+          startupTimeoutMs: 3_000,
+          terminateOptions: { termGraceMs: 500, killWaitMs: 500 },
+        });
+
+        let resolvePosixReg!: () => void;
+        const posixStartResult = posixAdapter
+          .start({
+            localPort: 4173,
+            streamId: "stream-cmd-posix-exit-reg",
+            onSpawnedCleanup: (() =>
+              new Promise<void>((resolve) => {
+                resolvePosixReg = resolve;
+              })) as unknown as (cleanup: () => Promise<void>) => void,
+          })
+          .then(
+            (handle) => ({ ok: true as const, handle }),
+            (err) => ({ ok: false as const, err }),
+          );
+
+        const markerDeadline = Date.now() + 2_000;
+        while (!existsSync(markerFile) && Date.now() < markerDeadline) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(existsSync(markerFile)).toBe(true);
+        await new Promise((r) => setTimeout(r, 40));
+        resolvePosixReg();
+
+        const posixOutcome = await posixStartResult;
+        expect(posixOutcome.ok).toBe(false);
+        const caughtPosix = posixOutcome.ok ? undefined : posixOutcome.err;
+        expect(caughtPosix).toBeInstanceOf(Error);
+        expect((caughtPosix as Error).message).toMatch(/Tunnel command exited during startup cleanup registration \(code=2\)/i);
+      }
+
+      // Case 3: Windows job supervisor reports CMD_EXIT with surviving descendants while onSpawnedCleanup is pending.
+      const sockPath = join(tempDir, "win-exit-during-reg.sock");
+      let terminateSent = false;
+      const fakeWin = createControlledFakeChild({ pid: 63290, exitOnTermDelayMs: 5 });
+      let triggerCmdExit!: () => void;
+
+      const winSpawnImpl = ((
+        _bin: string,
+        _args: string[],
+        spawnOpts?: { env?: NodeJS.ProcessEnv },
+      ) => {
+        const pipePath = spawnOpts?.env?.PEEKFEED_JOB_PIPE!;
+        const token = spawnOpts?.env?.PEEKFEED_JOB_TOKEN!;
+        queueMicrotask(() => {
+          const sock = netConnect(pipePath);
+          let buf = "";
+          sock.on("connect", () => {
+            sock.write(`AUTH ${token}\n`);
+          });
+          sock.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            while (true) {
+              const nl = buf.indexOf("\n");
+              if (nl === -1) break;
+              const line = buf.slice(0, nl).trim();
+              buf = buf.slice(nl + 1);
+              if (line === "GO") {
+                sock.write("READY 63291\n");
+                fakeWin.stdout.write("https://demo-win-die-during-reg.example.test\n");
+                triggerCmdExit = () => {
+                  sock.write("CMD_EXIT 3 2\n");
+                };
+              } else if (line === "TERMINATE") {
+                terminateSent = true;
+                sock.write("TERMINATED\n", () => {
+                  fakeWin.emitExit(0, null);
+                  sock.end();
+                });
+              }
+            }
+          });
+        });
+        return fakeWin.proc;
+      }) as unknown as typeof spawn;
+
+      const winAdapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 3_000,
+        terminateOptions: { isWindows: true, termGraceMs: 500 },
+        windowsJobSpawner: ({ command, signal, terminateTimeoutMs }) =>
+          spawnWindowsJobSupervisedCommand({
+            command,
+            spawnImpl: winSpawnImpl,
+            signal,
+            terminateTimeoutMs,
+            pipePath: sockPath,
+            powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            cmdPath: "C:\\Windows\\System32\\cmd.exe",
+          }),
+      });
+
+      let resolveWinReg!: () => void;
+      const winStartResult = winAdapter
+        .start({
+          localPort: 4173,
+          streamId: "stream-cmd-win-exit-reg",
+          onSpawnedCleanup: (() =>
+            new Promise<void>((resolve) => {
+              resolveWinReg = resolve;
+            })) as unknown as (cleanup: () => Promise<void>) => void,
+        })
+        .then(
+          (handle) => ({ ok: true as const, handle }),
+          (err) => ({ ok: false as const, err }),
+        );
+
+      const readyDeadline = Date.now() + 1_500;
+      while (!triggerCmdExit && Date.now() < readyDeadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(typeof triggerCmdExit).toBe("function");
+      await new Promise((r) => setTimeout(r, 15));
+      triggerCmdExit();
+
+      const winOutcome = await winStartResult;
+      resolveWinReg();
+      expect(winOutcome.ok).toBe(false);
+      const caughtWin = winOutcome.ok ? undefined : winOutcome.err;
+      expect(caughtWin).toBeInstanceOf(Error);
+      expect((caughtWin as Error).message).toMatch(/Tunnel command exited during startup cleanup registration \(code=3\)/i);
+      expect(terminateSent).toBe(true);
+      expect(fakeWin.hasExited()).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 2: TunnelDiagnosticLog redacts complete multi-word YAML/KV secret scalars without leaking trailing words", async () => {
+    // Exact reproduction from Finding 2: `password: dummy multi word phrase` -> exact `password: [REDACTED:SECRET]`.
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog.createStreamCollector().push("password: dummy multi word phrase\n");
+    expect(exactLog.format()).toBe("password: [REDACTED:SECRET]");
+
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    collector.push(
+      [
+        "password: dummy multi word phrase",
+        "  db_password: indented alpha beta gamma",
+        "- secret: list delta epsilon zeta",
+        "token: tokOne tokTwo tokThree # inline secret note",
+        "api_key: keyPartA keyPartB keyPartC",
+        "api-key: hyphenKey1 hyphenKey2 hyphenKey3",
+        "client_secret: clientSec1 clientSec2 clientSec3",
+        "access_token: accTok1 accTok2 accTok3",
+        "refresh_token: refTok1 refTok2 refTok3",
+        "auth_token: authTok1 authTok2 authTok3",
+        "passphrase: horse battery staple correct",
+        "db.password: dottedPass1 dottedPass2",
+        "PASSWORD=envValOne envValTwo envValThree",
+        'password: "quotedValOne quotedValTwo"',
+        "password: 'it''s singleQuotedOne singleQuotedTwo'",
+        'password: "quotedLead" trailingUnquotedOne trailingUnquotedTwo',
+        "2026-01-01T00:00:00Z ERR password: prefixedLogOne prefixedLogTwo prefixedLogThree",
+        '{"password": "jsonMultiOne jsonMultiTwo", "status": "visible_json_status"}',
+        '  "password": "prettyJsonOne prettyJsonTwo",',
+        "password: |",
+        "  blockScalarLineOne blockScalarLineTwo",
+        "service_host: visible-host.example.test",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    const forbidden = [
+      "dummy",
+      "multi",
+      " word",
+      " phrase",
+      "indented",
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "epsilon",
+      "zeta",
+      "tokOne",
+      "tokTwo",
+      "tokThree",
+      "inline secret note",
+      "keyPartA",
+      "keyPartB",
+      "keyPartC",
+      "hyphenKey1",
+      "hyphenKey2",
+      "hyphenKey3",
+      "clientSec1",
+      "clientSec2",
+      "clientSec3",
+      "accTok1",
+      "accTok2",
+      "accTok3",
+      "refTok1",
+      "refTok2",
+      "refTok3",
+      "authTok1",
+      "authTok2",
+      "authTok3",
+      "horse",
+      "battery",
+      "staple",
+      "correct",
+      "dottedPass1",
+      "dottedPass2",
+      "envValOne",
+      "envValTwo",
+      "envValThree",
+      "quotedValOne",
+      "quotedValTwo",
+      "singleQuotedOne",
+      "singleQuotedTwo",
+      "quotedLead",
+      "trailingUnquotedOne",
+      "trailingUnquotedTwo",
+      "prefixedLogOne",
+      "prefixedLogTwo",
+      "prefixedLogThree",
+      "jsonMultiOne",
+      "jsonMultiTwo",
+      "prettyJsonOne",
+      "prettyJsonTwo",
+      "blockScalarLineOne",
+      "blockScalarLineTwo",
+    ];
+    for (const leaked of forbidden) {
+      expect(formatted).not.toContain(leaked);
+    }
+
+    expect(formatted).toContain("password: [REDACTED:SECRET]");
+    expect(formatted).toContain("  db_password: [REDACTED:SECRET]");
+    expect(formatted).toContain("- secret: [REDACTED:SECRET]");
+    expect(formatted).toContain("token: [REDACTED:SECRET]");
+    expect(formatted).toContain("api_key: [REDACTED:SECRET]");
+    expect(formatted).toContain("PASSWORD=[REDACTED:SECRET]");
+    expect(formatted).toContain('password: "[REDACTED:SECRET]"');
+    expect(formatted).toContain("password: '[REDACTED:SECRET]'");
+    expect(formatted).toContain("2026-01-01T00:00:00Z ERR password: [REDACTED:SECRET]");
+    expect(formatted).toContain('"status": "visible_json_status"');
+    expect(formatted).toContain('  "password": "[REDACTED:SECRET]",');
+    expect(formatted).toContain("service_host: visible-host.example.test");
+
+    // End-to-end check through CommandTunnelAdapter startup failure error message.
+    const fake = createControlledFakeChild({ pid: 63310, exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write("password: dummy multi word phrase\n");
+          fake.stderr.write("api_key: synKeyWord1 synKeyWord2\n");
+          fake.stderr.write("status: failed_visible\n");
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let err: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "stream-yaml-multiword-e2e" });
+    } catch (caught) {
+      err = caught;
+    }
+    expect(err).toBeInstanceOf(Error);
+    const msg = (err as Error).message;
+    for (const word of ["dummy", "multi", " word", "phrase", "synKeyWord1", "synKeyWord2"]) {
+      expect(msg).not.toContain(word);
+    }
+    expect(msg).toContain("password: [REDACTED:SECRET]");
+    expect(msg).toContain("api_key: [REDACTED:SECRET]");
+    expect(msg).toContain("status: failed_visible");
+  });
+
+  test("Finding 3: spawnWindowsJobSupervisedCommand destroys idle unauthenticated control-pipe peers on teardown, supervisor auth, and auth timeout", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-win-idle-peer-"));
+    try {
+      // Case 1: Silent unauthenticated peer connected when teardown/dispose runs -> peer is closed immediately.
+      const sockPath1 = join(tempDir, "idle-teardown.sock");
+      let capturedPipe1 = "";
+      const fake1 = createControlledFakeChild({ pid: 63401, exitOnTermDelayMs: 5 });
+      const winProc1 = await spawnWindowsJobSupervisedCommand({
+        command: "synthetic-tunnel --port 4173",
+        pipePath: sockPath1,
+        authTimeoutMs: 10_000,
+        terminateTimeoutMs: 1_000,
+        powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        cmdPath: "C:\\Windows\\System32\\cmd.exe",
+        spawnImpl: ((_bin: string, _args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          capturedPipe1 = opts?.env?.PEEKFEED_JOB_PIPE ?? "";
+          return fake1.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const silentPeer1 = netConnect(capturedPipe1);
+      await new Promise<void>((resolve, reject) => {
+        silentPeer1.once("connect", () => resolve());
+        silentPeer1.once("error", reject);
+      });
+      const peer1Closed = new Promise<void>((resolve) => {
+        silentPeer1.once("close", () => resolve());
+      });
+      // Give the server a tick to accept the connection, then tear down while peer stays silent.
+      await new Promise((r) => setTimeout(r, 20));
+      const t0 = Date.now();
+      await winProc1.job.terminateTree();
+      winProc1.dispose?.();
+      await Promise.race([
+        peer1Closed,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Silent peer stayed open after Windows job teardown")), 1_000),
+        ),
+      ]);
+      expect(Date.now() - t0).toBeLessThan(1_000);
+      expect(silentPeer1.destroyed).toBe(true);
+
+      // Case 2: Silent unauthenticated peer connected BEFORE real supervisor authenticates -> destroyed upon real auth.
+      const sockPath2 = join(tempDir, "idle-before-auth.sock");
+      let capturedPipe2 = "";
+      let capturedToken2 = "";
+      const fake2 = createControlledFakeChild({ pid: 63402, exitOnTermDelayMs: 5 });
+      const winProc2 = await spawnWindowsJobSupervisedCommand({
+        command: "synthetic-tunnel --port 4173",
+        pipePath: sockPath2,
+        authTimeoutMs: 10_000,
+        terminateTimeoutMs: 1_000,
+        powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        cmdPath: "C:\\Windows\\System32\\cmd.exe",
+        spawnImpl: ((_bin: string, _args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          capturedPipe2 = opts?.env?.PEEKFEED_JOB_PIPE ?? "";
+          capturedToken2 = opts?.env?.PEEKFEED_JOB_TOKEN ?? "";
+          return fake2.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const silentPeer2 = netConnect(capturedPipe2);
+      await new Promise<void>((resolve, reject) => {
+        silentPeer2.once("connect", () => resolve());
+        silentPeer2.once("error", reject);
+      });
+      const peer2Closed = new Promise<void>((resolve) => {
+        silentPeer2.once("close", () => resolve());
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const realSup = netConnect(capturedPipe2);
+      let supGotGo = false;
+      const supReady = new Promise<void>((resolve, reject) => {
+        let buf = "";
+        realSup.once("error", reject);
+        realSup.on("connect", () => {
+          realSup.write(`AUTH ${capturedToken2}\n`);
+        });
+        realSup.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          if (buf.includes("GO\n") && !supGotGo) {
+            supGotGo = true;
+            realSup.write("READY 63403\n");
+            resolve();
+          }
+          if (buf.includes("TERMINATE\n")) {
+            realSup.write("TERMINATED\n", () => {
+              fake2.emitExit(0, null);
+              realSup.end();
+            });
+          }
+        });
+      });
+
+      await supReady;
+      await Promise.race([
+        peer2Closed,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Silent peer stayed open after supervisor authenticated")), 1_000),
+        ),
+      ]);
+      expect(supGotGo).toBe(true);
+      expect(silentPeer2.destroyed).toBe(true);
+      await winProc2.job.terminateTree();
+      winProc2.dispose?.();
+
+      // Case 3: Silent unauthenticated peer exceeds authTimeoutMs -> automatically destroyed by handshake deadline.
+      const sockPath3 = join(tempDir, "idle-auth-timeout.sock");
+      let capturedPipe3 = "";
+      const fake3 = createControlledFakeChild({ pid: 63404, exitOnTermDelayMs: 5 });
+      const winProc3 = await spawnWindowsJobSupervisedCommand({
+        command: "synthetic-tunnel --port 4173",
+        pipePath: sockPath3,
+        authTimeoutMs: 60,
+        terminateTimeoutMs: 1_000,
+        powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        cmdPath: "C:\\Windows\\System32\\cmd.exe",
+        spawnImpl: ((_bin: string, _args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          capturedPipe3 = opts?.env?.PEEKFEED_JOB_PIPE ?? "";
+          return fake3.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const silentPeer3 = netConnect(capturedPipe3);
+      await new Promise<void>((resolve, reject) => {
+        silentPeer3.once("connect", () => resolve());
+        silentPeer3.once("error", reject);
+      });
+      const peer3Closed = new Promise<void>((resolve) => {
+        silentPeer3.once("close", () => resolve());
+      });
+      await Promise.race([
+        peer3Closed,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Silent peer was not closed by authTimeoutMs deadline")), 1_000),
+        ),
+      ]);
+      expect(silentPeer3.destroyed).toBe(true);
+      await winProc3.job.terminateTree();
+      winProc3.dispose?.();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

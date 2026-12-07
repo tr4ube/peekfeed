@@ -36,8 +36,21 @@ const SENSITIVE_CLI_FLAG_SUFFIXES = new Set([
   "credentials",
 ]);
 const URL_QUERY_OR_HASH_RE = /([a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'`<>?#]+)([?#][^\s"'`<>]*)/gi;
-const TRAILING_SECRET_KEY_RE =
-  /(?:^|[\s,{])["']?(?:(?:proxy-)?authorization|(?:set-)?cookie|(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token))["']?[ \t]*[:=][ \t]*(?:[|>](?:[+-]\d?|\d[+-]?)?(?:[ \t]+#[^\r\n]*)?)?[ \t]*$/i;
+const SECRET_FIELD_KEY_CORE =
+  "(?:[A-Za-z0-9]+[_.-]+)*(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token|authtoken|credential|credentials)";
+const LINE_SECRET_KV_RE = new RegExp(
+  `^([ \\t]*(?:-[ \\t]+)?["']?${SECRET_FIELD_KEY_CORE}["']?[ \\t]*[:=][ \\t]*)([^\\r\\n]+)$`,
+  "i",
+);
+const INLINE_COLON_SECRET_RE = new RegExp(
+  `(^|[ \\t])(${SECRET_FIELD_KEY_CORE}[ \\t]*:[ \\t]+)([^\\r\\n]+)$`,
+  "i",
+);
+const YAML_BLOCK_SCALAR_HEADER_RE = /^[|>](?:[+-]\d?|\d[+-]?)?(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
+const TRAILING_SECRET_KEY_RE = new RegExp(
+  `(?:^|[\\s,{])["']?(?:(?:proxy-)?authorization|(?:set-)?cookie|${SECRET_FIELD_KEY_CORE})["']?[ \\t]*[:=][ \\t]*(?:[|>](?:[+-]\\d?|\\d[+-]?)?(?:[ \\t]+#[^\\r\\n]*)?)?[ \\t]*$`,
+  "i",
+);
 const SENSITIVE_HEADER_LINE_RE =
   /\b(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie|X-(?:Api|Auth|Access|Session|Refresh|Secret|Csrf|Xsrf|Amz-Security|Amz-Credential|Amz-Signature|Goog-Api|Functions|Client|Private|Internal)[A-Za-z0-9-]*|Api-Key|Private-Token|Ocp-Apim-Subscription-Key|Proxy-Authenticate|WWW-Authenticate)["']?[ \t]*:/i;
 
@@ -1024,6 +1037,87 @@ function redactUriCredentials(text: string): string {
   return out + text.slice(chunkStart);
 }
 
+function scanSingleQuotedScalar(text: string): { contentEnd: number; end: number; closed: boolean } {
+  const len = text.length;
+  let i = 1;
+  while (i < len) {
+    const c = text[i]!;
+    if (c === "\r" || c === "\n") {
+      return { contentEnd: i, end: i, closed: false };
+    }
+    if (c === "\\" && i + 1 < len && text[i + 1] !== "\r" && text[i + 1] !== "\n") {
+      i += 2;
+      continue;
+    }
+    if (c === "'") {
+      if (i + 1 < len && text[i + 1] === "'") {
+        // YAML doubled single-quote escape (`''`)
+        i += 2;
+        continue;
+      }
+      return { contentEnd: i, end: i + 1, closed: true };
+    }
+    i += 1;
+  }
+  return { contentEnd: i, end: i, closed: false };
+}
+
+function redactSecretScalarValue(prefix: string, rawValue: string): string {
+  const trimmed = rawValue.trim();
+  if (!trimmed || YAML_BLOCK_SCALAR_HEADER_RE.test(trimmed) || isAlreadyRedactedToken(trimmed)) {
+    return `${prefix}${rawValue}`;
+  }
+
+  const firstChar = rawValue[0];
+  if (firstChar === '"' || firstChar === "'") {
+    const scanned =
+      firstChar === '"'
+        ? scanQuotedStringElement(rawValue, 0, '"')
+        : scanSingleQuotedScalar(rawValue);
+    if (scanned.closed) {
+      const inner = rawValue.slice(1, scanned.contentEnd);
+      const after = rawValue.slice(scanned.end);
+      // Preserve trailing text only when it is pure structural punctuation (e.g. JSON `,`, `}`,
+      // `]`, `;`) or a comma-delimited sibling field; otherwise redact through end-of-line.
+      if (/^[ \t]*[,}\];]*[ \t]*$/.test(after)) {
+        const redactedInner = isAlreadyRedactedToken(inner) ? inner : "[REDACTED:SECRET]";
+        return `${prefix}${firstChar}${redactedInner}${firstChar}${after}`;
+      }
+      const siblingMatch = /^([ \t]*,)([ \t]*["']?[A-Za-z0-9_.-]+["']?[ \t]*:.*)$/.exec(after);
+      if (siblingMatch) {
+        const redactedInner = isAlreadyRedactedToken(inner) ? inner : "[REDACTED:SECRET]";
+        return `${prefix}${firstChar}${redactedInner}${firstChar}${siblingMatch[1]!}${redactLineSecretFields(siblingMatch[2]!)}`;
+      }
+    }
+    return `${prefix}[REDACTED:SECRET]`;
+  }
+
+  return `${prefix}[REDACTED:SECRET]`;
+}
+
+/**
+ * Redacts complete scalar values for line-oriented YAML / key-value secret fields
+ * (including multi-word plain scalars and inline comments) so trailing words of a
+ * multi-word password, secret, token, or API key never leak in startup diagnostics.
+ */
+function redactLineSecretFields(line: string): string {
+  const lineMatch = LINE_SECRET_KV_RE.exec(line);
+  if (lineMatch) {
+    return redactSecretScalarValue(lineMatch[1]!, lineMatch[2]!);
+  }
+  if (/^[ \t]*[{[]/.test(line)) {
+    return line;
+  }
+  const inlineMatch = INLINE_COLON_SECRET_RE.exec(line);
+  if (inlineMatch && inlineMatch.index !== undefined) {
+    const before = line.slice(0, inlineMatch.index) + inlineMatch[1]!;
+    const keyPrefix = inlineMatch[2]!;
+    const rawValue = inlineMatch[3]!;
+    return `${before}${redactSecretScalarValue(keyPrefix, rawValue)}`;
+  }
+  return line;
+}
+
 function scrubDiagnosticLine(
   cleanLine: string,
   workspaceRoot?: string,
@@ -1047,6 +1141,10 @@ function scrubDiagnosticLine(
   text = cliRedacted.text;
   const pendingArraySecretValue = cliRedacted.pendingArraySecretValue;
   const inArrayBlockComment = cliRedacted.inArrayBlockComment;
+
+  // Redact full line-oriented YAML / key-value secret scalars BEFORE scrubSecretsAndPii so
+  // multi-word plain scalars (e.g. `password: dummy multi word phrase`) never leak trailing words.
+  text = redactLineSecretFields(text);
 
   text = scrubSecretsAndPii(text, {
     redactPii: true,

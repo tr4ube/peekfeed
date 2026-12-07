@@ -184,6 +184,7 @@ const KILL_WAIT_MS = 1000;
 const POLL_MS = 25;
 const SUPERVISOR_EXIT_DRAIN_MS = 50;
 const WINDOWS_JOB_TERMINATE_TIMEOUT_MS = 7000;
+const WINDOWS_JOB_AUTH_TIMEOUT_MS = 5000;
 const WINDOWS_JOB_PIPE_ENV = "PEEKFEED_JOB_PIPE";
 const WINDOWS_JOB_TOKEN_ENV = "PEEKFEED_JOB_TOKEN";
 const WINDOWS_JOB_CMD_ENV = "PEEKFEED_TUNNEL_CMD";
@@ -436,6 +437,8 @@ export interface WindowsJobSupervisorOptions {
   spawnImpl?: typeof spawn;
   signal?: AbortSignal;
   terminateTimeoutMs?: number;
+  /** Test seam: override per-connection authentication handshake timeout (ms). */
+  authTimeoutMs?: number;
   /** Test seam: override control socket/pipe path (e.g., a Unix socket path on Linux CI). */
   pipePath?: string;
   /** Test seam: override powershell.exe path when using an injected spawnImpl. */
@@ -482,10 +485,37 @@ export async function spawnWindowsJobSupervisedCommand(
   let pendingTerminateTimer: ReturnType<typeof setTimeout> | undefined;
   let recordedCommandExit: { code: number | null } | undefined;
   const commandExitListeners = new Set<(code: number | null) => void>();
+  const pendingSockets = new Set<Socket>();
+  const pendingAuthTimers = new Map<Socket, ReturnType<typeof setTimeout>>();
+  const authTimeoutMs = Math.max(1, options.authTimeoutMs ?? WINDOWS_JOB_AUTH_TIMEOUT_MS);
 
   const server: Server = createServer();
 
+  const clearPendingAuthTimer = (socket: Socket) => {
+    const timer = pendingAuthTimers.get(socket);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      pendingAuthTimers.delete(socket);
+    }
+  };
+
+  const destroyPendingSockets = (except?: Socket) => {
+    for (const sock of Array.from(pendingSockets)) {
+      if (sock === except) continue;
+      pendingSockets.delete(sock);
+      clearPendingAuthTimer(sock);
+      if (!sock.destroyed) {
+        try {
+          sock.destroy();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
   const closeServer = () => {
+    destroyPendingSockets();
     if (serverClosed) return;
     serverClosed = true;
     try {
@@ -575,8 +605,37 @@ export async function spawnWindowsJobSupervisedCommand(
   };
 
   server.on("connection", (socket) => {
+    if (serverClosed || controlSocket || terminateRequested || treeGone) {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
     let authed = false;
     let buf = "";
+
+    pendingSockets.add(socket);
+    const authTimer = setTimeout(() => {
+      pendingAuthTimers.delete(socket);
+      pendingSockets.delete(socket);
+      if (!authed && !socket.destroyed) {
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+      }
+    }, authTimeoutMs);
+    authTimer.unref?.();
+    pendingAuthTimers.set(socket, authTimer);
+
+    const dropPendingSocket = () => {
+      pendingSockets.delete(socket);
+      clearPendingAuthTimer(socket);
+    };
 
     const drainLines = (flushTrailing: boolean) => {
       while (true) {
@@ -588,10 +647,12 @@ export async function spawnWindowsJobSupervisedCommand(
           const clean = line.replace(/\r$/, "");
           const expected = `AUTH ${token}`;
           if (controlSocket || !timingSafeTokenMatch(expected, clean)) {
+            dropPendingSocket();
             socket.destroy();
             return;
           }
           authed = true;
+          dropPendingSocket();
           controlSocket = socket;
           closeServer();
           if (terminateRequested) {
@@ -624,6 +685,7 @@ export async function spawnWindowsJobSupervisedCommand(
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       buf += text;
       if (!authed && buf.length > 512 && !buf.includes("\n")) {
+        dropPendingSocket();
         socket.destroy();
         return;
       }
@@ -631,6 +693,7 @@ export async function spawnWindowsJobSupervisedCommand(
     });
 
     const onSocketClosed = () => {
+      dropPendingSocket();
       drainLines(true);
       if (!authed) return;
       if (!treeGone) {
@@ -1527,11 +1590,15 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         }
       };
 
-      const detachProcessListeners = () => {
-        clearCommandExitTimer();
+      const detachStreamListeners = () => {
         for (const cleanup of streamCleanups.splice(0)) {
           cleanup();
         }
+      };
+
+      const detachProcessListeners = () => {
+        clearCommandExitTimer();
+        detachStreamListeners();
         if (statusStream) {
           statusStream.off("data", onStatusData);
           statusStream.off("end", onStatusEnd);
@@ -1570,8 +1637,26 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           finishError(createAbortError(params.signal.reason));
           return;
         }
+        if (
+          registrationPromise &&
+          (child.exitCode !== null ||
+            child.signalCode !== null ||
+            commandExitReported ||
+            supervisorExitPending)
+        ) {
+          const code = pendingCommandExitCode ?? child.exitCode ?? null;
+          const signal = child.signalCode ?? null;
+          finishError(
+            new Error(
+              `Tunnel command exited during startup cleanup registration (code=${code ?? "null"}${signal ? `, signal=${signal}` : ""}).${formatDiagnosticSuffix()}`,
+            ),
+          );
+          return;
+        }
         settled = true;
         clearStartupTimer();
+        detachProcessListeners();
+        statusStream?.resume();
         detachSignalListener();
         resolveUrl(discoveredUrl);
       };
@@ -1579,10 +1664,9 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       const finishSuccess = (url: string) => {
         if (settled || discoveredUrl !== undefined) return;
         discoveredUrl = url;
-        detachProcessListeners();
+        detachStreamListeners();
         child.stdout?.resume();
         child.stderr?.resume();
-        statusStream?.resume();
         completeStartupIfReady();
       };
 
@@ -1595,7 +1679,15 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         finishError(err);
       };
 
-      const onExit = (code: number | null) => {
+      const onExit = (code: number | null, signal: NodeJS.Signals | null = null) => {
+        if (discoveredUrl !== undefined) {
+          finishError(
+            new Error(
+              `Tunnel command exited during startup cleanup registration (code=${code ?? "null"}${signal ? `, signal=${signal}` : ""}).${formatDiagnosticSuffix()}`,
+            ),
+          );
+          return;
+        }
         if (code === 0 && pendingReaders.some((read) => read() !== undefined)) {
           return;
         }
@@ -1605,37 +1697,41 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const scheduleCommandExit = (code: number | null) => {
-        if (settled || discoveredUrl !== undefined || commandExitReported) return;
+        if (settled || commandExitReported) return;
         commandExitReported = true;
         supervisorExitPending = false;
         clearCommandExitTimer();
         pendingCommandExitCode = code;
-        if (openOutputStreams === 0) {
-          onExit(code);
+        if (discoveredUrl !== undefined || openOutputStreams === 0) {
+          onExit(code, null);
           return;
         }
         commandExitTimer = setTimeout(() => {
           commandExitTimer = undefined;
-          onExit(code);
+          onExit(code, null);
         }, SUPERVISOR_EXIT_DRAIN_MS);
       };
 
-      const onChildExit = (code: number | null) => {
+      const onChildExit = (code: number | null, signal: NodeJS.Signals | null = null) => {
+        if (discoveredUrl !== undefined) {
+          onExit(code, signal);
+          return;
+        }
         if (winJobProc?.onCommandExit) {
           if (commandExitReported || supervisorExitPending) return;
           supervisorExitPending = true;
           pendingCommandExitCode = code;
           commandExitTimer = setTimeout(() => {
             commandExitTimer = undefined;
-            onExit(pendingCommandExitCode ?? null);
+            onExit(pendingCommandExitCode ?? null, signal);
           }, SUPERVISOR_EXIT_DRAIN_MS);
           return;
         }
-        onExit(code);
+        onExit(code, signal);
       };
 
       const onStatusData = (chunk: Buffer | Uint8Array | string) => {
-        if (settled || discoveredUrl !== undefined || commandExitReported) return;
+        if (settled || commandExitReported) return;
         commandExitBuf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
         const nl = commandExitBuf.indexOf("\n");
         if (nl !== -1) {
@@ -1645,7 +1741,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const onStatusEnd = () => {
-        if (settled || discoveredUrl !== undefined || commandExitReported) return;
+        if (settled || commandExitReported) return;
         const trimmed = commandExitBuf.trim();
         if (trimmed.length > 0) {
           const parsed = Number.parseInt(trimmed, 10);
