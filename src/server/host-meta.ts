@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type execFileSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
@@ -22,6 +22,14 @@ import {
 } from "node:fs";
 import { hostname as osHostname } from "node:os";
 import { dirname, relative, resolve } from "node:path";
+import {
+  createWindowsUserSidResolver,
+  enforceWindowsPrivateAcl,
+  verifyWindowsPrivateAcl,
+  verifyWindowsTrustedAncestor,
+  type WindowsPrivateAclOptions,
+  type WindowsTrustedAncestorOptions,
+} from "./control-file.ts";
 
 export const DEFAULT_HOST_FILE = ".peekfeed/host.json";
 export const HOST_META_LOCK_FILE = ".peekfeed/host.lock";
@@ -112,6 +120,25 @@ export interface PublishHostMetadataOptions {
     dirPath: string,
     context?: { isTargetDir: boolean },
   ) => Promise<ExtendedAclStatus> | ExtendedAclStatus;
+  /** @internal Test hook to override execFileSync used by Windows ACL helpers. */
+  windowsExecFileSync?: typeof execFileSync;
+  /** @internal Test hook to override Windows trusted-ancestor ACL checks. */
+  verifyWindowsTrustedAncestor?: (
+    ancestorPath: string,
+    options: WindowsTrustedAncestorOptions,
+  ) => void;
+  /** @internal Test hook to override Windows private ACL enforcement (icacls + verify). */
+  enforceWindowsPrivateAcl?: (
+    targetPath: string,
+    options: WindowsPrivateAclOptions,
+  ) => void;
+  /** @internal Test hook to override Windows private ACL verification. */
+  verifyWindowsPrivateAcl?: (
+    targetPath: string,
+    options: WindowsPrivateAclOptions,
+  ) => void;
+  /** Optional AbortSignal to cancel host metadata publication cleanly before atomic rename. */
+  signal?: AbortSignal;
   /** @internal Side-effect-free guard checked synchronously right before atomic rename in async publication. */
   assertCanPublishMetadata?: () => void;
   /**
@@ -139,6 +166,10 @@ type DirectoryValidationOptions = Pick<
   | "checkDirectoryExtendedAcl"
   | "checkDirectoryExtendedAclAsync"
   | "platformOverride"
+  | "windowsExecFileSync"
+  | "verifyWindowsTrustedAncestor"
+  | "enforceWindowsPrivateAcl"
+  | "verifyWindowsPrivateAcl"
 >;
 
 type LockIdentityOptions = Pick<
@@ -224,13 +255,44 @@ function sleepSync(ms: number): void {
   }
 }
 
-function sleepAsync(ms: number): Promise<void> {
+function createPublishAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) {
+    return reason;
+  }
+  const err = new Error(
+    typeof reason === "string" && reason.trim().length > 0
+      ? reason
+      : "Host metadata publication aborted",
+  );
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfPublishAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createPublishAbortError(signal);
+  }
+}
+
+function sleepAsync(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createPublishAbortError(signal));
+  }
   if (!Number.isFinite(ms) || ms <= 0) {
     return Promise.resolve();
   }
   const duration = Math.max(1, Math.trunc(ms));
-  return new Promise((resolvePromise) => {
-    setTimeout(resolvePromise, duration);
+  return new Promise((resolvePromise, rejectPromise) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectPromise(createPublishAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, duration);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -928,13 +990,54 @@ interface ValidatedPathIdentity {
   ino: number;
 }
 
+interface WindowsAclHelpers {
+  verifyTrustedAncestor: (ancestorPath: string, options: WindowsTrustedAncestorOptions) => void;
+  enforcePrivateAcl: (targetPath: string, options: WindowsPrivateAclOptions) => void;
+  verifyPrivateAcl: (targetPath: string, options: WindowsPrivateAclOptions) => void;
+}
+
+function createWindowsAclHelpers(options?: DirectoryValidationOptions): WindowsAclHelpers {
+  const getWinUserSid = createWindowsUserSidResolver(options?.windowsExecFileSync);
+  return {
+    verifyTrustedAncestor:
+      options?.verifyWindowsTrustedAncestor ??
+      ((ancestorPath, aclOpts) =>
+        verifyWindowsTrustedAncestor(
+          ancestorPath,
+          aclOpts,
+          options?.windowsExecFileSync,
+          getWinUserSid(),
+        )),
+    enforcePrivateAcl:
+      options?.enforceWindowsPrivateAcl ??
+      ((targetPath, aclOpts) =>
+        enforceWindowsPrivateAcl(
+          targetPath,
+          aclOpts,
+          options?.windowsExecFileSync,
+          getWinUserSid(),
+        )),
+    verifyPrivateAcl:
+      options?.verifyWindowsPrivateAcl ??
+      ((targetPath, aclOpts) =>
+        verifyWindowsPrivateAcl(
+          targetPath,
+          aclOpts,
+          options?.windowsExecFileSync,
+          getWinUserSid(),
+        )),
+  };
+}
+
 interface DirectoryIdentity extends ValidatedPathIdentity {
   ancestors: readonly ValidatedPathIdentity[];
   validationOptions?: DirectoryValidationOptions;
+  windowsAcl?: WindowsAclHelpers;
 }
 
 function getCurrentUid(options?: DirectoryValidationOptions): number | undefined {
-  if (process.platform === "win32") {
+  const platform = options?.platformOverride ?? process.platform;
+  if (platform === "win32") {
     return undefined;
   }
   if (options?.posixIdentityOverride?.uid !== undefined) {
@@ -1351,6 +1454,41 @@ function assertSafeDirectoryPosixStat(
   return true;
 }
 
+function assertSafeWindowsDirectoryStat(
+  dirPath: string,
+  st: Stats,
+  ctx: {
+    isTargetDir: boolean;
+    winAcl: WindowsAclHelpers;
+    aclPass?: DirectoryAclCheckPass;
+  },
+): void {
+  if (ctx.aclPass?.hasVerified(dirPath, st, ctx.isTargetDir)) {
+    return;
+  }
+  const isFilesystemRoot = dirname(dirPath) === dirPath;
+  const isDriveRoot =
+    isFilesystemRoot &&
+    (/^[A-Za-z]:[\\/]?$/.test(dirPath) || (process.platform !== "win32" && dirPath === "/"));
+  if (isFilesystemRoot && (ctx.isTargetDir || !isDriveRoot)) {
+    throw new Error(`Refusing untrusted Windows root host metadata path: ${dirPath}`);
+  }
+  if (ctx.isTargetDir) {
+    ctx.winAcl.verifyPrivateAcl(dirPath, { isDirectory: true });
+  } else {
+    ctx.winAcl.verifyTrustedAncestor(
+      dirPath,
+      isDriveRoot ? { isTargetDir: false, isDriveRoot: true } : { isTargetDir: false },
+    );
+  }
+  if (!verifyPostAclCheckStat(dirPath, st)) {
+    throw new Error(
+      `Refusing host metadata directory whose identity changed during Windows ACL verification: ${dirPath}`,
+    );
+  }
+  ctx.aclPass?.markVerified(dirPath, st, ctx.isTargetDir);
+}
+
 function assertSafeDirectoryStat(
   dirPath: string,
   st: Stats,
@@ -1359,10 +1497,20 @@ function assertSafeDirectoryStat(
     isTargetDir: boolean;
     platform: NodeJS.Platform;
     checkExtendedAcl: SyncExtendedAclChecker;
+    winAcl?: WindowsAclHelpers;
     aclPass?: DirectoryAclCheckPass;
   },
 ): void {
-  if (!assertSafeDirectoryPosixStat(dirPath, st, currentUid, ctx.isTargetDir)) {
+  const checkedPosix = assertSafeDirectoryPosixStat(dirPath, st, currentUid, ctx.isTargetDir);
+  if (ctx.platform === "win32") {
+    assertSafeWindowsDirectoryStat(dirPath, st, {
+      isTargetDir: ctx.isTargetDir,
+      winAcl: ctx.winAcl ?? createWindowsAclHelpers(),
+      aclPass: ctx.aclPass,
+    });
+    return;
+  }
+  if (!checkedPosix) {
     return;
   }
 
@@ -1390,10 +1538,20 @@ async function assertSafeDirectoryStatAsync(
     isTargetDir: boolean;
     platform: NodeJS.Platform;
     checkExtendedAcl: AsyncExtendedAclChecker;
+    winAcl?: WindowsAclHelpers;
     aclPass?: DirectoryAclCheckPass;
   },
 ): Promise<void> {
-  if (!assertSafeDirectoryPosixStat(dirPath, st, currentUid, ctx.isTargetDir)) {
+  const checkedPosix = assertSafeDirectoryPosixStat(dirPath, st, currentUid, ctx.isTargetDir);
+  if (ctx.platform === "win32") {
+    assertSafeWindowsDirectoryStat(dirPath, st, {
+      isTargetDir: ctx.isTargetDir,
+      winAcl: ctx.winAcl ?? createWindowsAclHelpers(),
+      aclPass: ctx.aclPass,
+    });
+    return;
+  }
+  if (!checkedPosix) {
     return;
   }
 
@@ -1423,6 +1581,7 @@ function ensureValidatedHostDirectory(
   const currentUid = getCurrentUid(validationOptions);
   const platform = validationOptions?.platformOverride ?? process.platform;
   const checkExtendedAcl = createDirectoryExtendedAclChecker(validationOptions);
+  const windowsAcl = platform === "win32" ? createWindowsAclHelpers(validationOptions) : undefined;
   let currentTarget = resolve(targetDirectory);
 
   for (let hop = 0; hop <= MAX_ANCESTOR_SYMLINK_HOPS; hop += 1) {
@@ -1456,6 +1615,26 @@ function ensureValidatedHostDirectory(
         st = lstatSync(entryPath);
         if (createdByUs && currentUid !== undefined && (st.mode & 0o7777) !== 0o700) {
           st = normalizeNewlyCreatedPrivateDirectory(entryPath, st, currentUid);
+        }
+        if (createdByUs && isTargetDir && platform === "win32") {
+          if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new Error(
+              `Refusing to write host metadata into non-directory or symlink: ${entryPath}`,
+            );
+          }
+          windowsAcl!.enforcePrivateAcl(entryPath, { isDirectory: true });
+          const postAclStat = lstatSync(entryPath);
+          if (
+            postAclStat.isSymbolicLink() ||
+            !postAclStat.isDirectory() ||
+            postAclStat.dev !== st.dev ||
+            postAclStat.ino !== st.ino
+          ) {
+            throw new Error(
+              `Refusing newly created host metadata directory whose identity changed during Windows ACL enforcement: ${entryPath}`,
+            );
+          }
+          st = postAclStat;
         }
       } else if (st.isSymbolicLink()) {
         // Allow canonicalizing immutable root-owned system symlinks in root-owned non-writable
@@ -1496,6 +1675,7 @@ function ensureValidatedHostDirectory(
         isTargetDir,
         platform,
         checkExtendedAcl,
+        winAcl: windowsAcl,
         aclPass,
       });
       parentStat = st;
@@ -1507,6 +1687,7 @@ function ensureValidatedHostDirectory(
           ino: st.ino,
           ancestors,
           validationOptions,
+          windowsAcl,
         };
       }
       ancestors.push({ path: entryPath, dev: st.dev, ino: st.ino });
@@ -1528,6 +1709,7 @@ async function ensureValidatedHostDirectoryAsync(
   const currentUid = getCurrentUid(validationOptions);
   const platform = validationOptions?.platformOverride ?? process.platform;
   const checkExtendedAcl = createDirectoryExtendedAclCheckerAsync(validationOptions);
+  const windowsAcl = platform === "win32" ? createWindowsAclHelpers(validationOptions) : undefined;
   let currentTarget = resolve(targetDirectory);
 
   for (let hop = 0; hop <= MAX_ANCESTOR_SYMLINK_HOPS; hop += 1) {
@@ -1561,6 +1743,26 @@ async function ensureValidatedHostDirectoryAsync(
         st = lstatSync(entryPath);
         if (createdByUs && currentUid !== undefined && (st.mode & 0o7777) !== 0o700) {
           st = normalizeNewlyCreatedPrivateDirectory(entryPath, st, currentUid);
+        }
+        if (createdByUs && isTargetDir && platform === "win32") {
+          if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new Error(
+              `Refusing to write host metadata into non-directory or symlink: ${entryPath}`,
+            );
+          }
+          windowsAcl!.enforcePrivateAcl(entryPath, { isDirectory: true });
+          const postAclStat = lstatSync(entryPath);
+          if (
+            postAclStat.isSymbolicLink() ||
+            !postAclStat.isDirectory() ||
+            postAclStat.dev !== st.dev ||
+            postAclStat.ino !== st.ino
+          ) {
+            throw new Error(
+              `Refusing newly created host metadata directory whose identity changed during Windows ACL enforcement: ${entryPath}`,
+            );
+          }
+          st = postAclStat;
         }
       } else if (st.isSymbolicLink()) {
         const canFollowTrustedSystemSymlink =
@@ -1598,6 +1800,7 @@ async function ensureValidatedHostDirectoryAsync(
         isTargetDir,
         platform,
         checkExtendedAcl,
+        winAcl: windowsAcl,
         aclPass,
       });
       parentStat = st;
@@ -1609,6 +1812,7 @@ async function ensureValidatedHostDirectoryAsync(
           ino: st.ino,
           ancestors,
           validationOptions,
+          windowsAcl,
         };
       }
       ancestors.push({ path: entryPath, dev: st.dev, ino: st.ino });
@@ -1665,6 +1869,10 @@ function assertValidatedDirectory(
   const currentUid = getCurrentUid(validatedDir.validationOptions);
   const platform = validatedDir.validationOptions?.platformOverride ?? process.platform;
   const checkExtendedAcl = createDirectoryExtendedAclChecker(validatedDir.validationOptions);
+  const windowsAcl =
+    platform === "win32"
+      ? (validatedDir.windowsAcl ?? createWindowsAclHelpers(validatedDir.validationOptions))
+      : undefined;
 
   for (const ancestor of validatedDir.ancestors) {
     let st: Stats;
@@ -1679,6 +1887,7 @@ function assertValidatedDirectory(
       isTargetDir: false,
       platform,
       checkExtendedAcl,
+      winAcl: windowsAcl,
       aclPass,
     });
     if (st.dev !== ancestor.dev || st.ino !== ancestor.ino) {
@@ -1700,6 +1909,7 @@ function assertValidatedDirectory(
     isTargetDir: true,
     platform,
     checkExtendedAcl,
+    winAcl: windowsAcl,
     aclPass,
   });
   if (dirStat.dev !== validatedDir.dev || dirStat.ino !== validatedDir.ino) {
@@ -1716,6 +1926,10 @@ async function assertValidatedDirectoryAsync(
   const currentUid = getCurrentUid(validatedDir.validationOptions);
   const platform = validatedDir.validationOptions?.platformOverride ?? process.platform;
   const checkExtendedAcl = createDirectoryExtendedAclCheckerAsync(validatedDir.validationOptions);
+  const windowsAcl =
+    platform === "win32"
+      ? (validatedDir.windowsAcl ?? createWindowsAclHelpers(validatedDir.validationOptions))
+      : undefined;
 
   for (const ancestor of validatedDir.ancestors) {
     let st: Stats;
@@ -1730,6 +1944,7 @@ async function assertValidatedDirectoryAsync(
       isTargetDir: false,
       platform,
       checkExtendedAcl,
+      winAcl: windowsAcl,
       aclPass,
     });
     if (st.dev !== ancestor.dev || st.ino !== ancestor.ino) {
@@ -1751,6 +1966,7 @@ async function assertValidatedDirectoryAsync(
     isTargetDir: true,
     platform,
     checkExtendedAcl,
+    winAcl: windowsAcl,
     aclPass,
   });
   if (dirStat.dev !== validatedDir.dev || dirStat.ino !== validatedDir.ino) {
@@ -1787,6 +2003,7 @@ async function isValidatedDirectoryUnchangedAsync(
 function assertStagingDirectoryMatches(
   stageDir: string,
   expected: { dev: number; ino: number },
+  validationOptions?: DirectoryValidationOptions,
 ): void {
   let st: Stats;
   try {
@@ -1801,7 +2018,7 @@ function assertStagingDirectoryMatches(
       `Refusing host metadata operation: staging directory is not a real directory: ${stageDir}`,
     );
   }
-  const currentUid = getCurrentUid();
+  const currentUid = getCurrentUid(validationOptions);
   if (currentUid !== undefined && (st.uid !== currentUid || (st.mode & 0o077) !== 0)) {
     throw new Error(
       `Refusing host metadata operation: staging directory permissions changed: ${stageDir}`,
@@ -1817,6 +2034,7 @@ function assertStagingDirectoryMatches(
 function assertStagingFileMatches(
   stageFile: string,
   expected: { dev: number; ino: number },
+  validationOptions?: DirectoryValidationOptions,
 ): void {
   let st: Stats;
   try {
@@ -1831,7 +2049,7 @@ function assertStagingFileMatches(
       `Refusing host metadata operation: staged file is not a regular file: ${stageFile}`,
     );
   }
-  const currentUid = getCurrentUid();
+  const currentUid = getCurrentUid(validationOptions);
   if (currentUid !== undefined && (st.uid !== currentUid || (st.mode & 0o077) !== 0)) {
     throw new Error(
       `Refusing host metadata operation: staged file permissions changed: ${stageFile}`,
@@ -3345,6 +3563,7 @@ function acquireHostMetadataLock(
   const reclaimHooks = extractReclaimHooks(options);
 
   while (true) {
+    throwIfPublishAborted(options?.signal);
     const step = tryAcquireHostMetadataLockStep(
       validatedDir,
       lockPath,
@@ -3366,6 +3585,7 @@ function acquireHostMetadataLock(
     if (remainingMs <= 0) {
       throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
     }
+    throwIfPublishAborted(options?.signal);
     sleepSync(Math.min(backoffMs, remainingMs));
     aclPass?.invalidate();
     backoffMs = Math.min(MAX_LOCK_BACKOFF_MS, backoffMs * 2);
@@ -3385,6 +3605,7 @@ async function acquireHostMetadataLockAsync(
   const reclaimHooks = extractReclaimHooks(options);
 
   while (true) {
+    throwIfPublishAborted(options?.signal);
     const step = await tryAcquireHostMetadataLockStepAsync(
       validatedDir,
       lockPath,
@@ -3406,7 +3627,7 @@ async function acquireHostMetadataLockAsync(
     if (remainingMs <= 0) {
       throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
     }
-    await sleepAsync(Math.min(backoffMs, remainingMs));
+    await sleepAsync(Math.min(backoffMs, remainingMs), options?.signal);
     aclPass?.invalidate();
     backoffMs = Math.min(MAX_LOCK_BACKOFF_MS, backoffMs * 2);
   }
@@ -3460,6 +3681,11 @@ function stageHostMetadata(
 ): StagedHostMetadata {
   const directory = validatedDir.path;
   const hostMetaPath = resolve(directory, "host.json");
+  const platform = validatedDir.validationOptions?.platformOverride ?? process.platform;
+  const windowsAcl =
+    platform === "win32"
+      ? (validatedDir.windowsAcl ?? createWindowsAclHelpers(validatedDir.validationOptions))
+      : undefined;
 
   let temporaryDirectory: string | undefined;
   let stageDirIdentity: { dev: number; ino: number } | undefined;
@@ -3467,6 +3693,7 @@ function stageHostMetadata(
   let stageFileIdentity: { dev: number; ino: number } | undefined;
 
   try {
+    throwIfPublishAborted(options?.signal);
     if (options?.onBeforeStage) {
       options.onBeforeStage({ directory, dev: validatedDir.dev, ino: validatedDir.ino });
       aclPass?.invalidate();
@@ -3480,18 +3707,33 @@ function stageHostMetadata(
         `Refusing host metadata operation: staging directory is not a real directory: ${temporaryDirectory}`,
       );
     }
-    const currentUid = getCurrentUid();
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
     if (currentUid !== undefined && (stageDirStat.uid !== currentUid || (stageDirStat.mode & 0o077) !== 0)) {
       throw new Error(
         `Refusing host metadata operation: unsafe staging directory permissions: ${temporaryDirectory}`,
       );
+    }
+    if (platform === "win32") {
+      windowsAcl!.enforcePrivateAcl(temporaryDirectory, { isDirectory: true });
+      windowsAcl!.verifyPrivateAcl(temporaryDirectory, { isDirectory: true });
+      const postStageDirStat = lstatSync(temporaryDirectory);
+      if (
+        postStageDirStat.isSymbolicLink() ||
+        !postStageDirStat.isDirectory() ||
+        postStageDirStat.dev !== stageDirStat.dev ||
+        postStageDirStat.ino !== stageDirStat.ino
+      ) {
+        throw new Error(
+          `Refusing host metadata operation: staging directory changed during Windows ACL enforcement: ${temporaryDirectory}`,
+        );
+      }
     }
     stageDirIdentity = { dev: stageDirStat.dev, ino: stageDirStat.ino };
     temporaryFile = resolve(temporaryDirectory, "host.json");
     const payload = Buffer.from(`${JSON.stringify(metadata)}\n`, "utf8");
     assertValidatedDirectory(validatedDir, aclPass);
     assertValidatedDirectoryStatOnly(validatedDir);
-    assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity);
+    assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity, validatedDir.validationOptions);
     const fd = openSync(
       temporaryFile,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
@@ -3514,11 +3756,27 @@ function stageHostMetadata(
       publishedDev = st.dev;
       publishedIno = st.ino;
       stageFileIdentity = { dev: st.dev, ino: st.ino };
+      if (platform === "win32") {
+        // Enforce and verify a strict private Windows DACL on the empty staged file
+        // BEFORE writing the host bearer token payload.
+        assertValidatedDirectory(validatedDir, aclPass);
+        windowsAcl!.enforcePrivateAcl(temporaryFile, { isDirectory: false });
+        windowsAcl!.verifyPrivateAcl(temporaryFile, { isDirectory: false });
+        assertValidatedDirectory(validatedDir, aclPass);
+        assertStagingDirectoryMatches(
+          temporaryDirectory,
+          stageDirIdentity,
+          validatedDir.validationOptions,
+        );
+        assertStagingFileMatches(temporaryFile, stageFileIdentity, validatedDir.validationOptions);
+      }
       writeAllSync(fd, payload, "staged host metadata");
-      fchmodSync(fd, 0o600);
+      if (process.platform !== "win32") {
+        fchmodSync(fd, 0o600);
+      }
       assertValidatedDirectory(validatedDir, aclPass);
-      assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity);
-      assertStagingFileMatches(temporaryFile, stageFileIdentity);
+      assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity, validatedDir.validationOptions);
+      assertStagingFileMatches(temporaryFile, stageFileIdentity, validatedDir.validationOptions);
     } finally {
       closeSync(fd);
     }
@@ -3571,6 +3829,11 @@ async function stageHostMetadataAsync(
 ): Promise<StagedHostMetadata> {
   const directory = validatedDir.path;
   const hostMetaPath = resolve(directory, "host.json");
+  const platform = validatedDir.validationOptions?.platformOverride ?? process.platform;
+  const windowsAcl =
+    platform === "win32"
+      ? (validatedDir.windowsAcl ?? createWindowsAclHelpers(validatedDir.validationOptions))
+      : undefined;
 
   let temporaryDirectory: string | undefined;
   let stageDirIdentity: { dev: number; ino: number } | undefined;
@@ -3578,6 +3841,7 @@ async function stageHostMetadataAsync(
   let stageFileIdentity: { dev: number; ino: number } | undefined;
 
   try {
+    throwIfPublishAborted(options?.signal);
     if (options?.onBeforeStage) {
       options.onBeforeStage({ directory, dev: validatedDir.dev, ino: validatedDir.ino });
       aclPass?.invalidate();
@@ -3592,11 +3856,26 @@ async function stageHostMetadataAsync(
         `Refusing host metadata operation: staging directory is not a real directory: ${temporaryDirectory}`,
       );
     }
-    const currentUid = getCurrentUid();
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
     if (currentUid !== undefined && (stageDirStat.uid !== currentUid || (stageDirStat.mode & 0o077) !== 0)) {
       throw new Error(
         `Refusing host metadata operation: unsafe staging directory permissions: ${temporaryDirectory}`,
       );
+    }
+    if (platform === "win32") {
+      windowsAcl!.enforcePrivateAcl(temporaryDirectory, { isDirectory: true });
+      windowsAcl!.verifyPrivateAcl(temporaryDirectory, { isDirectory: true });
+      const postStageDirStat = lstatSync(temporaryDirectory);
+      if (
+        postStageDirStat.isSymbolicLink() ||
+        !postStageDirStat.isDirectory() ||
+        postStageDirStat.dev !== stageDirStat.dev ||
+        postStageDirStat.ino !== stageDirStat.ino
+      ) {
+        throw new Error(
+          `Refusing host metadata operation: staging directory changed during Windows ACL enforcement: ${temporaryDirectory}`,
+        );
+      }
     }
     stageDirIdentity = { dev: stageDirStat.dev, ino: stageDirStat.ino };
     temporaryFile = resolve(temporaryDirectory, "host.json");
@@ -3604,7 +3883,7 @@ async function stageHostMetadataAsync(
     await assertValidatedDirectoryAsync(validatedDir, aclPass);
     // Zero awaits between final synchronous `.peekfeed` + `stageDir` verification and `openSync`.
     assertValidatedDirectoryStatOnly(validatedDir);
-    assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity);
+    assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity, validatedDir.validationOptions);
     const fd = openSync(
       temporaryFile,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
@@ -3627,12 +3906,30 @@ async function stageHostMetadataAsync(
       publishedDev = st.dev;
       publishedIno = st.ino;
       stageFileIdentity = { dev: st.dev, ino: st.ino };
+      if (platform === "win32") {
+        // Enforce and verify a strict private Windows DACL on the empty staged file
+        // BEFORE writing the host bearer token payload.
+        await assertValidatedDirectoryAsync(validatedDir, aclPass);
+        assertValidatedDirectoryStatOnly(validatedDir);
+        windowsAcl!.enforcePrivateAcl(temporaryFile, { isDirectory: false });
+        windowsAcl!.verifyPrivateAcl(temporaryFile, { isDirectory: false });
+        await assertValidatedDirectoryAsync(validatedDir, aclPass);
+        assertValidatedDirectoryStatOnly(validatedDir);
+        assertStagingDirectoryMatches(
+          temporaryDirectory,
+          stageDirIdentity,
+          validatedDir.validationOptions,
+        );
+        assertStagingFileMatches(temporaryFile, stageFileIdentity, validatedDir.validationOptions);
+      }
       writeAllSync(fd, payload, "staged host metadata");
-      fchmodSync(fd, 0o600);
+      if (process.platform !== "win32") {
+        fchmodSync(fd, 0o600);
+      }
       await assertValidatedDirectoryAsync(validatedDir, aclPass);
       assertValidatedDirectoryStatOnly(validatedDir);
-      assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity);
-      assertStagingFileMatches(temporaryFile, stageFileIdentity);
+      assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity, validatedDir.validationOptions);
+      assertStagingFileMatches(temporaryFile, stageFileIdentity, validatedDir.validationOptions);
     } finally {
       closeSync(fd);
     }
@@ -3744,6 +4041,12 @@ function commitStagedHostMetadataLocked(
   options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): void {
+  const platform = staged.validatedDir.validationOptions?.platformOverride ?? process.platform;
+  const windowsAcl =
+    platform === "win32"
+      ? (staged.validatedDir.windowsAcl ??
+        createWindowsAclHelpers(staged.validatedDir.validationOptions))
+      : undefined;
   options?.onBeforeMetadataPublish?.({
     directory: staged.directory,
     dev: staged.validatedDir.dev,
@@ -3755,8 +4058,21 @@ function commitStagedHostMetadataLocked(
   // Always perform a fresh full directory + ACL check right before atomic rename.
   aclPass?.invalidate();
   assertValidatedDirectory(staged.validatedDir, aclPass);
-  assertStagingDirectoryMatches(staged.temporaryDirectory, staged.stageDirIdentity);
-  assertStagingFileMatches(staged.temporaryFile, staged.stageFileIdentity);
+  if (platform === "win32") {
+    windowsAcl!.verifyPrivateAcl(staged.temporaryDirectory, { isDirectory: true });
+    windowsAcl!.verifyPrivateAcl(staged.temporaryFile, { isDirectory: false });
+  }
+  assertStagingDirectoryMatches(
+    staged.temporaryDirectory,
+    staged.stageDirIdentity,
+    staged.validatedDir.validationOptions,
+  );
+  assertStagingFileMatches(
+    staged.temporaryFile,
+    staged.stageFileIdentity,
+    staged.validatedDir.validationOptions,
+  );
+  throwIfPublishAborted(options?.signal);
   options?.assertCanPublishMetadata?.();
   renameSync(staged.temporaryFile, staged.hostMetaPath);
   onRenamed();
@@ -3778,6 +4094,12 @@ async function commitStagedHostMetadataLockedAsync(
   options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): Promise<void> {
+  const platform = staged.validatedDir.validationOptions?.platformOverride ?? process.platform;
+  const windowsAcl =
+    platform === "win32"
+      ? (staged.validatedDir.windowsAcl ??
+        createWindowsAclHelpers(staged.validatedDir.validationOptions))
+      : undefined;
   options?.onBeforeMetadataPublish?.({
     directory: staged.directory,
     dev: staged.validatedDir.dev,
@@ -3789,10 +4111,23 @@ async function commitStagedHostMetadataLockedAsync(
   // Always perform a fresh full directory + ACL check right before atomic rename.
   aclPass?.invalidate();
   await assertValidatedDirectoryAsync(staged.validatedDir, aclPass);
+  if (platform === "win32") {
+    windowsAcl!.verifyPrivateAcl(staged.temporaryDirectory, { isDirectory: true });
+    windowsAcl!.verifyPrivateAcl(staged.temporaryFile, { isDirectory: false });
+  }
   // Zero awaits between final synchronous identity/guard checks, atomic renameSync, and onPublished.
   assertValidatedDirectoryStatOnly(staged.validatedDir);
-  assertStagingDirectoryMatches(staged.temporaryDirectory, staged.stageDirIdentity);
-  assertStagingFileMatches(staged.temporaryFile, staged.stageFileIdentity);
+  assertStagingDirectoryMatches(
+    staged.temporaryDirectory,
+    staged.stageDirIdentity,
+    staged.validatedDir.validationOptions,
+  );
+  assertStagingFileMatches(
+    staged.temporaryFile,
+    staged.stageFileIdentity,
+    staged.validatedDir.validationOptions,
+  );
+  throwIfPublishAborted(options?.signal);
   options?.assertCanPublishMetadata?.();
   renameSync(staged.temporaryFile, staged.hostMetaPath);
   onRenamed();
@@ -3917,7 +4252,11 @@ function extractDirectoryValidationOptions(
     !options?.posixIdentityOverride &&
     !options?.checkDirectoryExtendedAcl &&
     !options?.checkDirectoryExtendedAclAsync &&
-    !options?.platformOverride
+    !options?.platformOverride &&
+    !options?.windowsExecFileSync &&
+    !options?.verifyWindowsTrustedAncestor &&
+    !options?.enforceWindowsPrivateAcl &&
+    !options?.verifyWindowsPrivateAcl
   ) {
     return undefined;
   }
@@ -3926,6 +4265,10 @@ function extractDirectoryValidationOptions(
     checkDirectoryExtendedAcl: options.checkDirectoryExtendedAcl,
     checkDirectoryExtendedAclAsync: options.checkDirectoryExtendedAclAsync,
     platformOverride: options.platformOverride,
+    windowsExecFileSync: options.windowsExecFileSync,
+    verifyWindowsTrustedAncestor: options.verifyWindowsTrustedAncestor,
+    enforceWindowsPrivateAcl: options.enforceWindowsPrivateAcl,
+    verifyWindowsPrivateAcl: options.verifyWindowsPrivateAcl,
   };
 }
 
@@ -3942,6 +4285,7 @@ export function publishHostMetadata(
   options?: PublishHostMetadataOptions,
 ): () => void {
   resolveLockTimeoutMs(options?.lockTimeoutMs);
+  throwIfPublishAborted(options?.signal);
   const publishAclPass = new DirectoryAclCheckPass();
   const validatedDir = ensureValidatedHostDirectory(
     resolve(baseDir, ".peekfeed"),
@@ -3949,6 +4293,9 @@ export function publishHostMetadata(
     publishAclPass,
   );
   const staged = stageHostMetadata(validatedDir, metadata, options, publishAclPass);
+  const cleanupOptions: PublishHostMetadataOptions | undefined = options?.signal
+    ? { ...options, signal: undefined }
+    : options;
   const removeHostMetadata = () => {
     const cleanupAclPass = new DirectoryAclCheckPass();
     try {
@@ -3967,7 +4314,7 @@ export function publishHostMetadata(
             cleanupAclPass,
           );
         },
-        options,
+        cleanupOptions,
         cleanupAclPass,
       );
     } catch {
@@ -3994,7 +4341,7 @@ export function publishHostMetadata(
       publishAclPass,
     );
   } finally {
-    finalizeStagedHostMetadataCleanup(staged, renamedToHostMeta, options, publishAclPass);
+    finalizeStagedHostMetadataCleanup(staged, renamedToHostMeta, cleanupOptions, publishAclPass);
   }
 
   return removeHostMetadata;
@@ -4012,6 +4359,7 @@ export async function publishHostMetadataAsync(
   options?: PublishHostMetadataOptions,
 ): Promise<() => Promise<void>> {
   resolveLockTimeoutMs(options?.lockTimeoutMs);
+  throwIfPublishAborted(options?.signal);
   const publishAclPass = new DirectoryAclCheckPass();
   const validatedDir = await ensureValidatedHostDirectoryAsync(
     resolve(baseDir, ".peekfeed"),
@@ -4019,6 +4367,9 @@ export async function publishHostMetadataAsync(
     publishAclPass,
   );
   const staged = await stageHostMetadataAsync(validatedDir, metadata, options, publishAclPass);
+  const cleanupOptions: PublishHostMetadataOptions | undefined = options?.signal
+    ? { ...options, signal: undefined }
+    : options;
   const removeHostMetadata = async () => {
     const cleanupAclPass = new DirectoryAclCheckPass();
     try {
@@ -4037,7 +4388,7 @@ export async function publishHostMetadataAsync(
             cleanupAclPass,
           );
         },
-        options,
+        cleanupOptions,
         cleanupAclPass,
       );
     } catch {
@@ -4067,7 +4418,7 @@ export async function publishHostMetadataAsync(
     await finalizeStagedHostMetadataCleanupAsync(
       staged,
       renamedToHostMeta,
-      options,
+      cleanupOptions,
       publishAclPass,
     );
   }

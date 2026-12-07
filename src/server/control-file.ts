@@ -40,7 +40,7 @@ function currentUid(): number | undefined {
   return typeof process.getuid === "function" ? process.getuid() : undefined;
 }
 
-function createWindowsUserSidResolver(execFile?: typeof execFileSync): () => string {
+export function createWindowsUserSidResolver(execFile?: typeof execFileSync): () => string {
   let cached: string | undefined;
   return () => {
     if (cached === undefined) {
@@ -460,8 +460,9 @@ export function verifyWindowsTrustedAncestor(
   ancestorPath: string,
   options: WindowsTrustedAncestorOptions = { isTargetDir: false },
   execFile: typeof execFileSync = execFileSync,
+  resolvedUserSid?: string,
 ): void {
-  verifyWindowsTrustedAncestorDefault(ancestorPath, options, execFile);
+  verifyWindowsTrustedAncestorDefault(ancestorPath, options, execFile, resolvedUserSid);
 }
 
 function verifyWindowsPrivateAclDefault(
@@ -525,8 +526,9 @@ export function verifyWindowsPrivateAcl(
   targetPath: string,
   options: WindowsPrivateAclOptions,
   execFile: typeof execFileSync = execFileSync,
+  resolvedUserSid?: string,
 ): void {
-  verifyWindowsPrivateAclDefault(targetPath, options, execFile);
+  verifyWindowsPrivateAclDefault(targetPath, options, execFile, resolvedUserSid);
 }
 
 function enforceWindowsPrivateAclDefault(
@@ -561,6 +563,15 @@ function enforceWindowsPrivateAclDefault(
     );
   }
   verifyWindowsPrivateAclDefault(targetPath, options, execFile, userSid);
+}
+
+export function enforceWindowsPrivateAcl(
+  targetPath: string,
+  options: WindowsPrivateAclOptions,
+  execFile: typeof execFileSync = execFileSync,
+  resolvedUserSid?: string,
+): void {
+  enforceWindowsPrivateAclDefault(targetPath, options, execFile, resolvedUserSid);
 }
 
 export interface PrivateDirFsOps {

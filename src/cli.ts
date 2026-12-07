@@ -35,6 +35,7 @@ import {
 import {
   DEFAULT_HOST_FILE,
   publishHostMetadataAsync,
+  type PublishHostMetadataOptions,
 } from "./server/host-meta.ts";
 import {
   parseFlexibleDurationMs,
@@ -332,7 +333,16 @@ async function knockAndWaitForApproval(
   }
 }
 
-async function runShare(flags: Record<string, string | boolean>): Promise<void> {
+export interface RunShareInternalDeps {
+  publishHostMetadataOptions?: PublishHostMetadataOptions;
+  tunnelWorkspaceDir?: string;
+  exit?: (code: number) => void;
+}
+
+export async function runShare(
+  flags: Record<string, string | boolean>,
+  internalDeps?: RunShareInternalDeps,
+): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
   const levelFlag = getStringFlag(flags, "level") ?? "all";
@@ -382,7 +392,10 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const pollMs = pollMsFlag !== undefined ? Number(pollMsFlag) : undefined;
   const tunnelMode = getStringFlag(flags, "tunnel") ?? "none";
   const tunnelCmd = getStringFlag(flags, "tunnel-cmd");
+  const tunnelBinFlag = getStringFlag(flags, "tunnel-bin");
+  const explicitTunnelBin = tunnelBinFlag?.trim() ? resolve(tunnelBinFlag.trim()) : undefined;
   const installTunnel = flags["install-tunnel"] === true;
+  const tunnelWorkspaceDir = internalDeps?.tunnelWorkspaceDir ?? TRUSTED_PEEKFEED_ROOT;
   const explicitSource = getStringFlag(flags, "source");
   if (
     workspaceLiveOnly &&
@@ -555,6 +568,12 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   let transportHandle: TransportHandle | undefined;
   const adapterStops: Array<() => Promise<void> | void> = [];
   let removeHostMetadata: (() => Promise<void> | void) | undefined;
+  let stopTui: (() => void) | undefined;
+  let expiryWatcher: ReturnType<typeof setInterval> | undefined;
+  let shuttingDown = false;
+  let shutdownPromise: Promise<void> | undefined;
+  let inFlightPublish: Promise<unknown> | undefined;
+  const publishAbortController = new AbortController();
 
   const cleanupResources = async () => {
     guestSidecar.stopAndTerminate("stream_stopped");
@@ -568,22 +587,50 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     ]);
   };
 
+  const exitFn = internalDeps?.exit ?? ((code: number) => process.exit(code));
+  const shutdown = () => {
+    if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
+    publishAbortController.abort();
+    shutdownPromise = (async () => {
+      if (expiryWatcher) {
+        clearInterval(expiryWatcher);
+        expiryWatcher = undefined;
+      }
+      stopTui?.();
+      // Wait for any in-flight host.json publication to either abort before rename
+      // or finish post-rename lock release & staging cleanup before removing host.json.
+      await inFlightPublish?.catch(() => undefined);
+      await cleanupResources();
+      exitFn(0);
+    })();
+    return shutdownPromise;
+  };
+
+  const onSignal = () => {
+    void shutdown();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
   try {
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
       transportHandle = await adapter.start({ localPort: guestStarted.port, streamId: session.id });
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
       // Never auto-execute cloudflared from an untrusted target --workspace directory.
-      let binaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
-      if (!binaryPath && installTunnel) {
-        binaryPath = await ensureCloudflaredBinary({
-          workspaceDir: TRUSTED_PEEKFEED_ROOT,
-          onLog: (m) => console.error(sanitizeTerminalText(m)),
-        });
+      if (!explicitTunnelBin) {
+        const existingBinary = resolveCloudflaredBinary({ workspaceDir: tunnelWorkspaceDir });
+        if (!existingBinary && installTunnel) {
+          await ensureCloudflaredBinary({
+            workspaceDir: tunnelWorkspaceDir,
+            onLog: (m) => console.error(sanitizeTerminalText(m)),
+          });
+        }
       }
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath,
-        workspaceDir: TRUSTED_PEEKFEED_ROOT,
+        ...(explicitTunnelBin ? { binaryPath: explicitTunnelBin } : {}),
+        workspaceDir: tunnelWorkspaceDir,
         expectedLocalPort: guestStarted.port,
       });
       transportHandle = await adapter.start({
@@ -593,6 +640,13 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       });
     } else if (tunnelMode !== "none") {
       throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
+    }
+
+    if (shuttingDown) {
+      await transportHandle?.close();
+      transportHandle = undefined;
+      await shutdownPromise;
+      return;
     }
 
     if (transportHandle) {
@@ -680,7 +734,14 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       );
       adapterStops.push(stopSensor);
     }
-    removeHostMetadata = await publishHostMetadataAsync(
+
+    if (shuttingDown) {
+      await shutdownPromise;
+      return;
+    }
+
+    const extraPublishOpts = internalDeps?.publishHostMetadataOptions;
+    const publishPromise = publishHostMetadataAsync(
       {
         localUrl: hostStarted.localUrl,
         hostToken: hostServer.hostToken,
@@ -690,10 +751,43 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         startedAt: now,
       },
       workspaceDir,
+      {
+        ...extraPublishOpts,
+        signal: publishAbortController.signal,
+        assertCanPublishMetadata: () => {
+          extraPublishOpts?.assertCanPublishMetadata?.();
+          if (shuttingDown) {
+            throw new Error("Share startup aborted during shutdown");
+          }
+        },
+        onPublished: (publication) => {
+          // Capture remover synchronously in the exact same turn as renameSync so a
+          // SIGINT/SIGTERM during post-rename lock release or staging cleanup still removes host.json.
+          removeHostMetadata = publication.removeHostMetadata;
+          extraPublishOpts?.onPublished?.(publication);
+        },
+      },
     );
+    inFlightPublish = publishPromise;
+    try {
+      removeHostMetadata = await publishPromise;
+    } finally {
+      inFlightPublish = undefined;
+    }
   } catch (err) {
+    if (shuttingDown) {
+      await shutdownPromise;
+      return;
+    }
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
     await cleanupResources();
     throw err;
+  }
+
+  if (shuttingDown) {
+    await shutdownPromise;
+    return;
   }
 
   const shareUrl = guestSidecar.shareUrl;
@@ -746,30 +840,11 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     }
   }
 
-  let stopTui: (() => void) | undefined;
-  let expiryWatcher: ReturnType<typeof setInterval> | undefined;
-  let shuttingDown = false;
-
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    if (expiryWatcher) {
-      clearInterval(expiryWatcher);
-      expiryWatcher = undefined;
-    }
-    stopTui?.();
-    await cleanupResources();
-    process.exit(0);
-  };
-
   expiryWatcher = setInterval(() => {
     if (session.getState() !== "active") {
       void shutdown();
     }
   }, 5000);
-
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
 
   const contextUrl = `${shareUrl}/context.md`;
   const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
@@ -997,7 +1072,15 @@ async function runMcp(
   serveMcpOverStdio(client);
 }
 
-async function runPicker(flags: Record<string, string | boolean>): Promise<void> {
+export interface RunPickerInternalDeps {
+  tunnelWorkspaceDir?: string;
+  exit?: (code: number) => void;
+}
+
+export async function runPicker(
+  flags: Record<string, string | boolean>,
+  internalDeps?: RunPickerInternalDeps,
+): Promise<void> {
   const workspaceDir = resolve(getStringFlag(flags, "workspace") ?? process.cwd());
   const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
   const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
@@ -1005,8 +1088,17 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
   const controlFileFlag = getStringFlag(flags, "control-file");
   const controlFilePath = controlFileFlag ? resolve(controlFileFlag) : defaultLauncherControlFilePath(workspaceDir);
   const jsonOutput = flags.json === true;
+  const tunnelBinFlag = getStringFlag(flags, "tunnel-bin");
+  const explicitTunnelBin = tunnelBinFlag?.trim() ? resolve(tunnelBinFlag.trim()) : undefined;
+  const tunnelWorkspaceDir = internalDeps?.tunnelWorkspaceDir ?? TRUSTED_PEEKFEED_ROOT;
   // Never auto-execute cloudflared from an untrusted --workspace directory.
-  const tunnelBinaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
+  // Probe availability for startup output only; pass `tunnelBinaryPath` to the launcher ONLY
+  // when the user explicitly supplied `--tunnel-bin` so auto-discovered binaries are re-validated
+  // fresh on every online-share launch.
+  const startupTunnelBinary = resolveCloudflaredBinary({
+    binaryPath: explicitTunnelBin,
+    workspaceDir: tunnelWorkspaceDir,
+  });
 
   // Re-entry path (Host UX v3 §4): if a live launcher daemon already owns this workspace,
   // mint a fresh 60s #bootstrap=<tok> URL into the existing Live Pill without stopping the share.
@@ -1038,7 +1130,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
               activeShareId: data.activeShareId,
               expiresAt: data.expiresAt,
               workspaceDir: basename(workspaceDir),
-              tunnelAvailable: Boolean(tunnelBinaryPath),
+              tunnelAvailable: Boolean(startupTunnelBinary),
             }),
           );
         } else {
@@ -1064,7 +1156,8 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     workspaceDir,
     port,
     controlFilePath,
-    tunnelBinaryPath,
+    ...(explicitTunnelBin ? { tunnelBinaryPath: explicitTunnelBin } : {}),
+    tunnelWorkspaceDir,
     discoverOptions: {
       workspaceDir,
       antigravityBrainDir,
@@ -1073,7 +1166,41 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     renderHtml: renderLauncherPickerHtml,
   });
 
-  const started = await launcher.start();
+  let shuttingDown = false;
+  let shutdownPromise: Promise<void> | undefined;
+  const exitFn = internalDeps?.exit ?? ((code: number) => process.exit(code));
+  const shutdown = () => {
+    if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
+    shutdownPromise = (async () => {
+      await launcher.close();
+      exitFn(0);
+    })();
+    return shutdownPromise;
+  };
+  const onSignal = () => {
+    void shutdown();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  let started: Awaited<ReturnType<PeekfeedLauncherServer["start"]>>;
+  try {
+    started = await launcher.start();
+  } catch (err) {
+    if (shuttingDown) {
+      await shutdownPromise;
+      return;
+    }
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    throw err;
+  }
+  if (shuttingDown) {
+    await shutdownPromise;
+    return;
+  }
+
   if (jsonOutput) {
     console.log(
       JSON.stringify({
@@ -1083,7 +1210,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
         localUrl: started.localUrl,
         port: started.port,
         workspaceDir: basename(workspaceDir),
-        tunnelAvailable: Boolean(tunnelBinaryPath),
+        tunnelAvailable: Boolean(startupTunnelBinary),
       }),
     );
   } else {
@@ -1093,16 +1220,9 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     console.log(`\npeekfeed — Host Shutter (127.0.0.1 only)`);
     console.log(`  Open in browser: ${sanitizeTerminalText(started.launcherUrl)}`);
     console.log(`  Workspace:       ${sanitizeTerminalText(basename(workspaceDir))}`);
-    console.log(`  Online tunnel:   ${tunnelBinaryPath ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
+    console.log(`  Online tunnel:   ${startupTunnelBinary ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
     console.log(`  Press Ctrl+C to stop.\n`);
   }
-
-  const shutdown = async () => {
-    await launcher.close();
-    process.exit(0);
-  };
-  process.once("SIGINT", () => void shutdown());
-  process.once("SIGTERM", () => void shutdown());
 }
 
 async function main(): Promise<void> {

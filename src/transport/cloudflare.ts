@@ -137,9 +137,120 @@ function assertSafePrivateInstallDirectory(
   }
   const mode = st.mode & 0o7777;
   if (mode !== 0o700) {
+    if ((mode & 0o022) !== 0) {
+      throw new Error(
+        `Refusing to install cloudflared into group- or world-writable directory without strict 0700 permissions (got 0${mode.toString(8)}): ${dirPath}. Restrict permissions manually with chmod 0700.`,
+      );
+    }
     throw new Error(
       `Refusing to install cloudflared into directory without strict 0700 permissions (got 0${mode.toString(8)}): ${dirPath}`,
     );
+  }
+}
+
+/**
+ * Safely tightens a pre-existing legacy `.peekfeed` / `.peekfeed/bin` directory (e.g. `0755`
+ * created by an earlier installer under default umask `022`) to strict `0700` in place via
+ * `O_DIRECTORY | O_NOFOLLOW` + `fchmod(fd, 0o700)`. Fails closed without modifying permissions
+ * on symlinks, non-directories, foreign ownership, or group/world-writable (`0o022`) directories.
+ */
+function migrateLegacyPrivateInstallDirectory(
+  dirPath: string,
+  initialStat: Stats,
+  currentUid: number,
+): Stats {
+  if (initialStat.isSymbolicLink() || !initialStat.isDirectory()) {
+    throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${dirPath}`);
+  }
+  if (initialStat.uid !== currentUid) {
+    throw new Error(
+      `Refusing to install cloudflared into directory not owned by current user (uid ${currentUid}): ${dirPath}`,
+    );
+  }
+  const initialMode = initialStat.mode & 0o7777;
+  if ((initialMode & 0o022) !== 0) {
+    throw new Error(
+      `Refusing to install cloudflared into group- or world-writable directory without strict 0700 permissions (got 0${initialMode.toString(8)}): ${dirPath}. Restrict permissions manually with chmod 0700.`,
+    );
+  }
+  if (initialMode === 0o700) {
+    return initialStat;
+  }
+
+  let fd: number | undefined;
+  try {
+    try {
+      fd = openSync(
+        dirPath,
+        constants.O_RDONLY |
+          (constants.O_DIRECTORY ?? 0) |
+          (constants.O_NONBLOCK ?? 0) |
+          (constants.O_NOFOLLOW ?? 0),
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP" || code === "ENOTDIR" || code === "EMLINK") {
+        throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${dirPath}`);
+      }
+      throw err;
+    }
+
+    const fdStat = fstatSync(fd);
+    if (
+      !fdStat.isDirectory() ||
+      fdStat.dev !== initialStat.dev ||
+      fdStat.ino !== initialStat.ino ||
+      fdStat.uid !== currentUid
+    ) {
+      throw new Error(
+        `Refusing to install cloudflared: directory identity changed before fchmod: ${dirPath}`,
+      );
+    }
+    const fdMode = fdStat.mode & 0o7777;
+    if ((fdMode & 0o022) !== 0) {
+      throw new Error(
+        `Refusing to install cloudflared into group- or world-writable directory without strict 0700 permissions (got 0${fdMode.toString(8)}): ${dirPath}. Restrict permissions manually with chmod 0700.`,
+      );
+    }
+
+    fchmodSync(fd, 0o700);
+
+    const postFdStat = fstatSync(fd);
+    if (
+      !postFdStat.isDirectory() ||
+      postFdStat.dev !== initialStat.dev ||
+      postFdStat.ino !== initialStat.ino ||
+      postFdStat.uid !== currentUid ||
+      (postFdStat.mode & 0o7777) !== 0o700
+    ) {
+      throw new Error(
+        `Failed to tighten legacy cloudflared directory to strict 0700 permissions (got 0${(postFdStat.mode & 0o7777).toString(8)}): ${dirPath}`,
+      );
+    }
+
+    // Re-verify path identity while fd stays open so the inode cannot be recycled.
+    const postPathStat = lstatSync(dirPath);
+    if (
+      postPathStat.isSymbolicLink() ||
+      !postPathStat.isDirectory() ||
+      postPathStat.dev !== initialStat.dev ||
+      postPathStat.ino !== initialStat.ino ||
+      postPathStat.uid !== currentUid ||
+      (postPathStat.mode & 0o7777) !== 0o700
+    ) {
+      throw new Error(
+        `Refusing to install cloudflared: directory identity or mode changed after fchmod: ${dirPath}`,
+      );
+    }
+    return postPathStat;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
   }
 }
 
@@ -200,12 +311,14 @@ function validateExistingWorkspaceCloudflaredBinary(
   workspaceDir = process.cwd(),
   expectedBinPath?: string,
   posixIdentityOverride?: { uid?: number },
+  options?: { migrateLegacyDirectories?: boolean },
 ): string {
   const wsDir = resolve(workspaceDir);
   const peekfeedDir = resolve(wsDir, ".peekfeed");
   const binDir = resolve(peekfeedDir, "bin");
   const binPath = expectedBinPath ?? getLocalCloudflaredPath(wsDir);
   const currentUid = getCurrentUid(posixIdentityOverride);
+  const migrateLegacy = options?.migrateLegacyDirectories === true;
 
   let peekfeedStat: Stats;
   try {
@@ -214,6 +327,15 @@ function validateExistingWorkspaceCloudflaredBinary(
     throw new Error(
       `Refusing to use workspace cloudflared binary: parent directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${peekfeedDir}`,
     );
+  }
+  if (
+    migrateLegacy &&
+    currentUid !== undefined &&
+    !peekfeedStat.isSymbolicLink() &&
+    peekfeedStat.isDirectory() &&
+    (peekfeedStat.mode & 0o7777) !== 0o700
+  ) {
+    peekfeedStat = migrateLegacyPrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
   }
   assertSafePrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
 
@@ -224,6 +346,15 @@ function validateExistingWorkspaceCloudflaredBinary(
     throw new Error(
       `Refusing to use workspace cloudflared binary: bin directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${binDir}`,
     );
+  }
+  if (
+    migrateLegacy &&
+    currentUid !== undefined &&
+    !binDirStat.isSymbolicLink() &&
+    binDirStat.isDirectory() &&
+    (binDirStat.mode & 0o7777) !== 0o700
+  ) {
+    binDirStat = migrateLegacyPrivateInstallDirectory(binDir, binDirStat, currentUid);
   }
   assertSafePrivateInstallDirectory(binDir, binDirStat, currentUid);
 
@@ -362,8 +493,10 @@ function ensureValidatedCloudflaredBinDirectories(
   if (peekfeedStat.isSymbolicLink() || !peekfeedStat.isDirectory()) {
     throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${peekfeedDir}`);
   }
-  if (createdPeekfeedDir && currentUid !== undefined && (peekfeedStat.mode & 0o7777) !== 0o700) {
-    peekfeedStat = normalizeNewlyCreatedPrivateDirectory(peekfeedDir, peekfeedStat, currentUid);
+  if (currentUid !== undefined && (peekfeedStat.mode & 0o7777) !== 0o700) {
+    peekfeedStat = createdPeekfeedDir
+      ? normalizeNewlyCreatedPrivateDirectory(peekfeedDir, peekfeedStat, currentUid)
+      : migrateLegacyPrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
   }
   assertSafePrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
 
@@ -382,8 +515,10 @@ function ensureValidatedCloudflaredBinDirectories(
   if (binStat.isSymbolicLink() || !binStat.isDirectory()) {
     throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${binDir}`);
   }
-  if (createdBinDir && currentUid !== undefined && (binStat.mode & 0o7777) !== 0o700) {
-    binStat = normalizeNewlyCreatedPrivateDirectory(binDir, binStat, currentUid);
+  if (currentUid !== undefined && (binStat.mode & 0o7777) !== 0o700) {
+    binStat = createdBinDir
+      ? normalizeNewlyCreatedPrivateDirectory(binDir, binStat, currentUid)
+      : migrateLegacyPrivateInstallDirectory(binDir, binStat, currentUid);
   }
   assertSafePrivateInstallDirectory(binDir, binStat, currentUid);
 
@@ -438,6 +573,7 @@ export async function ensureCloudflaredBinary(options: {
       options.workspaceDir,
       localBin,
       options.posixIdentityOverride,
+      { migrateLegacyDirectories: true },
     );
   }
 

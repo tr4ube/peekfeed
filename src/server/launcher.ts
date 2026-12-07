@@ -85,6 +85,8 @@ export interface LauncherServerOptions {
   discoverOptions?: DiscoverSessionsOptions;
   renderHtml: (opts: LauncherPickerUiOptions) => string;
   tunnelBinaryPath?: string;
+  /** @internal Optional trusted root directory used to locate `.peekfeed/bin/cloudflared` (defaults to peekfeed's own root). */
+  tunnelWorkspaceDir?: string;
   /** Optional consent store override (tests pass a temp configDir). */
   consentStore?: DirectoryConsentStore;
   consentConfigDir?: string;
@@ -756,7 +758,7 @@ export class PeekfeedLauncherServer {
     // only check an explicit override, peekfeed's own installation root, or PATH.
     return resolveCloudflaredBinary({
       binaryPath: this.options.tunnelBinaryPath,
-      workspaceDir: TRUSTED_PEEKFEED_ROOT,
+      workspaceDir: this.options.tunnelWorkspaceDir ?? TRUSTED_PEEKFEED_ROOT,
     });
   }
 
@@ -1323,8 +1325,8 @@ export class PeekfeedLauncherServer {
           });
         } else {
           const tunnel = new CloudflareTunnelAdapter({
-            binaryPath,
-            workspaceDir: TRUSTED_PEEKFEED_ROOT,
+            ...(this.options.tunnelBinaryPath ? { binaryPath: this.options.tunnelBinaryPath } : {}),
+            workspaceDir: this.options.tunnelWorkspaceDir ?? TRUSTED_PEEKFEED_ROOT,
             expectedLocalPort: port,
           });
           prepared.transport = await tunnel.start({

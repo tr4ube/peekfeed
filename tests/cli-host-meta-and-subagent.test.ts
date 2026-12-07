@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -4984,26 +4985,50 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       }
       expect(fetchCalls).toBe(0);
 
-      // Case 5: Unsafe parent `.peekfeed` (0755 or symlink) is rejected even when child bin/file are valid.
-      const wsUnsafePeekfeedMode = resolve(dir, "ws-unsafe-peekfeed-mode");
-      mkdirSync(resolve(wsUnsafePeekfeedMode, ".peekfeed", "bin"), {
+      // Case 5: Legacy non-writable 0755 `.peekfeed` is rejected by passive discovery
+      // (`resolveCloudflaredBinary`), safely migrated in-place to strict 0700 by `ensureCloudflaredBinary`,
+      // while group-writable (0775) or symlinked `.peekfeed` is always rejected fail-closed.
+      const wsLegacyPeekfeedMode = resolve(dir, "ws-legacy-peekfeed-mode");
+      mkdirSync(resolve(wsLegacyPeekfeedMode, ".peekfeed", "bin"), {
         recursive: true,
         mode: 0o700,
       });
-      chmodSync(resolve(wsUnsafePeekfeedMode, ".peekfeed"), 0o755);
-      chmodSync(resolve(wsUnsafePeekfeedMode, ".peekfeed", "bin"), 0o700);
-      writeFileSync(resolve(wsUnsafePeekfeedMode, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", {
+      chmodSync(resolve(wsLegacyPeekfeedMode, ".peekfeed"), 0o755);
+      chmodSync(resolve(wsLegacyPeekfeedMode, ".peekfeed", "bin"), 0o700);
+      writeFileSync(resolve(wsLegacyPeekfeedMode, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", {
         mode: 0o755,
       });
-      chmodSync(resolve(wsUnsafePeekfeedMode, ".peekfeed", "bin", "cloudflared"), 0o755);
+      chmodSync(resolve(wsLegacyPeekfeedMode, ".peekfeed", "bin", "cloudflared"), 0o755);
 
-      expect(resolveCloudflaredBinary({ workspaceDir: wsUnsafePeekfeedMode })).toBeUndefined();
+      expect(resolveCloudflaredBinary({ workspaceDir: wsLegacyPeekfeedMode })).toBeUndefined();
+      const migratedPeekfeedBin = await ensureCloudflaredBinary({
+        workspaceDir: wsLegacyPeekfeedMode,
+        fetchImpl: failingFetch,
+      });
+      expect(migratedPeekfeedBin).toBe(resolve(wsLegacyPeekfeedMode, ".peekfeed", "bin", "cloudflared"));
+      expect(lstatSync(resolve(wsLegacyPeekfeedMode, ".peekfeed")).mode & 0o7777).toBe(0o700);
+      expect(resolveCloudflaredBinary({ workspaceDir: wsLegacyPeekfeedMode })).toBe(migratedPeekfeedBin);
+
+      const wsWritablePeekfeedMode = resolve(dir, "ws-writable-peekfeed-mode");
+      mkdirSync(resolve(wsWritablePeekfeedMode, ".peekfeed", "bin"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      chmodSync(resolve(wsWritablePeekfeedMode, ".peekfeed"), 0o775);
+      chmodSync(resolve(wsWritablePeekfeedMode, ".peekfeed", "bin"), 0o700);
+      writeFileSync(resolve(wsWritablePeekfeedMode, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", {
+        mode: 0o755,
+      });
+      chmodSync(resolve(wsWritablePeekfeedMode, ".peekfeed", "bin", "cloudflared"), 0o755);
+
+      expect(resolveCloudflaredBinary({ workspaceDir: wsWritablePeekfeedMode })).toBeUndefined();
       await expect(
         ensureCloudflaredBinary({
-          workspaceDir: wsUnsafePeekfeedMode,
+          workspaceDir: wsWritablePeekfeedMode,
           fetchImpl: failingFetch,
         }),
-      ).rejects.toThrow(/strict 0700 permissions/);
+      ).rejects.toThrow(/group- or world-writable directory/);
+      expect(lstatSync(resolve(wsWritablePeekfeedMode, ".peekfeed")).mode & 0o7777).toBe(0o775);
 
       const wsSymlinkPeekfeed = resolve(dir, "ws-symlink-peekfeed");
       const externalPeekfeed = resolve(dir, "external-peekfeed-existing");
@@ -5023,23 +5048,44 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         }),
       ).rejects.toThrow(/non-directory or symlink/);
 
-      // Case 6: Unsafe parent `.peekfeed/bin` (0755 or symlink) is rejected even when binary is valid.
-      const wsUnsafeBinDirMode = resolve(dir, "ws-unsafe-bindir-mode");
-      mkdirSync(resolve(wsUnsafeBinDirMode, ".peekfeed", "bin"), { recursive: true, mode: 0o700 });
-      chmodSync(resolve(wsUnsafeBinDirMode, ".peekfeed"), 0o700);
-      chmodSync(resolve(wsUnsafeBinDirMode, ".peekfeed", "bin"), 0o755);
-      writeFileSync(resolve(wsUnsafeBinDirMode, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", {
+      // Case 6: Legacy non-writable 0755 `.peekfeed/bin` is rejected by passive discovery,
+      // safely migrated in-place to strict 0700 by `ensureCloudflaredBinary`, while group-writable
+      // (0775) or symlinked `.peekfeed/bin` is always rejected fail-closed.
+      const wsLegacyBinDirMode = resolve(dir, "ws-legacy-bindir-mode");
+      mkdirSync(resolve(wsLegacyBinDirMode, ".peekfeed", "bin"), { recursive: true, mode: 0o700 });
+      chmodSync(resolve(wsLegacyBinDirMode, ".peekfeed"), 0o700);
+      chmodSync(resolve(wsLegacyBinDirMode, ".peekfeed", "bin"), 0o755);
+      writeFileSync(resolve(wsLegacyBinDirMode, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", {
         mode: 0o755,
       });
-      chmodSync(resolve(wsUnsafeBinDirMode, ".peekfeed", "bin", "cloudflared"), 0o755);
+      chmodSync(resolve(wsLegacyBinDirMode, ".peekfeed", "bin", "cloudflared"), 0o755);
 
-      expect(resolveCloudflaredBinary({ workspaceDir: wsUnsafeBinDirMode })).toBeUndefined();
+      expect(resolveCloudflaredBinary({ workspaceDir: wsLegacyBinDirMode })).toBeUndefined();
+      const migratedBinDirBin = await ensureCloudflaredBinary({
+        workspaceDir: wsLegacyBinDirMode,
+        fetchImpl: failingFetch,
+      });
+      expect(migratedBinDirBin).toBe(resolve(wsLegacyBinDirMode, ".peekfeed", "bin", "cloudflared"));
+      expect(lstatSync(resolve(wsLegacyBinDirMode, ".peekfeed", "bin")).mode & 0o7777).toBe(0o700);
+      expect(resolveCloudflaredBinary({ workspaceDir: wsLegacyBinDirMode })).toBe(migratedBinDirBin);
+
+      const wsWritableBinDirMode = resolve(dir, "ws-writable-bindir-mode");
+      mkdirSync(resolve(wsWritableBinDirMode, ".peekfeed", "bin"), { recursive: true, mode: 0o700 });
+      chmodSync(resolve(wsWritableBinDirMode, ".peekfeed"), 0o700);
+      chmodSync(resolve(wsWritableBinDirMode, ".peekfeed", "bin"), 0o775);
+      writeFileSync(resolve(wsWritableBinDirMode, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", {
+        mode: 0o755,
+      });
+      chmodSync(resolve(wsWritableBinDirMode, ".peekfeed", "bin", "cloudflared"), 0o755);
+
+      expect(resolveCloudflaredBinary({ workspaceDir: wsWritableBinDirMode })).toBeUndefined();
       await expect(
         ensureCloudflaredBinary({
-          workspaceDir: wsUnsafeBinDirMode,
+          workspaceDir: wsWritableBinDirMode,
           fetchImpl: failingFetch,
         }),
-      ).rejects.toThrow(/strict 0700 permissions/);
+      ).rejects.toThrow(/group- or world-writable directory/);
+      expect(lstatSync(resolve(wsWritableBinDirMode, ".peekfeed", "bin")).mode & 0o7777).toBe(0o775);
 
       const wsSymlinkBinDir = resolve(dir, "ws-symlink-bindir");
       const externalBinDir = resolve(dir, "external-bindir-existing");
@@ -5157,10 +5203,17 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       });
       writeFileSync(lockPath, crashedWinLockSync, { mode: 0o600 });
 
+      const syntheticWinAclOk = {
+        verifyWindowsTrustedAncestor: () => {},
+        enforceWindowsPrivateAcl: () => {},
+        verifyWindowsPrivateAcl: () => {},
+      };
+
       const cleanupSync = publishHostMetadata(sampleMeta("dummy-token-win-reclaim-sync", 46501), dir, {
         lockTimeoutMs: 500,
         platformOverride: "win32",
         getLockProcessIdentity: () => winCurrentA,
+        ...syntheticWinAclOk,
       });
       expect(existsSync(lockPath)).toBe(false);
       expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
@@ -5189,6 +5242,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 500,
           platformOverride: "win32",
           getLockProcessIdentity: () => winCurrentA,
+          ...syntheticWinAclOk,
         },
       );
       expect(existsSync(lockPath)).toBe(false);
@@ -5216,6 +5270,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "win32",
           getLockProcessIdentity: () => winCurrentA,
+          ...syntheticWinAclOk,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(liveWinLock);
@@ -5226,6 +5281,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "win32",
           getLockProcessIdentity: () => winCurrentA,
+          ...syntheticWinAclOk,
         }),
       ).rejects.toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(liveWinLock);
@@ -5250,6 +5306,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "win32",
           getLockProcessIdentity: () => winCurrentA,
+          ...syntheticWinAclOk,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(otherWinMachineLock);
@@ -5278,11 +5335,814 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "win32",
           getLockProcessIdentity: () => winHostnameOnlyCurrent,
+          ...syntheticWinAclOk,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(hostnameOnlyWinLock);
       expect(existsSync(hostMetaPath)).toBe(false);
       unlinkSync(lockPath);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces and verifies Windows private DACLs on .peekfeed and staged host.json before writing bearer token, and rejects inherited read grants", async () => {
+    const dir = makeTempDir("host-meta-win-acl");
+    const savedSystemRoot = process.env.SystemRoot;
+    const savedWinDir = process.env.WINDIR;
+    const userSid = "S-1-5-21-1000000000-2000000000-3000000000-1001";
+    const otherUserSid = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+    const WIN_FULL = 0x001f01ff;
+    const WIN_READ = 0x001200a9; // ReadAndExecute + Synchronize
+    const WIN_WRITE = 0x001201bf; // Modify / Write
+
+    type MockSd = {
+      ownerSid: string;
+      protected: boolean;
+      aces: Array<{
+        sid: string;
+        type: "Allow" | "Deny";
+        rights: number;
+        inherited: boolean;
+        inheritanceFlags: number;
+        propagationFlags: number;
+      }>;
+    };
+
+    try {
+      // 1. Fail-closed when Windows system tool root is unavailable.
+      delete process.env.SystemRoot;
+      delete process.env.WINDIR;
+      const wsFailClosed = resolve(dir, "ws-fail-closed");
+      mkdirSync(wsFailClosed, { mode: 0o700 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-win-no-sysroot", 46601), wsFailClosed, {
+          platformOverride: "win32",
+        }),
+      ).toThrow(/SystemRoot\/WINDIR/);
+      expect(existsSync(resolve(wsFailClosed, ".peekfeed/host.json"))).toBe(false);
+
+      process.env.SystemRoot = "C:\\Windows";
+      const makeInheritedReadSd = (isDir: boolean): MockSd => ({
+        ownerSid: userSid,
+        protected: false,
+        aces: [
+          {
+            sid: userSid,
+            type: "Allow",
+            rights: WIN_FULL,
+            inherited: true,
+            inheritanceFlags: isDir ? 3 : 0,
+            propagationFlags: 0,
+          },
+          {
+            sid: otherUserSid,
+            type: "Allow",
+            rights: WIN_READ,
+            inherited: true,
+            inheritanceFlags: isDir ? 3 : 0,
+            propagationFlags: 0,
+          },
+        ],
+      });
+      const makePrivateSd = (isDir: boolean): MockSd => ({
+        ownerSid: userSid,
+        protected: true,
+        aces: [
+          {
+            sid: userSid,
+            type: "Allow",
+            rights: WIN_FULL,
+            inherited: false,
+            inheritanceFlags: isDir ? 3 : 0,
+            propagationFlags: 0,
+          },
+        ],
+      });
+
+      const createMockWinExec = (config: {
+        sds: Map<string, MockSd>;
+        defaultAncestorSd?: MockSd;
+        icaclsCalls: Array<{ target: string; args: string[]; fileSizeAtCall?: number }>;
+        failIcaclsOn?: (target: string) => Error | undefined;
+        leaveInheritedReadOn?: (target: string) => boolean;
+      }): typeof execFileSync => {
+        return ((cmd: string, args: readonly string[] = [], opts?: { env?: NodeJS.ProcessEnv }) => {
+          const lowerCmd = cmd.toLowerCase();
+          if (lowerCmd.endsWith("\\whoami.exe")) {
+            return `"TESTHOST\\\\devuser","${userSid}"\r\n`;
+          }
+          if (lowerCmd.endsWith("\\icacls.exe")) {
+            const target = args[0]!;
+            let fileSizeAtCall: number | undefined;
+            if (existsSync(target) && lstatSync(target).isFile()) {
+              fileSizeAtCall = lstatSync(target).size;
+            }
+            config.icaclsCalls.push({ target, args: [...args], fileSizeAtCall });
+            const forcedErr = config.failIcaclsOn?.(target);
+            if (forcedErr) {
+              throw forcedErr;
+            }
+            const isDir = args.some((a) => a.includes("(OI)(CI)F"));
+            if (config.leaveInheritedReadOn?.(target)) {
+              config.sds.set(target, makeInheritedReadSd(isDir));
+            } else {
+              config.sds.set(target, makePrivateSd(isDir));
+            }
+            return "processed file\r\n";
+          }
+          if (lowerCmd.endsWith("\\powershell.exe")) {
+            const target = opts?.env?.PEEKFEED_ACL_PATH ?? "";
+            const explicit = config.sds.get(target);
+            if (explicit) {
+              return JSON.stringify(explicit);
+            }
+            // Newly created child directories/files inherit shared workspace read ACL until icacls locks them down.
+            const isDir = existsSync(target) ? lstatSync(target).isDirectory() : true;
+            if (target.includes(".peekfeed")) {
+              return JSON.stringify(makeInheritedReadSd(isDir));
+            }
+            return JSON.stringify(
+              config.defaultAncestorSd ?? {
+                ownerSid: userSid,
+                protected: true,
+                aces: [
+                  {
+                    sid: userSid,
+                    type: "Allow",
+                    rights: WIN_FULL,
+                    inherited: false,
+                    inheritanceFlags: 3,
+                    propagationFlags: 0,
+                  },
+                  {
+                    sid: otherUserSid,
+                    type: "Allow",
+                    rights: WIN_READ,
+                    inherited: false,
+                    inheritanceFlags: 3,
+                    propagationFlags: 0,
+                  },
+                ],
+              },
+            );
+          }
+          throw new Error(`Unexpected Windows command: ${cmd}`);
+        }) as unknown as typeof execFileSync;
+      };
+
+      // 2. Fresh share into a shared workspace with an inheritable read grant:
+      //    hardens `.peekfeed`, staging dir, and empty staged `host.json` BEFORE writing bearer token.
+      for (const mode of ["sync", "async"] as const) {
+        const ws = resolve(dir, `ws-shared-${mode}`);
+        mkdirSync(ws, { mode: 0o755 });
+        const sds = new Map<string, MockSd>();
+        const icaclsCalls: Array<{ target: string; args: string[]; fileSizeAtCall?: number }> = [];
+        const mockExec = createMockWinExec({ sds, icaclsCalls });
+        const token = `dummy-token-win-hardened-${mode}`;
+
+        const remove =
+          mode === "sync"
+            ? publishHostMetadata(sampleMeta(token, 46602), ws, {
+                platformOverride: "win32",
+                windowsExecFileSync: mockExec,
+              })
+            : await publishHostMetadataAsync(sampleMeta(token, 46603), ws, {
+                platformOverride: "win32",
+                windowsExecFileSync: mockExec,
+              });
+
+        const peekfeedDir = resolve(ws, ".peekfeed");
+        const hostMetaPath = resolve(peekfeedDir, "host.json");
+        expect(existsSync(hostMetaPath)).toBe(true);
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(token);
+
+        // Verify icacls locked down `.peekfeed` with /inheritance:r and (OI)(CI)F.
+        const peekfeedCall = icaclsCalls.find((c) => c.target === peekfeedDir);
+        expect(peekfeedCall).toBeDefined();
+        expect(peekfeedCall!.args).toContain("/inheritance:r");
+        expect(peekfeedCall!.args).toContain(`*${userSid}:(OI)(CI)F`);
+
+        // Verify icacls locked down the staged host.json file while it was STILL EMPTY (0 bytes, before bearer token write!).
+        const stagedFileCall = icaclsCalls.find(
+          (c) => c.target.endsWith("host.json") && c.target !== hostMetaPath,
+        );
+        expect(stagedFileCall).toBeDefined();
+        expect(stagedFileCall!.args).toContain("/inheritance:r");
+        expect(stagedFileCall!.args).toContain(`*${userSid}:F`);
+        expect(stagedFileCall!.fileSizeAtCall).toBe(0);
+
+        await remove();
+        expect(existsSync(hostMetaPath)).toBe(false);
+      }
+
+      // 3. Pre-existing `.peekfeed` that has an inherited read grant MUST be rejected fail-closed (sync + async).
+      const wsPreExistingReadGrant = resolve(dir, "ws-preexisting-inherited-read");
+      const prePeekfeed = resolve(wsPreExistingReadGrant, ".peekfeed");
+      mkdirSync(prePeekfeed, { recursive: true, mode: 0o700 });
+      const preSds = new Map<string, MockSd>([[prePeekfeed, makeInheritedReadSd(true)]]);
+      const preIcaclsCalls: Array<{ target: string; args: string[]; fileSizeAtCall?: number }> = [];
+      const preMockExec = createMockWinExec({ sds: preSds, icaclsCalls: preIcaclsCalls });
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-win-pre-read-sync", 46604), wsPreExistingReadGrant, {
+          platformOverride: "win32",
+          windowsExecFileSync: preMockExec,
+        }),
+      ).toThrow(/unprotected Windows DACL inheritance|unauthorized Windows ACL SID/);
+      await expect(
+        publishHostMetadataAsync(
+          sampleMeta("dummy-token-win-pre-read-async", 46605),
+          wsPreExistingReadGrant,
+          {
+            platformOverride: "win32",
+            windowsExecFileSync: preMockExec,
+          },
+        ),
+      ).rejects.toThrow(/unprotected Windows DACL inheritance|unauthorized Windows ACL SID/);
+      expect(preIcaclsCalls).toHaveLength(0);
+      expect(existsSync(resolve(prePeekfeed, "host.json"))).toBe(false);
+
+      // 4. If icacls leaves an inherited read grant on the staged host.json file, fail closed BEFORE writing the bearer token.
+      const wsStagedReadLeak = resolve(dir, "ws-staged-read-leak");
+      mkdirSync(wsStagedReadLeak, { mode: 0o755 });
+      const leakSds = new Map<string, MockSd>();
+      const leakIcaclsCalls: Array<{ target: string; args: string[]; fileSizeAtCall?: number }> = [];
+      const leakMockExec = createMockWinExec({
+        sds: leakSds,
+        icaclsCalls: leakIcaclsCalls,
+        leaveInheritedReadOn: (target) => target.endsWith("host.json"),
+      });
+
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-must-never-be-written", 46606), wsStagedReadLeak, {
+          platformOverride: "win32",
+          windowsExecFileSync: leakMockExec,
+        }),
+      ).rejects.toThrow(/unprotected Windows DACL inheritance|unauthorized Windows ACL SID/);
+      expect(existsSync(resolve(wsStagedReadLeak, ".peekfeed/host.json"))).toBe(false);
+      // Staged file was checked while empty and cleaned up; no leftover host-* dirs remain.
+      expect(
+        readdirSync(resolve(wsStagedReadLeak, ".peekfeed")).filter((n) => n.startsWith("host-")),
+      ).toEqual([]);
+
+      // 5. Shared workspace ancestor granting write rights to an untrusted SID MUST be rejected fail-closed.
+      const wsWritableAncestor = resolve(dir, "ws-writable-ancestor");
+      mkdirSync(wsWritableAncestor, { mode: 0o755 });
+      const writableSds = new Map<string, MockSd>([
+        [
+          wsWritableAncestor,
+          {
+            ownerSid: userSid,
+            protected: true,
+            aces: [
+              {
+                sid: userSid,
+                type: "Allow",
+                rights: WIN_FULL,
+                inherited: false,
+                inheritanceFlags: 3,
+                propagationFlags: 0,
+              },
+              {
+                sid: otherUserSid,
+                type: "Allow",
+                rights: WIN_WRITE,
+                inherited: false,
+                inheritanceFlags: 3,
+                propagationFlags: 0,
+              },
+            ],
+          },
+        ],
+      ]);
+      const writableExec = createMockWinExec({ sds: writableSds, icaclsCalls: [] });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-win-writable-ancestor", 46607), wsWritableAncestor, {
+          platformOverride: "win32",
+          windowsExecFileSync: writableExec,
+        }),
+      ).toThrow(/unsafe Windows rights/);
+      expect(existsSync(resolve(wsWritableAncestor, ".peekfeed/host.json"))).toBe(false);
+    } finally {
+      if (savedSystemRoot === undefined) {
+        delete process.env.SystemRoot;
+      } else {
+        process.env.SystemRoot = savedSystemRoot;
+      }
+      if (savedWinDir === undefined) {
+        delete process.env.WINDIR;
+      } else {
+        process.env.WINDIR = savedWinDir;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("picker launcher re-validates auto-discovered workspace cloudflared binary after startup and rejects symlink/group-writable tampering while honoring explicit --tunnel-bin override", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("picker-tunnel-revalidate");
+    const savedPath = process.env.PATH;
+    try {
+      process.env.PATH = "";
+      const wsDir = resolve(dir, "workspace");
+      const trustedRoot = resolve(dir, "trusted-peekfeed-root");
+      const peekfeedDir = resolve(trustedRoot, ".peekfeed");
+      const binDir = resolve(peekfeedDir, "bin");
+      const localBin = resolve(binDir, "cloudflared");
+      const markerFile = resolve(dir, "executed.marker");
+
+      mkdirSync(wsDir, { mode: 0o700 });
+      mkdirSync(binDir, { recursive: true, mode: 0o700 });
+      chmodSync(peekfeedDir, 0o700);
+      chmodSync(binDir, 0o700);
+      writeFileSync(
+        localBin,
+        `#!/bin/sh\necho "TAMPERED_EXEC" >> "${markerFile}"\nexit 1\n`,
+        { mode: 0o755 },
+      );
+      chmodSync(localBin, 0o755);
+
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: wsDir,
+        port: 0,
+        controlFilePath: resolve(dir, "launcher.json"),
+        consentConfigDir: resolve(dir, "consents"),
+        tunnelWorkspaceDir: trustedRoot,
+        discoverOptions: { workspaceDir: wsDir, includeDefaultAgentDirs: false },
+        renderHtml: (opts) => JSON.stringify({ tunnelAvailable: opts.tunnelAvailable }),
+      });
+      const started = await launcher.start();
+      try {
+        const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        });
+        expect(bootstrapRes.status).toBe(200);
+        const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+
+        // 1. Initially, auto-discovered valid workspace binary makes tunnelAvailable true.
+        const initialHtmlRes = await fetch(`${started.localUrl}/`);
+        expect(initialHtmlRes.status).toBe(200);
+        expect((JSON.parse(await initialHtmlRes.text()) as { tunnelAvailable: boolean }).tunnelAvailable).toBe(true);
+
+        // 2. Tamper #1: replace workspace cloudflared with a symlink while picker is open.
+        const externalScript = resolve(dir, "external-cloudflared");
+        writeFileSync(
+          externalScript,
+          `#!/bin/sh\necho "SYMLINK_EXEC" >> "${markerFile}"\nexit 1\n`,
+          { mode: 0o755 },
+        );
+        chmodSync(externalScript, 0o755);
+        unlinkSync(localBin);
+        symlinkSync(externalScript, localBin);
+
+        const symlinkHtmlRes = await fetch(`${started.localUrl}/`);
+        expect((JSON.parse(await symlinkHtmlRes.text()) as { tunnelAvailable: boolean }).tunnelAvailable).toBe(false);
+
+        const symlinkStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${sessionBearer}`,
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "demo" },
+            online: true,
+            admissionMode: "manual",
+            level: "activity_plus_chat",
+          }),
+        });
+        expect(symlinkStartRes.status).toBe(400);
+        expect(existsSync(markerFile)).toBe(false);
+
+        // 3. Tamper #2: restore regular file, then make it group-writable (0775) while picker is open.
+        unlinkSync(localBin);
+        writeFileSync(
+          localBin,
+          `#!/bin/sh\necho "GROUP_WRITABLE_EXEC" >> "${markerFile}"\nexit 1\n`,
+          { mode: 0o755 },
+        );
+        chmodSync(localBin, 0o775);
+
+        const writableStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${sessionBearer}`,
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "demo" },
+            online: true,
+            admissionMode: "manual",
+            level: "activity_plus_chat",
+          }),
+        });
+        expect(writableStartRes.status).toBe(400);
+        expect(existsSync(markerFile)).toBe(false);
+      } finally {
+        await launcher.close();
+      }
+
+      // 4. Verify CLI `runPicker` itself does NOT pin the auto-discovered workspace binary as an explicit override.
+      chmodSync(localBin, 0o755);
+      const pickerScript = `
+        import { runPicker } from ${JSON.stringify(CLI_PATH)};
+        await runPicker(
+          {
+            workspace: ${JSON.stringify(wsDir)},
+            "control-file": ${JSON.stringify(resolve(dir, "cli-picker.json"))},
+            "no-default-dirs": true,
+            json: true,
+          },
+          { tunnelWorkspaceDir: ${JSON.stringify(trustedRoot)} },
+        );
+      `;
+      const pickerProc = Bun.spawn([process.execPath, "-e", pickerScript], {
+        cwd: dir,
+        env: { PATH: "" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        const startup = await readFirstJsonLine(pickerProc);
+        expect(startup.tunnelAvailable).toBe(true);
+        const bootstrapTok = new URL(startup.launcherUrl).hash.replace(/^#bootstrap=/, "");
+        const bootstrapRes = await fetch(`${startup.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: startup.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: bootstrapTok }),
+        });
+        expect(bootstrapRes.status).toBe(200);
+        const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+
+        // Make workspace binary group-writable AFTER runPicker started.
+        chmodSync(localBin, 0o775);
+        const startRes = await fetch(`${startup.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${sessionBearer}`,
+            Origin: startup.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "demo" },
+            online: true,
+            admissionMode: "manual",
+            level: "activity_plus_chat",
+          }),
+        });
+        expect(startRes.status).toBe(400);
+        expect(existsSync(markerFile)).toBe(false);
+        pickerProc.kill("SIGTERM");
+        expect(await pickerProc.exited).toBe(0);
+      } finally {
+        pickerProc.kill();
+        await pickerProc.exited;
+      }
+
+      // 5. Explicit `--tunnel-bin` / `tunnelBinaryPath` override continues to work intentionally.
+      const explicitBin = resolve(dir, "explicit-cloudflared");
+      const explicitMarker = resolve(dir, "explicit-executed.marker");
+      writeFileSync(
+        explicitBin,
+        `#!/bin/sh\necho "EXPLICIT_OK" > "${explicitMarker}"\necho "https://explicit-override-test.trycloudflare.com" >&2\nexit 1\n`,
+        { mode: 0o755 },
+      );
+      chmodSync(explicitBin, 0o755);
+
+      const explicitLauncher = new PeekfeedLauncherServer({
+        workspaceDir: wsDir,
+        port: 0,
+        controlFilePath: resolve(dir, "launcher-explicit.json"),
+        consentConfigDir: resolve(dir, "consents"),
+        tunnelBinaryPath: explicitBin,
+        tunnelWorkspaceDir: trustedRoot,
+        verifyRetryDelayMs: 5,
+        publicInfoFetcher: async () => new Response("synthetic", { status: 502 }),
+        discoverOptions: { workspaceDir: wsDir, includeDefaultAgentDirs: false },
+        renderHtml: (opts) => JSON.stringify({ tunnelAvailable: opts.tunnelAvailable }),
+      });
+      const explicitStarted = await explicitLauncher.start();
+      try {
+        const bootstrapRes = await fetch(`${explicitStarted.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: explicitStarted.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: explicitStarted.bootstrapToken }),
+        });
+        expect(bootstrapRes.status).toBe(200);
+        const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+        const htmlRes = await fetch(`${explicitStarted.localUrl}/`);
+        expect((JSON.parse(await htmlRes.text()) as { tunnelAvailable: boolean }).tunnelAvailable).toBe(true);
+
+        // Launching online share invokes the explicit override binary (fails later at tunnel exit, not 400 tunnel_unavailable).
+        const startRes = await fetch(`${explicitStarted.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${sessionBearer}`,
+            Origin: explicitStarted.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "demo" },
+            online: true,
+            admissionMode: "manual",
+            level: "activity_plus_chat",
+          }),
+        });
+        expect(startRes.status).not.toBe(400);
+        expect(existsSync(explicitMarker)).toBe(true);
+      } finally {
+        await explicitLauncher.close();
+      }
+    } finally {
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tunnel install upgrades legacy 0755/0750 .peekfeed and .peekfeed/bin layouts in-place to strict 0700 while rejecting group-writable 0775 and symlinked directories", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("tunnel-legacy-upgrade");
+    const savedUmask = process.umask(0o022);
+    const savedPath = process.env.PATH;
+    try {
+      process.env.PATH = "";
+      let fetchCalls = 0;
+      const fakeFetch = (async () => {
+        fetchCalls += 1;
+        return new Response(new Uint8Array(Buffer.from("#!/bin/sh\necho ok\n", "utf8")), {
+          status: 200,
+        });
+      }) as typeof fetch;
+
+      // 1. Existing legacy 0755 `.peekfeed` + 0755 `.peekfeed/bin` with existing binary upgrades cleanly without re-downloading.
+      const wsLegacyBoth = resolve(dir, "ws-legacy-0755-both");
+      const legacyPeekfeed = resolve(wsLegacyBoth, ".peekfeed");
+      const legacyBinDir = resolve(legacyPeekfeed, "bin");
+      const legacyBin = resolve(legacyBinDir, "cloudflared");
+      mkdirSync(legacyBinDir, { recursive: true, mode: 0o755 });
+      chmodSync(legacyPeekfeed, 0o755);
+      chmodSync(legacyBinDir, 0o755);
+      writeFileSync(legacyBin, "#!/bin/sh\necho legacy\n", { mode: 0o755 });
+      chmodSync(legacyBin, 0o755);
+
+      const upgraded = await ensureCloudflaredBinary({
+        workspaceDir: wsLegacyBoth,
+        fetchImpl: fakeFetch,
+      });
+      expect(upgraded).toBe(legacyBin);
+      expect(fetchCalls).toBe(0);
+      expect(lstatSync(legacyPeekfeed).mode & 0o7777).toBe(0o700);
+      expect(lstatSync(legacyBinDir).mode & 0o7777).toBe(0o700);
+      expect(resolveCloudflaredBinary({ workspaceDir: wsLegacyBoth })).toBe(legacyBin);
+
+      // Subsequent host.json publication in the upgraded workspace now succeeds too.
+      const cleanupMeta = publishHostMetadata(sampleMeta("dummy-token-after-legacy-upgrade", 46610), wsLegacyBoth);
+      expect(existsSync(resolve(legacyPeekfeed, "host.json"))).toBe(true);
+      cleanupMeta();
+
+      // 2. Legacy 0750 directories without an existing binary migrate cleanly during fresh install (Linux only for download URL).
+      if (process.platform === "linux") {
+        const wsLegacyInstall = resolve(dir, "ws-legacy-0750-install");
+        mkdirSync(resolve(wsLegacyInstall, ".peekfeed", "bin"), { recursive: true, mode: 0o750 });
+        chmodSync(resolve(wsLegacyInstall, ".peekfeed"), 0o750);
+        chmodSync(resolve(wsLegacyInstall, ".peekfeed", "bin"), 0o750);
+
+        const installed = await ensureCloudflaredBinary({
+          workspaceDir: wsLegacyInstall,
+          fetchImpl: fakeFetch,
+        });
+        expect(installed).toBe(resolve(wsLegacyInstall, ".peekfeed", "bin", "cloudflared"));
+        expect(fetchCalls).toBe(1);
+        expect(lstatSync(resolve(wsLegacyInstall, ".peekfeed")).mode & 0o7777).toBe(0o700);
+        expect(lstatSync(resolve(wsLegacyInstall, ".peekfeed", "bin")).mode & 0o7777).toBe(0o700);
+      }
+
+      // 3. Group-writable (0775) directories and symlinks MUST still fail closed without mutating modes.
+      const wsGroupWritable = resolve(dir, "ws-group-writable-0775");
+      mkdirSync(resolve(wsGroupWritable, ".peekfeed", "bin"), { recursive: true, mode: 0o755 });
+      chmodSync(resolve(wsGroupWritable, ".peekfeed"), 0o775);
+      chmodSync(resolve(wsGroupWritable, ".peekfeed", "bin"), 0o755);
+      writeFileSync(resolve(wsGroupWritable, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", { mode: 0o755 });
+
+      await expect(
+        ensureCloudflaredBinary({ workspaceDir: wsGroupWritable, fetchImpl: fakeFetch }),
+      ).rejects.toThrow(/group- or world-writable directory/);
+      expect(lstatSync(resolve(wsGroupWritable, ".peekfeed")).mode & 0o7777).toBe(0o775);
+
+      const wsForeignOwner = resolve(dir, "ws-foreign-owner");
+      mkdirSync(resolve(wsForeignOwner, ".peekfeed", "bin"), { recursive: true, mode: 0o755 });
+      chmodSync(resolve(wsForeignOwner, ".peekfeed"), 0o755);
+      chmodSync(resolve(wsForeignOwner, ".peekfeed", "bin"), 0o755);
+      writeFileSync(resolve(wsForeignOwner, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", { mode: 0o755 });
+
+      const fakeUid = (process.getuid() ?? 1000) + 1;
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsForeignOwner,
+          fetchImpl: fakeFetch,
+          posixIdentityOverride: { uid: fakeUid },
+        }),
+      ).rejects.toThrow(/not owned by current user/);
+      expect(lstatSync(resolve(wsForeignOwner, ".peekfeed")).mode & 0o7777).toBe(0o755);
+    } finally {
+      process.umask(savedUmask);
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("startup SIGTERM during in-flight post-rename and pre-rename host metadata publication cleans up host.json and lockfile cleanly", async () => {
+    const dir = makeTempDir("cli-startup-sigterm");
+    try {
+      const readLineContaining = async (
+        proc: ReturnType<typeof Bun.spawn>,
+        marker: string,
+        timeoutMs = 5000,
+      ): Promise<string> => {
+        const reader = proc.stdout.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        const deadline = Date.now() + timeoutMs;
+        try {
+          while (Date.now() < deadline) {
+            const { value, done } = await Promise.race([
+              reader.read(),
+              new Promise<{ value: undefined; done: true }>((r) =>
+                setTimeout(() => r({ value: undefined, done: true }), Math.max(50, deadline - Date.now())),
+              ),
+            ]);
+            if (value) {
+              buf += decoder.decode(value, { stream: true });
+              const lines = buf.split("\n");
+              for (const line of lines) {
+                if (line.includes(marker)) {
+                  return line.trim();
+                }
+              }
+            }
+            if (done) break;
+          }
+          throw new Error(`Timed out waiting for marker "${marker}". Captured stdout: ${buf}`);
+        } finally {
+          reader.releaseLock();
+        }
+      };
+
+      // 1. SIGTERM arrives AFTER host.json is renamed onto disk, during the post-rename async
+      //    lock-release / staging-cleanup window of publishHostMetadataAsync.
+      const wsPostRename = resolve(dir, "ws-post-rename");
+      mkdirSync(wsPostRename, { mode: 0o700 });
+      const postHostMeta = resolve(wsPostRename, ".peekfeed/host.json");
+      const postLock = resolve(wsPostRename, ".peekfeed/host.lock");
+      const postScript = `
+        import { existsSync } from "node:fs";
+        import { runShare } from ${JSON.stringify(CLI_PATH)};
+        let signaled = false;
+        await runShare(
+          { demo: true, workspace: ${JSON.stringify(wsPostRename)}, json: true },
+          {
+            publishHostMetadataOptions: {
+              platformOverride: "darwin",
+              checkDirectoryExtendedAclAsync: async () => {
+                if (!signaled && existsSync(${JSON.stringify(postHostMeta)})) {
+                  signaled = true;
+                  process.stdout.write("POST_RENAME_WINDOW\\n");
+                  await new Promise((r) => setTimeout(r, 250));
+                }
+                return "none";
+              },
+            },
+          },
+        );
+      `;
+      const postProc = Bun.spawn([process.execPath, "-e", postScript], {
+        cwd: dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        await readLineContaining(postProc, "POST_RENAME_WINDOW");
+        // Confirm host.json really was already renamed onto disk when SIGTERM arrives.
+        expect(existsSync(postHostMeta)).toBe(true);
+        postProc.kill("SIGTERM");
+        expect(await postProc.exited).toBe(0);
+        // Must have removed host.json, released host.lock, and removed staging directories.
+        expect(existsSync(postHostMeta)).toBe(false);
+        expect(existsSync(postLock)).toBe(false);
+        expect(
+          readdirSync(resolve(wsPostRename, ".peekfeed")).filter((n) => n.startsWith("host-")),
+        ).toEqual([]);
+      } finally {
+        postProc.kill();
+        await postProc.exited;
+      }
+
+      // 2. SIGTERM arrives BEFORE renameSync during the pre-rename async publication window:
+      //    publication aborts without ever creating host.json and cleans up staging/lock cleanly.
+      const wsPreRename = resolve(dir, "ws-pre-rename");
+      mkdirSync(wsPreRename, { mode: 0o700 });
+      const preHostMeta = resolve(wsPreRename, ".peekfeed/host.json");
+      const preLock = resolve(wsPreRename, ".peekfeed/host.lock");
+      const preScript = `
+        import { existsSync } from "node:fs";
+        import { runShare } from ${JSON.stringify(CLI_PATH)};
+        let paused = false;
+        await runShare(
+          { demo: true, workspace: ${JSON.stringify(wsPreRename)}, json: true },
+          {
+            publishHostMetadataOptions: {
+              platformOverride: "darwin",
+              checkDirectoryExtendedAclAsync: async (_dirPath, ctx) => {
+                if (!paused && ctx?.isTargetDir && existsSync(${JSON.stringify(preLock)})) {
+                  paused = true;
+                  process.stdout.write("PRE_RENAME_WINDOW\\n");
+                  await new Promise((r) => setTimeout(r, 250));
+                }
+                return "none";
+              },
+            },
+          },
+        );
+      `;
+      const preProc = Bun.spawn([process.execPath, "-e", preScript], {
+        cwd: dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        await readLineContaining(preProc, "PRE_RENAME_WINDOW");
+        expect(existsSync(preHostMeta)).toBe(false);
+        preProc.kill("SIGTERM");
+        expect(await preProc.exited).toBe(0);
+        expect(existsSync(preHostMeta)).toBe(false);
+        expect(existsSync(preLock)).toBe(false);
+        expect(
+          readdirSync(resolve(wsPreRename, ".peekfeed")).filter((n) => n.startsWith("host-")),
+        ).toEqual([]);
+      } finally {
+        preProc.kill();
+        await preProc.exited;
+      }
+
+      // 3. Direct AbortSignal test on publishHostMetadataAsync: post-rename abort still allows
+      //    the captured remover to clean up host.json without failing on the aborted signal.
+      const wsSignal = resolve(dir, "ws-signal");
+      mkdirSync(wsSignal, { mode: 0o700 });
+      const signalHostMeta = resolve(wsSignal, ".peekfeed/host.json");
+      const controller = new AbortController();
+      let capturedRemover: (() => Promise<void> | void) | undefined;
+      const returnedRemover = await publishHostMetadataAsync(
+        sampleMeta("dummy-token-signal-post-rename", 46620),
+        wsSignal,
+        {
+          signal: controller.signal,
+          onPublished: (pub) => {
+            capturedRemover = pub.removeHostMetadata;
+            controller.abort();
+          },
+        },
+      );
+      expect(existsSync(signalHostMeta)).toBe(true);
+      expect(capturedRemover).toBeDefined();
+      await returnedRemover();
+      expect(existsSync(signalHostMeta)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
