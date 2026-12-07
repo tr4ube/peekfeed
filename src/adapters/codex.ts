@@ -14,6 +14,7 @@ import {
   parseJsonlBufferForHandoff,
   readPinnedJsonlFile,
   SourceLostError,
+  streamPinnedJsonlPrefixForHandoff,
 } from "./jsonl-tailer.ts";
 import { sameStatId } from "./stat-id.ts";
 
@@ -902,26 +903,25 @@ export class CodexCliAdapter implements PublisherAdapter {
     let primedDev: bigint | undefined;
     let primedIno: bigint | undefined;
     let primedOffset: number | undefined;
+    let deferredMissing = false;
     if (!handoff && canonicalWorkspaceRoot !== undefined) {
+      const explicitMaxBytes =
+        session.startOffset !== undefined
+          ? (session.startOffset < 0 ? 0 : session.startOffset)
+          : undefined;
       try {
-        const { content, dev, ino } = readPinnedJsonlFile(session.sourceLocation, {
-          pinnedDev: session.pinnedDev,
-          pinnedIno: session.pinnedIno,
-        });
-        if (session.startOffset !== undefined) {
-          if (session.startOffset > content.length) {
-            throw new SourceLostError("Source file shrunk before live tailing started");
-          }
-          const safeOffset = Math.max(0, session.startOffset);
-          parseJsonlBufferForHandoff(content.subarray(0, safeOffset), (trimmed) => {
+        const { handoffOffset, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+          session.sourceLocation,
+          {
+            pinnedDev: session.pinnedDev,
+            pinnedIno: session.pinnedIno,
+            maxBytes: explicitMaxBytes,
+          },
+          (trimmed) => {
             parser.parseLine(trimmed);
-          });
-          primedOffset = safeOffset;
-        } else {
-          primedOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
-            parser.parseLine(trimmed);
-          });
-        }
+          },
+        );
+        primedOffset = handoffOffset;
         primedDev = dev;
         primedIno = ino;
       } catch (err) {
@@ -934,6 +934,7 @@ export class CodexCliAdapter implements PublisherAdapter {
         if (!isDeferredMissing) {
           throw err;
         }
+        deferredMissing = true;
       }
     }
 
@@ -948,11 +949,11 @@ export class CodexCliAdapter implements PublisherAdapter {
     }
 
     const tailer = new JsonlFileTailer(session.sourceLocation, {
-      startFrom: "end",
+      startFrom: deferredMissing ? "start" : "end",
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev: session.pinnedDev ?? handoff?.dev ?? primedDev,
       pinnedIno: session.pinnedIno ?? handoff?.ino ?? primedIno,
-      startOffset: session.startOffset ?? handoff?.offset ?? primedOffset,
+      startOffset: primedOffset ?? handoff?.offset ?? session.startOffset,
     });
     let stopped = false;
     let starting = true;

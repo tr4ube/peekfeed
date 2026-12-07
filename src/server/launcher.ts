@@ -1,5 +1,15 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+  type BigIntStats,
+} from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +40,7 @@ import {
   type DiscoverSessionsOptions,
 } from "../adapters/discover.ts";
 import {
+  canonicalizeWorkspaceRoot,
   checkRecordBatchContainment,
   isWithin,
   verifyContextWorkspaceContainment,
@@ -42,6 +53,7 @@ import {
   JsonlFileTailer,
   parseJsonlBufferForHandoff,
   SourceLostError,
+  streamJsonlFdPrefixForHandoff,
 } from "../adapters/jsonl-tailer.ts";
 import { parseExactStatSize, sameStatId } from "../adapters/stat-id.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
@@ -117,6 +129,10 @@ export interface LauncherServerOptions {
   bootstrapTtlMs?: number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
+  /** Optional override for workspace_live sensor debounce interval in ms. */
+  workspaceSensorDebounceMs?: number;
+  /** Optional override for workspace_live sensor reconciliation interval in ms. */
+  workspaceSensorReconcileIntervalMs?: number;
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
@@ -215,6 +231,8 @@ interface RunningShare {
   agent: string;
   sourceLocation?: string;
   canonicalWorkspaceRoot: string;
+  wsDev?: bigint;
+  wsIno?: bigint;
   transport?: TransportHandle;
   stopAdapter?: () => void | Promise<void>;
   removeHostMetadata?: () => void;
@@ -497,22 +515,6 @@ function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
   };
 }
 
-function readExactBufferFromOpenFd(fd: number, byteLength: number): Buffer {
-  if (byteLength <= 0) return Buffer.alloc(0);
-  const chunks: Buffer[] = [];
-  let total = 0;
-  const chunkSize = Math.min(64 * 1024, byteLength);
-  while (total < byteLength) {
-    const toRead = Math.min(chunkSize, byteLength - total);
-    const buf = Buffer.allocUnsafe(toRead);
-    const n = readSync(fd, buf, 0, toRead, total);
-    if (n <= 0) break;
-    chunks.push(n === toRead ? buf : buf.subarray(0, n));
-    total += n;
-  }
-  return chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
-}
-
 function workspaceMatchesPin(
   canonicalWorkspaceRoot: string,
   expectedDev: bigint,
@@ -539,24 +541,33 @@ function workspaceMatchesPin(
 function readBoundedFromOpenFd(
   fd: number,
   maxBytes: number,
-): { raw: string; bytesRead: number; sha256: string } {
+): { buffer: Buffer; bytesRead: number; sha256: string } {
   if (maxBytes <= 0) {
-    return { raw: "", bytesRead: 0, sha256: createHash("sha256").update(Buffer.alloc(0)).digest("hex") };
+    const empty = Buffer.alloc(0);
+    return { buffer: empty, bytesRead: 0, sha256: createHash("sha256").update(empty).digest("hex") };
   }
   const chunks: Buffer[] = [];
   let total = 0;
   const chunkSize = Math.min(64 * 1024, maxBytes);
   while (total < maxBytes) {
     const toRead = Math.min(chunkSize, maxBytes - total);
-    const buf = Buffer.alloc(toRead);
-    const n = readSync(fd, buf, 0, toRead, total);
+    const buf = Buffer.allocUnsafe(toRead);
+    let n: number;
+    try {
+      n = readSync(fd, buf, 0, toRead, total);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
+        continue;
+      }
+      throw err;
+    }
     if (n <= 0) break;
     chunks.push(n === toRead ? buf : buf.subarray(0, n));
     total += n;
   }
   const all = Buffer.concat(chunks, total);
   return {
-    raw: all.toString("utf8"),
+    buffer: all,
     bytesRead: total,
     sha256: createHash("sha256").update(all).digest("hex"),
   };
@@ -648,6 +659,8 @@ export class PeekfeedLauncherServer {
   readonly controlSecret: string;
   private readonly workspaceDir: string;
   private readonly canonicalWorkspaceDir: string;
+  private readonly workspaceDev?: bigint;
+  private readonly workspaceIno?: bigint;
   private readonly options: LauncherServerOptions;
   private readonly consentStore: DirectoryConsentStore;
   private readonly pinSecret: Buffer;
@@ -703,6 +716,15 @@ export class PeekfeedLauncherServer {
     this.options = options;
     this.workspaceDir = resolve(options.workspaceDir);
     this.canonicalWorkspaceDir = canonicalDir(this.workspaceDir);
+    try {
+      const wsLstat = lstatSync(this.canonicalWorkspaceDir, { bigint: true });
+      if (!wsLstat.isSymbolicLink() && wsLstat.isDirectory()) {
+        this.workspaceDev = wsLstat.dev;
+        this.workspaceIno = wsLstat.ino;
+      }
+    } catch {
+      // Deferred validation occurs when starting a workspace-scoped share.
+    }
     this.consentStore =
       options.consentStore ??
       new DirectoryConsentStore({
@@ -1335,6 +1357,8 @@ export class PeekfeedLauncherServer {
       agent,
       sourceLocation: discovered?.sourceLocation,
       canonicalWorkspaceRoot: redactionWorkspace,
+      wsDev: verifiedInfo?.wsDev,
+      wsIno: verifiedInfo?.wsIno,
       paused: false,
       pauseReason: null,
     };
@@ -1348,19 +1372,19 @@ export class PeekfeedLauncherServer {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
               throw new HttpError(409, "stale_selection", "source_shrunk");
             }
-            const { raw, bytesRead, sha256 } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
+            const { buffer, bytesRead, sha256 } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
             // Bind to previewed CONTENT, not just offset/inode: same-length in-place rewrites must fail
             // BEFORE any event is ingested.
             if (bytesRead !== boundPreview.maxByteOffset || !sha256HexEqual(sha256, boundPreview.contentSha256)) {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
-            initialOffset = bytesRead;
             const recordParser = createRecordParser(discovered.agent);
             handoffParser = recordParser;
             let ingested = 0;
-            for (const rawLine of raw.split(/\r?\n/)) {
-              const trimmed = rawLine.trim();
-              if (!trimmed) continue;
+            // Preserve the exact complete-line handoff offset so a trailing partial record
+            // (e.g. a mid-line Codex turn_context) is re-read whole by the live tailer once completed.
+            initialOffset = parseJsonlBufferForHandoff(buffer, (trimmed) => {
+              if (prepared.paused) return;
               const recordEvents = recordParser.parseLine(trimmed);
               // Record-level drift guard BEFORE emitting any event from this record (H3).
               const batchCheck = recordParser.checkRecordContainment(
@@ -1371,9 +1395,9 @@ export class PeekfeedLauncherServer {
               if (!batchCheck.allowed) {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
-                break;
+                return;
               }
-              if (recordEvents.length === 0) continue;
+              if (recordEvents.length === 0) return;
               for (const ev of recordEvents) {
                 if (ingested >= boundPreview.maxEventCount) break;
                 session.ingest(ev);
@@ -1381,11 +1405,17 @@ export class PeekfeedLauncherServer {
               }
               // Continue scanning all remaining records in the bounded history buffer
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
+            });
+            if (!prepared.paused) {
+              const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
+              if (!ctxCheck.allowed) {
+                prepared.paused = true;
+                prepared.pauseReason = "workspace_drift";
+              }
             }
           } else if (discovered.agent === "codex" && initialOffset > 0) {
             const recordParser = createRecordParser(discovered.agent);
-            const prefixBuf = readExactBufferFromOpenFd(openFd, initialOffset);
-            initialOffset = parseJsonlBufferForHandoff(prefixBuf, (trimmed) => {
+            initialOffset = streamJsonlFdPrefixForHandoff(openFd, initialOffset, (trimmed) => {
               recordParser.parseLine(trimmed);
             });
             const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
@@ -1448,22 +1478,75 @@ export class PeekfeedLauncherServer {
           prepared.stopAdapter = stopTailer;
         }
       } else if (target.kind === "workspace_live") {
+        let canonicalSensorRoot: string;
+        let sensorWsStat: BigIntStats;
+        try {
+          canonicalSensorRoot = canonicalizeWorkspaceRoot(this.workspaceDir);
+          sensorWsStat = lstatSync(canonicalSensorRoot, { bigint: true });
+        } catch {
+          throw new SourceLostError("Selected workspace directory is no longer accessible");
+        }
+        if (sensorWsStat.isSymbolicLink() || !sensorWsStat.isDirectory()) {
+          throw new SourceLostError("Selected workspace directory is no longer accessible");
+        }
+        if (
+          this.workspaceDev !== undefined &&
+          this.workspaceIno !== undefined &&
+          !workspaceMatchesPin(this.canonicalWorkspaceDir, this.workspaceDev, this.workspaceIno)
+        ) {
+          throw new SourceLostError("Selected workspace directory changed");
+        }
+        prepared.canonicalWorkspaceRoot = canonicalSensorRoot;
+        prepared.wsDev = sensorWsStat.dev;
+        prepared.wsIno = sensorWsStat.ino;
+
         const sensor = new WorkspaceSensorAdapter({
-          workspaceDir: this.workspaceDir,
+          workspaceDir: canonicalSensorRoot,
           includePaths: target.includePaths,
+          debounceMs: this.options.workspaceSensorDebounceMs,
+          reconcileIntervalMs: this.options.workspaceSensorReconcileIntervalMs,
         });
-        const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(this.workspaceDir, title);
-        prepared.stopAdapter = await sensor.watch(descriptor, (event) => {
+        const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(canonicalSensorRoot, title);
+        let stopSensor: (() => void | Promise<void>) | undefined;
+        let stoppedDuringStartup = false;
+        const pauseWorkspaceShare = (reason: "workspace_drift" | "source_lost") => {
           if (prepared.paused) return;
-          const check = verifyEventWorkspaceContainment(event, redactionWorkspace);
-          if (!check.allowed) {
-            prepared.paused = true;
-            prepared.pauseReason = "workspace_drift";
-            void Promise.resolve().then(() => prepared.stopAdapter?.());
-            return;
+          prepared.paused = true;
+          prepared.pauseReason = reason;
+          if (stopSensor) {
+            void Promise.resolve().then(() => stopSensor?.());
+          } else {
+            stoppedDuringStartup = true;
           }
-          session.ingest(event);
-        });
+        };
+        stopSensor = await sensor.watch(
+          descriptor,
+          (event) => {
+            if (prepared.paused) return;
+            if (!workspaceMatchesPin(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino)) {
+              pauseWorkspaceShare("source_lost");
+              return;
+            }
+            const check = verifyEventWorkspaceContainment(event, canonicalSensorRoot);
+            if (!check.allowed) {
+              pauseWorkspaceShare("workspace_drift");
+              return;
+            }
+            session.ingest(event);
+          },
+          () => {
+            pauseWorkspaceShare("source_lost");
+          },
+        );
+        prepared.stopAdapter = stopSensor;
+        if (
+          stoppedDuringStartup ||
+          !workspaceMatchesPin(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino)
+        ) {
+          pauseWorkspaceShare("source_lost");
+          await Promise.resolve(stopSensor());
+          throw new SourceLostError("Selected workspace directory changed during startup");
+        }
       } else if (target.kind === "demo") {
         session.ingestBatch([
           { id: "demo-goal", ts: now, kind: "goal_update", goal: "Preview live session sharing" },
@@ -1577,7 +1660,7 @@ export class PeekfeedLauncherServer {
 
     const candidate = this.lookupPin(pin);
     const opened = this.openVerifiedPinnedCandidate(candidate);
-    let raw: string;
+    let buffer: Buffer;
     let bytesRead: number;
     let contentSha256: string;
     try {
@@ -1589,7 +1672,7 @@ export class PeekfeedLauncherServer {
           "preview_too_large",
         );
       }
-      ({ raw, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
+      ({ buffer, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
     } finally {
       try {
         closeSync(opened.fd);
@@ -1623,9 +1706,7 @@ export class PeekfeedLauncherServer {
 
     const recordParser = createRecordParser(candidate.session.agent);
     let safeEventCount = 0;
-    for (const rawLine of raw.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
+    parseJsonlBufferForHandoff(buffer, (trimmed) => {
       const recordEvents = recordParser.parseLine(trimmed);
       const batchCheck = recordParser.checkRecordContainment(
         trimmed,
@@ -1639,11 +1720,19 @@ export class PeekfeedLauncherServer {
           "workspace_drift",
         );
       }
-      if (recordEvents.length === 0) continue;
+      if (recordEvents.length === 0) return;
       for (const ev of recordEvents) {
         tempSession.ingest(ev);
         safeEventCount += 1;
       }
+    });
+    const finalCtxCheck = recordParser.checkActiveContext(opened.canonicalWorkspaceRoot);
+    if (!finalCtxCheck.allowed) {
+      throw new HttpError(
+        422,
+        "Transcript contains paths outside the verified workspace; history opt-in rejected",
+        "workspace_drift",
+      );
     }
 
     const redactedEvents = tempSession.getHostPreviewEvents({ limit: 500 });
@@ -1753,6 +1842,16 @@ export class PeekfeedLauncherServer {
   private ingestEventsWithDriftGate(share: RunningShare, events: readonly RawAgentEvent[]) {
     if (share.paused) {
       throw new HttpError(409, "share_paused", share.pauseReason ?? "source_lost");
+    }
+    if (
+      share.wsDev !== undefined &&
+      share.wsIno !== undefined &&
+      !workspaceMatchesPin(share.canonicalWorkspaceRoot, share.wsDev, share.wsIno)
+    ) {
+      share.paused = true;
+      share.pauseReason = "source_lost";
+      void Promise.resolve().then(() => share.stopAdapter?.());
+      throw new HttpError(409, "share_paused", "source_lost");
     }
     const batchCheck = checkRecordBatchContainment(events, share.canonicalWorkspaceRoot);
     if (!batchCheck.allowed) {

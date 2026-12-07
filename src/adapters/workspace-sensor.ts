@@ -2,14 +2,15 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync,
-  realpathSync, watch as watchFs,
+  realpathSync, statSync, watch as watchFs,
 } from "node:fs";
-import type { FSWatcher, Stats } from "node:fs";
+import type { BigIntStats, FSWatcher, Stats } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { EventContext, RawAgentEvent, RawFileChangeEvent } from "../core/model.ts";
 import { PathSourceBlocklist } from "../security/blocklist.ts";
 import type { BlocklistOptions } from "../security/blocklist.ts";
+import { SourceLostError } from "./jsonl-tailer.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface WorkspaceSensorOptions {
@@ -548,6 +549,46 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    let pinnedRootStat: BigIntStats;
+    try {
+      const currentReal = realpathSync.native(this.root);
+      const currentLstat = lstatSync(this.root, { bigint: true });
+      const currentStat = statSync(currentReal, { bigint: true });
+      if (
+        currentReal !== this.root ||
+        currentLstat.isSymbolicLink() ||
+        !currentLstat.isDirectory() ||
+        !currentStat.isDirectory() ||
+        currentLstat.dev !== currentStat.dev ||
+        currentLstat.ino !== currentStat.ino
+      ) {
+        throw new SourceLostError("Workspace directory identity changed before live watch started");
+      }
+      pinnedRootStat = currentStat;
+    } catch (error) {
+      if (error instanceof SourceLostError) throw error;
+      throw new SourceLostError("Workspace directory is no longer accessible");
+    }
+
+    const rootMatchesPin = (): boolean => {
+      try {
+        const currentReal = realpathSync.native(this.root);
+        if (currentReal !== this.root) return false;
+        const currentLstat = lstatSync(this.root, { bigint: true });
+        if (currentLstat.isSymbolicLink() || !currentLstat.isDirectory()) return false;
+        const currentStat = statSync(currentReal, { bigint: true });
+        return (
+          currentStat.isDirectory() &&
+          currentLstat.dev === currentStat.dev &&
+          currentLstat.ino === currentStat.ino &&
+          currentStat.dev === pinnedRootStat.dev &&
+          currentStat.ino === pinnedRootStat.ino
+        );
+      } catch {
+        return false;
+      }
+    };
+
     const controller = new AbortController();
     const { signal } = controller;
     const repo = this.gitRepository();
@@ -603,6 +644,21 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     let flushAgain = false;
     let pending: ReturnType<typeof setTimeout> | undefined;
     let watcher: FSWatcher | undefined;
+    let interval: ReturnType<typeof setInterval> | undefined;
+
+    const stopWatch = () => {
+      if (stopped) return;
+      stopped = true;
+      controller.abort();
+      clearTimeout(pending);
+      pending = undefined;
+      if (interval !== undefined) {
+        clearInterval(interval);
+        interval = undefined;
+      }
+      watcher?.close();
+      watcher = undefined;
+    };
 
     const flush = async () => {
       clearTimeout(pending);
@@ -614,7 +670,17 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
       }
       flushing = true;
       try {
+        if (!rootMatchesPin()) {
+          stopWatch();
+          onError?.(new SourceLostError("Workspace directory identity changed during live watch"));
+          return;
+        }
         const next = this.scan(files);
+        if (!rootMatchesPin()) {
+          stopWatch();
+          onError?.(new SourceLostError("Workspace directory identity changed during live watch"));
+          return;
+        }
         files = next.files;
         if (!this.includePaths) {
           if (next.changes.size) onEvent(this.activityEvent(next.changes));
@@ -781,14 +847,12 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
       // Recursive watching is optional on some platforms and filesystems.
     }
 
-    const interval = setInterval(flush, this.reconcileIntervalMs);
-    return () => {
-      if (stopped) return;
-      stopped = true;
-      controller.abort();
-      clearTimeout(pending);
-      clearInterval(interval);
-      watcher?.close();
-    };
+    if (!rootMatchesPin()) {
+      stopWatch();
+      throw new SourceLostError("Workspace directory identity changed during live watch startup");
+    }
+
+    interval = setInterval(flush, this.reconcileIntervalMs);
+    return stopWatch;
   }
 }

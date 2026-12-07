@@ -132,8 +132,8 @@ function extractToolCallPaths(args: Record<string, unknown> | undefined): string
   add(filePath);
   if (filePath !== undefined && !isAbsolute(filePath)) {
     for (const base of [cwdPrimary, cwdAlt]) {
-      if (base !== undefined && isAbsolute(base)) {
-        add(`${base}${base.endsWith(sep) ? "" : sep}${filePath}`);
+      if (base !== undefined) {
+        add(`${base}${base.endsWith(sep) || base.endsWith("/") ? "" : sep}${filePath}`);
       }
     }
   }

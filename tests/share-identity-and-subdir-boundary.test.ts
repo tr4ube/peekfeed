@@ -29,6 +29,7 @@ import {
   JsonlFileTailer,
   readPinnedJsonlFile,
   SourceLostError,
+  streamPinnedJsonlPrefixForHandoff,
 } from "../src/adapters/jsonl-tailer.ts";
 import {
   attachTranscriptShareSource,
@@ -2218,6 +2219,837 @@ describe("Astra PR #32 review regressions: Codex from-now context, Antigravity r
         },
       );
       expect(liveErrors.some((err) => err instanceof WorkspaceDriftError)).toBe(true);
+    }
+  });
+});
+
+describe("Astra re-review regressions (round 2): Codex split offsets/deferred/streaming, Launcher preview/workspace_live pins, Antigravity relative Cwd+Path", () => {
+  function codexLine(record: Record<string, unknown>): string {
+    return `${JSON.stringify(record)}\n`;
+  }
+
+  async function bootstrapLauncher(launcher: PeekfeedLauncherServer) {
+    const started = await launcher.start();
+    const bootstrapToken = new URL(started.launcherUrl).hash.replace(/^#bootstrap=/, "");
+    const exchangeRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: JSON.stringify({ bootstrap: bootstrapToken }),
+    });
+    expect(exchangeRes.status).toBe(200);
+    const { sessionBearer } = (await exchangeRes.json()) as { sessionBearer: string };
+    const authHeaders = {
+      Authorization: `Bearer ${sessionBearer}`,
+      "Content-Type": "application/json",
+      Origin: started.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+    };
+    return { started, sessionBearer, authHeaders };
+  }
+
+  test("Finding 1: CodexCliAdapter.watch catches a turn_context workspace switch even when explicit startOffset lands mid-line inside turn_context", async () => {
+    const root = createTempDir("peekfeed-codex-split-offset-");
+    const wsA = join(root, "ws-a");
+    const wsB = join(root, "ws-b");
+    mkdirSync(wsA, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+
+    const metaLine = codexLine({
+      timestamp: "2026-12-07T12:00:00.000Z",
+      type: "session_meta",
+      payload: { id: "codex-split-1", cwd: wsA },
+    });
+    const driftTurnLine = codexLine({
+      timestamp: "2026-12-07T12:01:00.000Z",
+      type: "turn_context",
+      payload: { cwd: wsB },
+    });
+    const secretMsgLine = codexLine({
+      timestamp: "2026-12-07T12:02:00.000Z",
+      type: "event_msg",
+      payload: { type: "agent_message", message: "LEAKED UNDER STALE WORKSPACE A" },
+    });
+
+    // Sub-case A: explicit startOffset splits an already-written turn_context line on disk.
+    const fileA = join(root, "rollout-split-complete.jsonl");
+    writeFileSync(fileA, metaLine + driftTurnLine + secretMsgLine, "utf8");
+    const splitInsideTurn =
+      Buffer.byteLength(metaLine, "utf8") + Math.floor(Buffer.byteLength(driftTurnLine, "utf8") / 2);
+
+    const adapterA = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const eventsA: RawAgentEvent[] = [];
+    const errorsA: Error[] = [];
+    let watchErrA: unknown;
+    try {
+      const stop = await adapterA.watch(
+        {
+          kind: "codex",
+          sessionId: "codex-split-a",
+          title: "Codex split A",
+          sourceLocation: fileA,
+          workspaceRoot: wsA,
+          startOffset: splitInsideTurn,
+        },
+        (ev) => eventsA.push(ev),
+        (err) => errorsA.push(err),
+      );
+      stop();
+    } catch (err) {
+      watchErrA = err;
+    }
+    expect(watchErrA).toBeInstanceOf(WorkspaceDriftError);
+    expect(eventsA).toHaveLength(0);
+
+    // Sub-case B: explicit startOffset lands at EOF mid-line inside an incomplete turn_context,
+    // then the line completes and an ordinary message follows.
+    const fileB = join(root, "rollout-split-pending.jsonl");
+    const halfIdx = Math.floor(driftTurnLine.length / 2);
+    const turnPart1 = driftTurnLine.slice(0, halfIdx);
+    const turnPart2 = driftTurnLine.slice(halfIdx);
+    writeFileSync(fileB, metaLine + turnPart1, "utf8");
+    const midLineOffset = statSync(fileB).size;
+
+    const adapterB = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const eventsB: RawAgentEvent[] = [];
+    const errorsB: Error[] = [];
+    const stopB = await adapterB.watch(
+      {
+        kind: "codex",
+        sessionId: "codex-split-b",
+        title: "Codex split B",
+        sourceLocation: fileB,
+        workspaceRoot: wsA,
+        startOffset: midLineOffset,
+      },
+      (ev) => eventsB.push(ev),
+      (err) => errorsB.push(err),
+    );
+    try {
+      appendFileSync(fileB, turnPart2 + secretMsgLine, "utf8");
+      await waitFor(() => errorsB.some((err) => err instanceof WorkspaceDriftError));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(eventsB).toHaveLength(0);
+      expect(errorsB.some((err) => err instanceof WorkspaceDriftError)).toBe(true);
+    } finally {
+      stopB();
+    }
+  });
+
+  test("Finding 2: deferred CodexCliAdapter.watch primes initial session_meta/turn_context on first appearance and blocks sibling-workspace messages", async () => {
+    const root = createTempDir("peekfeed-codex-deferred-");
+    const wsA = join(root, "ws-a");
+    const wsB = join(root, "ws-b");
+    mkdirSync(wsA, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+
+    // Sub-case A: file appears with outside-workspace session_meta, then receives an ordinary message.
+    const deferredPath1 = join(root, "rollout-deferred-meta.jsonl");
+    const adapter1 = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const events1: RawAgentEvent[] = [];
+    const errors1: Error[] = [];
+    const stop1 = await adapter1.watch(
+      {
+        kind: "codex",
+        sessionId: "deferred-meta",
+        title: "Deferred Meta",
+        sourceLocation: deferredPath1,
+        workspaceRoot: wsA,
+      },
+      (ev) => events1.push(ev),
+      (err) => errors1.push(err),
+    );
+    try {
+      writeFileSync(
+        deferredPath1,
+        codexLine({
+          timestamp: "2026-12-07T12:00:00.000Z",
+          type: "session_meta",
+          payload: { id: "deferred-meta", cwd: wsB },
+        }),
+        "utf8",
+      );
+      await waitFor(() => errors1.some((err) => err instanceof WorkspaceDriftError));
+      appendFileSync(
+        deferredPath1,
+        codexLine({
+          timestamp: "2026-12-07T12:01:00.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "LEAKED VIA DEFERRED EMPTY CONTEXT" },
+        }),
+        "utf8",
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      expect(events1).toHaveLength(0);
+      expect(errors1.some((err) => err instanceof WorkspaceDriftError)).toBe(true);
+    } finally {
+      stop1();
+    }
+
+    // Sub-case B: file appears in a single write containing outside-workspace turn_context + ordinary message.
+    const deferredPath2 = join(root, "rollout-deferred-turn.jsonl");
+    const adapter2 = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const events2: RawAgentEvent[] = [];
+    const errors2: Error[] = [];
+    const stop2 = await adapter2.watch(
+      {
+        kind: "codex",
+        sessionId: "deferred-turn",
+        title: "Deferred Turn",
+        sourceLocation: deferredPath2,
+        workspaceRoot: wsA,
+      },
+      (ev) => events2.push(ev),
+      (err) => errors2.push(err),
+    );
+    try {
+      writeFileSync(
+        deferredPath2,
+        codexLine({
+          timestamp: "2026-12-07T12:00:00.000Z",
+          type: "turn_context",
+          payload: { cwd: wsB },
+        }) +
+          codexLine({
+            timestamp: "2026-12-07T12:01:00.000Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "LEAKED SAME-WRITE DEFERRED MESSAGE" },
+          }),
+        "utf8",
+      );
+      await waitFor(() => errors2.some((err) => err instanceof WorkspaceDriftError));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(events2).toHaveLength(0);
+      expect(errors2.some((err) => err instanceof WorkspaceDriftError)).toBe(true);
+    } finally {
+      stop2();
+    }
+
+    // Positive control: deferred appearance with in-workspace session_meta emits live messages cleanly.
+    const deferredPath3 = join(root, "rollout-deferred-safe.jsonl");
+    const adapter3 = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const events3: RawAgentEvent[] = [];
+    const errors3: Error[] = [];
+    const stop3 = await adapter3.watch(
+      {
+        kind: "codex",
+        sessionId: "deferred-safe",
+        title: "Deferred Safe",
+        sourceLocation: deferredPath3,
+        workspaceRoot: wsA,
+      },
+      (ev) => events3.push(ev),
+      (err) => errors3.push(err),
+    );
+    try {
+      writeFileSync(
+        deferredPath3,
+        codexLine({
+          timestamp: "2026-12-07T12:00:00.000Z",
+          type: "session_meta",
+          payload: { id: "deferred-safe", cwd: wsA },
+        }) +
+          codexLine({
+            timestamp: "2026-12-07T12:01:00.000Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "Safe deferred in-workspace reply" },
+          }),
+        "utf8",
+      );
+      await waitFor(() => events3.length >= 1);
+      expect(errors3).toHaveLength(0);
+      expect(JSON.stringify(events3)).toContain("Safe deferred in-workspace reply");
+    } finally {
+      stop3();
+    }
+  });
+
+  test("Finding 3: launcher history preview ending mid-line inside Codex turn_context rewinds live handoff and blocks post-drift messages (both before and after start)", async () => {
+    for (const completeTiming of ["before_start", "after_start"] as const) {
+      const root = createTempDir(`peekfeed-launcher-preview-split-${completeTiming}-`);
+      const wsA = join(root, "ws-a");
+      const wsB = join(root, "ws-b");
+      const codexSessionsDir = join(root, "codex-sessions");
+      const rolloutDir = join(codexSessionsDir, "2026", "12", "07");
+      mkdirSync(wsA, { recursive: true });
+      mkdirSync(wsB, { recursive: true });
+      mkdirSync(rolloutDir, { recursive: true });
+
+      const rolloutPath = join(rolloutDir, `rollout-preview-split-${completeTiming}.jsonl`);
+      const metaLine = codexLine({
+        timestamp: "2026-12-07T12:00:00.000Z",
+        type: "session_meta",
+        payload: { id: `preview-split-${completeTiming}`, cwd: wsA },
+      });
+      const safeHistoryLine = codexLine({
+        timestamp: "2026-12-07T12:00:30.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: `Safe previewed reply (${completeTiming})` },
+      });
+      const driftTurnLine = codexLine({
+        timestamp: "2026-12-07T12:01:00.000Z",
+        type: "turn_context",
+        payload: { cwd: wsB },
+      });
+      const secretPostDriftLine = codexLine({
+        timestamp: "2026-12-07T12:02:00.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: `LEAKED POST-DRIFT MESSAGE (${completeTiming})` },
+      });
+
+      const splitPoint = Math.floor(driftTurnLine.length / 2);
+      const turnPart1 = driftTurnLine.slice(0, splitPoint);
+      const turnPart2 = driftTurnLine.slice(splitPoint);
+
+      // Write complete safe history PLUS the first half of a turn_context record (no trailing newline).
+      writeFileSync(rolloutPath, metaLine + safeHistoryLine + turnPart1, "utf8");
+
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: wsA,
+        port: 0,
+        controlFilePath: join(root, "launcher.json"),
+        renderHtml: () => "<html></html>",
+        discoverOptions: {
+          workspaceDir: wsA,
+          homeDir: root,
+          codexSessionsDir,
+          includeDefaultAgentDirs: false,
+        },
+      });
+      const { started, sessionBearer, authHeaders } = await bootstrapLauncher(launcher);
+      try {
+        const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}` },
+        });
+        expect(sessionsRes.status).toBe(200);
+        const snapshot = (await sessionsRes.json()) as {
+          sessions: Array<{ pin: string; agent: string }>;
+        };
+        const target = snapshot.sessions.find((s) => s.agent === "codex");
+        expect(target).toBeDefined();
+
+        const previewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ pin: target!.pin, disclosure: "activity_plus_chat" }),
+        });
+        expect(previewRes.status).toBe(200);
+        const preview = (await previewRes.json()) as { previewId: string };
+
+        if (completeTiming === "before_start") {
+          appendFileSync(rolloutPath, turnPart2 + secretPostDriftLine, "utf8");
+        }
+
+        const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: target!.pin },
+            level: "activity_plus_chat",
+            admissionMode: "auto",
+            ttl: "1h",
+            online: false,
+            shareAll: true,
+            previewId: preview.previewId,
+          }),
+        });
+        expect(startRes.status).toBe(200);
+        const startBody = (await startRes.json()) as {
+          shareUrl: string;
+          paused: boolean;
+          pauseReason: string | null;
+        };
+
+        const knockRes = await fetch(`${startBody.shareUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: `SplitGuest-${completeTiming}`, agentName: "test-agent" }),
+        });
+        expect(knockRes.status).toBe(201);
+        const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+        if (completeTiming === "after_start") {
+          expect(startBody.paused).toBe(false);
+          appendFileSync(rolloutPath, turnPart2 + secretPostDriftLine, "utf8");
+        }
+
+        await waitFor(async () => {
+          const activeRes = await fetch(`${started.localUrl}/api/launcher/active`, {
+            headers: { Authorization: `Bearer ${sessionBearer}` },
+          });
+          if (activeRes.status !== 200) return false;
+          const active = (await activeRes.json()) as {
+            share?: { paused: boolean; pauseReason: string | null };
+          };
+          return active.share?.paused === true && active.share?.pauseReason === "workspace_drift";
+        });
+
+        await new Promise((r) => setTimeout(r, 150));
+        const eventsRes = await fetch(`${startBody.shareUrl}/api/stream/events`, {
+          headers: { Authorization: `Bearer ${guestToken}` },
+        });
+        expect(eventsRes.status).toBe(200);
+        const guestEvents = JSON.stringify(await eventsRes.json());
+        expect(guestEvents).toContain(`Safe previewed reply (${completeTiming})`);
+        expect(guestEvents).not.toContain(`LEAKED POST-DRIFT MESSAGE (${completeTiming})`);
+      } finally {
+        await launcher.close();
+      }
+    }
+  });
+
+  test("Finding 4: Antigravity composes relative Cwd/cwd with relative Path so workspace/sub/item symlink and traversal escapes block the entire record in history and live modes", async () => {
+    const root = createTempDir("peekfeed-ag-relative-cwd-path-");
+    const wsA = join(root, "ws-a");
+    const wsB = join(root, "ws-b");
+    const brainDir = join(root, "brain");
+    const subDir = join(wsA, "sub");
+    mkdirSync(subDir, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const outsideSecret = join(wsB, "secret.txt");
+    writeFileSync(outsideSecret, "TOP SECRET", "utf8");
+    writeFileSync(join(subDir, "safe.txt"), "safe content", "utf8");
+    // wsA/sub is inside wsA and wsA/item does not exist, ONLY wsA/sub/item escapes via symlink!
+    symlinkSync(outsideSecret, join(subDir, "item"));
+
+    const safeInitialLine = antigravityPlannerLine(
+      { Cwd: "sub", Path: "safe.txt" },
+      "Safe relative Cwd+Path inside workspace",
+    );
+
+    const escapeCases = [
+      {
+        label: "Cwd relative + Path relative symlink escape",
+        args: { Cwd: "sub", Path: "item" },
+        secretText: "LEAKED ASSISTANT TEXT WITH UPPER CWD SYMLINK ESCAPE",
+      },
+      {
+        label: "cwd lowercase relative + Path relative symlink escape",
+        args: { cwd: "sub", Path: "item" },
+        secretText: "LEAKED ASSISTANT TEXT WITH LOWER CWD SYMLINK ESCAPE",
+      },
+      {
+        label: "Cwd relative + Path dot-dot escape",
+        args: { Cwd: "sub", Path: "../../ws-b/secret.txt" },
+        secretText: "LEAKED ASSISTANT TEXT WITH RELATIVE DOTDOT ESCAPE",
+      },
+    ];
+
+    const adapter = new AntigravityTranscriptAdapter({ brainDir, pollIntervalMs: 15 });
+
+    // Positive control: safe relative Cwd + Path succeeds in both history and live modes.
+    const safeTranscript = join(brainDir, "conv-safe.jsonl");
+    writeFileSync(safeTranscript, safeInitialLine, "utf8");
+    const safeHistory = await adapter.readHistory({
+      kind: "custom",
+      sessionId: "conv-safe",
+      title: "AG Safe",
+      sourceLocation: safeTranscript,
+      workspaceRoot: wsA,
+    });
+    expect(JSON.stringify(safeHistory)).toContain("Safe relative Cwd+Path inside workspace");
+
+    for (const [idx, tc] of escapeCases.entries()) {
+      const escapeLine = antigravityPlannerLine(tc.args, tc.secretText);
+
+      // History mode: must throw WorkspaceDriftError and block the entire record (including assistant text).
+      const historyPath = join(brainDir, `conv-hist-${idx}.jsonl`);
+      writeFileSync(historyPath, safeInitialLine + escapeLine, "utf8");
+      let historyErr: unknown;
+      try {
+        await adapter.readHistory({
+          kind: "custom",
+          sessionId: `conv-hist-${idx}`,
+          title: `AG Hist ${idx}`,
+          sourceLocation: historyPath,
+          workspaceRoot: wsA,
+        });
+      } catch (err) {
+        historyErr = err;
+      }
+      expect(historyErr).toBeInstanceOf(WorkspaceDriftError);
+
+      // Live mode: must report WorkspaceDriftError and emit ZERO events from the escaping record.
+      const livePath = join(brainDir, `conv-live-${idx}.jsonl`);
+      writeFileSync(livePath, safeInitialLine, "utf8");
+      const liveEvents: RawAgentEvent[] = [];
+      const liveErrors: Error[] = [];
+      const stop = await adapter.watch(
+        {
+          kind: "custom",
+          sessionId: `conv-live-${idx}`,
+          title: `AG Live ${idx}`,
+          sourceLocation: livePath,
+          workspaceRoot: wsA,
+        },
+        (ev) => liveEvents.push(ev),
+        (err) => liveErrors.push(err),
+      );
+      try {
+        appendFileSync(livePath, escapeLine, "utf8");
+        await waitFor(() => liveErrors.some((err) => err instanceof WorkspaceDriftError));
+        await new Promise((r) => setTimeout(r, 60));
+        expect(liveEvents).toHaveLength(0);
+        expect(JSON.stringify(liveEvents)).not.toContain(tc.secretText);
+      } finally {
+        stop();
+      }
+    }
+  });
+
+  test("Finding 5: launcher workspace_live sessions pin workspace (dev, ino) and stop without publishing post-swap relative or counts-only events", async () => {
+    for (const includePaths of [true, false]) {
+      const root = createTempDir(`peekfeed-launcher-wslive-swap-${includePaths ? "paths" : "counts"}-`);
+      const wsPath = join(root, "workspace");
+      const wsDisplaced = join(root, "workspace-old");
+      const wsReplacement = join(root, "workspace-replacement");
+      mkdirSync(wsPath, { recursive: true });
+      mkdirSync(wsReplacement, { recursive: true });
+      writeFileSync(join(wsPath, "initial.ts"), "export const v = 1;\n", "utf8");
+
+      const origStat = statSync(wsPath, { bigint: true });
+      const replacementStat = statSync(wsReplacement, { bigint: true });
+      expect(origStat.ino).not.toBe(replacementStat.ino);
+
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: wsPath,
+        port: 0,
+        controlFilePath: join(root, "launcher.json"),
+        renderHtml: () => "<html></html>",
+        workspaceSensorDebounceMs: 15,
+        workspaceSensorReconcileIntervalMs: 40,
+        discoverOptions: {
+          workspaceDir: wsPath,
+          homeDir: root,
+          includeDefaultAgentDirs: false,
+        },
+      });
+      const { started, sessionBearer, authHeaders } = await bootstrapLauncher(launcher);
+      try {
+        const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "workspace_live", title: "Live Pin Test", includePaths },
+            level: "activity_plus_chat",
+            admissionMode: "auto",
+            ttl: "1h",
+            online: false,
+            shareAll: false,
+          }),
+        });
+        expect(startRes.status).toBe(200);
+        const startBody = (await startRes.json()) as {
+          shareUrl: string;
+          paused: boolean;
+          pauseReason: string | null;
+        };
+        expect(startBody.paused).toBe(false);
+
+        const knockRes = await fetch(`${startBody.shareUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: "WsLiveGuest", agentName: "test-agent" }),
+        });
+        expect(knockRes.status).toBe(201);
+        const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+        // Positive control before directory swap: editing inside wsPath streams to guest.
+        writeFileSync(join(wsPath, "pre-swap.ts"), "export const ok = true;\n", "utf8");
+        let preSwapEventCount = 0;
+        await waitFor(async () => {
+          const res = await fetch(`${startBody.shareUrl}/api/stream/events`, {
+            headers: { Authorization: `Bearer ${guestToken}` },
+          });
+          if (res.status !== 200) return false;
+          const data = (await res.json()) as { events: unknown[] };
+          preSwapEventCount = data.events.length;
+          return includePaths
+            ? JSON.stringify(data.events).includes("pre-swap.ts")
+            : data.events.length >= 1;
+        });
+
+        // Swap wsPath for a completely different directory at the exact same pathname.
+        renameSync(wsPath, wsDisplaced);
+        renameSync(wsReplacement, wsPath);
+        expect(statSync(wsPath, { bigint: true }).ino).toBe(replacementStat.ino);
+
+        // Trigger a file write inside the replacement directory at wsPath.
+        writeFileSync(join(wsPath, "replacement-secret.ts"), "export const secret = 1;\n", "utf8");
+
+        await waitFor(async () => {
+          const activeRes = await fetch(`${started.localUrl}/api/launcher/active`, {
+            headers: { Authorization: `Bearer ${sessionBearer}` },
+          });
+          if (activeRes.status !== 200) return false;
+          const active = (await activeRes.json()) as {
+            share?: { paused: boolean; pauseReason: string | null };
+          };
+          return active.share?.paused === true && active.share?.pauseReason === "source_lost";
+        });
+
+        // Wait across multiple reconcile ticks and verify ZERO post-swap events leaked to guest.
+        await new Promise((r) => setTimeout(r, 150));
+        const afterRes = await fetch(`${startBody.shareUrl}/api/stream/events`, {
+          headers: { Authorization: `Bearer ${guestToken}` },
+        });
+        expect(afterRes.status).toBe(200);
+        const afterData = (await afterRes.json()) as { events: unknown[] };
+        expect(afterData.events.length).toBe(preSwapEventCount);
+        expect(JSON.stringify(afterData.events)).not.toContain("replacement-secret.ts");
+      } finally {
+        await launcher.close();
+      }
+    }
+  });
+
+  test("Finding 6: Codex from-now priming streams multi-chunk (>160 KiB) transcripts across 64 KiB boundaries without buffering the full file", async () => {
+    const root = createTempDir("peekfeed-codex-streaming-priming-");
+    const wsA = join(root, "ws-a");
+    const wsB = join(root, "ws-b");
+    const codexSessionsDir = join(root, "codex-sessions");
+    const rolloutDir = join(codexSessionsDir, "2026", "12", "07");
+    mkdirSync(wsA, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+    mkdirSync(rolloutDir, { recursive: true });
+
+    const buildLargeCodexTranscript = (targetCwdAtBoundary: string): string => {
+      const parts: string[] = [];
+      parts.push(
+        codexLine({
+          timestamp: "2026-12-07T12:00:00.000Z",
+          type: "session_meta",
+          payload: { id: "large-stream-session", cwd: wsA },
+        }),
+      );
+      // Fill right up to ~65,450 bytes so the next turn_context line explicitly straddles the 65,536-byte chunk boundary!
+      let currentBytes = Buffer.byteLength(parts[0]!, "utf8");
+      let seq = 0;
+      while (currentBytes < 65_350) {
+        const remaining = 65_460 - currentBytes;
+        const padLen = Math.min(1000, Math.max(1, remaining - 140));
+        const chunkLine = codexLine({
+          timestamp: "2026-12-07T12:00:01.000Z",
+          type: "event_msg",
+          payload: {
+            type: "agent_message",
+            message: `pad-${seq}-${"x".repeat(padLen)}`,
+          },
+        });
+        parts.push(chunkLine);
+        currentBytes += Buffer.byteLength(chunkLine, "utf8");
+        seq += 1;
+      }
+      expect(currentBytes).toBeLessThan(65_536);
+
+      // This turn_context record (with multi-byte UTF-8 note) straddles the exact 64 KiB boundary!
+      const boundaryTurn = codexLine({
+        timestamp: "2026-12-07T12:01:00.000Z",
+        type: "turn_context",
+        payload: {
+          cwd: targetCwdAtBoundary,
+          note: `境界テスト🚀${"あ".repeat(40)}`,
+        },
+      });
+      parts.push(boundaryTurn);
+      const afterBoundary = currentBytes + Buffer.byteLength(boundaryTurn, "utf8");
+      expect(afterBoundary).toBeGreaterThan(65_536);
+
+      // Append >100 KiB of additional lines so total file size exceeds 160 KiB (> 2.5 chunks).
+      let totalBytes = afterBoundary;
+      while (totalBytes < 170 * 1024) {
+        const tailLine = codexLine({
+          timestamp: "2026-12-07T12:02:00.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: `tail-${seq}-${"y".repeat(2048)}` },
+        });
+        parts.push(tailLine);
+        totalBytes += Buffer.byteLength(tailLine, "utf8");
+        seq += 1;
+      }
+      return parts.join("");
+    };
+
+    // 1. Direct streaming helper & CodexCliAdapter.watch: detects chunk-spanning drift without full-file Buffer.concat.
+    const driftedRollout = join(rolloutDir, "rollout-large-drift.jsonl");
+    writeFileSync(driftedRollout, buildLargeCodexTranscript(wsB), "utf8");
+    const driftedSize = statSync(driftedRollout).size;
+    expect(driftedSize).toBeGreaterThan(160 * 1024);
+
+    let maxConcatBytes = 0;
+    const origConcat = Buffer.concat;
+    const concatSpy = spyOn(Buffer, "concat").mockImplementation((list, totalLength) => {
+      const sum =
+        totalLength ?? list.reduce((acc, item) => acc + item.byteLength, 0);
+      if (sum > maxConcatBytes) maxConcatBytes = sum;
+      return origConcat(list, totalLength);
+    });
+
+    try {
+      let parsedLines = 0;
+      const streamed = streamPinnedJsonlPrefixForHandoff(driftedRollout, {}, () => {
+        parsedLines += 1;
+      });
+      expect(streamed.handoffOffset).toBe(driftedSize);
+      expect(parsedLines).toBeGreaterThan(50);
+      // Bounded streaming must NEVER concatenate the full 160+ KiB transcript into one buffer!
+      expect(maxConcatBytes).toBeLessThan(8 * 1024);
+
+      // CodexCliAdapter.watch must stream and catch the chunk-spanning turn_context switching to wsB.
+      maxConcatBytes = 0;
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 15 });
+      let watchErr: unknown;
+      try {
+        const stop = await adapter.watch(
+          {
+            kind: "codex",
+            sessionId: "large-drift",
+            title: "Large Drift",
+            sourceLocation: driftedRollout,
+            workspaceRoot: wsA,
+          },
+          () => {},
+        );
+        stop();
+      } catch (err) {
+        watchErr = err;
+      }
+      expect(watchErr).toBeInstanceOf(WorkspaceDriftError);
+      expect(maxConcatBytes).toBeLessThan(8 * 1024);
+
+      // 2. Launcher from-now startup after exceeding maxPreviewBytes (413 preview_too_large):
+      // streams without full-file buffering, detects chunk-spanning drift, and blocks post-drift messages.
+      maxConcatBytes = 0;
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: wsA,
+        port: 0,
+        maxPreviewBytes: 32 * 1024,
+        controlFilePath: join(root, "launcher.json"),
+        renderHtml: () => "<html></html>",
+        discoverOptions: {
+          workspaceDir: wsA,
+          homeDir: root,
+          codexSessionsDir,
+          includeDefaultAgentDirs: false,
+        },
+      });
+      const { started, sessionBearer, authHeaders } = await bootstrapLauncher(launcher);
+      try {
+        const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}` },
+        });
+        expect(sessionsRes.status).toBe(200);
+        const snapshot = (await sessionsRes.json()) as {
+          sessions: Array<{ pin: string; agent: string }>;
+        };
+        const target = snapshot.sessions.find((s) => s.agent === "codex");
+        expect(target).toBeDefined();
+
+        // Preview rejects >32 KiB transcript with 413 preview_too_large.
+        const previewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ pin: target!.pin, disclosure: "activity_plus_chat" }),
+        });
+        expect(previewRes.status).toBe(413);
+
+        // User selects from_now (shareAll: false): launcher streams >160 KiB prefix without full-file buffering
+        // and immediately pauses the share with workspace_drift!
+        maxConcatBytes = 0;
+        const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: target!.pin },
+            level: "activity_plus_chat",
+            admissionMode: "auto",
+            ttl: "1h",
+            online: false,
+            shareAll: false,
+          }),
+        });
+        expect(startRes.status).toBe(200);
+        const startBody = (await startRes.json()) as {
+          shareUrl: string;
+          paused: boolean;
+          pauseReason: string | null;
+        };
+        expect(startBody.paused).toBe(true);
+        expect(startBody.pauseReason).toBe("workspace_drift");
+        expect(maxConcatBytes).toBeLessThan(8 * 1024);
+
+        // Appending a post-drift message must never reach guests.
+        appendFileSync(
+          driftedRollout,
+          codexLine({
+            timestamp: "2026-12-07T12:05:00.000Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "LEAKED LARGE FROM-NOW POST-DRIFT" },
+          }),
+          "utf8",
+        );
+        await new Promise((r) => setTimeout(r, 150));
+        const knockRes = await fetch(`${startBody.shareUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: "LargeGuest", agentName: "test-agent" }),
+        });
+        expect(knockRes.status).toBe(201);
+        const { guestToken } = (await knockRes.json()) as { guestToken: string };
+        const eventsRes = await fetch(`${startBody.shareUrl}/api/stream/events`, {
+          headers: { Authorization: `Bearer ${guestToken}` },
+        });
+        expect(eventsRes.status).toBe(200);
+        const guestText = JSON.stringify(await eventsRes.json());
+        expect(guestText).not.toContain("LEAKED LARGE FROM-NOW POST-DRIFT");
+      } finally {
+        await launcher.close();
+      }
+    } finally {
+      concatSpy.mockRestore();
+    }
+
+    // 3. Positive control: large (>160 KiB) in-workspace Codex transcript with chunk-spanning UTF-8 turn_context
+    // streams cleanly and emits subsequent live messages.
+    const safeRollout = join(rolloutDir, "rollout-large-safe.jsonl");
+    writeFileSync(safeRollout, buildLargeCodexTranscript(wsA), "utf8");
+    const safeAdapter = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const safeEvents: RawAgentEvent[] = [];
+    const safeErrors: Error[] = [];
+    const stopSafe = await safeAdapter.watch(
+      {
+        kind: "codex",
+        sessionId: "large-safe",
+        title: "Large Safe",
+        sourceLocation: safeRollout,
+        workspaceRoot: wsA,
+      },
+      (ev) => safeEvents.push(ev),
+      (err) => safeErrors.push(err),
+    );
+    try {
+      appendFileSync(
+        safeRollout,
+        codexLine({
+          timestamp: "2026-12-07T12:06:00.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "Safe live reply after 160KiB streamed prefix" },
+        }),
+        "utf8",
+      );
+      await waitFor(() => safeEvents.length >= 1);
+      expect(safeErrors).toHaveLength(0);
+      expect(JSON.stringify(safeEvents)).toContain("Safe live reply after 160KiB streamed prefix");
+    } finally {
+      stopSafe();
     }
   });
 });

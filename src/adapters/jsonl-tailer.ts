@@ -34,6 +34,30 @@ export interface ReadPinnedJsonlResult {
   ino: bigint;
 }
 
+export interface StreamJsonlPrefixOptions {
+  /** Read chunk size in bytes (default: 64 KiB). */
+  chunkSize?: number;
+  /** Maximum single-line byte length before failing closed (default: 16 MiB). */
+  maxLineBytes?: number;
+}
+
+export interface StreamPinnedJsonlPrefixOptions
+  extends ReadPinnedJsonlOptions,
+    StreamJsonlPrefixOptions {
+  /** Optional explicit prefix byte count `[0, maxBytes)`. Defaults to current file size. */
+  maxBytes?: number;
+}
+
+export interface StreamPinnedJsonlPrefixResult {
+  handoffOffset: number;
+  fileSize: number;
+  dev: bigint;
+  ino: bigint;
+}
+
+const DEFAULT_STREAM_CHUNK_BYTES = 64 * 1024;
+const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024;
+
 /**
  * Safely reads a regular JSONL file from an open descriptor opened with
  * `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`, rejecting symlinks, non-files,
@@ -204,9 +228,256 @@ export function parseJsonlBufferForHandoff(
       } else {
         handoffOffset = cursor;
       }
+    } else {
+      handoffOffset = cursor;
     }
   }
   return handoffOffset;
+}
+
+/**
+ * Streams `[0, targetBytes)` from an already-open file descriptor in bounded chunks,
+ * invoking `onLine` for each non-empty complete JSONL line without buffering the full file.
+ * Parses a trailing unterminated line only if it is valid JSON; otherwise returns the exact
+ * byte offset where that incomplete line starts so live tailing parses it whole once completed.
+ */
+export function streamJsonlFdPrefixForHandoff(
+  fd: number,
+  targetBytes: number,
+  onLine: (trimmedLine: string) => void,
+  options: StreamJsonlPrefixOptions = {},
+): number {
+  if (!Number.isSafeInteger(targetBytes) || targetBytes < 0) {
+    throw new SourceLostError("Invalid prefix byte length");
+  }
+  if (targetBytes === 0) {
+    return 0;
+  }
+
+  const chunkSize = Math.max(1, Math.min(options.chunkSize ?? DEFAULT_STREAM_CHUNK_BYTES, targetBytes));
+  const maxLineBytes = Math.max(1, options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES);
+  const readBuf = Buffer.allocUnsafe(chunkSize);
+
+  let fileOffset = 0;
+  let lineStartOffset = 0;
+  let partialChunks: Buffer[] = [];
+  let partialBytes = 0;
+
+  while (fileOffset < targetBytes) {
+    const toRead = Math.min(chunkSize, targetBytes - fileOffset);
+    let n: number;
+    try {
+      n = readSync(fd, readBuf, 0, toRead, fileOffset);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
+        continue;
+      }
+      throw err;
+    }
+    if (n <= 0) {
+      throw new SourceLostError("Source file shrunk during prefix scan");
+    }
+
+    const chunkStartOffset = fileOffset;
+    fileOffset += n;
+    const chunk = readBuf.subarray(0, n);
+    let cursor = 0;
+    let nlIdx = chunk.indexOf(0x0a, cursor);
+
+    while (nlIdx !== -1) {
+      const segment = chunk.subarray(cursor, nlIdx);
+      const totalLineBytes = partialBytes + segment.length;
+      if (totalLineBytes > maxLineBytes) {
+        throw new SourceLostError("JSONL line exceeds maximum buffered size");
+      }
+
+      let lineBuf: Buffer;
+      if (partialChunks.length > 0) {
+        if (segment.length > 0) {
+          partialChunks.push(segment);
+          partialBytes += segment.length;
+        }
+        lineBuf =
+          partialChunks.length === 1
+            ? partialChunks[0]!
+            : Buffer.concat(partialChunks, partialBytes);
+        partialChunks = [];
+        partialBytes = 0;
+      } else {
+        lineBuf = segment;
+      }
+
+      let lineEnd = lineBuf.length;
+      if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+        lineEnd -= 1;
+      }
+      const trimmed = lineBuf.subarray(0, lineEnd).toString("utf8").trim();
+      if (trimmed) {
+        onLine(trimmed);
+      }
+
+      cursor = nlIdx + 1;
+      lineStartOffset = chunkStartOffset + cursor;
+      nlIdx = chunk.indexOf(0x0a, cursor);
+    }
+
+    if (cursor < n) {
+      const tailLen = n - cursor;
+      if (partialBytes + tailLen > maxLineBytes) {
+        throw new SourceLostError("JSONL line exceeds maximum buffered size");
+      }
+      partialChunks.push(Buffer.from(chunk.subarray(cursor, n)));
+      partialBytes += tailLen;
+    }
+  }
+
+  if (partialBytes > 0) {
+    const trailingBuf =
+      partialChunks.length === 1
+        ? partialChunks[0]!
+        : Buffer.concat(partialChunks, partialBytes);
+    let lineEnd = trailingBuf.length;
+    if (lineEnd > 0 && trailingBuf[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    const trimmed = trailingBuf.subarray(0, lineEnd).toString("utf8").trim();
+    if (!trimmed) {
+      return lineStartOffset;
+    }
+    let isValidJson = false;
+    try {
+      JSON.parse(trimmed);
+      isValidJson = true;
+    } catch {
+      isValidJson = false;
+    }
+    if (isValidJson) {
+      onLine(trimmed);
+      return fileOffset;
+    }
+    return lineStartOffset;
+  }
+
+  return fileOffset;
+}
+
+/**
+ * Safely opens a regular JSONL file with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`, validates
+ * its `(dev, ino)` pin, streams `[0, maxBytes ?? fileSize)` in bounded chunks through `onLine`,
+ * verifies post-read identity, and returns the exact handoff byte offset.
+ */
+export function streamPinnedJsonlPrefixForHandoff(
+  filePath: string,
+  options: StreamPinnedJsonlPrefixOptions,
+  onLine: (trimmedLine: string) => void,
+): StreamPinnedJsonlPrefixResult {
+  const strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
+  const expectedDev = options.pinnedDev !== undefined ? parseExactStatId(options.pinnedDev) : undefined;
+  if (options.pinnedDev !== undefined && expectedDev === undefined) {
+    throw new SourceLostError("Source file device pin is invalid or lost precision");
+  }
+  const expectedIno = options.pinnedIno !== undefined ? parseExactStatId(options.pinnedIno) : undefined;
+  if (options.pinnedIno !== undefined && expectedIno === undefined) {
+    throw new SourceLostError("Source file inode pin is invalid or lost precision");
+  }
+  if (options.maxBytes !== undefined && (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 0)) {
+    throw new SourceLostError("Source file start offset is invalid");
+  }
+
+  let pathStat: BigIntStats;
+  try {
+    pathStat = lstatSync(filePath, { bigint: true });
+  } catch (err) {
+    if (strictPin && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new SourceLostError("Source file disappeared before prefix scan");
+    }
+    throw err;
+  }
+  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+    throw new SourceLostError("Source file is a symlink or non-file");
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP") {
+      throw new SourceLostError("Source file is a symlink");
+    }
+    if (strictPin && code === "ENOENT") {
+      throw new SourceLostError("Source file disappeared during open");
+    }
+    throw err;
+  }
+
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
+      throw new SourceLostError("Source file identity changed during open");
+    }
+    if (expectedDev !== undefined && st.dev !== expectedDev) {
+      throw new SourceLostError("Source file device does not match pin");
+    }
+    if (expectedIno !== undefined && st.ino !== expectedIno) {
+      throw new SourceLostError("Source file inode does not match pin");
+    }
+    if (st.nlink === 0n) {
+      throw new SourceLostError("Source file has been unlinked");
+    }
+    const fileSize = parseExactStatSize(st.size);
+    if (fileSize === undefined) {
+      throw new SourceLostError("Source file size exceeds supported range");
+    }
+    if (options.maxBytes !== undefined && options.maxBytes > fileSize) {
+      throw new SourceLostError("Source file shrunk before live tailing started");
+    }
+
+    const targetBytes = options.maxBytes ?? fileSize;
+    const handoffOffset = streamJsonlFdPrefixForHandoff(fd, targetBytes, onLine, {
+      chunkSize: options.chunkSize,
+      maxLineBytes: options.maxLineBytes,
+    });
+
+    const postFdStat = fstatSync(fd, { bigint: true });
+    if (
+      !postFdStat.isFile() ||
+      postFdStat.nlink === 0n ||
+      postFdStat.dev !== st.dev ||
+      postFdStat.ino !== st.ino
+    ) {
+      throw new SourceLostError("Source file was unlinked or changed during prefix scan");
+    }
+    let postPathStat: BigIntStats;
+    try {
+      postPathStat = lstatSync(filePath, { bigint: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new SourceLostError("Source file disappeared during prefix scan");
+      }
+      throw err;
+    }
+    if (
+      postPathStat.isSymbolicLink() ||
+      !postPathStat.isFile() ||
+      postPathStat.dev !== st.dev ||
+      postPathStat.ino !== st.ino
+    ) {
+      throw new SourceLostError("Source file rotated during prefix scan");
+    }
+
+    return {
+      handoffOffset,
+      fileSize,
+      dev: st.dev,
+      ino: st.ino,
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export interface JsonlTailerOptions {
@@ -443,56 +714,77 @@ export class JsonlFileTailer {
           return;
         }
 
-        const bytesToRead = fileSize - this.offset;
-        const buffer = Buffer.alloc(bytesToRead);
-        const bytesRead = readSync(this.fd!, buffer, 0, bytesToRead, this.offset);
-        if (bytesRead <= 0) {
-          return;
-        }
-        this.offset += bytesRead;
-
-        const incoming = buffer.subarray(0, bytesRead);
-        const lines: string[] = [];
-        let cursor = 0;
-        let nlIdx = incoming.indexOf(0x0a, cursor);
-        while (nlIdx !== -1) {
-          let lineBuf: Buffer;
-          if (this.pendingChunks.length > 0) {
-            const segment = incoming.subarray(cursor, nlIdx);
-            if (segment.length > 0) {
-              this.pendingChunks.push(segment);
-              this.pendingBytes += segment.length;
+        const readBuf = Buffer.allocUnsafe(
+          Math.min(DEFAULT_STREAM_CHUNK_BYTES, fileSize - this.offset),
+        );
+        while (this.offset < fileSize && !this.stopped) {
+          const toRead = Math.min(readBuf.length, fileSize - this.offset);
+          let bytesRead: number;
+          try {
+            bytesRead = readSync(this.fd!, readBuf, 0, toRead, this.offset);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
+              continue;
             }
-            lineBuf =
-              this.pendingChunks.length === 1
-                ? this.pendingChunks[0]!
-                : Buffer.concat(this.pendingChunks, this.pendingBytes);
-            this.pendingChunks = [];
-            this.pendingBytes = 0;
-          } else {
-            lineBuf = incoming.subarray(cursor, nlIdx);
+            throw err;
+          }
+          if (bytesRead <= 0) {
+            break;
+          }
+          this.offset += bytesRead;
+
+          const incoming = readBuf.subarray(0, bytesRead);
+          const lines: string[] = [];
+          let cursor = 0;
+          let nlIdx = incoming.indexOf(0x0a, cursor);
+          while (nlIdx !== -1) {
+            const segment = incoming.subarray(cursor, nlIdx);
+            if (this.pendingBytes + segment.length > DEFAULT_MAX_LINE_BYTES) {
+              failLost("JSONL line exceeds maximum buffered size");
+              return;
+            }
+            let lineBuf: Buffer;
+            if (this.pendingChunks.length > 0) {
+              if (segment.length > 0) {
+                this.pendingChunks.push(segment);
+                this.pendingBytes += segment.length;
+              }
+              lineBuf =
+                this.pendingChunks.length === 1
+                  ? this.pendingChunks[0]!
+                  : Buffer.concat(this.pendingChunks, this.pendingBytes);
+              this.pendingChunks = [];
+              this.pendingBytes = 0;
+            } else {
+              lineBuf = segment;
+            }
+
+            let lineEnd = lineBuf.length;
+            if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+              lineEnd -= 1;
+            }
+            lines.push(lineBuf.subarray(0, lineEnd).toString("utf8"));
+
+            cursor = nlIdx + 1;
+            nlIdx = incoming.indexOf(0x0a, cursor);
           }
 
-          let lineEnd = lineBuf.length;
-          if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
-            lineEnd -= 1;
+          if (cursor < incoming.length) {
+            const tail = Buffer.from(incoming.subarray(cursor));
+            if (this.pendingBytes + tail.length > DEFAULT_MAX_LINE_BYTES) {
+              failLost("JSONL line exceeds maximum buffered size");
+              return;
+            }
+            this.pendingChunks.push(tail);
+            this.pendingBytes += tail.length;
           }
-          lines.push(lineBuf.subarray(0, lineEnd).toString("utf8"));
 
-          cursor = nlIdx + 1;
-          nlIdx = incoming.indexOf(0x0a, cursor);
-        }
-
-        if (cursor < incoming.length) {
-          const tail = Buffer.from(incoming.subarray(cursor));
-          this.pendingChunks.push(tail);
-          this.pendingBytes += tail.length;
-        }
-
-        for (const rawLine of lines) {
-          const trimmed = rawLine.trim();
-          if (trimmed) {
-            onLine(trimmed);
+          for (const rawLine of lines) {
+            if (this.stopped) break;
+            const trimmed = rawLine.trim();
+            if (trimmed) {
+              onLine(trimmed);
+            }
           }
         }
       } catch (err) {
