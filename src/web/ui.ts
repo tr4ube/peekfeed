@@ -911,8 +911,9 @@ const SHARED_VIEWER_JS = String.raw`
       if (typeof ev.seq === "number") return ev.seq;
       return null;
     }
-    function upsertEventRecord(list, byId, seenNoIdSeqs, ev) {
+    function upsertEventRecord(list, byId, seenNoIdSeqs, ev, opts) {
       if (!ev) return { changed: false, isNew: false, latestSeq: null };
+      const replaceSameSeq = Boolean(opts && (opts.replaceSameSeq || opts.authoritative));
       const incomingFirst = typeof ev.firstSeq === "number"
         ? ev.firstSeq
         : (typeof ev.seq === "number" ? ev.seq : null);
@@ -923,7 +924,9 @@ const SHARED_VIEWER_JS = String.raw`
         const eventId = String(ev.id);
         const existing = byId.get(eventId);
         if (existing) {
-          if (incomingLatest != null && existing.latestSeq != null && incomingLatest <= existing.latestSeq) {
+          const isOlder = incomingLatest != null && existing.latestSeq != null && incomingLatest < existing.latestSeq;
+          const isSameSeq = incomingLatest != null && existing.latestSeq != null && incomingLatest === existing.latestSeq;
+          if (isOlder || (isSameSeq && !replaceSameSeq)) {
             if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
               existing.firstSeq = incomingFirst;
               list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
@@ -948,14 +951,35 @@ const SHARED_VIEWER_JS = String.raw`
           latestSeq: incomingLatest,
         });
         byId.set(eventId, entry);
+        const needsSort = list.length > 0 && eventSortSeq(list[list.length - 1]) > eventSortSeq(entry);
         list.push(entry);
-        list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+        if (needsSort) {
+          list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+        }
         return { changed: true, isNew: true, latestSeq: incomingLatest };
       }
 
       if (incomingLatest != null) {
         const seqKey = "s:" + incomingLatest;
         if (seenNoIdSeqs.has(seqKey)) {
+          if (!replaceSameSeq) {
+            return { changed: false, isNew: false, latestSeq: incomingLatest };
+          }
+          for (let i = 0; i < list.length; i += 1) {
+            const existing = list[i];
+            if ((existing.id == null || existing.id === "") && eventLatestSeq(existing) === incomingLatest) {
+              if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
+                existing.firstSeq = incomingFirst;
+              }
+              existing.latestSeq = incomingLatest;
+              existing.seq = incomingLatest;
+              existing.kind = ev.kind;
+              existing.ts = ev.ts;
+              existing.payload = ev.payload;
+              existing.redactions = ev.redactions;
+              return { changed: true, isNew: false, latestSeq: incomingLatest };
+            }
+          }
           return { changed: false, isNew: false, latestSeq: incomingLatest };
         }
         seenNoIdSeqs.add(seqKey);
@@ -964,8 +988,11 @@ const SHARED_VIEWER_JS = String.raw`
         firstSeq: incomingFirst,
         latestSeq: incomingLatest,
       });
+      const needsSort = list.length > 0 && eventSortSeq(list[list.length - 1]) > eventSortSeq(entry);
       list.push(entry);
-      list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+      if (needsSort) {
+        list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+      }
       return { changed: true, isNew: true, latestSeq: incomingLatest };
     }
     function collapseEventsById(events) {
@@ -2104,9 +2131,15 @@ ${SHARED_VIEWER_JS}
         const attSig = Array.isArray(p.attachments)
           ? p.attachments.map((a) => String(a.id) + ":" + (a.shared ? "1" : "0")).join(",")
           : "";
+        const discSig =
+          (p.logsHidden ? "1" : "0") +
+          ":" + (p.toolLog ? String(p.toolLog.length) : "0") +
+          ":" + (p.transcript ? String(p.transcript.length) : "0") +
+          ":" + (p.rawStdout ? String(p.rawStdout.length) : "0") +
+          ":" + (p.rawFileContent ? String(p.rawFileContent.length) : "0");
         const fSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
         const lSeq = ev.latestSeq != null ? ev.latestSeq : ev.seq;
-        return String(fSeq) + "/" + String(lSeq) + ":" + String(ev.id || "") + ":" + ev.kind + ":" + String(p.status || "") + ":" + attSig;
+        return String(fSeq) + "/" + String(lSeq) + ":" + String(ev.id || "") + ":" + ev.kind + ":" + String(p.status || "") + ":" + attSig + ":" + discSig;
       }).join(";");
     }
 
@@ -2879,8 +2912,11 @@ ${SHARED_VIEWER_JS}
     let filesDrawerOpen = false;
     let unreadCount = 0;
     let lastDisclosureLevel = null;
+    let lastDisclosureSignature = null;
     let hasReceivedSseDisclosure = false;
     let syncEpoch = 0;
+    let activeResyncLiveBuffer = null;
+    let activeResyncEpoch = -1;
     let initialBacklogSettled = false;
     let liveStarted = false;
     let maxSeenSeq = 0;
@@ -3252,14 +3288,17 @@ ${SHARED_VIEWER_JS}
       return ev;
     }
 
-    function addEventDedup(ev, outcome) {
+    function addEventDedup(ev, outcome, opts) {
       if (!ev || !isEventAllowedByDisclosure(ev, disclosureLevel)) return false;
       const safeEv = sanitizeEventForClientDisclosure(ev, disclosureLevel);
       const incomingLatest = eventLatestSeq(safeEv);
       if (incomingLatest != null && incomingLatest > maxSeenSeq) {
         maxSeenSeq = incomingLatest;
       }
-      const res = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv);
+      if (activeResyncLiveBuffer && activeResyncEpoch === syncEpoch && !(opts && opts.fromBacklog)) {
+        activeResyncLiveBuffer.push(safeEv);
+      }
+      const res = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv, opts);
       if (outcome) {
         outcome.isNew = res.isNew;
         outcome.updated = res.changed && !res.isNew;
@@ -3293,37 +3332,114 @@ ${SHARED_VIEWER_JS}
       renderFeed();
     }
 
-    async function fetchAuthorizedBacklog(activeEpoch) {
+    async function fetchAuthorizedBacklog(activeEpoch, opts) {
+      const authoritative = Boolean(opts && opts.authoritative);
+      const maxPages =
+        opts && typeof opts.maxPages === "number" && opts.maxPages > 0
+          ? Math.floor(opts.maxPages)
+          : 10000;
       let cursor = 0;
       const pageLimit = 500;
       let latestGoal = null;
       let totalAdded = 0;
-      for (let page = 0; page < 10; page += 1) {
-        const eventsRes = await fetch(
-          "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
-          { headers: { "Authorization": "Bearer " + guestToken } },
-        );
-        if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
-        if (!eventsRes.ok) break;
-        const payload = await eventsRes.json();
-        if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
-        const freshEvents = Array.isArray(payload.events) ? payload.events : [];
-        for (let i = 0; i < freshEvents.length; i += 1) {
-          const ev = freshEvents[i];
-          if (addEventDedup(ev)) {
-            totalAdded += 1;
-            if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
-              latestGoal = ev.payload.goal;
+      let reachedEnd = false;
+      const stagedReceived = authoritative ? [] : null;
+      const stagedById = authoritative ? new Map() : null;
+      const stagedSeenNoIdSeqs = authoritative ? new Set() : null;
+      let liveBuffer = null;
+
+      if (authoritative) {
+        liveBuffer = [];
+        activeResyncLiveBuffer = liveBuffer;
+        activeResyncEpoch = activeEpoch;
+      }
+
+      try {
+        for (let page = 0; page < maxPages; page += 1) {
+          const eventsRes = await fetch(
+            "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
+            { headers: { "Authorization": "Bearer " + guestToken } },
+          );
+          if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+          if (!eventsRes.ok) return { aborted: true, totalAdded };
+          const payload = await eventsRes.json();
+          if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+          const freshEvents = Array.isArray(payload.events) ? payload.events : [];
+          for (let i = 0; i < freshEvents.length; i += 1) {
+            const ev = freshEvents[i];
+            if (authoritative) {
+              if (!ev || !isEventAllowedByDisclosure(ev, disclosureLevel)) continue;
+              const safeEv = sanitizeEventForClientDisclosure(ev, disclosureLevel);
+              const incomingLatest = eventLatestSeq(safeEv);
+              if (incomingLatest != null && incomingLatest > maxSeenSeq) {
+                maxSeenSeq = incomingLatest;
+              }
+              const res = upsertEventRecord(
+                stagedReceived,
+                stagedById,
+                stagedSeenNoIdSeqs,
+                safeEv,
+                { replaceSameSeq: true },
+              );
+              if (res.changed) {
+                totalAdded += 1;
+                if (safeEv.kind === "goal_update" && safeEv.payload && safeEv.payload.goal) {
+                  latestGoal = safeEv.payload.goal;
+                }
+              }
+            } else {
+              if (addEventDedup(ev, null, { replaceSameSeq: true, fromBacklog: true })) {
+                totalAdded += 1;
+                if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
+                  latestGoal = ev.payload.goal;
+                }
+              }
+            }
+          }
+          const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
+          if (nextCursor > maxSeenSeq) maxSeenSeq = nextCursor;
+          if (freshEvents.length === 0 || nextCursor <= cursor) {
+            reachedEnd = true;
+            break;
+          }
+          cursor = nextCursor;
+        }
+        if (!reachedEnd) {
+          return { aborted: true, totalAdded };
+        }
+        if (authoritative) {
+          if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+          received.length = 0;
+          byEventId.clear();
+          seenNoIdSeqs.clear();
+          for (let i = 0; i < stagedReceived.length; i += 1) {
+            const ev = stagedReceived[i];
+            received.push(ev);
+            if (ev.id != null && ev.id !== "") {
+              byEventId.set(String(ev.id), ev);
+            } else {
+              const evLatest = eventLatestSeq(ev);
+              if (evLatest != null) seenNoIdSeqs.add("s:" + evLatest);
+            }
+          }
+          if (liveBuffer && liveBuffer.length > 0) {
+            for (let i = 0; i < liveBuffer.length; i += 1) {
+              const liveEv = liveBuffer[i];
+              const liveLatest = eventLatestSeq(liveEv);
+              if (liveLatest == null || liveLatest <= cursor) continue;
+              if (!isEventAllowedByDisclosure(liveEv, disclosureLevel)) continue;
+              const safeLiveEv = sanitizeEventForClientDisclosure(liveEv, disclosureLevel);
+              upsertEventRecord(received, byEventId, seenNoIdSeqs, safeLiveEv);
             }
           }
         }
-        const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
-        if (nextCursor > maxSeenSeq) maxSeenSeq = nextCursor;
-        if (freshEvents.length < pageLimit || nextCursor <= cursor) {
-          break;
+      } finally {
+        if (authoritative && activeResyncLiveBuffer === liveBuffer) {
+          activeResyncLiveBuffer = null;
+          activeResyncEpoch = -1;
         }
-        cursor = nextCursor;
       }
+
       if (latestGoal) {
         document.getElementById("g-goal").innerHTML = hl(latestGoal);
       }
@@ -3359,7 +3475,7 @@ ${SHARED_VIEWER_JS}
         }
 
         // Reconcile the full retained authorized backlog via forward cursor pagination.
-        const result = await fetchAuthorizedBacklog(activeEpoch);
+        const result = await fetchAuthorizedBacklog(activeEpoch, { authoritative: true });
         if (result.aborted || activeEpoch !== syncEpoch) return;
       } catch {}
       if (activeEpoch !== syncEpoch) return;
@@ -3386,9 +3502,14 @@ ${SHARED_VIEWER_JS}
       document.getElementById("g-goal").innerHTML = st.currentGoal ? hl(st.currentGoal) : "セッションを待機中...";
 
       const nextLevel = st.disclosure && st.disclosure.level;
-      const levelChangedLive = Boolean(nextLevel && lastDisclosureLevel !== null && nextLevel !== lastDisclosureLevel);
+      const nextDisclosureSig = st.disclosure ? JSON.stringify(st.disclosure) : null;
+      const disclosureChangedLive = Boolean(
+        (nextLevel && lastDisclosureLevel !== null && nextLevel !== lastDisclosureLevel) ||
+        (nextDisclosureSig !== null && lastDisclosureSignature !== null && nextDisclosureSig !== lastDisclosureSignature)
+      );
       const stricterOnBoot = Boolean(nextLevel && lastDisclosureLevel === null && nextLevel !== disclosureLevel);
       if (nextLevel) lastDisclosureLevel = nextLevel;
+      if (nextDisclosureSig !== null) lastDisclosureSignature = nextDisclosureSig;
       applyAllowedViews(st.allowedGuestViews, nextLevel);
       activeFilesList =
         disclosureLevel === "chat_only"
@@ -3397,7 +3518,7 @@ ${SHARED_VIEWER_JS}
       renderActiveFilesChips();
       updateAgentSheet();
 
-      if (!fromResync && levelChangedLive) {
+      if (!fromResync && disclosureChangedLive) {
         const nextEpoch = ++syncEpoch;
         pruneClientStateForDisclosure(disclosureLevel);
         void resyncAfterDisclosureChange(nextEpoch);

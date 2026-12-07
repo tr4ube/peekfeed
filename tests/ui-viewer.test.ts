@@ -225,9 +225,9 @@ describe("Web UI Viewer (Guest & Host)", () => {
     // HTTP-first initial backlog loading in openLiveStream() alongside EventSource
     expect(guestHtml).toContain("function openLiveStream()");
     expect(guestHtml).toContain("void loadInitialBacklog(startEpoch);");
-    expect(guestHtml).toContain("function fetchAuthorizedBacklog(activeEpoch)");
+    expect(guestHtml).toContain("function fetchAuthorizedBacklog(activeEpoch, opts)");
     expect(guestHtml).toContain("const pageLimit = 500;");
-    expect(guestHtml).toContain("for (let page = 0; page < 10; page += 1)");
+    expect(guestHtml).toContain("for (let page = 0; page < maxPages; page += 1)");
 
     // Resilient incremental HTTP fallback polling every 3000ms when SSE is stale (>20s after heartbeat, >4s silent connect) or errored
     expect(guestHtml).toContain("let lastSseMessageAt = 0;");

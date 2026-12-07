@@ -7,6 +7,7 @@ import {
   SharedStreamSession,
 } from "../src/core/stream.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
+import { renderGuestUiHtml } from "../src/index.ts";
 
 function makeAttachment(name: string, text: string): RawAttachment {
   return {
@@ -724,6 +725,7 @@ describe("Bug 5: POST /api/host/ingest-batch requires direct loopback and valida
         { id: "bad-ctx-repo", ts: 1006, kind: "goal_update", goal: "ok", context: { repoPath: 123 } },
         { id: "bad-ctx-extra", ts: 1006, kind: "goal_update", goal: "ok", context: { extraPaths: ["ok", 99] } },
         { id: "bad-ctx-overflow", ts: 1006, kind: "goal_update", goal: "ok", context: { observedPathsOverflowed: "true" } },
+        { id: "bad-ctx-overflow-false", ts: 1006, kind: "goal_update", goal: "ok", context: { observedPathsOverflowed: false } },
       ];
 
       for (const badEvent of malformedEvents) {
@@ -814,6 +816,20 @@ describe("Bug 5: POST /api/host/ingest-batch requires direct loopback and valida
         "ok-fc",
         "ok-sub",
       ]);
+
+      // context.observedPathsOverflowed: true matches the model schema and passes HTTP validation.
+      const overflowTrueRes = await fetch(`${localUrl}/api/host/ingest`, {
+        method: "POST",
+        headers: hostHeaders,
+        body: JSON.stringify({
+          id: "ok-overflow-true",
+          ts: 2006,
+          kind: "goal_update",
+          goal: "Overflow true allowed by schema",
+          context: { observedPathsOverflowed: true },
+        }),
+      });
+      expect(overflowTrueRes.status).toBe(200);
     } finally {
       unsubscribe();
       await sidecar.close();
@@ -966,5 +982,419 @@ describe("Bug 7: proxy header / Host enforcement and combined-mode /api/host/* C
     } finally {
       await sidecar.close();
     }
+  });
+});
+
+function createGuestUiHarness(
+  fetchHandler: (url: string, opts?: RequestInit) => Promise<{
+    ok: boolean;
+    status: number;
+    json: () => Promise<unknown>;
+  }>,
+) {
+  const html = renderGuestUiHtml({ shareUrl: "https://guest.example.test" });
+  const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), (m) => m[1] ?? "");
+  const scriptBody = scripts[0] ?? "";
+
+  const makeClassList = () => {
+    const set = new Set<string>();
+    return {
+      add: (...cls: string[]) => cls.forEach((c) => set.add(c)),
+      remove: (...cls: string[]) => cls.forEach((c) => set.delete(c)),
+      toggle: (c: string, force?: boolean) => {
+        if (force === undefined) {
+          if (set.has(c)) set.delete(c);
+          else set.add(c);
+        } else if (force) set.add(c);
+        else set.delete(c);
+      },
+      contains: (c: string) => set.has(c),
+    };
+  };
+
+  const makeEl = (id = "") => ({
+    id,
+    className: "",
+    classList: makeClassList(),
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    disabled: false,
+    style: {} as Record<string, string>,
+    dataset: {} as Record<string, string>,
+    setAttribute: () => {},
+    getAttribute: () => "",
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+    appendChild: () => {},
+    focus: () => {},
+  });
+
+  const elements = new Map<string, ReturnType<typeof makeEl>>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = makeEl(id);
+      elements.set(id, el);
+    }
+    return el;
+  };
+
+  const eventSources: Array<{
+    url: string;
+    emit: (type: string, data?: unknown) => void;
+    close: () => void;
+  }> = [];
+
+  class FakeEventSource {
+    readonly url: string;
+    private readonly listeners = new Map<string, Array<(ev: { data: string }) => void>>();
+    constructor(url: string) {
+      this.url = url;
+      eventSources.push({
+        url,
+        emit: (type: string, data?: unknown) => {
+          const handlers = this.listeners.get(type) ?? [];
+          const payload = { data: data === undefined ? "" : JSON.stringify(data) };
+          for (const h of handlers) h(payload);
+        },
+        close: () => {},
+      });
+    }
+    addEventListener(type: string, fn: (ev: { data: string }) => void) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    close() {}
+  }
+
+  const fakeDoc = {
+    visibilityState: "visible",
+    body: { dataset: { shareUrl: "https://guest.example.test" } },
+    documentElement: { scrollHeight: 1200 },
+    getElementById: (id: string) => getEl(id),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    createElement: () => makeEl(),
+  };
+
+  const fakeWin = {
+    scrollY: 1200,
+    innerHeight: 800,
+    addEventListener: () => {},
+    scrollTo: () => {},
+  };
+
+  const instrumented = `${scriptBody}
+  return {
+    getReceived: () => received,
+    getMaxSeq: () => maxSeenSeq,
+    getSyncEpoch: () => syncEpoch,
+    fetchAuthorizedBacklog,
+    resyncAfterDisclosureChange,
+    upsertEventRecord,
+  };`;
+
+  const api = new Function(
+    "window",
+    "document",
+    "location",
+    "navigator",
+    "fetch",
+    "EventSource",
+    "Date",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "Element",
+    "HTMLDetailsElement",
+    instrumented,
+  )(
+    fakeWin,
+    fakeDoc,
+    { origin: "https://guest.example.test" },
+    { clipboard: { writeText: async () => {} } },
+    fetchHandler,
+    FakeEventSource,
+    Date,
+    () => 1,
+    () => {},
+    () => 1,
+    () => {},
+    class {},
+    class {},
+  ) as {
+    getReceived: () => Array<{
+      id?: string;
+      seq: number;
+      firstSeq?: number;
+      latestSeq?: number;
+      kind: string;
+      payload: Record<string, unknown>;
+    }>;
+    getMaxSeq: () => number;
+    getSyncEpoch: () => number;
+    fetchAuthorizedBacklog: (
+      activeEpoch: number,
+      opts?: { authoritative?: boolean; maxPages?: number },
+    ) => Promise<{ aborted: boolean; totalAdded: number }>;
+    resyncAfterDisclosureChange: (epoch?: number) => Promise<void>;
+    upsertEventRecord: (
+      list: unknown[],
+      byId: Map<string, unknown>,
+      seenNoIdSeqs: Set<string>,
+      ev: unknown,
+      opts?: { replaceSameSeq?: boolean; authoritative?: boolean },
+    ) => { changed: boolean; isNew: boolean; latestSeq: number | null };
+  };
+
+  return { api, getEl, eventSources };
+}
+
+describe("Viewer disclosure resync and backlog pagination hardening", () => {
+  test("authoritative disclosure resync replaces cached same-seq subagent payloads (stripping toolLog) and drops unauthorized cached events", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+    });
+    session.expandSubagent("child-sub-1");
+    const subIngest = session.ingest({
+      id: "sub-ev-1",
+      ts: 1_700_000_001_000,
+      kind: "subagent_event",
+      parentEventId: "parent-1",
+      childId: "child-sub-1",
+      title: "Worker Subagent",
+      status: "done",
+      touchedFiles: ["src/web/ui.ts"],
+      summary: "Finished task",
+      rawTranscript: "SYNTHETIC_TRANSCRIPT_SHOULD_VANISH",
+      rawToolLog: "SYNTHETIC_TOOLLOG_SHOULD_VANISH",
+    });
+    expect(subIngest.status).toBe("emitted");
+
+    let guestId = "";
+    const { api, getEl, eventSources } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "Viewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: guest.token,
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(eventSources.length).toBe(1);
+    const es = eventSources[0]!;
+
+    // Simulate initial SSE disclosure + a previously cached event that will later be absent from the authoritative backlog.
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    es.emit("stream_event", {
+      id: "stale-revoked-ev",
+      seq: 2,
+      ts: 1_700_000_002_000,
+      kind: "activity",
+      payload: { toolName: "Bash", summary: "Stale unauthorized event", suppressedFields: [] },
+      redactions: { count: 0, categories: [] },
+    });
+
+    // Before collapse: cached subagent_summary has toolLog and transcript at seq 1.
+    const beforeSub = api.getReceived().find((e) => e.id === "sub-ev-1");
+    expect(beforeSub).toBeDefined();
+    expect(beforeSub!.seq).toBe(1);
+    expect(beforeSub!.payload.toolLog).toBe("SYNTHETIC_TOOLLOG_SHOULD_VANISH");
+    expect(beforeSub!.payload.transcript).toBe("SYNTHETIC_TRANSCRIPT_SHOULD_VANISH");
+    expect(getEl("g-feed").innerHTML).toContain("SYNTHETIC_TOOLLOG_SHOULD_VANISH");
+    expect(api.getReceived().some((e) => e.id === "stale-revoked-ev")).toBe(true);
+
+    // Host collapses the subagent: server now serves sanitized sub-ev-1 at the EXACT SAME seq (1) without toolLog/transcript.
+    session.collapseSubagent("child-sub-1");
+    const serverAfterCollapse = session.getRecentEventsForGuest(guestId, { afterSeq: 0, direction: "forward" });
+    expect(serverAfterCollapse.length).toBe(1);
+    expect(serverAfterCollapse[0]!.seq).toBe(1);
+    expect(serverAfterCollapse[0]!.kind).toBe("subagent_summary");
+    expect((serverAfterCollapse[0]!.payload as Record<string, unknown>).toolLog).toBeUndefined();
+
+    // SSE emits disclosure change (same level "activity_plus_chat") -> triggers resyncAfterDisclosureChange.
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // After resync: same-seq sub-ev-1 payload is replaced so toolLog and transcript are completely gone,
+    // and the unauthorized cached event ("stale-revoked-ev") is removed.
+    const afterEvents = api.getReceived();
+    expect(afterEvents.map((e) => e.id)).toEqual(["sub-ev-1"]);
+    const afterSub = afterEvents[0]!;
+    expect(afterSub.seq).toBe(1);
+    expect(afterSub.payload.logsHidden).toBe(true);
+    expect(afterSub.payload.toolLog).toBeUndefined();
+    expect("toolLog" in afterSub.payload).toBe(false);
+    expect(afterSub.payload.transcript).toBeUndefined();
+    expect("transcript" in afterSub.payload).toBe(false);
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_TOOLLOG_SHOULD_VANISH");
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_TRANSCRIPT_SHOULD_VANISH");
+    expect(getEl("g-feed").innerHTML).not.toContain("Stale unauthorized event");
+    expect(getEl("g-feed").innerHTML).toContain("詳細ログはホスト設定により非公開");
+  });
+
+  test("fetchAuthorizedBacklog paginates >5,000 events across >10 pages, handles smaller server page caps, and marks aborted when hitting maxPages", async () => {
+    const totalEvents = 5_005;
+    const allEvents: ProjectedStreamEvent[] = Array.from({ length: totalEvents }, (_, idx) => ({
+      id: `ev-${idx + 1}`,
+      seq: idx + 1,
+      ts: 1_700_000_000_000 + idx,
+      kind: "activity",
+      payload: {
+        toolName: "Read",
+        summary: `Step ${idx + 1}`,
+        suppressedFields: [],
+      },
+      redactions: { count: 0, categories: [] },
+    }));
+
+    let serverPageCap = 500;
+    let activeDataset: ProjectedStreamEvent[] = [];
+    let backlogPageRequests = 0;
+
+    const { api } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ guestId: "g-page", guestToken: "tok-page", state: "approved" }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "active",
+            admissionMode: "auto",
+            remainingMs: 600_000,
+            publisher: { kind: "custom" },
+            disclosure: { level: "activity_plus_chat" },
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+            activeFiles: [],
+          }),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        backlogPageRequests += 1;
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const requestedLimit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const effectiveLimit = Math.min(requestedLimit, serverPageCap);
+        const page = activeDataset.filter((e) => e.seq > afterSeq).slice(0, effectiveLimit);
+        const nextCursor = page.length > 0 ? page[page.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: page,
+            nextCursor,
+            disclosureLevel: "activity_plus_chat",
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Part A: 5,005 events across 11 non-empty pages + 1 empty terminating page (server cap 500).
+    activeDataset = allEvents;
+    serverPageCap = 500;
+    backlogPageRequests = 0;
+    const fullResult = await api.fetchAuthorizedBacklog(api.getSyncEpoch(), { authoritative: true });
+    expect(fullResult.aborted).toBe(false);
+    expect(fullResult.totalAdded).toBe(totalEvents);
+    expect(backlogPageRequests).toBe(12);
+    expect(api.getReceived().length).toBe(totalEvents);
+    expect(api.getReceived()[0]!.id).toBe("ev-1");
+    expect(api.getReceived()[totalEvents - 1]!.id).toBe(`ev-${totalEvents}`);
+    expect(api.getMaxSeq()).toBe(totalEvents);
+
+    // Part B: Smaller server page cap (100 < client requested limit 500) still paginates to completion.
+    activeDataset = allEvents.slice(0, 350);
+    serverPageCap = 100;
+    backlogPageRequests = 0;
+    const smallCapResult = await api.fetchAuthorizedBacklog(api.getSyncEpoch(), { authoritative: true });
+    expect(smallCapResult.aborted).toBe(false);
+    expect(smallCapResult.totalAdded).toBe(350);
+    expect(backlogPageRequests).toBe(5); // 100 + 100 + 100 + 50 + 0
+    expect(api.getReceived().length).toBe(350);
+    expect(api.getReceived()[349]!.id).toBe("ev-350");
+
+    // Part C: Hitting the page safety ceiling returns aborted: true and preserves prior received state.
+    activeDataset = allEvents;
+    serverPageCap = 500;
+    const cappedResult = await api.fetchAuthorizedBacklog(api.getSyncEpoch(), {
+      authoritative: true,
+      maxPages: 3,
+    });
+    expect(cappedResult.aborted).toBe(true);
+    expect(api.getReceived().length).toBe(350);
   });
 });

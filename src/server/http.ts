@@ -351,7 +351,7 @@ function isValidEventContext(value: unknown): boolean {
     isOptionalString(value.threadId) &&
     isOptionalString(value.sourcePath) &&
     isOptionalStringArray(value.extraPaths) &&
-    isOptionalBoolean(value.observedPathsOverflowed)
+    (value.observedPathsOverflowed === undefined || value.observedPathsOverflowed === true)
   );
 }
 
