@@ -31,6 +31,7 @@ import {
 import { WorkspaceDriftError } from "../src/adapters/drift-guard.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
 import {
+  DEFAULT_MAX_PREFIX_VERIFY_BYTES,
   HistoryLimitError,
   JsonlFileTailer,
   readPinnedJsonlFile,
@@ -1526,5 +1527,392 @@ describe("Astra PR #32 follow-up hardening regressions (round 3)", () => {
     // Cleanup revoke works once ACLs are clean again.
     expect(darwinStore.revoke(grant.id)).toEqual(grant);
     expect(darwinStore.list()).toEqual([]);
+  });
+});
+
+describe("Astra PR #32 follow-up hardening regressions (round 4): watch retry handoff & bounded async tailer continuity", () => {
+  test("Finding 1: retrying watch() after rejection retains readHistory() identity across all four adapters and never publishes replacement records", async () => {
+    const root = createTempDir("peekfeed-watch-retry-identity-");
+    const brainDir = join(root, "brain");
+    mkdirSync(brainDir, { recursive: true });
+
+    const cases = [
+      {
+        name: "generic",
+        path: join(root, "generic.jsonl"),
+        original:
+          JSON.stringify({ id: "g1", ts: 1_700_000_000_000, kind: "message", role: "assistant", text: "orig-generic-msg" }) + "\n",
+        replacement:
+          JSON.stringify({ id: "g2", ts: 1_700_000_000_001, kind: "message", role: "assistant", text: "EVIL-GENERIC-MSG" }) + "\n",
+        future:
+          JSON.stringify({ id: "g3", ts: 1_700_000_000_002, kind: "message", role: "assistant", text: "EVIL-GENERIC-FUTURE" }) + "\n",
+        makeAdapter: () => new GenericJsonlAdapter({ pollIntervalMs: 15 }),
+        makeDescriptor: (p: string) => GenericJsonlAdapter.descriptorForFile(p),
+      },
+      {
+        name: "claude",
+        path: join(root, "claude.jsonl"),
+        original:
+          JSON.stringify({ type: "assistant", timestamp: "2026-12-07T00:00:00.000Z", message: { content: [{ type: "text", text: "orig-claude-msg" }] } }) + "\n",
+        replacement:
+          JSON.stringify({ type: "assistant", timestamp: "2026-12-07T00:00:01.000Z", message: { content: [{ type: "text", text: "EVIL-CLAUDE-MSG" }] } }) + "\n",
+        future:
+          JSON.stringify({ type: "assistant", timestamp: "2026-12-07T00:00:02.000Z", message: { content: [{ type: "text", text: "EVIL-CLAUDE-FUTURE" }] } }) + "\n",
+        makeAdapter: () => new ClaudeCodeAdapter({ pollIntervalMs: 15 }),
+        makeDescriptor: (p: string) => ClaudeCodeAdapter.descriptorForFile(p),
+      },
+      {
+        name: "codex",
+        path: join(root, "codex.jsonl"),
+        original:
+          JSON.stringify({ timestamp: "2026-12-07T00:00:00.000Z", type: "event_msg", payload: { type: "agent_message", message: "orig-codex-msg" } }) + "\n",
+        replacement:
+          JSON.stringify({ timestamp: "2026-12-07T00:00:01.000Z", type: "event_msg", payload: { type: "agent_message", message: "EVIL-CODEX-MSG" } }) + "\n",
+        future:
+          JSON.stringify({ timestamp: "2026-12-07T00:00:02.000Z", type: "event_msg", payload: { type: "agent_message", message: "EVIL-CODEX-FUTURE" } }) + "\n",
+        makeAdapter: () => new CodexCliAdapter({ pollIntervalMs: 15 }),
+        makeDescriptor: (p: string) => CodexCliAdapter.descriptorForFile(p),
+      },
+      {
+        name: "antigravity",
+        path: join(brainDir, "conv-retry", ".system_generated", "logs", "transcript.jsonl"),
+        original: JSON.stringify({ type: "USER_INPUT", content: "orig-antigravity-msg" }) + "\n",
+        replacement: JSON.stringify({ type: "USER_INPUT", content: "EVIL-ANTIGRAVITY-MSG" }) + "\n",
+        future: JSON.stringify({ type: "USER_INPUT", content: "EVIL-ANTIGRAVITY-FUTURE" }) + "\n",
+        makeAdapter: () => new AntigravityTranscriptAdapter({ brainDir, pollIntervalMs: 15 }),
+        makeDescriptor: (p: string) => AntigravityTranscriptAdapter.descriptorForFile(p),
+      },
+    ];
+
+    for (const item of cases) {
+      mkdirSync(dirname(item.path), { recursive: true });
+      writeFileSync(item.path, item.original, "utf8");
+      const adapter = item.makeAdapter();
+      const unpinned = item.makeDescriptor(item.path);
+      expect(unpinned.pinnedDev).toBeUndefined();
+      expect(unpinned.pinnedIno).toBeUndefined();
+
+      const history = await adapter.readHistory(unpinned);
+      expect(history).toHaveLength(1);
+
+      // Atomically replace with a different inode.
+      const staging = join(root, `${item.name}-swap.jsonl`);
+      writeFileSync(staging, item.replacement, "utf8");
+      fs.renameSync(staging, item.path);
+
+      const leaked: RawAgentEvent[] = [];
+      // 1st watch() rejects replacement.
+      await expect(adapter.watch(unpinned, (ev) => leaked.push(ev))).rejects.toThrow(SourceLostError);
+      // 2nd watch() MUST STILL reject replacement (must NOT lose readHistory() pin and start at replacement EOF).
+      await expect(adapter.watch(unpinned, (ev) => leaked.push(ev))).rejects.toThrow(SourceLostError);
+      // Even after new records are appended to replacement, 3rd watch() STILL rejects and emits nothing.
+      appendFileSync(item.path, item.future, "utf8");
+      await expect(adapter.watch(unpinned, (ev) => leaked.push(ev))).rejects.toThrow(SourceLostError);
+      expect(leaked).toEqual([]);
+    }
+  });
+
+  test("Finding 2a: repeated small live appends perform O(appended) synchronous reads (zero synchronous prefix re-reads) while verifying continuity asynchronously", async () => {
+    const root = createTempDir("peekfeed-tailer-async-continuity-");
+    const filePath = join(root, "multi-chunk.jsonl");
+
+    // Seed a ~256 KiB transcript (4x 64 KiB chunks).
+    const pad = "a".repeat(1024);
+    const seedLines: string[] = [];
+    for (let i = 0; i < 260; i += 1) {
+      seedLines.push(JSON.stringify({ seq: i, body: pad }));
+    }
+    const seedContent = seedLines.join("\n") + "\n";
+    const seedBytes = Buffer.byteLength(seedContent, "utf8");
+    expect(seedBytes).toBeGreaterThan(256 * 1024);
+    writeFileSync(filePath, seedContent, "utf8");
+    const st = statSync(filePath, { bigint: true });
+
+    const tailer = new JsonlFileTailer(filePath, {
+      startFrom: "end",
+      pollIntervalMs: 15,
+      pinnedDev: st.dev,
+      pinnedIno: st.ino,
+      verifyPrefixContinuity: true,
+    });
+
+    const received: string[] = [];
+    const errors: Error[] = [];
+    const stop = tailer.start(
+      (line) => received.push(line),
+      (err) => errors.push(err),
+    );
+
+    let syncReadBytesDuringLiveAppends = 0;
+    let asyncReadCallsDuringLiveAppends = 0;
+    const realReadSync = fs.readSync;
+    const realRead = fs.read;
+    const readSyncSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      const n = realReadSync(fd, buffer, offset, length, position);
+      syncReadBytesDuringLiveAppends += n;
+      return n;
+    });
+    const readAsyncSpy = spyOn(fs, "read").mockImplementation(((...args: Parameters<typeof fs.read>) => {
+      asyncReadCallsDuringLiveAppends += 1;
+      return (realRead as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fs.read);
+
+    let totalAppendedBytes = 0;
+    let eventLoopYields = 0;
+    let done = false;
+    let yieldHandle: ReturnType<typeof setImmediate> | undefined;
+    const pumpEventLoop = () => {
+      eventLoopYields += 1;
+      if (!done) {
+        yieldHandle = setImmediate(pumpEventLoop);
+      }
+    };
+    yieldHandle = setImmediate(pumpEventLoop);
+
+    try {
+      // Deliver 10 separate small live appends one by one so 10 distinct live drains run.
+      for (let i = 0; i < 10; i += 1) {
+        const line = JSON.stringify({ liveSeq: i, msg: `small-append-${i}` }) + "\n";
+        totalAppendedBytes += Buffer.byteLength(line, "utf8");
+        appendFileSync(filePath, line, "utf8");
+        await waitFor(() => received.length === i + 1);
+      }
+
+      expect(errors).toEqual([]);
+      expect(received).toHaveLength(10);
+      expect(JSON.parse(received[9]!).liveSeq).toBe(9);
+      // Synchronous readSync must ONLY read newly appended bytes (O(appended), NOT 10 * 256 KiB = 2.5 MiB!).
+      expect(syncReadBytesDuringLiveAppends).toBe(totalAppendedBytes);
+      expect(syncReadBytesDuringLiveAppends).toBeLessThan(2048);
+      // Continuity verification ran asynchronously via fs.read (at least 4 chunks * 10 appends).
+      expect(asyncReadCallsDuringLiveAppends).toBeGreaterThanOrEqual(40);
+      expect(eventLoopYields).toBeGreaterThanOrEqual(10);
+    } finally {
+      done = true;
+      if (yieldHandle) clearImmediate(yieldHandle);
+      readSyncSpy.mockRestore();
+      readAsyncSpy.mockRestore();
+      stop();
+    }
+  });
+
+  test("Finding 2b: prefix verification enforces explicit per-pass and cumulative budgets, failing closed with SourceLostError before unbounded I/O", async () => {
+    const root = createTempDir("peekfeed-tailer-budget-");
+
+    // 1. Default per-pass prefix cap (> 8 MiB file) fails closed on open with ZERO bytes read.
+    const oversizedPath = join(root, "oversized.jsonl");
+    writeFileSync(oversizedPath, "\n".repeat(DEFAULT_MAX_PREFIX_VERIFY_BYTES + 4096), "utf8");
+    const oversizedStat = statSync(oversizedPath, { bigint: true });
+    let readBytesOnOversized = 0;
+    const realReadSync = fs.readSync;
+    const readSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      const n = realReadSync(fd, buffer, offset, length, position);
+      readBytesOnOversized += n;
+      return n;
+    });
+    try {
+      expect(
+        () =>
+          new JsonlFileTailer(oversizedPath, {
+            startFrom: "end",
+            pinnedDev: oversizedStat.dev,
+            pinnedIno: oversizedStat.ino,
+            verifyPrefixContinuity: true,
+          }),
+      ).toThrow(SourceLostError);
+      expect(readBytesOnOversized).toBe(0);
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    // 2. Per-pass prefix cap exceeded during live growth fails closed before releasing post-limit records.
+    const growthCapPath = join(root, "growth-cap.jsonl");
+    const initialChunk = JSON.stringify({ init: "x".repeat(32 * 1024) }) + "\n";
+    writeFileSync(growthCapPath, initialChunk, "utf8");
+    const growthStat = statSync(growthCapPath, { bigint: true });
+    const growthTailer = new JsonlFileTailer(growthCapPath, {
+      startFrom: "end",
+      pollIntervalMs: 15,
+      pinnedDev: growthStat.dev,
+      pinnedIno: growthStat.ino,
+      verifyPrefixContinuity: true,
+      maxPrefixVerifyBytes: 40 * 1024,
+      maxTotalPrefixVerifyBytes: 512 * 1024,
+    });
+    const growthLines: string[] = [];
+    const growthErrors: Error[] = [];
+    const stopGrowth = growthTailer.start(
+      (line) => growthLines.push(line),
+      (err) => growthErrors.push(err),
+    );
+    try {
+      // First append pushes offset from ~32 KiB to ~44 KiB (prefix at drain time is ~32 KiB <= 40 KiB, succeeds).
+      appendFileSync(growthCapPath, JSON.stringify({ ok: "y".repeat(12 * 1024) }) + "\n", "utf8");
+      await waitFor(() => growthLines.length === 1);
+      // Second append sees offset ~44 KiB > 40 KiB limit -> fails closed BEFORE delivering record!
+      appendFileSync(growthCapPath, JSON.stringify({ blocked: "MUST-NOT-EMIT-OVER-CAP" }) + "\n", "utf8");
+      await waitFor(() => growthErrors.length > 0);
+      expect(growthErrors[0]).toBeInstanceOf(SourceLostError);
+      expect(growthErrors[0]!.message).toContain("exceeds prefix continuity verification limit");
+      expect(growthLines.join("\n")).not.toContain("MUST-NOT-EMIT-OVER-CAP");
+    } finally {
+      stopGrowth();
+    }
+
+    // 3. Cumulative verification budget exceeded across repeated small live appends fails closed without delivering unverified records.
+    const cumPath = join(root, "cumulative-budget.jsonl");
+    const cumSeed = JSON.stringify({ seed: "z".repeat(32 * 1024) }) + "\n";
+    const cumSeedBytes = Buffer.byteLength(cumSeed, "utf8");
+    writeFileSync(cumPath, cumSeed, "utf8");
+    const cumStat = statSync(cumPath, { bigint: true });
+    // Startup hashes ~32 KiB; allow 2 live passes (~96 KiB total) and fail closed on the 3rd live append.
+    const totalBudget = cumSeedBytes * 3 + 256;
+    const cumTailer = new JsonlFileTailer(cumPath, {
+      startFrom: "end",
+      pollIntervalMs: 15,
+      pinnedDev: cumStat.dev,
+      pinnedIno: cumStat.ino,
+      verifyPrefixContinuity: true,
+      maxPrefixVerifyBytes: 64 * 1024,
+      maxTotalPrefixVerifyBytes: totalBudget,
+    });
+    const cumLines: string[] = [];
+    const cumErrors: Error[] = [];
+    const stopCum = cumTailer.start(
+      (line) => cumLines.push(line),
+      (err) => cumErrors.push(err),
+    );
+    try {
+      appendFileSync(cumPath, JSON.stringify({ n: 1 }) + "\n", "utf8");
+      await waitFor(() => cumLines.length === 1);
+      appendFileSync(cumPath, JSON.stringify({ n: 2 }) + "\n", "utf8");
+      await waitFor(() => cumLines.length === 2);
+      // 3rd append would require > totalBudget cumulative prefix verification bytes -> fail closed!
+      appendFileSync(cumPath, JSON.stringify({ n: 3, secret: "MUST-NOT-EMIT-OVER-BUDGET" }) + "\n", "utf8");
+      await waitFor(() => cumErrors.length > 0);
+      expect(cumErrors[0]).toBeInstanceOf(SourceLostError);
+      expect(cumErrors[0]!.message).toContain("verification budget exceeded");
+      expect(cumTailer.prefixVerifiedByteCount).toBeLessThanOrEqual(totalBudget);
+      expect(cumLines.join("\n")).not.toContain("MUST-NOT-EMIT-OVER-BUDGET");
+    } finally {
+      stopCum();
+    }
+  });
+
+  test("Finding 2c: async live continuity verification reliably detects same-length in-place prefix rewrites (with and without growth), truncation, and rotation", async () => {
+    const root = createTempDir("peekfeed-tailer-async-rewrite-");
+
+    // Case 1: Same-length in-place prefix rewrite WITHOUT file growth (mtime change only).
+    const sameSizePath = join(root, "same-size-rewrite.jsonl");
+    const lineA = JSON.stringify({ msg: "original-prefix-alpha" }) + "\n";
+    const lineB = JSON.stringify({ msg: "TAMPERED-prefix-alpha" }) + "\n";
+    expect(Buffer.byteLength(lineA)).toBe(Buffer.byteLength(lineB));
+    writeFileSync(sameSizePath, lineA, "utf8");
+    const st1 = statSync(sameSizePath, { bigint: true });
+    const tailer1 = new JsonlFileTailer(sameSizePath, {
+      startFrom: "end",
+      pollIntervalMs: 15,
+      pinnedDev: st1.dev,
+      pinnedIno: st1.ino,
+      verifyPrefixContinuity: true,
+    });
+    const errs1: Error[] = [];
+    const stop1 = tailer1.start(() => {}, (err) => errs1.push(err));
+    try {
+      // Ensure mtime advances even on coarse filesystems.
+      await Bun.sleep(20);
+      const fd = openSync(sameSizePath, "r+");
+      try {
+        writeSync(fd, lineB, 0, "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      await waitFor(() => errs1.length > 0);
+      expect(errs1[0]).toBeInstanceOf(SourceLostError);
+      expect(errs1[0]!.message).toContain("checkpoint digest mismatch");
+    } finally {
+      stop1();
+    }
+
+    // Case 2: Same-length in-place prefix rewrite WITH new append -> fails closed BEFORE emitting appended line.
+    const growRewritePath = join(root, "grow-rewrite.jsonl");
+    writeFileSync(growRewritePath, lineA, "utf8");
+    const st2 = statSync(growRewritePath, { bigint: true });
+    const tailer2 = new JsonlFileTailer(growRewritePath, {
+      startFrom: "end",
+      pollIntervalMs: 15,
+      pinnedDev: st2.dev,
+      pinnedIno: st2.ino,
+      verifyPrefixContinuity: true,
+    });
+    const lines2: string[] = [];
+    const errs2: Error[] = [];
+    const stop2 = tailer2.start(
+      (line) => lines2.push(line),
+      (err) => errs2.push(err),
+    );
+    try {
+      const fd = openSync(growRewritePath, "r+");
+      try {
+        writeSync(fd, lineB + JSON.stringify({ msg: "NEVER-EMIT-AFTER-REWRITE" }) + "\n", 0, "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      await waitFor(() => errs2.length > 0);
+      expect(errs2[0]).toBeInstanceOf(SourceLostError);
+      expect(errs2[0]!.message).toContain("checkpoint digest mismatch");
+      expect(lines2).toEqual([]);
+    } finally {
+      stop2();
+    }
+
+    // Case 3: In-place truncation fails closed with SourceLostError.
+    const truncPath = join(root, "truncate.jsonl");
+    writeFileSync(truncPath, lineA + lineA, "utf8");
+    const st3 = statSync(truncPath, { bigint: true });
+    const tailer3 = new JsonlFileTailer(truncPath, {
+      startFrom: "end",
+      pollIntervalMs: 15,
+      pinnedDev: st3.dev,
+      pinnedIno: st3.ino,
+      verifyPrefixContinuity: true,
+    });
+    const errs3: Error[] = [];
+    const stop3 = tailer3.start(() => {}, (err) => errs3.push(err));
+    try {
+      writeFileSync(truncPath, lineA.slice(0, 5), "utf8");
+      await waitFor(() => errs3.length > 0);
+      expect(errs3[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stop3();
+    }
+
+    // Case 4: Atomic inode rotation fails closed with SourceLostError and emits nothing from replacement.
+    const rotPath = join(root, "rotate.jsonl");
+    writeFileSync(rotPath, lineA, "utf8");
+    const st4 = statSync(rotPath, { bigint: true });
+    const tailer4 = new JsonlFileTailer(rotPath, {
+      startFrom: "end",
+      pollIntervalMs: 15,
+      pinnedDev: st4.dev,
+      pinnedIno: st4.ino,
+      verifyPrefixContinuity: true,
+    });
+    const lines4: string[] = [];
+    const errs4: Error[] = [];
+    const stop4 = tailer4.start(
+      (line) => lines4.push(line),
+      (err) => errs4.push(err),
+    );
+    try {
+      const staging = join(root, "rotate-next.jsonl");
+      writeFileSync(staging, lineA + JSON.stringify({ msg: "NEVER-EMIT-ROTATED" }) + "\n", "utf8");
+      fs.renameSync(staging, rotPath);
+      await waitFor(() => errs4.length > 0);
+      expect(errs4[0]).toBeInstanceOf(SourceLostError);
+      expect(lines4).toEqual([]);
+    } finally {
+      stop4();
+    }
   });
 });

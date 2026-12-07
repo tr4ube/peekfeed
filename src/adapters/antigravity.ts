@@ -452,6 +452,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       ino: bigint;
       prefixSha256: string;
       parser: AntigravitySessionParser;
+      invalidated?: boolean;
     }
   >();
 
@@ -587,7 +588,6 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     onError?: (error: Error) => void,
   ): Promise<() => void> {
     const pendingHandoff = this.historyHandoffs.get(session);
-    this.historyHandoffs.delete(session);
 
     const canonicalWorkspaceRoot =
       session.workspaceRoot !== undefined
@@ -609,6 +609,12 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         ? pendingHandoff
         : undefined;
 
+    if (handoff?.invalidated) {
+      throw new SourceLostError(
+        "History handoff was invalidated by a previous failed watch; re-read history before retrying",
+      );
+    }
+
     const root = this.canonicalBrainDir();
     const source = resolve(session.sourceLocation);
     const { path, stat } = checkedSource(source, root);
@@ -629,6 +635,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     });
     let stopped = false;
     let starting = true;
+    let parserMutated = false;
     let startupError: Error | undefined;
     let stop: (() => void) | undefined;
     try {
@@ -675,6 +682,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
             }
           }
         }
+        parserMutated = true;
         const recordEvents = parser.parseLine(line);
         if (recordEvents.length === 0) return;
         if (canonicalWorkspaceRoot !== undefined) {
@@ -697,12 +705,18 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       if (stopped) stop();
     } catch (err) {
       stopped = true;
+      if (handoff && parserMutated) {
+        handoff.invalidated = true;
+      }
       if (stop) {
         stop();
       } else {
         tailer.stop();
       }
       throw err;
+    }
+    if (this.historyHandoffs.get(session) === pendingHandoff) {
+      this.historyHandoffs.delete(session);
     }
     return () => {
       stopped = true;

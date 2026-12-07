@@ -800,6 +800,7 @@ interface CodexHistoryHandoff {
   ino: bigint;
   prefixSha256: string;
   parser: CodexSessionParser;
+  invalidated?: boolean;
 }
 
 export class CodexCliAdapter implements PublisherAdapter {
@@ -926,7 +927,6 @@ export class CodexCliAdapter implements PublisherAdapter {
     onError?: (error: Error) => void,
   ): Promise<() => void> {
     const pendingHandoff = this.historyHandoffs.get(session);
-    this.historyHandoffs.delete(session);
 
     const canonicalWorkspaceRoot =
       session.workspaceRoot !== undefined
@@ -947,6 +947,12 @@ export class CodexCliAdapter implements PublisherAdapter {
       (session.pinnedIno === undefined || sameStatId(session.pinnedIno, pendingHandoff.ino))
         ? pendingHandoff
         : undefined;
+
+    if (handoff?.invalidated) {
+      throw new SourceLostError(
+        "History handoff was invalidated by a previous failed watch; re-read history before retrying",
+      );
+    }
 
     const parser = handoff?.parser ?? new CodexSessionParser();
     let primedDev: bigint | undefined;
@@ -1013,58 +1019,76 @@ export class CodexCliAdapter implements PublisherAdapter {
     });
     let stopped = false;
     let starting = true;
+    let parserMutated = false;
     let startupError: Error | undefined;
-    const fail = (error: Error) => {
-      if (stopped) return;
-      stopped = true;
-      tailer.stop();
-      if (starting) {
-        startupError ??= error;
-        return;
-      }
-      onError?.(error);
-    };
-    const stop = tailer.start((line, meta) => {
-      if (stopped) return;
-      const recordEvents = parser.parseLine(line);
-      if (canonicalWorkspaceRoot !== undefined) {
-        const ctxCheck = verifyContextWorkspaceContainment(
-          parser.currentContext,
-          canonicalWorkspaceRoot,
-        );
-        if (!ctxCheck.allowed) {
-          fail(new WorkspaceDriftError(ctxCheck.offendingPath));
+    let stop: (() => void) | undefined;
+    try {
+      const fail = (error: Error) => {
+        if (stopped) return;
+        stopped = true;
+        tailer.stop();
+        if (starting) {
+          startupError ??= error;
           return;
         }
-        if (recordEvents.length > 0) {
-          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-          if (!check.allowed) {
-            fail(new WorkspaceDriftError(check.offendingPath));
+        onError?.(error);
+      };
+      stop = tailer.start((line, meta) => {
+        if (stopped) return;
+        parserMutated = true;
+        const recordEvents = parser.parseLine(line);
+        if (canonicalWorkspaceRoot !== undefined) {
+          const ctxCheck = verifyContextWorkspaceContainment(
+            parser.currentContext,
+            canonicalWorkspaceRoot,
+          );
+          if (!ctxCheck.allowed) {
+            fail(new WorkspaceDriftError(ctxCheck.offendingPath));
             return;
           }
+          if (recordEvents.length > 0) {
+            const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+            if (!check.allowed) {
+              fail(new WorkspaceDriftError(check.offendingPath));
+              return;
+            }
+          }
         }
+        if (fromNowCutoffOffset !== undefined && meta.startOffset < fromNowCutoffOffset) {
+          // Boundary-crossing record began before the from_now cutoff: preserve its workspace/drift
+          // state, scrub any newly opened pre-share calls, and suppress outward emission.
+          parser.markPreShareCutoff();
+          return;
+        }
+        if (recordEvents.length === 0) return;
+        for (const ev of recordEvents) {
+          if (stopped) break;
+          onEvent(ev);
+        }
+      }, fail);
+      starting = false;
+      if (startupError) {
+        throw startupError;
       }
-      if (fromNowCutoffOffset !== undefined && meta.startOffset < fromNowCutoffOffset) {
-        // Boundary-crossing record began before the from_now cutoff: preserve its workspace/drift
-        // state, scrub any newly opened pre-share calls, and suppress outward emission.
-        parser.markPreShareCutoff();
-        return;
+      if (stopped) stop();
+    } catch (err) {
+      stopped = true;
+      if (handoff && parserMutated) {
+        handoff.invalidated = true;
       }
-      if (recordEvents.length === 0) return;
-      for (const ev of recordEvents) {
-        if (stopped) break;
-        onEvent(ev);
+      if (stop) {
+        stop();
+      } else {
+        tailer.stop();
       }
-    }, fail);
-    starting = false;
-    if (startupError) {
-      stop();
-      throw startupError;
+      throw err;
     }
-    if (stopped) stop();
+    if (this.historyHandoffs.get(session) === pendingHandoff) {
+      this.historyHandoffs.delete(session);
+    }
     return () => {
       stopped = true;
-      stop();
+      stop?.();
     };
   }
 }

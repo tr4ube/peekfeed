@@ -199,14 +199,72 @@ describe("Finding 1: CLI share and adapters preserve verified file identity acro
       await expect(adapter.readHistory(pinnedDescriptor)).rejects.toThrow();
       await expect(adapter.watch(pinnedDescriptor, () => {})).rejects.toThrow();
 
-      // Verify readHistory() -> watch() handoff pins (dev, ino) even when descriptor had no explicit pin.
+      // Verify readHistory() -> watch() handoff pins (dev, ino) even when descriptor had no explicit pin,
+      // AND retains that identity across failed watch() retries so a second watch() STILL rejects the replacement.
       rmSync(item.path);
       writeFileSync(item.path, item.original, "utf8");
       const unpinnedDesc = item.makeDescriptor(item.path);
       const unpinnedHistory = await adapter.readHistory(unpinnedDesc);
       expect(unpinnedHistory).toHaveLength(1);
       replaceFileAtomically(item.path, join(root, `${item.name}-handoff-swap.jsonl`), item.replacement);
-      await expect(adapter.watch(unpinnedDesc, () => {})).rejects.toThrow(SourceLostError);
+      const leakedEvents: RawAgentEvent[] = [];
+      await expect(adapter.watch(unpinnedDesc, (ev) => leakedEvents.push(ev))).rejects.toThrow(SourceLostError);
+      // Retry watch() on the exact same unpinned descriptor after rejection: must STILL reject and publish nothing.
+      await expect(adapter.watch(unpinnedDesc, (ev) => leakedEvents.push(ev))).rejects.toThrow(SourceLostError);
+      appendFileSync(item.path, item.replacement, "utf8");
+      await expect(adapter.watch(unpinnedDesc, (ev) => leakedEvents.push(ev))).rejects.toThrow(SourceLostError);
+      expect(leakedEvents).toEqual([]);
+
+      // Verify same-inode in-place prefix rewrite on an unpinned descriptor ALSO rejects on BOTH first and second watch().
+      rmSync(item.path);
+      writeFileSync(item.path, item.original, "utf8");
+      const inplaceDesc = item.makeDescriptor(item.path);
+      const inplaceHistory = await adapter.readHistory(inplaceDesc);
+      expect(inplaceHistory).toHaveLength(1);
+      const rewrittenSameLen = item.original.replace("original", "TAMPERED");
+      expect(Buffer.byteLength(rewrittenSameLen)).toBe(Buffer.byteLength(item.original));
+      const rwFd = fs.openSync(item.path, "r+");
+      try {
+        fs.writeSync(rwFd, rewrittenSameLen, 0, "utf8");
+      } finally {
+        fs.closeSync(rwFd);
+      }
+      const inplaceLeaked: RawAgentEvent[] = [];
+      await expect(adapter.watch(inplaceDesc, (ev) => inplaceLeaked.push(ev))).rejects.toThrow(SourceLostError);
+      await expect(adapter.watch(inplaceDesc, (ev) => inplaceLeaked.push(ev))).rejects.toThrow(SourceLostError);
+      expect(inplaceLeaked).toEqual([]);
+
+      // Positive control: a fresh readHistory() establishes a new valid handoff and subsequent watch() succeeds.
+      rmSync(item.path);
+      writeFileSync(item.path, item.original, "utf8");
+      const freshHistory = await adapter.readHistory(unpinnedDesc);
+      expect(freshHistory).toHaveLength(1);
+      const liveAfterFresh: RawAgentEvent[] = [];
+      const stopFresh = await adapter.watch(unpinnedDesc, (ev) => liveAfterFresh.push(ev));
+      try {
+        appendFileSync(item.path, item.original, "utf8");
+        await waitFor(() => liveAfterFresh.length >= 1);
+      } finally {
+        await stopFresh();
+      }
+
+      // Partial initial-drain failure (onEvent throws after parser consumed a line) invalidates the handoff
+      // so retrying watch() fails closed with SourceLostError until a fresh readHistory() is called.
+      rmSync(item.path);
+      writeFileSync(item.path, item.original, "utf8");
+      const partialDesc = item.makeDescriptor(item.path);
+      expect(await adapter.readHistory(partialDesc)).toHaveLength(1);
+      appendFileSync(item.path, item.original, "utf8");
+      await expect(
+        adapter.watch(partialDesc, () => {
+          throw new Error("synthetic-initial-drain-callback-error");
+        }),
+      ).rejects.toThrow("synthetic-initial-drain-callback-error");
+      const retryAfterPartial: RawAgentEvent[] = [];
+      await expect(
+        adapter.watch(partialDesc, (ev) => retryAfterPartial.push(ev)),
+      ).rejects.toThrow(SourceLostError);
+      expect(retryAfterPartial).toEqual([]);
     }
   });
 

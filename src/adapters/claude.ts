@@ -753,6 +753,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       ino: bigint;
       prefixSha256: string;
       parser: ClaudeSessionParser;
+      invalidated?: boolean;
     }
   >();
 
@@ -872,7 +873,6 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     onError?: (error: Error) => void,
   ): Promise<() => void> {
     const pendingHandoff = this.historyHandoffs.get(session);
-    this.historyHandoffs.delete(session);
 
     const canonicalWorkspaceRoot =
       session.workspaceRoot !== undefined
@@ -894,6 +894,12 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
         ? pendingHandoff
         : undefined;
 
+    if (handoff?.invalidated) {
+      throw new SourceLostError(
+        "History handoff was invalidated by a previous failed watch; re-read history before retrying",
+      );
+    }
+
     const parser = handoff?.parser ?? new ClaudeSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
@@ -906,52 +912,70 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     });
     let stopped = false;
     let starting = true;
+    let parserMutated = false;
     let startupError: Error | undefined;
-    const fail = (error: Error) => {
-      if (stopped) return;
-      stopped = true;
-      tailer.stop();
-      if (starting) {
-        startupError ??= error;
-        return;
-      }
-      onError?.(error);
-    };
-    const stop = tailer.start((line) => {
-      if (stopped) return;
-      if (canonicalWorkspaceRoot !== undefined) {
-        const rawPaths = extractClaudeRawLineWorkspacePaths(line);
-        if (rawPaths.length > 0) {
-          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
-          if (!rawCheck.allowed) {
-            fail(new WorkspaceDriftError(rawCheck.offendingPath));
+    let stop: (() => void) | undefined;
+    try {
+      const fail = (error: Error) => {
+        if (stopped) return;
+        stopped = true;
+        tailer.stop();
+        if (starting) {
+          startupError ??= error;
+          return;
+        }
+        onError?.(error);
+      };
+      stop = tailer.start((line) => {
+        if (stopped) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const rawPaths = extractClaudeRawLineWorkspacePaths(line);
+          if (rawPaths.length > 0) {
+            const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+            if (!rawCheck.allowed) {
+              fail(new WorkspaceDriftError(rawCheck.offendingPath));
+              return;
+            }
+          }
+        }
+        parserMutated = true;
+        const recordEvents = parser.parseLine(line);
+        if (recordEvents.length === 0) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            fail(new WorkspaceDriftError(check.offendingPath));
             return;
           }
         }
-      }
-      const recordEvents = parser.parseLine(line);
-      if (recordEvents.length === 0) return;
-      if (canonicalWorkspaceRoot !== undefined) {
-        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-        if (!check.allowed) {
-          fail(new WorkspaceDriftError(check.offendingPath));
-          return;
+        for (const ev of recordEvents) {
+          if (stopped) break;
+          onEvent(ev);
         }
+      }, fail);
+      starting = false;
+      if (startupError) {
+        throw startupError;
       }
-      for (const ev of recordEvents) {
-        if (stopped) break;
-        onEvent(ev);
+      if (stopped) stop();
+    } catch (err) {
+      stopped = true;
+      if (handoff && parserMutated) {
+        handoff.invalidated = true;
       }
-    }, fail);
-    starting = false;
-    if (startupError) {
-      stop();
-      throw startupError;
+      if (stop) {
+        stop();
+      } else {
+        tailer.stop();
+      }
+      throw err;
     }
-    if (stopped) stop();
+    if (this.historyHandoffs.get(session) === pendingHandoff) {
+      this.historyHandoffs.delete(session);
+    }
     return () => {
       stopped = true;
-      stop();
+      stop?.();
     };
   }
 }

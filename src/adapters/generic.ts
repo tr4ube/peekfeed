@@ -62,6 +62,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       ino: bigint;
       prefixSha256: string;
       seq: number;
+      invalidated?: boolean;
     }
   >();
 
@@ -163,7 +164,6 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     onError?: (error: Error) => void,
   ): Promise<() => void> {
     const pendingHandoff = this.historyHandoffs.get(session);
-    this.historyHandoffs.delete(session);
 
     const canonicalWorkspaceRoot =
       session.workspaceRoot !== undefined
@@ -185,6 +185,12 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         ? pendingHandoff
         : undefined;
 
+    if (handoff?.invalidated) {
+      throw new SourceLostError(
+        "History handoff was invalidated by a previous failed watch; re-read history before retrying",
+      );
+    }
+
     let seq = handoff?.seq ?? 0;
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
@@ -197,41 +203,59 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     });
     let stopped = false;
     let starting = true;
+    let parserMutated = false;
     let startupError: Error | undefined;
-    const fail = (error: Error) => {
-      if (stopped) return;
-      stopped = true;
-      tailer.stop();
-      if (starting) {
-        startupError ??= error;
-        return;
-      }
-      onError?.(error);
-    };
-    const stop = tailer.start((line) => {
-      if (stopped) return;
-      seq += 1;
-      const ev = parseGenericEventLine(line, seq);
-      if (ev) {
-        if (canonicalWorkspaceRoot !== undefined) {
-          const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
-          if (!check.allowed) {
-            fail(new WorkspaceDriftError(check.offendingPath));
-            return;
-          }
+    let stop: (() => void) | undefined;
+    try {
+      const fail = (error: Error) => {
+        if (stopped) return;
+        stopped = true;
+        tailer.stop();
+        if (starting) {
+          startupError ??= error;
+          return;
         }
-        onEvent(ev);
+        onError?.(error);
+      };
+      stop = tailer.start((line) => {
+        if (stopped) return;
+        parserMutated = true;
+        seq += 1;
+        const ev = parseGenericEventLine(line, seq);
+        if (ev) {
+          if (canonicalWorkspaceRoot !== undefined) {
+            const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+            if (!check.allowed) {
+              fail(new WorkspaceDriftError(check.offendingPath));
+              return;
+            }
+          }
+          onEvent(ev);
+        }
+      }, fail);
+      starting = false;
+      if (startupError) {
+        throw startupError;
       }
-    }, fail);
-    starting = false;
-    if (startupError) {
-      stop();
-      throw startupError;
+      if (stopped) stop();
+    } catch (err) {
+      stopped = true;
+      if (handoff && parserMutated) {
+        handoff.invalidated = true;
+      }
+      if (stop) {
+        stop();
+      } else {
+        tailer.stop();
+      }
+      throw err;
     }
-    if (stopped) stop();
+    if (this.historyHandoffs.get(session) === pendingHandoff) {
+      this.historyHandoffs.delete(session);
+    }
     return () => {
       stopped = true;
-      stop();
+      stop?.();
     };
   }
 }
