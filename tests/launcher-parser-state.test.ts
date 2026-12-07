@@ -4615,8 +4615,11 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
   test("Finding 1: live subagent reusing a pre-cutoff tool ID does not retire historical tool sanitization in Codex or Claude", async () => {
     const now = Date.now();
 
-    // 1. Codex end-to-end: pre-cutoff tool call "shared-codex-id", live spawn_agent reuses "shared-codex-id"
-    // and completes first, then the pre-cutoff tool completes second -> historical command/path MUST stay sanitized.
+    // 1. Codex end-to-end: pre-cutoff tool call "shared-codex-id", live spawn_agent collides on
+    // "shared-codex-id" -> CodexSessionParser fails closed (compromises the colliding call_id and
+    // suppresses both the colliding subagent start and subsequent outputs so neither historical
+    // command/path metadata nor misattributed tool output can leak), while unrelated live events
+    // continue streaming normally.
     const codexPreFile = join(workspaceDir, "codex-pre-cutoff-secret-file.txt");
     const codexPath = writeJsonl(
       join(codexDir, "2026", "12", "07", "rollout-codex-live-subagent-reuse.jsonl"),
@@ -4663,8 +4666,8 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const codexShare = (await codexStartRes.json()) as ActiveShareSummary;
     const codexGuest = await knockGuest(codexShare.localUrl);
 
-    // Live: spawn_agent reuses the pre-cutoff tool's call_id and finishes first, followed by the
-    // historical tool's completion using the same call_id.
+    // Live: spawn_agent collides with the pre-cutoff tool's call_id, followed by outputs for
+    // that colliding call_id and a distinct live sentinel tool event.
     appendFileSync(
       codexPath,
       [
@@ -4684,7 +4687,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
           payload: {
             type: "function_call_output",
             call_id: "shared-codex-id",
-            output: "Live Codex subagent completed cleanly",
+            output: "SYNTHETIC_COLLIDING_SUBAGENT_OUTPUT_SECRET",
           },
         },
         {
@@ -4693,7 +4696,17 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
           payload: {
             type: "function_call_output",
             call_id: "shared-codex-id",
-            output: "Historical Codex tool finished after live subagent",
+            output: "SYNTHETIC_COLLIDING_HISTORICAL_TOOL_OUTPUT_SECRET",
+          },
+        },
+        {
+          timestamp: Date.now() + 800,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "live-codex-sentinel",
+            arguments: JSON.stringify({ cmd: "echo live-sentinel-ok" }),
           },
         },
       ]
@@ -4705,14 +4718,15 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     let codexEvents: ProjectedStreamEvent[] = [];
     await waitFor(async () => {
       codexEvents = await fetchGuestEvents(codexShare.localUrl, codexGuest);
-      return (
-        codexEvents.some((e) => e.kind === "subagent_summary" && e.payload.status === "done") &&
-        codexEvents.some((e) => e.kind === "activity" && e.payload.summary === "shell (completed)")
+      return codexEvents.some(
+        (e) => e.kind === "activity" && e.payload.summary.includes("echo live-sentinel-ok"),
       );
     });
     const codexSerialized = JSON.stringify(codexEvents);
-    expect(codexSerialized).toContain("Live reused Codex subagent");
-    expect(codexSerialized).toContain("shell (completed)");
+    expect(codexEvents.some((e) => e.kind === "subagent_summary")).toBe(false);
+    expect(codexSerialized).not.toContain("Live reused Codex subagent");
+    expect(codexSerialized).not.toContain("SYNTHETIC_COLLIDING_SUBAGENT_OUTPUT_SECRET");
+    expect(codexSerialized).not.toContain("SYNTHETIC_COLLIDING_HISTORICAL_TOOL_OUTPUT_SECRET");
     expect(codexSerialized).not.toContain("SYNTHETIC_PRE_CUTOFF_CODEX_SECRET_CMD");
     expect(codexSerialized).not.toContain("codex-pre-cutoff-secret-file.txt");
 
@@ -6996,7 +7010,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
         type: "session_meta",
         payload: { cwd: workspaceDir, git: { branch: "main" } },
       },
-      // Pre-cutoff subagent with call_id "codex-reused-id"
+      // Pre-cutoff subagent with call_id "codex-reused-id" (same-kind live subagent reuse)
       {
         timestamp: now - 9_000,
         type: "response_item",
@@ -7007,14 +7021,24 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
           arguments: JSON.stringify({ role: "SYNTHETIC_PRE_CUTOFF_SUBAGENT_TITLE" }),
         },
       },
-      // Pre-cutoff tool with the SAME call_id "codex-reused-id"
+      // Pre-cutoff subagent + tool colliding on "codex-colliding-id" -> must fail closed on live output
+      {
+        timestamp: now - 8_500,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: "codex-colliding-id",
+          arguments: JSON.stringify({ role: "SYNTHETIC_PRE_CUTOFF_COLLIDING_SUBAGENT" }),
+        },
+      },
       {
         timestamp: now - 8_000,
         type: "response_item",
         payload: {
           type: "function_call",
           name: "shell",
-          call_id: "codex-reused-id",
+          call_id: "codex-colliding-id",
           arguments: JSON.stringify({
             cmd: "echo SYNTHETIC_PRE_CUTOFF_SAME_ID_TOOL_CMD",
             path: preToolFile,
@@ -7064,7 +7088,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     appendFileSync(
       codexPath,
       [
-        // Live spawn_agent reuses pre-cutoff subagent's call_id "codex-reused-id"
+        // Live spawn_agent reuses pre-cutoff subagent's call_id "codex-reused-id" (same kind)
         {
           timestamp: Date.now() + 200,
           type: "response_item",
@@ -7085,14 +7109,14 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             output: "Live reused subagent finished cleanly",
           },
         },
-        // Completion of the pre-cutoff tool with the SAME call_id MUST remain sanitized
+        // Outputs for the pre-cutoff colliding subagent+tool ID MUST stay suppressed
         {
           timestamp: Date.now() + 400,
           type: "response_item",
           payload: {
             type: "function_call_output",
-            call_id: "codex-reused-id",
-            output: "Historical tool finished after live subagent",
+            call_id: "codex-colliding-id",
+            output: "SYNTHETIC_COLLIDING_PRE_CUTOFF_OUTPUT_SECRET",
           },
         },
         // Live mirrored start (new in-workspace workdir) + completion of pre-cutoff tool MUST stay sanitized
@@ -7125,7 +7149,6 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       events = await fetchGuestEvents(share.localUrl, guestToken);
       return (
         events.some((e) => e.kind === "subagent_summary" && e.payload.status === "done") &&
-        events.some((e) => e.kind === "activity" && e.payload.summary === "shell (completed)") &&
         events.some((e) => e.kind === "activity" && e.payload.summary === "exec_command (completed)")
       );
     });
@@ -7138,6 +7161,8 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
 
     const serialized = JSON.stringify(events);
     expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_SUBAGENT_TITLE");
+    expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_COLLIDING_SUBAGENT");
+    expect(serialized).not.toContain("SYNTHETIC_COLLIDING_PRE_CUTOFF_OUTPUT_SECRET");
     expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_SAME_ID_TOOL_CMD");
     expect(serialized).not.toContain("codex-same-id-pre-tool-secret.txt");
     expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_MIRRORED_TOOL_CMD");
@@ -12778,6 +12803,864 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       expect(serialized).not.toContain("SYNTHETIC_DUAL_CMD_SECRET");
       expect(serialized).not.toContain("SYNTHETIC_DUAL_PATH_SECRET");
       expect(serialized).toContain("SYNTHETIC_IDENTICAL_OK_OUT");
+    } finally {
+      unsubscribe();
+      session.stop();
+    }
+  });
+
+  test("CodexSessionParser extracts, merges, and validates exec_command_end command and cwd without exec_command_begin", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: workspaceDir });
+    const stdoutDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const parser = new CodexSessionParser();
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "repo", cutoff: { mode: "all" }, filter: { repoPath: workspaceDir } },
+      disclosure: { includeRawStdout: true },
+      redaction: { workspaceRoot: workspaceDir },
+    });
+    const guest = session.knock({ guestName: "ExecEnd Viewer" });
+    session.approveGuest(guest.guestId);
+    const delivered: ProjectedStreamEvent[] = [];
+    const unsubscribe = session.subscribeGuest(guest.guestId, (ev) => delivered.push(ev));
+
+    try {
+      const feedLine = (record: unknown): RawAgentEvent[] => {
+        const events = parser.parseLine(JSON.stringify(record));
+        for (const ev of events) session.ingest(ev);
+        return events;
+      };
+
+      feedLine({
+        timestamp: 9500,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+
+      // 1) Empty-arg function_call -> exec_command_end (NO exec_command_begin) carrying blocked argv `cat .env`
+      expect(
+        feedLine({
+          timestamp: 9501,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "end-only-env",
+            name: "shell",
+            arguments: "{}",
+          },
+        }),
+      ).toHaveLength(1);
+      const envEnd = feedLine({
+        timestamp: 9502,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "end-only-env",
+          command: ["cat", ".env"],
+          cwd: workspaceDir,
+          stdout: "SYNTHETIC_EXEC_END_ENV_SECRET",
+        },
+      });
+      expect(envEnd).toHaveLength(1);
+      expect(envEnd[0]!.kind === "tool_call" && envEnd[0]!.command).toBe("cat .env");
+      expect(envEnd[0]!.context?.repoPath).toBe(workspaceDir);
+      expect(pipeline.project(envEnd[0]!, 1, stdoutDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+
+      // 2) Empty-arg function_call -> exec_command_end (NO exec_command_begin) carrying blocked string `cat fake.key`
+      expect(
+        feedLine({
+          timestamp: 9503,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "end-only-key",
+            name: "shell",
+            arguments: "",
+          },
+        }),
+      ).toHaveLength(1);
+      const keyEnd = feedLine({
+        timestamp: 9504,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "end-only-key",
+          command: "cat fake.key",
+          cwd: workspaceDir,
+          stdout: "SYNTHETIC_EXEC_END_KEY_SECRET",
+        },
+      });
+      expect(keyEnd).toHaveLength(1);
+      expect(keyEnd[0]!.kind === "tool_call" && keyEnd[0]!.command).toBe("cat fake.key");
+      expect(pipeline.project(keyEnd[0]!, 2, stdoutDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+
+      // 3) Empty-arg function_call -> exec_command_end carrying out-of-workspace cwd -> drift/scope blocks it
+      expect(
+        feedLine({
+          timestamp: 9505,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "end-only-drift",
+            name: "shell",
+            arguments: "{}",
+          },
+        }),
+      ).toHaveLength(1);
+      const driftEnd = feedLine({
+        timestamp: 9506,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "end-only-drift",
+          command: ["echo", "outside"],
+          cwd: otherWorkspaceDir,
+          stdout: "SYNTHETIC_EXEC_END_DRIFT_SECRET",
+        },
+      });
+      expect(driftEnd).toHaveLength(1);
+      expect(driftEnd[0]!.context?.repoPath).toBe(otherWorkspaceDir);
+      expect(driftEnd[0]!.context?.extraPaths).toContain(workspaceDir);
+      expect(
+        evaluateScope(driftEnd[0]!, {
+          kind: "repo",
+          cutoff: { mode: "all" },
+          filter: { repoPath: workspaceDir },
+        }),
+      ).toEqual({ allowed: false, reason: "repo_mismatch" });
+      expect(verifyEventWorkspaceContainment(driftEnd[0]!, workspaceDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: otherWorkspaceDir,
+      });
+
+      // 4) Empty-arg function_call -> exec_command_end carrying blocked `.ssh` cwd -> blocklist drops it
+      expect(
+        feedLine({
+          timestamp: 9507,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "end-only-ssh-dir",
+            name: "shell",
+            arguments: "{}",
+          },
+        }),
+      ).toHaveLength(1);
+      const sshEnd = feedLine({
+        timestamp: 9508,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "end-only-ssh-dir",
+          command: ["ls"],
+          cwd: join(workspaceDir, ".ssh"),
+          stdout: "SYNTHETIC_EXEC_END_SSH_DIR_SECRET",
+        },
+      });
+      expect(sshEnd).toHaveLength(1);
+      expect(pipeline.project(sshEnd[0]!, 3, stdoutDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+
+      // 5) Conflicting command or conflicting explicit cwd on exec_command_end fails closed via compromiseCall
+      expect(
+        feedLine({
+          timestamp: 9509,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "end-conflict-cmd",
+            name: "shell",
+            arguments: JSON.stringify({ cmd: "echo safe", workdir: workspaceDir }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9510,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-conflict-cmd",
+            command: ["/bin/bash", "-lc", "cat .env"],
+            cwd: workspaceDir,
+            stdout: "SYNTHETIC_EXEC_END_CONFLICT_CMD_SECRET",
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9511,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "end-conflict-cmd",
+            output: "SYNTHETIC_EXEC_END_CONFLICT_FN_SECRET",
+          },
+        }),
+      ).toHaveLength(0);
+
+      expect(
+        feedLine({
+          timestamp: 9512,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "end-conflict-dir",
+            name: "shell",
+            arguments: JSON.stringify({ cmd: "echo safe", workdir: workspaceDir }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9513,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-conflict-dir",
+            command: ["/bin/bash", "-lc", "echo safe"],
+            cwd: otherWorkspaceDir,
+            stdout: "SYNTHETIC_EXEC_END_CONFLICT_DIR_SECRET",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // 6) Benign equivalent wrapped command + matching cwd completes cleanly
+      expect(
+        feedLine({
+          timestamp: 9514,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "end-benign-wrap",
+            name: "shell",
+            arguments: JSON.stringify({ cmd: "echo ok", workdir: workspaceDir }),
+          },
+        }),
+      ).toHaveLength(1);
+      const benignEnd = feedLine({
+        timestamp: 9515,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "end-benign-wrap",
+          command: ["/bin/bash", "-lc", "echo ok"],
+          cwd: workspaceDir,
+          stdout: "SYNTHETIC_EXEC_END_BENIGN_OUT",
+        },
+      });
+      expect(benignEnd).toHaveLength(1);
+
+      const serialized = JSON.stringify({
+        delivered,
+        history: session.getRecentEventsForGuest(guest.guestId),
+      });
+      expect(serialized).not.toContain("SYNTHETIC_EXEC_END_ENV_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_EXEC_END_KEY_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_EXEC_END_DRIFT_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_EXEC_END_SSH_DIR_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_EXEC_END_CONFLICT_CMD_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_EXEC_END_CONFLICT_FN_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_EXEC_END_CONFLICT_DIR_SECRET");
+      expect(serialized).toContain("SYNTHETIC_EXEC_END_BENIGN_OUT");
+    } finally {
+      unsubscribe();
+      session.stop();
+    }
+  });
+
+  test("CodexSessionParser compromises tool/subagent call_id collisions in both start orders even with includeRawStdout=false", () => {
+    const parser = new CodexSessionParser();
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { includeRawStdout: false },
+      redaction: { workspaceRoot: workspaceDir },
+    });
+    const guest = session.knock({ guestName: "Collision Viewer" });
+    session.approveGuest(guest.guestId);
+    const delivered: ProjectedStreamEvent[] = [];
+    const unsubscribe = session.subscribeGuest(guest.guestId, (ev) => delivered.push(ev));
+
+    try {
+      const feedLine = (record: unknown): RawAgentEvent[] => {
+        const events = parser.parseLine(JSON.stringify(record));
+        for (const ev of events) session.ingest(ev);
+        return events;
+      };
+
+      feedLine({
+        timestamp: 9600,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+
+      // Order 1: blocked tool -> spawn_agent -> function_call_output (and exec_command_end)
+      expect(
+        feedLine({
+          timestamp: 9601,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "col-tool-first",
+            name: "shell",
+            arguments: JSON.stringify({ cmd: "cat .env" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9602,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "col-tool-first",
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: "Colliding Worker A" }),
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9603,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "col-tool-first",
+            output: "SYNTHETIC_TOOL_FIRST_COLLISION_LEAK",
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9604,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "col-tool-first",
+            stdout: "SYNTHETIC_TOOL_FIRST_EXEC_LEAK",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // Order 2: spawn_agent -> blocked tool (function_call) -> function_call_output
+      expect(
+        feedLine({
+          timestamp: 9605,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "col-sub-first-fn",
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: "Colliding Worker B" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9606,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "col-sub-first-fn",
+            name: "shell",
+            arguments: JSON.stringify({ cmd: "cat fake.key" }),
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9607,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "col-sub-first-fn",
+            output: "SYNTHETIC_SUB_FIRST_FN_COLLISION_LEAK",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // Order 2b: spawn_agent -> blocked exec_command_begin -> function_call_output
+      expect(
+        feedLine({
+          timestamp: 9608,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "col-sub-first-exec",
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: "Colliding Worker C" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9609,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "col-sub-first-exec",
+            command: ["cat", ".env"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9610,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "col-sub-first-exec",
+            output: "SYNTHETIC_SUB_FIRST_EXEC_COLLISION_LEAK",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // Order 3: completed tool still in startedCalls -> spawn_agent reusing same call_id -> suppressed
+      expect(
+        feedLine({
+          timestamp: 9611,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "col-completed-tool",
+            name: "shell",
+            arguments: JSON.stringify({ cmd: "cat .env" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9612,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "col-completed-tool",
+            stdout: "SYNTHETIC_COMPLETED_TOOL_SECRET",
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9613,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "col-completed-tool",
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: "Late Colliding Worker" }),
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9614,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "col-completed-tool",
+            output: "SYNTHETIC_LATE_SUBAGENT_REUSE_LEAK",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // Order 4: spawn_agent -> exec_command_end directly -> compromises call and suppresses subsequent function_call_output
+      expect(
+        feedLine({
+          timestamp: 9615,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "col-sub-then-exec-end",
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: "Colliding Worker D" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9616,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "col-sub-then-exec-end",
+            command: ["cat", ".env"],
+            stdout: "SYNTHETIC_SUB_EXEC_END_LEAK",
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9617,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "col-sub-then-exec-end",
+            output: "SYNTHETIC_SUB_AFTER_EXEC_END_LEAK",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // Non-colliding subagent still completes normally
+      expect(
+        feedLine({
+          timestamp: 9618,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "clean-sub-ok",
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: "Clean Worker" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9619,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "clean-sub-ok",
+            output: "SYNTHETIC_CLEAN_SUBAGENT_OK",
+          },
+        }),
+      ).toHaveLength(1);
+
+      const serialized = JSON.stringify({
+        delivered,
+        history: session.getRecentEventsForGuest(guest.guestId),
+      });
+      expect(serialized).not.toContain("SYNTHETIC_TOOL_FIRST_COLLISION_LEAK");
+      expect(serialized).not.toContain("SYNTHETIC_TOOL_FIRST_EXEC_LEAK");
+      expect(serialized).not.toContain("SYNTHETIC_SUB_FIRST_FN_COLLISION_LEAK");
+      expect(serialized).not.toContain("SYNTHETIC_SUB_FIRST_EXEC_COLLISION_LEAK");
+      expect(serialized).not.toContain("SYNTHETIC_COMPLETED_TOOL_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_LATE_SUBAGENT_REUSE_LEAK");
+      expect(serialized).not.toContain("SYNTHETIC_SUB_EXEC_END_LEAK");
+      expect(serialized).not.toContain("SYNTHETIC_SUB_AFTER_EXEC_END_LEAK");
+      expect(serialized).toContain("SYNTHETIC_CLEAN_SUBAGENT_OK");
+    } finally {
+      unsubscribe();
+      session.stop();
+    }
+  });
+
+  test("CodexSessionParser treats equivalent shell-wrapped commands as matching in both orders while blocking wrapped secrets and failing closed on conflicts", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: workspaceDir });
+    const stdoutDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const parser = new CodexSessionParser();
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { includeRawStdout: true },
+      redaction: { workspaceRoot: workspaceDir },
+    });
+    const guest = session.knock({ guestName: "ShellWrap Viewer" });
+    session.approveGuest(guest.guestId);
+    const delivered: ProjectedStreamEvent[] = [];
+    const unsubscribe = session.subscribeGuest(guest.guestId, (ev) => delivered.push(ev));
+
+    try {
+      const feedLine = (record: unknown): RawAgentEvent[] => {
+        const events = parser.parseLine(JSON.stringify(record));
+        for (const ev of events) session.ingest(ev);
+        return events;
+      };
+
+      feedLine({
+        timestamp: 9700,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+
+      // Order A: function_call (`cmd: "echo ok"`) -> exec_command_begin (`["/bin/bash", "-lc", "echo ok"]`) -> exec_command_end
+      expect(
+        feedLine({
+          timestamp: 9701,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "wrap-order-a",
+            name: "exec_command",
+            arguments: JSON.stringify({ cmd: "echo ok" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9702,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "wrap-order-a",
+            command: ["/bin/bash", "-lc", "echo ok"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(0);
+      const outA = feedLine({
+        timestamp: 9703,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "wrap-order-a",
+          command: ["/bin/bash", "-lc", "echo ok"],
+          cwd: workspaceDir,
+          stdout: "SYNTHETIC_WRAP_ORDER_A_OK",
+        },
+      });
+      expect(outA).toHaveLength(1);
+
+      // Order B: exec_command_begin (`["/bin/bash", "-lc", "echo ok"]`) -> function_call (`cmd: "echo ok"`) -> exec_command_end
+      expect(
+        feedLine({
+          timestamp: 9704,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "wrap-order-b",
+            command: ["/bin/bash", "-lc", "echo ok"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9705,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "wrap-order-b",
+            name: "exec_command",
+            arguments: JSON.stringify({ cmd: "echo ok" }),
+          },
+        }),
+      ).toHaveLength(0);
+      const outB = feedLine({
+        timestamp: 9706,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "wrap-order-b",
+          stdout: "SYNTHETIC_WRAP_ORDER_B_OK",
+        },
+      });
+      expect(outB).toHaveLength(1);
+
+      // Additional POSIX + Windows shell wrappers
+      const wrapperCases: Array<{ id: string; fnCmd: string; beginCmd: unknown; marker: string }> = [
+        {
+          id: "wrap-env-bash",
+          fnCmd: "echo env-ok",
+          beginCmd: ["/usr/bin/env", "bash", "-l", "-c", "--", "echo env-ok"],
+          marker: "SYNTHETIC_WRAP_ENV_OK",
+        },
+        {
+          id: "wrap-zsh-ic",
+          fnCmd: "/bin/sh -c 'echo zsh-ok'",
+          beginCmd: ["/bin/zsh", "-ic", "echo zsh-ok"],
+          marker: "SYNTHETIC_WRAP_ZSH_OK",
+        },
+        {
+          id: "wrap-cmd-exe",
+          fnCmd: "echo win-cmd",
+          beginCmd: ["C:\\Windows\\System32\\cmd.exe", "/c", "echo win-cmd"],
+          marker: "SYNTHETIC_WRAP_CMD_OK",
+        },
+        {
+          id: "wrap-pwsh",
+          fnCmd: "echo win-pwsh",
+          beginCmd: ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "echo win-pwsh"],
+          marker: "SYNTHETIC_WRAP_PWSH_OK",
+        },
+      ];
+      let ts = 9710;
+      for (const tc of wrapperCases) {
+        expect(
+          feedLine({
+            timestamp: ts++,
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              call_id: tc.id,
+              name: "exec_command",
+              arguments: JSON.stringify({ cmd: tc.fnCmd }),
+            },
+          }),
+        ).toHaveLength(1);
+        expect(
+          feedLine({
+            timestamp: ts++,
+            type: "event_msg",
+            payload: {
+              type: "exec_command_begin",
+              call_id: tc.id,
+              command: tc.beginCmd,
+              cwd: workspaceDir,
+            },
+          }),
+        ).toHaveLength(0);
+        expect(
+          feedLine({
+            timestamp: ts++,
+            type: "event_msg",
+            payload: {
+              type: "exec_command_end",
+              call_id: tc.id,
+              stdout: tc.marker,
+            },
+          }),
+        ).toHaveLength(1);
+      }
+
+      // Blocked wrapped command (`["/bin/bash", "-lc", "cat .env"]`) MUST still be blocked by projection!
+      expect(
+        feedLine({
+          timestamp: 9740,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "wrap-blocked-env",
+            command: ["/bin/bash", "-lc", "cat .env"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9741,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "wrap-blocked-env",
+            name: "exec_command",
+            arguments: JSON.stringify({ cmd: "cat .env" }),
+          },
+        }),
+      ).toHaveLength(0);
+      const blockedEnd = feedLine({
+        timestamp: 9742,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "wrap-blocked-env",
+          stdout: "SYNTHETIC_WRAPPED_ENV_BLOCKED_SECRET",
+        },
+      });
+      expect(blockedEnd).toHaveLength(1);
+      expect(pipeline.project(blockedEnd[0]!, 99, stdoutDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+
+      // Genuinely conflicting commands MUST still fail closed (compromised, 0 completions):
+      const conflictCases: Array<{ id: string; first: unknown; second: unknown; secret: string }> = [
+        {
+          id: "wrap-conflict-1",
+          first: "echo ok",
+          second: ["/bin/bash", "-lc", "cat .env"],
+          secret: "SYNTHETIC_WRAP_CONFLICT_1_SECRET",
+        },
+        {
+          id: "wrap-conflict-2",
+          first: ["/bin/bash", "-lc", "echo ok"],
+          second: ["/bin/bash", "-lc", "cat .env"],
+          secret: "SYNTHETIC_WRAP_CONFLICT_2_SECRET",
+        },
+        {
+          id: "wrap-conflict-positional-args",
+          first: "echo ok",
+          second: ["/bin/bash", "-lc", "echo ok", "_", "cat .env"],
+          secret: "SYNTHETIC_WRAP_CONFLICT_POS_SECRET",
+        },
+        {
+          id: "wrap-conflict-dot-shell-path",
+          first: "echo ok",
+          second: ["/tmp/.ssh/bash", "-c", "echo ok"],
+          secret: "SYNTHETIC_WRAP_CONFLICT_DOT_SECRET",
+        },
+        {
+          id: "wrap-conflict-env-assignment",
+          first: "echo ok",
+          second: ["/usr/bin/env", "SECRET=.env", "bash", "-c", "echo ok"],
+          secret: "SYNTHETIC_WRAP_CONFLICT_ENV_ASSIGN_SECRET",
+        },
+        {
+          id: "wrap-conflict-chained-string",
+          first: "echo ok",
+          second: "/bin/bash -lc 'echo ok'; cat .env",
+          secret: "SYNTHETIC_WRAP_CONFLICT_CHAIN_SECRET",
+        },
+      ];
+      let cts = 9750;
+      for (const cc of conflictCases) {
+        expect(
+          feedLine({
+            timestamp: cts++,
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              call_id: cc.id,
+              name: "exec_command",
+              arguments: JSON.stringify({ command: cc.first }),
+            },
+          }),
+        ).toHaveLength(1);
+        expect(
+          feedLine({
+            timestamp: cts++,
+            type: "event_msg",
+            payload: {
+              type: "exec_command_begin",
+              call_id: cc.id,
+              command: cc.second,
+              cwd: workspaceDir,
+            },
+          }),
+        ).toHaveLength(0);
+        expect(
+          feedLine({
+            timestamp: cts++,
+            type: "event_msg",
+            payload: {
+              type: "exec_command_end",
+              call_id: cc.id,
+              stdout: cc.secret,
+            },
+          }),
+        ).toHaveLength(0);
+      }
+
+      const serialized = JSON.stringify({
+        delivered,
+        history: session.getRecentEventsForGuest(guest.guestId),
+      });
+      expect(serialized).toContain("SYNTHETIC_WRAP_ORDER_A_OK");
+      expect(serialized).toContain("SYNTHETIC_WRAP_ORDER_B_OK");
+      expect(serialized).toContain("SYNTHETIC_WRAP_ENV_OK");
+      expect(serialized).toContain("SYNTHETIC_WRAP_ZSH_OK");
+      expect(serialized).toContain("SYNTHETIC_WRAP_CMD_OK");
+      expect(serialized).toContain("SYNTHETIC_WRAP_PWSH_OK");
+      expect(serialized).not.toContain("SYNTHETIC_WRAPPED_ENV_BLOCKED_SECRET");
+      for (const cc of conflictCases) {
+        expect(serialized).not.toContain(cc.secret);
+      }
     } finally {
       unsubscribe();
       session.stop();

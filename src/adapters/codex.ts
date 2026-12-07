@@ -162,16 +162,376 @@ function pickString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+interface ParsedCommand {
+  /** Normalized display/blocklist string (trimmed; argv joined with single spaces). */
+  raw: string;
+  /** Normalized inner command when the command is a recognized shell wrapper. */
+  unwrapped?: string;
+}
+
+const POSIX_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh", "fish"]);
+const POSIX_PRE_FLAGS = new Set(["--login", "--noprofile", "--norc", "--no-rcs", "--no-config"]);
+const CMD_SHELLS = new Set(["cmd", "cmd.exe"]);
+const CMD_PRE_FLAGS = new Set(["/d", "/q", "/a", "/u", "/s"]);
+const POWERSHELL_SHELLS = new Set(["powershell", "powershell.exe", "pwsh", "pwsh.exe"]);
+const POWERSHELL_PRE_FLAGS = new Set([
+  "-noprofile",
+  "-nop",
+  "-noninteractive",
+  "-noni",
+  "-nologo",
+  "-nol",
+  "-sta",
+  "-mta",
+]);
+
 function normalizeCommand(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   const trimmed = value.trim();
   return trimmed === "" ? undefined : trimmed;
 }
 
-function commandToString(value: unknown): string | undefined {
-  if (typeof value === "string") return normalizeCommand(value);
-  if (Array.isArray(value)) return normalizeCommand(value.map(String).join(" "));
+function extractCleanExecutableBasename(token: string): string | undefined {
+  if (!token || token.includes("\0")) return undefined;
+  const segments = token.split(/[\\/]+/);
+  const base = segments.at(-1);
+  if (!base) return undefined;
+  // Reject any relative or dot-prefixed segment (`.`, `..`, `.ssh`, `.env`, etc.)
+  // so shell wrapper unwrapping can never hide a sensitive/traversal executable path.
+  for (const segment of segments) {
+    if (segment.startsWith(".")) return undefined;
+  }
+  return base;
+}
+
+function isPosixPreFlag(flag: string): boolean {
+  return /^-[li]+$/.test(flag) || POSIX_PRE_FLAGS.has(flag);
+}
+
+function isPosixCommandFlag(flag: string): boolean {
+  return /^-[li]*c[li]*$/.test(flag);
+}
+
+function readShellPrefixToken(
+  str: string,
+  start: number,
+): { token: string; nextPos: number } | undefined {
+  let pos = start;
+  while (pos < str.length && (str[pos] === " " || str[pos] === "\t" || str[pos] === "\n" || str[pos] === "\r")) {
+    pos += 1;
+  }
+  if (pos >= str.length) return undefined;
+  const first = str[pos]!;
+  if (first === "'" || first === '"') {
+    const quote = first;
+    let out = "";
+    let i = pos + 1;
+    while (i < str.length) {
+      const ch = str[i]!;
+      if (quote === '"' && ch === "\\" && i + 1 < str.length) {
+        const next = str[i + 1]!;
+        if (next === '"' || next === "\\") {
+          out += next;
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === quote) {
+        const nextPos = i + 1;
+        if (
+          nextPos < str.length &&
+          str[nextPos] !== " " &&
+          str[nextPos] !== "\t" &&
+          str[nextPos] !== "\n" &&
+          str[nextPos] !== "\r"
+        ) {
+          return undefined;
+        }
+        return { token: out, nextPos };
+      }
+      out += ch;
+      i += 1;
+    }
+    return undefined;
+  }
+  let i = pos;
+  while (
+    i < str.length &&
+    str[i] !== " " &&
+    str[i] !== "\t" &&
+    str[i] !== "\n" &&
+    str[i] !== "\r"
+  ) {
+    const ch = str[i]!;
+    if (ch === "'" || ch === '"' || ch === ";" || ch === "&" || ch === "|" || ch === "<" || ch === ">" || ch === "`" || ch === "$" || ch === "(" || ch === ")") {
+      return undefined;
+    }
+    i += 1;
+  }
+  return { token: str.slice(pos, i), nextPos: i };
+}
+
+function stripSingleOuterQuotes(rest: string): string | undefined {
+  const trimmed = rest.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length >= 2 && trimmed[0] === "'" && trimmed.at(-1) === "'") {
+    const inner = trimmed.slice(1, -1);
+    if (!inner.includes("'")) {
+      return normalizeCommand(inner);
+    }
+    return trimmed;
+  }
+  if (trimmed.length >= 2 && trimmed[0] === '"' && trimmed.at(-1) === '"') {
+    let out = "";
+    let i = 1;
+    while (i < trimmed.length - 1) {
+      const ch = trimmed[i]!;
+      if (ch === "\\" && i + 1 < trimmed.length - 1) {
+        const next = trimmed[i + 1]!;
+        if (next === '"' || next === "\\") {
+          out += next;
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === '"') {
+        // Closing quote appeared before end of string (e.g. `"echo ok" && "cat .env"`): keep intact.
+        return trimmed;
+      }
+      out += ch;
+      i += 1;
+    }
+    return normalizeCommand(out);
+  }
+  return trimmed;
+}
+
+function unwrapShellString(command: string): string | undefined {
+  const first = readShellPrefixToken(command, 0);
+  if (!first) return undefined;
+  let base = extractCleanExecutableBasename(first.token);
+  if (!base) return undefined;
+  let baseLower = base.toLowerCase();
+  let pos = first.nextPos;
+  let fromEnv = false;
+
+  if (baseLower === "env") {
+    fromEnv = true;
+    let next = readShellPrefixToken(command, pos);
+    if (!next) return undefined;
+    if (next.token === "--") {
+      pos = next.nextPos;
+      next = readShellPrefixToken(command, pos);
+      if (!next) return undefined;
+    }
+    base = extractCleanExecutableBasename(next.token);
+    if (!base) return undefined;
+    baseLower = base.toLowerCase();
+    pos = next.nextPos;
+  }
+
+  const posixBase = baseLower.endsWith(".exe") ? baseLower.slice(0, -4) : baseLower;
+  if (POSIX_SHELLS.has(posixBase)) {
+    let sawC = false;
+    while (true) {
+      const next = readShellPrefixToken(command, pos);
+      if (!next) return undefined;
+      if (isPosixCommandFlag(next.token)) {
+        pos = next.nextPos;
+        sawC = true;
+        break;
+      }
+      if (isPosixPreFlag(next.token)) {
+        pos = next.nextPos;
+        continue;
+      }
+      return undefined;
+    }
+    if (!sawC) return undefined;
+    const maybeSep = readShellPrefixToken(command, pos);
+    if (maybeSep && maybeSep.token === "--") {
+      pos = maybeSep.nextPos;
+    }
+    return stripSingleOuterQuotes(command.slice(pos));
+  }
+
+  if (fromEnv) return undefined;
+
+  if (CMD_SHELLS.has(baseLower)) {
+    let sawCmd = false;
+    while (true) {
+      const next = readShellPrefixToken(command, pos);
+      if (!next) return undefined;
+      const lower = next.token.toLowerCase();
+      if (lower === "/c" || lower === "/k") {
+        pos = next.nextPos;
+        sawCmd = true;
+        break;
+      }
+      if (CMD_PRE_FLAGS.has(lower)) {
+        pos = next.nextPos;
+        continue;
+      }
+      return undefined;
+    }
+    if (!sawCmd) return undefined;
+    return stripSingleOuterQuotes(command.slice(pos));
+  }
+
+  if (POWERSHELL_SHELLS.has(baseLower)) {
+    let sawCmd = false;
+    while (true) {
+      const next = readShellPrefixToken(command, pos);
+      if (!next) return undefined;
+      const lower = next.token.toLowerCase();
+      if (lower === "-command" || lower === "-c") {
+        pos = next.nextPos;
+        sawCmd = true;
+        break;
+      }
+      if (POWERSHELL_PRE_FLAGS.has(lower)) {
+        pos = next.nextPos;
+        continue;
+      }
+      return undefined;
+    }
+    if (!sawCmd) return undefined;
+    return stripSingleOuterQuotes(command.slice(pos));
+  }
+
   return undefined;
+}
+
+function unwrapShellArgv(argv: string[]): string | undefined {
+  if (argv.length === 0) return undefined;
+  if (argv.length === 1) {
+    const single = normalizeCommand(argv[0]);
+    return single ? unwrapShellString(single) : undefined;
+  }
+  let base = extractCleanExecutableBasename(argv[0]!);
+  if (!base) return undefined;
+  let baseLower = base.toLowerCase();
+  let idx = 1;
+  let fromEnv = false;
+
+  if (baseLower === "env") {
+    fromEnv = true;
+    if (idx < argv.length && argv[idx] === "--") {
+      idx += 1;
+    }
+    if (idx >= argv.length) return undefined;
+    base = extractCleanExecutableBasename(argv[idx]!);
+    if (!base) return undefined;
+    baseLower = base.toLowerCase();
+    idx += 1;
+  }
+
+  const posixBase = baseLower.endsWith(".exe") ? baseLower.slice(0, -4) : baseLower;
+  if (POSIX_SHELLS.has(posixBase)) {
+    let sawC = false;
+    while (idx < argv.length) {
+      const arg = argv[idx]!;
+      if (isPosixCommandFlag(arg)) {
+        sawC = true;
+        idx += 1;
+        break;
+      }
+      if (isPosixPreFlag(arg)) {
+        idx += 1;
+        continue;
+      }
+      return undefined;
+    }
+    if (!sawC) return undefined;
+    if (idx < argv.length && argv[idx] === "--") {
+      idx += 1;
+    }
+    // Require exactly one `<innerCmd>` argument after `-c` (no trailing `$0`/`$1` positional args).
+    if (idx !== argv.length - 1) return undefined;
+    return normalizeCommand(argv[idx]);
+  }
+
+  if (fromEnv) return undefined;
+
+  if (CMD_SHELLS.has(baseLower)) {
+    let sawCmd = false;
+    while (idx < argv.length) {
+      const lower = argv[idx]!.toLowerCase();
+      if (lower === "/c" || lower === "/k") {
+        sawCmd = true;
+        idx += 1;
+        break;
+      }
+      if (CMD_PRE_FLAGS.has(lower)) {
+        idx += 1;
+        continue;
+      }
+      return undefined;
+    }
+    if (!sawCmd || idx >= argv.length) return undefined;
+    return normalizeCommand(argv.slice(idx).join(" "));
+  }
+
+  if (POWERSHELL_SHELLS.has(baseLower)) {
+    let sawCmd = false;
+    while (idx < argv.length) {
+      const lower = argv[idx]!.toLowerCase();
+      if (lower === "-command" || lower === "-c") {
+        sawCmd = true;
+        idx += 1;
+        break;
+      }
+      if (POWERSHELL_PRE_FLAGS.has(lower)) {
+        idx += 1;
+        continue;
+      }
+      return undefined;
+    }
+    if (!sawCmd || idx >= argv.length) return undefined;
+    return normalizeCommand(argv.slice(idx).join(" "));
+  }
+
+  return undefined;
+}
+
+function parseCommand(value: unknown): ParsedCommand | undefined {
+  if (typeof value === "string") {
+    const raw = normalizeCommand(value);
+    if (raw === undefined) return undefined;
+    const unwrapped = unwrapShellString(raw);
+    return unwrapped !== undefined && unwrapped !== raw ? { raw, unwrapped } : { raw };
+  }
+  if (Array.isArray(value)) {
+    const parts = value.map(String);
+    const raw = normalizeCommand(parts.join(" "));
+    if (raw === undefined) return undefined;
+    const unwrapped = unwrapShellArgv(parts);
+    return unwrapped !== undefined && unwrapped !== raw ? { raw, unwrapped } : { raw };
+  }
+  return undefined;
+}
+
+function areCommandsEquivalent(a: ParsedCommand, b: ParsedCommand): boolean {
+  if (a.raw === b.raw) return true;
+  if (a.unwrapped !== undefined && a.unwrapped === b.raw) return true;
+  if (b.unwrapped !== undefined && b.unwrapped === a.raw) return true;
+  if (a.unwrapped !== undefined && b.unwrapped !== undefined && a.unwrapped === b.unwrapped) return true;
+  return false;
+}
+
+function normalizeDirForCompare(dir: string): string {
+  const trimmed = dir.replace(/[\\/]+$/, "");
+  return trimmed === "" ? dir.slice(0, 1) : trimmed;
+}
+
+function createEmptyCallTrack(): CallTrack {
+  return {
+    observedDirs: [],
+    observedFiles: [],
+    overflowed: false,
+    completed: false,
+    compromised: false,
+  };
 }
 
 function formatToolCallSummary(
@@ -202,8 +562,8 @@ interface CallTrack {
   observedDirs: string[];
   /** Distinct file paths any start named, each resolved against its own start's directory. */
   observedFiles: string[];
-  /** Non-empty normalized command observed for this call_id (merged across mirrored starts). */
-  command?: string;
+  /** Non-empty parsed command observed for this call_id (merged across mirrored starts and exec_command_end). */
+  command?: ParsedCommand;
   /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named; the lists are incomplete. */
   overflowed: boolean;
   /** True once `finishToolCall` completed this call cleanly (distinguishes ordinary rollover from incomplete eviction). */
@@ -392,6 +752,8 @@ export class CodexSessionParser {
   >();
   /** call_ids that already produced a tool_call start (function_call vs. exec_command_begin). */
   private readonly startedCalls = new Map<string, CallTrack>();
+  /** call_ids that already produced a subagent start (to detect cross-kind tool/subagent collisions even after completion). */
+  private readonly startedSubagentIds = new Set<string>();
   /**
    * Bounded set of call_ids that were evicted from `pendingCalls`, `pendingSubagents`, or
    * `startedCalls` (whether incomplete OR completed). Stores ONLY tiny call_id strings — never
@@ -469,6 +831,7 @@ export class CodexSessionParser {
     if (this.maxPendingCalls <= 0) {
       this.hasEvictedCalls = true;
       this.pendingSubagents.delete(callId);
+      this.startedSubagentIds.delete(callId);
       this.startedCalls.delete(callId);
       this.recordEvictedCallId(callId);
       return;
@@ -479,6 +842,7 @@ export class CodexSessionParser {
       this.pendingCalls.delete(oldest);
       this.hasEvictedCalls = true;
       this.pendingSubagents.delete(oldest);
+      this.startedSubagentIds.delete(oldest);
       this.startedCalls.delete(oldest);
       this.recordEvictedCallId(oldest);
     }
@@ -497,6 +861,7 @@ export class CodexSessionParser {
         this.hasEvictedCalls = true;
       }
       this.startedCalls.delete(callId);
+      this.startedSubagentIds.delete(callId);
       this.recordEvictedCallId(callId);
       return;
     }
@@ -512,9 +877,36 @@ export class CodexSessionParser {
         this.hasEvictedCalls = true;
       }
       this.startedCalls.delete(oldest);
+      this.startedSubagentIds.delete(oldest);
       this.recordEvictedCallId(oldest);
     }
     this.pendingSubagents.set(callId, entry);
+  }
+
+  private markSubagentStarted(callId: string): void {
+    this.startedSubagentIds.delete(callId);
+    if (this.maxTrackedCallIds <= 0) {
+      if (!this.pendingSubagents.has(callId)) {
+        this.recordEvictedCallId(callId);
+      }
+      return;
+    }
+    while (this.startedSubagentIds.size >= this.maxTrackedCallIds) {
+      let victim: string | undefined;
+      for (const key of this.startedSubagentIds) {
+        victim ??= key;
+        if (!this.pendingSubagents.has(key)) {
+          victim = key;
+          break;
+        }
+      }
+      if (victim === undefined) break;
+      this.startedSubagentIds.delete(victim);
+      if (!this.pendingSubagents.has(victim)) {
+        this.recordEvictedCallId(victim);
+      }
+    }
+    this.startedSubagentIds.add(callId);
   }
 
   private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
@@ -530,6 +922,7 @@ export class CodexSessionParser {
       this.hasEvictedCalls = true;
       if (!this.pendingCalls.has(callId)) {
         this.pendingSubagents.delete(callId);
+        this.startedSubagentIds.delete(callId);
         this.recordEvictedCallId(callId);
       }
       return;
@@ -562,6 +955,7 @@ export class CodexSessionParser {
         // cleanly completed calls — so a late mirror arriving after rollover can never reopen the
         // call without its original blocked command/path metadata.
         this.pendingSubagents.delete(selected);
+        this.startedSubagentIds.delete(selected);
         this.recordEvictedCallId(selected);
       }
       // Only flag unsafe incomplete eviction when evicting a still-pending or incomplete call;
@@ -616,6 +1010,7 @@ export class CodexSessionParser {
     track.compromised = true;
     this.pendingCalls.delete(callId);
     this.pendingSubagents.delete(callId);
+    this.startedSubagentIds.delete(callId);
     if (this.startedCalls.has(callId)) {
       this.startedCalls.delete(callId);
       this.startedCalls.set(callId, track);
@@ -634,7 +1029,7 @@ export class CodexSessionParser {
     ts: number,
     callId: string,
     name: string,
-    command: string | undefined,
+    command: ParsedCommand | undefined,
     filePath: string | undefined,
     call: { context: EventContext; explicitDir: boolean },
     hasInternalConflict = false,
@@ -646,7 +1041,6 @@ export class CodexSessionParser {
     }
     const { context, explicitDir } = call;
     const dir = context.repoPath;
-    const normalizedCommand = normalizeCommand(command);
     const normalizedName = pickString(name) ?? "tool";
     // A relative file belongs to THIS start's directory: resolve it there (keeping dot segments and
     // symlinks for the drift guard) before it is retained next to other starts' paths. Without an
@@ -655,6 +1049,12 @@ export class CodexSessionParser {
     const pending = this.pendingCalls.get(callId);
     const prior = pending?.track ?? this.startedCalls.get(callId);
     if (prior?.compromised) {
+      return [];
+    }
+    // Fail closed if a tool call collides with a subagent sharing the same call_id
+    // so completion output can never be misattributed to a subagent summary.
+    if (this.pendingSubagents.has(callId) || this.startedSubagentIds.has(callId)) {
+      this.compromiseCall(callId, prior ?? createEmptyCallTrack());
       return [];
     }
     if (!prior && this.hasEvictedCallIdOverflow) {
@@ -667,20 +1067,20 @@ export class CodexSessionParser {
       primaryFile: absFile,
       observedDirs: [],
       observedFiles: [],
-      command: normalizedCommand,
+      command,
       overflowed: false,
       completed: false,
       compromised: false,
     };
 
     // Fail closed if this start supplies conflicting command/path fields or disagrees with an
-    // already-observed non-empty command for the same call_id.
+    // already-observed non-empty command for the same call_id (allowing recognized shell wrappers).
     const hasCommandConflict =
       hasInternalConflict ||
       (prior !== undefined &&
         track.command !== undefined &&
-        normalizedCommand !== undefined &&
-        track.command !== normalizedCommand);
+        command !== undefined &&
+        !areCommandsEquivalent(track.command, command));
     if (hasCommandConflict) {
       this.compromiseCall(callId, track);
       return [];
@@ -689,8 +1089,8 @@ export class CodexSessionParser {
     // Merge missing command and security-relevant metadata into the track and pending call BEFORE
     // deduplicating a mirrored start, so a mirror supplying a blocked command (or missing
     // file/cwd/toolName) is never dropped before the completion inherits it.
-    if (normalizedCommand !== undefined && track.command === undefined) {
-      track.command = normalizedCommand;
+    if (command !== undefined && track.command === undefined) {
+      track.command = command;
     }
 
     // A mirrored start (function_call vs. exec_command_begin) is dropped only when its effective
@@ -715,7 +1115,7 @@ export class CodexSessionParser {
         metadataUpdated = true;
       }
       if (track.command !== undefined && pending.command === undefined) {
-        pending.command = track.command;
+        pending.command = track.command.raw;
         metadataUpdated = true;
       }
       if (absFile !== undefined && pending.filePath === undefined) {
@@ -736,7 +1136,7 @@ export class CodexSessionParser {
     if (prior && dirSeen && fileSeen) return [];
 
     const effectiveName = pending?.name ?? normalizedName;
-    const effectiveCommand = normalizedCommand ?? track.command ?? pending?.command;
+    const effectiveCommand = command?.raw ?? track.command?.raw ?? pending?.command;
     const summary = formatToolCallSummary(effectiveName, effectiveCommand, filePath);
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
@@ -776,18 +1176,96 @@ export class CodexSessionParser {
     ];
   }
 
-  private finishToolCall(id: string, ts: number, callId: string, output: string): RawAgentEvent[] {
+  private finishToolCall(
+    id: string,
+    ts: number,
+    callId: string,
+    output: string,
+    metadata?: {
+      command?: ParsedCommand;
+      explicitDir?: string;
+      hasInternalConflict?: boolean;
+    },
+  ): RawAgentEvent[] {
     if (this.evictedCallIds.has(callId)) return [];
+    if (this.pendingSubagents.has(callId) || this.startedSubagentIds.has(callId)) {
+      const existingTrack =
+        this.pendingCalls.get(callId)?.track ?? this.startedCalls.get(callId) ?? createEmptyCallTrack();
+      this.compromiseCall(callId, existingTrack);
+      return [];
+    }
     const call = this.pendingCalls.get(callId);
-    if (!call) return [];
+    if (!call) {
+      const started = this.startedCalls.get(callId);
+      if (started && !started.compromised && metadata) {
+        const commandConflict =
+          metadata.hasInternalConflict ||
+          (metadata.command !== undefined &&
+            started.command !== undefined &&
+            !areCommandsEquivalent(started.command, metadata.command));
+        const dirConflict =
+          metadata.explicitDir !== undefined &&
+          started.firstExplicitDir !== undefined &&
+          !started.observedDirs.some(
+            (observed) => normalizeDirForCompare(observed) === normalizeDirForCompare(metadata.explicitDir!),
+          );
+        if (commandConflict || dirConflict) {
+          this.compromiseCall(callId, started);
+        }
+      }
+      return [];
+    }
     this.pendingCalls.delete(callId);
-    if (call.track.compromised) return [];
+    if (call.track.compromised || this.startedCalls.get(callId)?.compromised) return [];
+
+    if (metadata?.hasInternalConflict) {
+      this.compromiseCall(callId, call.track);
+      return [];
+    }
+    if (metadata?.command !== undefined) {
+      if (call.track.command !== undefined && !areCommandsEquivalent(call.track.command, metadata.command)) {
+        this.compromiseCall(callId, call.track);
+        return [];
+      }
+      if (call.track.command === undefined) {
+        call.track.command = metadata.command;
+      }
+      if (call.command === undefined) {
+        call.command = call.track.command.raw;
+        call.summary = formatToolCallSummary(call.name, call.command, call.filePath);
+      }
+    }
+    if (metadata?.explicitDir !== undefined) {
+      const normalizedIncomingDir = normalizeDirForCompare(metadata.explicitDir);
+      const matchedObserved = call.track.observedDirs.find(
+        (observed) => normalizeDirForCompare(observed) === normalizedIncomingDir,
+      );
+      if (call.track.firstExplicitDir !== undefined && matchedObserved === undefined) {
+        this.compromiseCall(callId, call.track);
+        return [];
+      }
+      if (matchedObserved === undefined) {
+        recordObserved(call.track, call.track.observedDirs, metadata.explicitDir);
+      }
+      const canonicalDir = matchedObserved ?? metadata.explicitDir;
+      if (call.track.primaryDir === undefined) {
+        call.track.primaryDir = canonicalDir;
+      }
+      if (call.track.firstExplicitDir === undefined) {
+        call.track.firstExplicitDir = canonicalDir;
+      }
+      if (call.context.repoPath === undefined) {
+        call.context.repoPath = canonicalDir;
+      }
+    }
+
     call.track.completed = true;
     if (!this.startedCalls.has(callId)) {
       // If this call was previously evicted from `startedCalls` while still pending (e.g.
       // `maxTrackedCallIds < maxPendingCalls`), tombstone it upon completion so a late mirror
       // cannot reopen it after it leaves `pendingCalls`.
       this.pendingSubagents.delete(callId);
+      this.startedSubagentIds.delete(callId);
       this.recordEvictedCallId(callId);
     }
     const context = cloneContext(call.context);
@@ -802,7 +1280,7 @@ export class CodexSessionParser {
     if (repoPath !== undefined) context.repoPath = repoPath;
     // The primary file was anchored to its own start's directory when that start was parsed.
     const filePath = call.filePath ?? track.primaryFile;
-    const command = call.command ?? track.command;
+    const command = call.command ?? track.command?.raw;
     const extraPaths = [
       ...[...dirs].filter((observed) => observed !== repoPath),
       ...track.observedFiles.filter((observed) => observed !== track.primaryFile),
@@ -887,7 +1365,7 @@ export class CodexSessionParser {
       }
       if (msgType === "exec_command_begin") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : id;
-        const command = commandToString(payload.command);
+        const command = parseCommand(payload.command);
         return this.startToolCall(
           id, ts, callId, "exec_command", command, undefined,
           this.callContext(payload.workdir, payload.cwd),
@@ -895,7 +1373,25 @@ export class CodexSessionParser {
       }
       if (msgType === "exec_command_end" && typeof payload.call_id === "string") {
         const output = pickString(payload.aggregated_output, payload.formatted_output, payload.stdout) ?? "";
-        return this.finishToolCall(id, ts, payload.call_id, output);
+        const cmdParsed =
+          typeof payload.cmd === "string" || Array.isArray(payload.cmd)
+            ? parseCommand(payload.cmd)
+            : undefined;
+        const commandParsed = parseCommand(payload.command);
+        const workdirExplicit = resolveCallDir(pickString(payload.workdir), this.context.repoPath);
+        const cwdExplicit = resolveCallDir(pickString(payload.cwd), this.context.repoPath);
+        const hasInternalConflict =
+          (cmdParsed !== undefined &&
+            commandParsed !== undefined &&
+            !areCommandsEquivalent(cmdParsed, commandParsed)) ||
+          (workdirExplicit !== undefined &&
+            cwdExplicit !== undefined &&
+            normalizeDirForCompare(workdirExplicit) !== normalizeDirForCompare(cwdExplicit));
+        return this.finishToolCall(id, ts, payload.call_id, output, {
+          command: commandParsed ?? cmdParsed,
+          explicitDir: workdirExplicit ?? cwdExplicit,
+          hasInternalConflict,
+        });
       }
       return [];
     }
@@ -919,7 +1415,7 @@ export class CodexSessionParser {
             : {};
         const callId = pickString(payload.call_id, payload.id) ?? id;
         return this.startToolCall(
-          id, ts, callId, "local_shell", commandToString(action.command), undefined,
+          id, ts, callId, "local_shell", parseCommand(action.command), undefined,
           this.callContext(action.working_directory, action.workdir, payload.workdir, payload.cwd),
         );
       }
@@ -932,11 +1428,20 @@ export class CodexSessionParser {
         const context = call.context;
 
         if (name === "spawn_agent" || name === "subagent") {
+          if (this.evictedCallIds.has(callId)) {
+            return [];
+          }
+          // Fail closed if this call_id was already used by a tool call (pending, completed, or
+          // already compromised) so completion output can never be misattributed to a subagent.
+          const collidingToolTrack = this.pendingCalls.get(callId)?.track ?? this.startedCalls.get(callId);
+          if (collidingToolTrack) {
+            this.compromiseCall(callId, collidingToolTrack);
+            return [];
+          }
           if (
-            this.evictedCallIds.has(callId) ||
-            this.pendingCalls.get(callId)?.track.compromised ||
-            this.startedCalls.get(callId)?.compromised ||
-            (this.hasEvictedCallIdOverflow && !this.pendingSubagents.has(callId))
+            this.hasEvictedCallIdOverflow &&
+            !this.pendingSubagents.has(callId) &&
+            !this.startedSubagentIds.has(callId)
           ) {
             return [];
           }
@@ -945,6 +1450,9 @@ export class CodexSessionParser {
             (typeof args?.title === "string" && args.title) ||
             "Codex subagent";
           this.setPendingSubagent(callId, { title, parentEventId: id, context });
+          if (this.pendingSubagents.has(callId)) {
+            this.markSubagentStarted(callId);
+          }
           return [
             {
               id: `${id}:substart`,
@@ -961,6 +1469,10 @@ export class CodexSessionParser {
         }
 
         if (name === "apply_patch") {
+          if (this.pendingSubagents.has(callId) || this.startedSubagentIds.has(callId)) {
+            this.compromiseCall(callId, this.startedCalls.get(callId) ?? createEmptyCallTrack());
+            return [];
+          }
           const patchText =
             typeof args?.patch === "string"
               ? args.patch
@@ -985,12 +1497,15 @@ export class CodexSessionParser {
           ];
         }
 
-        const cmdArg = typeof args?.cmd === "string" ? normalizeCommand(args.cmd) : undefined;
-        const commandArg = commandToString(args?.command);
+        const cmdArg =
+          typeof args?.cmd === "string" || Array.isArray(args?.cmd)
+            ? parseCommand(args.cmd)
+            : undefined;
+        const commandArg = parseCommand(args?.command);
         const pathArg = typeof args?.path === "string" ? args.path : undefined;
         const filePathArg = typeof args?.file_path === "string" ? args.file_path : undefined;
         const hasInternalConflict =
-          (cmdArg !== undefined && commandArg !== undefined && cmdArg !== commandArg) ||
+          (cmdArg !== undefined && commandArg !== undefined && !areCommandsEquivalent(cmdArg, commandArg)) ||
           (pathArg !== undefined && filePathArg !== undefined && pathArg !== filePathArg);
         const command = cmdArg ?? commandArg;
         const filePath = pathArg ?? filePathArg;
@@ -1001,13 +1516,21 @@ export class CodexSessionParser {
         const callId = typeof payload.call_id === "string" ? payload.call_id : "";
         const output = typeof payload.output === "string" ? payload.output : "";
 
-        if (this.evictedCallIds.has(callId)) {
+        if (this.evictedCallIds.has(callId) || this.startedCalls.get(callId)?.compromised) {
           return [];
         }
 
         const sub = this.pendingSubagents.get(callId);
         if (sub) {
+          const collidingToolTrack = this.pendingCalls.get(callId)?.track ?? this.startedCalls.get(callId);
+          if (collidingToolTrack) {
+            this.compromiseCall(callId, collidingToolTrack);
+            return [];
+          }
           this.pendingSubagents.delete(callId);
+          if (!this.startedSubagentIds.has(callId)) {
+            this.recordEvictedCallId(callId);
+          }
           return [
             {
               id: `${id}:subdone`,
