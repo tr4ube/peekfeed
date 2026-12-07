@@ -414,13 +414,13 @@ describe("Bug 4: limit=0, negative, NaN, and oversized limits in stream and HTTP
     expect(session.getHostPreviewEvents({ limit: Number.POSITIVE_INFINITY })).toHaveLength(5);
   });
 
-  test("GET /api/stream/events clamps limit=0, -1, NaN, and >200 properly", async () => {
+  test("GET /api/stream/events clamps limit=0, -1, NaN, and >500 properly", async () => {
     const session = new SharedStreamSession({
       publisher: { kind: "custom" },
       admissionMode: "auto",
       scope: { kind: "session", cutoff: { mode: "all" } },
     });
-    for (let i = 1; i <= 215; i++) {
+    for (let i = 1; i <= 525; i++) {
       const res = session.ingest({ id: `ev-${i}`, ts: i * 1000, kind: "goal_update", goal: `Goal ${i}` });
       expect(res.status).toBe("emitted");
     }
@@ -451,9 +451,139 @@ describe("Bug 4: limit=0, negative, NaN, and oversized limits in stream and HTTP
 
       const huge = await fetch(`${localUrl}/api/stream/events?limit=999`, { headers });
       expect(huge.status).toBe(200);
-      expect(((await huge.json()) as { events: unknown[] }).events).toHaveLength(200);
+      expect(((await huge.json()) as { events: unknown[] }).events).toHaveLength(500);
     } finally {
       await sidecar.close();
+    }
+  });
+
+  test("GET /api/stream/events paginates 201+ and 501+ retained events and disclosure resyncs completely with limit=500", async () => {
+    const paginateBacklog = async (
+      localUrl: string,
+      headers: Record<string, string>,
+      pageLimit = 500,
+    ): Promise<{ events: ProjectedStreamEvent[]; cursors: number[] }> => {
+      let cursor = 0;
+      const collected: ProjectedStreamEvent[] = [];
+      const cursors: number[] = [];
+      for (let page = 0; page < 10; page += 1) {
+        const res = await fetch(
+          `${localUrl}/api/stream/events?afterSeq=${cursor}&limit=${pageLimit}`,
+          { headers },
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          events: ProjectedStreamEvent[];
+          nextCursor: number;
+        };
+        collected.push(...body.events);
+        cursors.push(body.nextCursor);
+        if (body.events.length < pageLimit || body.nextCursor <= cursor) {
+          break;
+        }
+        cursor = body.nextCursor;
+      }
+      return { events: collected, cursors };
+    };
+
+    // Case A: 260 retained events (201..499 range) must NOT stop prematurely at 200.
+    const session260 = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    for (let i = 1; i <= 260; i++) {
+      expect(
+        session260.ingest({ id: `m-${i}`, ts: i * 1000, kind: "goal_update", goal: `Step ${i}` }).status,
+      ).toBe("emitted");
+    }
+    const sidecar260 = new PeekfeedSidecarServer({ session: session260, port: 0 });
+    const { localUrl: url260 } = await sidecar260.start();
+    try {
+      const knock = await fetch(`${url260}/api/knock`, { method: "POST" });
+      const { guestToken } = (await knock.json()) as { guestToken: string };
+      const { events, cursors } = await paginateBacklog(url260, {
+        Authorization: `Bearer ${guestToken}`,
+      });
+      expect(events).toHaveLength(260);
+      expect(events[0]!.seq).toBe(1);
+      expect(events[events.length - 1]!.seq).toBe(260);
+      expect(cursors).toEqual([260]);
+    } finally {
+      await sidecar260.close();
+    }
+
+    // Case B: 1025 retained mixed events (501+ multi-page) + disclosure resync across levels.
+    const session1025 = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat" },
+      maxBufferedEvents: 2000,
+    });
+    let expectedChatCount = 0;
+    let expectedActivityCount = 0;
+    for (let i = 1; i <= 1025; i++) {
+      if (i % 2 === 0) {
+        expectedChatCount += 1;
+        expect(
+          session1025.ingest({
+            id: `chat-${i}`,
+            ts: i * 1000,
+            kind: "message",
+            role: "assistant",
+            text: `Synthetic chat ${i}`,
+          }).status,
+        ).toBe("emitted");
+      } else {
+        expectedActivityCount += 1;
+        expect(
+          session1025.ingest({
+            id: `tool-${i}`,
+            ts: i * 1000,
+            kind: "tool_call",
+            toolName: "Read",
+            summary: `Read file ${i}`,
+          }).status,
+        ).toBe("emitted");
+      }
+    }
+    const sidecar1025 = new PeekfeedSidecarServer({ session: session1025, port: 0 });
+    const { localUrl: url1025 } = await sidecar1025.start();
+    try {
+      const knock = await fetch(`${url1025}/api/knock`, { method: "POST" });
+      const { guestToken } = (await knock.json()) as { guestToken: string };
+      const headers = { Authorization: `Bearer ${guestToken}` };
+
+      // Full backlog across 3 pages: 500 + 500 + 25.
+      const full = await paginateBacklog(url1025, headers);
+      expect(full.events).toHaveLength(1025);
+      expect(full.cursors).toEqual([500, 1000, 1025]);
+      expect(full.events.map((e) => e.seq)).toEqual(
+        Array.from({ length: 1025 }, (_, idx) => idx + 1),
+      );
+
+      // Disclosure resync -> chat_only (512 chat events across 2 pages: 500 + 12).
+      session1025.setDisclosure({ level: "chat_only" });
+      const chatOnly = await paginateBacklog(url1025, headers);
+      expect(chatOnly.events).toHaveLength(expectedChatCount);
+      expect(chatOnly.events.every((e) => e.kind === "chat")).toBe(true);
+      expect(chatOnly.cursors).toEqual([1000, 1024]);
+
+      // Disclosure resync -> activity_only (513 activity events across 2 pages: 500 + 13).
+      session1025.setDisclosure({ level: "activity_only" });
+      const activityOnly = await paginateBacklog(url1025, headers);
+      expect(activityOnly.events).toHaveLength(expectedActivityCount);
+      expect(activityOnly.events.every((e) => e.kind === "activity")).toBe(true);
+      expect(activityOnly.cursors).toEqual([999, 1025]);
+
+      // Disclosure resync -> back to activity_plus_chat restores all 1025 events.
+      session1025.setDisclosure({ level: "activity_plus_chat" });
+      const restored = await paginateBacklog(url1025, headers);
+      expect(restored.events).toHaveLength(1025);
+      expect(restored.cursors).toEqual([500, 1000, 1025]);
+    } finally {
+      await sidecar1025.close();
     }
   });
 });
@@ -519,6 +649,173 @@ describe("Bug 5: POST /api/host/ingest-batch requires direct loopback and valida
       expect(payload.count).toBe(2);
       expect(session.getHostPreviewEvents().map((e) => e.id)).toEqual(["b1", "b2"]);
     } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("rejects malformed event kinds and nested fields atomically with HTTP 400 and zero partial ingestion", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    const { guestId } = session.knock({ guestName: "AtomicObserver" });
+    const deliveredIds: string[] = [];
+    const unsubscribe = session.subscribeGuest(guestId, (ev) => deliveredIds.push(ev.id));
+
+    // Seed one baseline event so we can assert history stays strictly unchanged on rejection.
+    expect(
+      session.ingest({ id: "seed-1", ts: 500, kind: "goal_update", goal: "Baseline goal" }).status,
+    ).toBe("emitted");
+    deliveredIds.length = 0;
+
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    const { localUrl } = await sidecar.start();
+    try {
+      const hostHeaders = {
+        Authorization: `Bearer ${sidecar.hostToken}`,
+        "Content-Type": "application/json",
+      };
+
+      const validPrefixEvent = {
+        id: "should-never-ingest",
+        ts: 1000,
+        kind: "goal_update",
+        goal: "Must not leak via partial ingestion",
+      };
+
+      const malformedEvents: unknown[] = [
+        // goal_update missing or non-string or blank goal
+        { id: "bad-goal-missing", ts: 1001, kind: "goal_update" },
+        { id: "bad-goal-empty", ts: 1001, kind: "goal_update", goal: "   " },
+        { id: "bad-goal-type", ts: 1001, kind: "goal_update", goal: 42 },
+        // message invalid role / text / speaker / attachments / isMemory
+        { id: "bad-msg-role", ts: 1002, kind: "message", role: "admin", text: "hi" },
+        { id: "bad-msg-text", ts: 1002, kind: "message", role: "user", text: 123 },
+        { id: "bad-msg-speaker-type", ts: 1002, kind: "message", role: "user", text: "hi", speaker: "bob" },
+        { id: "bad-msg-speaker-name", ts: 1002, kind: "message", role: "user", text: "hi", speaker: { name: "", kind: "human" } },
+        { id: "bad-msg-speaker-kind", ts: 1002, kind: "message", role: "user", text: "hi", speaker: { name: "Bob", kind: "alien" } },
+        { id: "bad-msg-speaker-id", ts: 1002, kind: "message", role: "user", text: "hi", speaker: { name: "Bob", kind: "human", id: 99 } },
+        { id: "bad-msg-att-not-array", ts: 1002, kind: "message", role: "user", text: "hi", attachments: "oops" },
+        { id: "bad-msg-att-null", ts: 1002, kind: "message", role: "user", text: "hi", attachments: [null] },
+        { id: "bad-msg-att-name", ts: 1002, kind: "message", role: "user", text: "hi", attachments: [{ id: "a1", name: 123, mimeType: "text/plain", kind: "file" }] },
+        { id: "bad-msg-att-kind", ts: 1002, kind: "message", role: "user", text: "hi", attachments: [{ id: "a1", name: "a.txt", mimeType: "text/plain", kind: "video" }] },
+        { id: "bad-msg-att-summary", ts: 1002, kind: "message", role: "user", text: "hi", attachments: [{ id: "a1", name: "a.txt", mimeType: "text/plain", kind: "file", summary: 7 }] },
+        { id: "bad-msg-memory", ts: 1002, kind: "message", role: "user", text: "hi", isMemory: "yes" },
+        // tool_call missing/invalid toolName, summary, or optional string fields
+        { id: "bad-tool-name", ts: 1003, kind: "tool_call", toolName: "", summary: "ok" },
+        { id: "bad-tool-summary", ts: 1003, kind: "tool_call", toolName: "Read", summary: null },
+        { id: "bad-tool-filepath", ts: 1003, kind: "tool_call", toolName: "Read", summary: "ok", filePath: 123 },
+        { id: "bad-tool-stdout", ts: 1003, kind: "tool_call", toolName: "Bash", summary: "ok", rawStdout: ["line"] },
+        // file_change missing/invalid filePath, changeType, or optional string fields
+        { id: "bad-fc-path", ts: 1004, kind: "file_change", filePath: "", changeType: "modify" },
+        { id: "bad-fc-type", ts: 1004, kind: "file_change", filePath: "src/a.ts", changeType: "touch" },
+        { id: "bad-fc-patch", ts: 1004, kind: "file_change", filePath: "src/a.ts", changeType: "modify", diffPatch: 42 },
+        // subagent_event missing/invalid required fields or touchedFiles
+        { id: "bad-sub-parent", ts: 1005, kind: "subagent_event", parentEventId: "", childId: "c1", title: "Worker", status: "running" },
+        { id: "bad-sub-child", ts: 1005, kind: "subagent_event", parentEventId: "p1", childId: 1, title: "Worker", status: "running" },
+        { id: "bad-sub-title", ts: 1005, kind: "subagent_event", parentEventId: "p1", childId: "c1", title: "", status: "running" },
+        { id: "bad-sub-status", ts: 1005, kind: "subagent_event", parentEventId: "p1", childId: "c1", title: "Worker", status: "paused" },
+        { id: "bad-sub-touched-not-array", ts: 1005, kind: "subagent_event", parentEventId: "p1", childId: "c1", title: "Worker", status: "done", touchedFiles: "src/a.ts" },
+        { id: "bad-sub-touched-item", ts: 1005, kind: "subagent_event", parentEventId: "p1", childId: "c1", title: "Worker", status: "done", touchedFiles: ["src/a.ts", 42] },
+        { id: "bad-sub-transcript", ts: 1005, kind: "subagent_event", parentEventId: "p1", childId: "c1", title: "Worker", status: "done", rawTranscript: { text: "no" } },
+        // malformed context
+        { id: "bad-ctx-type", ts: 1006, kind: "goal_update", goal: "ok", context: "repo" },
+        { id: "bad-ctx-repo", ts: 1006, kind: "goal_update", goal: "ok", context: { repoPath: 123 } },
+        { id: "bad-ctx-extra", ts: 1006, kind: "goal_update", goal: "ok", context: { extraPaths: ["ok", 99] } },
+        { id: "bad-ctx-overflow", ts: 1006, kind: "goal_update", goal: "ok", context: { observedPathsOverflowed: "true" } },
+      ];
+
+      for (const badEvent of malformedEvents) {
+        for (const endpoint of ["/api/host/ingest-batch", "/api/host/ingest"]) {
+          const res = await fetch(`${localUrl}${endpoint}`, {
+            method: "POST",
+            headers: hostHeaders,
+            body: JSON.stringify({ events: [validPrefixEvent, badEvent] }),
+          });
+          expect(res.status).toBe(400);
+        }
+
+        // Single-event /api/host/ingest also rejects malformed events.
+        const singleRes = await fetch(`${localUrl}/api/host/ingest`, {
+          method: "POST",
+          headers: hostHeaders,
+          body: JSON.stringify(badEvent),
+        });
+        expect(singleRes.status).toBe(400);
+      }
+
+      // Stream history and live guest deliveries must be completely unchanged!
+      expect(session.getHostPreviewEvents().map((e) => e.id)).toEqual(["seed-1"]);
+      expect(session.getHostPreviewStatus().currentGoal).toBe("Baseline goal");
+      expect(session.getHostPreviewStatus().latestSeq).toBe(1);
+      expect(deliveredIds).toEqual([]);
+
+      // Valid batch covering all 5 kinds with optional nested fields succeeds cleanly.
+      const validAllKinds = await fetch(`${localUrl}/api/host/ingest-batch`, {
+        method: "POST",
+        headers: hostHeaders,
+        body: JSON.stringify({
+          events: [
+            {
+              id: "ok-goal",
+              ts: 2001,
+              kind: "goal_update",
+              goal: "All kinds valid",
+              context: { repoPath: "/workspace/repo", branch: "main", extraPaths: ["/workspace/repo/src"] },
+            },
+            {
+              id: "ok-msg",
+              ts: 2002,
+              kind: "message",
+              role: "user",
+              speaker: { name: "Alice", kind: "human", id: "u-1" },
+              text: "",
+              attachments: [makeAttachment("sample.txt", "synthetic")],
+              isMemory: false,
+            },
+            {
+              id: "ok-tool",
+              ts: 2003,
+              kind: "tool_call",
+              toolName: "Read",
+              summary: "",
+              filePath: "src/index.ts",
+              command: "cat src/index.ts",
+            },
+            {
+              id: "ok-fc",
+              ts: 2004,
+              kind: "file_change",
+              filePath: "src/index.ts",
+              changeType: "modify",
+              diffSummary: "1 line changed",
+            },
+            {
+              id: "ok-sub",
+              ts: 2005,
+              kind: "subagent_event",
+              parentEventId: "ok-tool",
+              childId: "child-1",
+              title: "Helper",
+              status: "done",
+              touchedFiles: ["src/index.ts"],
+              summary: "Done",
+            },
+          ],
+        }),
+      });
+      expect(validAllKinds.status).toBe(200);
+      expect(session.getHostPreviewEvents().map((e) => e.id)).toEqual([
+        "seed-1",
+        "ok-goal",
+        "ok-msg",
+        "ok-tool",
+        "ok-fc",
+        "ok-sub",
+      ]);
+    } finally {
+      unsubscribe();
       await sidecar.close();
     }
   });

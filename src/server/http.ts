@@ -310,27 +310,144 @@ function parseExtendMinutes(body: Record<string, unknown>): number {
     : 60;
 }
 
-const VALID_RAW_EVENT_KINDS = new Set([
-  "goal_update",
-  "tool_call",
-  "file_change",
-  "message",
-  "subagent_event",
-]);
+const MAX_STREAM_EVENTS_LIMIT = 500;
+const VALID_CHAT_ROLES = new Set(["user", "assistant", "system", "developer"]);
+const VALID_SPEAKER_KINDS = new Set(["human", "agent", "bot", "subagent"]);
+const VALID_FILE_CHANGE_TYPES = new Set(["create", "modify", "delete", "rename"]);
+const VALID_SUBAGENT_STATUSES = new Set(["running", "done", "failed"]);
+const VALID_ATTACHMENT_KINDS = new Set(["image", "file"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === "string";
+}
+
+function isOptionalBoolean(value: unknown): value is boolean | undefined {
+  return value === undefined || typeof value === "boolean";
+}
+
+function isOptionalStringArray(value: unknown): value is string[] | undefined {
+  return (
+    value === undefined ||
+    (Array.isArray(value) && value.every((item) => typeof item === "string"))
+  );
+}
+
+function isValidEventContext(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObject(value)) return false;
+  return (
+    isOptionalString(value.repoPath) &&
+    isOptionalString(value.branch) &&
+    isOptionalString(value.topicTag) &&
+    isOptionalString(value.channelId) &&
+    isOptionalString(value.threadId) &&
+    isOptionalString(value.sourcePath) &&
+    isOptionalStringArray(value.extraPaths) &&
+    isOptionalBoolean(value.observedPathsOverflowed)
+  );
+}
+
+function isValidSpeaker(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObject(value)) return false;
+  return (
+    isNonEmptyString(value.name) &&
+    typeof value.kind === "string" &&
+    VALID_SPEAKER_KINDS.has(value.kind) &&
+    isOptionalString(value.id)
+  );
+}
+
+function isValidAttachment(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.name) &&
+    isNonEmptyString(value.mimeType) &&
+    typeof value.kind === "string" &&
+    VALID_ATTACHMENT_KINDS.has(value.kind) &&
+    isOptionalString(value.summary) &&
+    isOptionalString(value.altText) &&
+    isOptionalString(value.dataBase64) &&
+    isOptionalString(value.sourcePath)
+  );
+}
+
+function isValidAttachments(value: unknown): boolean {
+  if (value === undefined) return true;
+  return Array.isArray(value) && value.every(isValidAttachment);
+}
 
 function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent {
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+  if (!isPlainObject(candidate)) {
     return false;
   }
-  const ev = candidate as Record<string, unknown>;
-  return (
-    typeof ev.id === "string" &&
-    ev.id.length > 0 &&
-    typeof ev.ts === "number" &&
-    Number.isFinite(ev.ts) &&
-    typeof ev.kind === "string" &&
-    VALID_RAW_EVENT_KINDS.has(ev.kind)
-  );
+  if (
+    !isNonEmptyString(candidate.id) ||
+    typeof candidate.ts !== "number" ||
+    !Number.isFinite(candidate.ts) ||
+    typeof candidate.kind !== "string" ||
+    !isValidEventContext(candidate.context)
+  ) {
+    return false;
+  }
+
+  switch (candidate.kind) {
+    case "goal_update":
+      return isNonEmptyString(candidate.goal);
+    case "message":
+      return (
+        typeof candidate.role === "string" &&
+        VALID_CHAT_ROLES.has(candidate.role) &&
+        typeof candidate.text === "string" &&
+        isValidSpeaker(candidate.speaker) &&
+        isValidAttachments(candidate.attachments) &&
+        isOptionalBoolean(candidate.isMemory)
+      );
+    case "tool_call":
+      return (
+        isNonEmptyString(candidate.toolName) &&
+        typeof candidate.summary === "string" &&
+        isOptionalString(candidate.filePath) &&
+        isOptionalString(candidate.command) &&
+        isOptionalString(candidate.diffSummary) &&
+        isOptionalString(candidate.diffPatch) &&
+        isOptionalString(candidate.rawStdout) &&
+        isOptionalString(candidate.rawFileContent)
+      );
+    case "file_change":
+      return (
+        isNonEmptyString(candidate.filePath) &&
+        typeof candidate.changeType === "string" &&
+        VALID_FILE_CHANGE_TYPES.has(candidate.changeType) &&
+        isOptionalString(candidate.diffSummary) &&
+        isOptionalString(candidate.diffPatch) &&
+        isOptionalString(candidate.rawFileContent)
+      );
+    case "subagent_event":
+      return (
+        isNonEmptyString(candidate.parentEventId) &&
+        isOptionalString(candidate.parentChildId) &&
+        isNonEmptyString(candidate.childId) &&
+        isNonEmptyString(candidate.title) &&
+        typeof candidate.status === "string" &&
+        VALID_SUBAGENT_STATUSES.has(candidate.status) &&
+        isOptionalStringArray(candidate.touchedFiles) &&
+        isOptionalString(candidate.summary) &&
+        isOptionalString(candidate.rawTranscript) &&
+        isOptionalString(candidate.rawToolLog)
+      );
+    default:
+      return false;
+  }
 }
 
 function hasProxyHeaders(req: IncomingMessage): boolean {
@@ -1195,7 +1312,7 @@ export class PeekfeedSidecarServer {
           const rawLimit =
             limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : Number.NaN;
           const limit = Number.isFinite(rawLimit)
-            ? Math.max(0, Math.min(200, Math.floor(rawLimit)))
+            ? Math.max(0, Math.min(MAX_STREAM_EVENTS_LIMIT, Math.floor(rawLimit)))
             : 50;
           const rawWaitMs = Number(url.searchParams.get("waitMs") ?? "0");
           const waitMs = Number.isFinite(rawWaitMs)
