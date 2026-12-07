@@ -528,6 +528,18 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     ? appScript
     : appScript.replace(/\bboot\(\);\s*$/, "");
 
+  const normalizedFetchImpl = (url: string, init?: RequestInit) => {
+    try {
+      const parsed = new URL(url, "https://guest.example.test");
+      if (parsed.origin === "https://guest.example.test") {
+        return opts.fetchImpl(`${parsed.pathname}${parsed.search}`, init);
+      }
+    } catch {
+      // Fall through to raw URL.
+    }
+    return opts.fetchImpl(url, init);
+  };
+
   const api = new Function(
     "window",
     "document",
@@ -593,12 +605,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     fakeWin,
     fakeDoc,
     { clipboard: { writeText: async () => {} } },
-    (url: string, init?: RequestInit) => {
-      const normalizedUrl = url.startsWith("https://guest.example.test/")
-        ? url.slice("https://guest.example.test".length)
-        : url;
-      return opts.fetchImpl(normalizedUrl, init);
-    },
+    normalizedFetchImpl,
     FakeEventSource,
     (fn: () => void, ms: number) => {
       const id = nextTimerId++;

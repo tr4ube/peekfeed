@@ -15,15 +15,22 @@ import {
   type RawAgentEvent,
 } from "../core/model.ts";
 import { AccessDeniedError, isValidTimestampMs, SharedStreamSession } from "../core/stream.ts";
-import { appendUrlPath, formatLabeledShellCommands, normalizeBaseUrl } from "../core/url.ts";
 import {
   handleMcpJsonRpcRequest,
   LocalGuestStreamClient,
   type JsonRpcRequest,
 } from "../mcp/server.ts";
 import {
+  canShellQuoteCmd,
+  canShellQuotePowerShell,
+  deriveDefaultContextUrl,
   formatDiscordShareMessage,
+  isCrossShellSafeArg,
+  isSafeDiscordHostname,
   renderOpenGraphMetaTags,
+  shellQuoteCmd,
+  shellQuotePosix,
+  shellQuotePowerShell,
 } from "../web/discord.ts";
 import { renderGuestUiHtml, renderHostUiHtml } from "../web/ui.ts";
 
@@ -548,6 +555,32 @@ function extractBearerToken(req: IncomingMessage, url: URL): string | undefined 
   return queryToken?.trim() || undefined;
 }
 
+function normalizePublicBaseUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Public base URL must be a valid http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Public base URL must use http or https");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Public base URL must not contain credentials");
+  }
+  if (parsed.hash || rawUrl.includes("#")) {
+    throw new Error("Public base URL must not contain a fragment");
+  }
+  if (!isSafeDiscordHostname(parsed.hostname)) {
+    throw new Error("Public base URL must have a valid hostname");
+  }
+  // Preserve the published pathname (including signed trailing slashes like `/room/` and `//`),
+  // only omitting the implicit single `/` on a bare root origin with no query string.
+  const isBareRoot = !parsed.search && parsed.pathname === "/";
+  const pathPart = isBareRoot ? "" : parsed.pathname;
+  return `${parsed.origin}${pathPart}${parsed.search}`;
+}
+
 export class PeekfeedSidecarServer {
   readonly session: SharedStreamSession;
   readonly hostToken: string;
@@ -578,7 +611,10 @@ export class PeekfeedSidecarServer {
     this.restrictHostAdminToLocal = options.restrictHostAdminToLocal ?? true;
     this.t3ThreadId = options.t3ThreadId;
     this.hostToken = options.hostToken ?? randomBytes(24).toString("hex");
-    this.publicBaseUrl = options.publicBaseUrl ? normalizeBaseUrl(options.publicBaseUrl) : undefined;
+    this.publicBaseUrl =
+      options.publicBaseUrl !== undefined
+        ? normalizePublicBaseUrl(options.publicBaseUrl)
+        : undefined;
     this.listenerMode = options.listenerMode ?? "combined";
     this.guestSidecar = options.guestSidecar;
   }
@@ -601,7 +637,7 @@ export class PeekfeedSidecarServer {
   }
 
   setPublicBaseUrl(url: string): void {
-    this.publicBaseUrl = normalizeBaseUrl(url);
+    this.publicBaseUrl = normalizePublicBaseUrl(url);
   }
 
   async start(): Promise<{ port: number; localUrl: string; hostUiUrl: string }> {
@@ -1054,15 +1090,22 @@ export class PeekfeedSidecarServer {
           sendText(res, 200, this.session.renderMarkdownContext());
           return;
         }
-        const mcpCmdLines = formatLabeledShellCommands("peekfeed mcp", this.shareUrl);
-        const connectText =
-          mcpCmdLines.length === 1
-            ? `Open ${this.shareUrl} or connect via: ${mcpCmdLines[0]}\n`
-            : `Open ${this.shareUrl} or connect via:\n${mcpCmdLines.map((line) => `  ${line}`).join("\n")}\n`;
+        const manualHints = [
+          "This peekfeed session requires host knock approval.",
+          `Open ${this.shareUrl} or connect via: peekfeed mcp ${shellQuotePosix(this.shareUrl)}`,
+        ];
+        if (!isCrossShellSafeArg(this.shareUrl)) {
+          if (canShellQuotePowerShell(this.shareUrl)) {
+            manualHints.push(`Windows (PowerShell): peekfeed mcp ${shellQuotePowerShell(this.shareUrl)}`);
+          }
+          if (canShellQuoteCmd(this.shareUrl)) {
+            manualHints.push(`Windows (cmd.exe): peekfeed mcp ${shellQuoteCmd(this.shareUrl)}`);
+          }
+        }
         sendText(
           res,
           403,
-          `This peekfeed session requires host knock approval.\n${connectText}`,
+          `${manualHints.join("\n")}\n`,
           "text/plain; charset=utf-8",
         );
         return;
@@ -1158,6 +1201,20 @@ export class PeekfeedSidecarServer {
         }
 
         if (method === "GET" && pathname === "/api/host/state") {
+          const includePreviewParam = url.searchParams.get("includePreview");
+          const summaryOnlyParam = url.searchParams.get("summaryOnly");
+          const statusOnly =
+            includePreviewParam === "0" ||
+            includePreviewParam === "false" ||
+            summaryOnlyParam === "1" ||
+            summaryOnlyParam === "true";
+          if (statusOnly) {
+            sendJsonNoCors(res, 200, {
+              shareUrl: this.shareUrl,
+              status: this.session.getCompactHostStatus(),
+            });
+            return;
+          }
           const status = this.session.getHostPreviewStatus();
           sendJsonNoCors(res, 200, {
             shareUrl: this.shareUrl,
@@ -1461,7 +1518,20 @@ export class PeekfeedSidecarServer {
 
         if (method === "GET" && pathname === "/api/stream/search") {
           const query = url.searchParams.get("q") ?? "";
-          const events = this.session.searchEventsForGuest(guestId, query);
+          const limitParam = url.searchParams.get("limit");
+          const rawLimit =
+            limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : Number.NaN;
+          const limit =
+            limitParam === null
+              ? undefined
+              : Number.isFinite(rawLimit)
+                ? Math.max(0, Math.min(MAX_STREAM_EVENTS_LIMIT, Math.floor(rawLimit)))
+                : 50;
+          const events = this.session.searchEventsForGuest(
+            guestId,
+            query,
+            limit !== undefined ? { limit } : undefined,
+          );
           sendJson(res, 200, { query, events });
           return;
         }
@@ -1603,7 +1673,7 @@ export async function handleHostControlRoute(
         discordShareText: isOnline && shareUrl
           ? formatDiscordShareMessage({
               shareUrl,
-              contextUrl: appendUrlPath(shareUrl, "/context.md"),
+              contextUrl: deriveDefaultContextUrl(shareUrl),
               goal: status.currentGoal,
               admissionMode: status.admissionMode,
               state: status.state,

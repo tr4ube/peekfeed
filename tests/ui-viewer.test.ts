@@ -239,7 +239,9 @@ describe("Web UI Viewer (Guest & Host)", () => {
     expect(guestHtml).toContain("ts - sseOpenedAt > 4000");
     expect(guestHtml).toContain("ts - lastSseMessageAt > 20000");
     expect(guestHtml).toContain('es.addEventListener("ping"');
-    expect(guestHtml).toContain('"/api/stream/events?afterSeq=" + encodeURIComponent(String(getMaxSeq())) + "&limit=200"');
+    expect(guestHtml).toContain('buildGuestRuntimeUrl("/api/stream/events", pollParams)');
+    expect(guestHtml).toContain("const requestedCursor = getMaxSeq();");
+    expect(guestHtml).toContain("afterSeq: requestedCursor, limit: 200");
     expect(guestHtml).toContain(", 1000);");
 
     // Debounced status refresh (~800ms) instead of bursting /api/stream/status on every SSE event
@@ -444,21 +446,22 @@ describe("Web UI Viewer (Guest & Host)", () => {
     const origin = "https://tunnel.trycloudflare.com";
     const fakeFetch = async (url: string) => {
       fetchCalls.push(url);
-      if (url === `${origin}/api/info`) {
+      const pathname = new URL(url, "https://tunnel.trycloudflare.com").pathname;
+      if (pathname === "/api/info") {
         return {
           ok: true,
           status: 200,
           json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
         };
       }
-      if (url === `${origin}/api/knock`) {
+      if (pathname === "/api/knock") {
         return {
           ok: true,
           status: 200,
           json: async () => ({ guestId: "g1", guestToken: "tok1", state: "approved" }),
         };
       }
-      if (url === `${origin}/api/stream/status`) {
+      if (pathname === "/api/stream/status") {
         return {
           ok: true,
           status: 200,
@@ -475,7 +478,7 @@ describe("Web UI Viewer (Guest & Host)", () => {
           }),
         };
       }
-      if (url.startsWith(`${origin}/api/stream/events`)) {
+      if (pathname === "/api/stream/events") {
         return {
           ok: true,
           status: 200,
@@ -717,8 +720,10 @@ describe("Web UI Viewer (Guest & Host)", () => {
     expect(api.isSseStale(nowMs)).toBe(true);
     const beforePollCount = fetchCalls.length;
     await api.pollIncrementalEvents();
-    const pollCall = fetchCalls.slice(beforePollCount).find((u) => u.startsWith(`${origin}/api/stream/events`));
-    expect(pollCall).toBe(`${origin}/api/stream/events?afterSeq=12&limit=200`);
+    const pollCall = fetchCalls
+      .slice(beforePollCount)
+      .find((u) => new URL(u, "https://tunnel.trycloudflare.com").pathname === "/api/stream/events");
+    expect(pollCall).toBe("https://tunnel.trycloudflare.com/api/stream/events?afterSeq=12&limit=200");
 
     // Named SSE "ping" clears sseErrored and updates lastSseMessageAt so 15s heartbeat avoids unnecessary polls
     nowMs += 15_000;

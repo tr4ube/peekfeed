@@ -81,7 +81,7 @@ import {
   type TransportTeardownError,
   type WindowsJobHandle,
 } from "../src/transport/index.ts";
-import { formatDiscordShareMessage } from "../src/web/discord.ts";
+import { formatDiscordShareMessage, shellQuoteCmd } from "../src/web/discord.ts";
 import { renderGuestUiHtml } from "../src/web/ui.ts";
 
 interface ControlledFakeChild {
@@ -961,12 +961,12 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
       },
       {
         output: "Forwarding https://demo.example.test?mode=live\n",
-        expected: "https://demo.example.test?mode=live",
+        expected: "https://demo.example.test/?mode=live",
         id: "s-direct-query",
       },
       {
         output: "Forwarding https://demo.example.test:8443?mode=live&room=42\n",
-        expected: "https://demo.example.test:8443?mode=live&room=42",
+        expected: "https://demo.example.test:8443/?mode=live&room=42",
         id: "s-port-query",
       },
     ];
@@ -1013,7 +1013,7 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
       }) as unknown as typeof spawn,
     });
     const handleSplitQuery = await adapterSplitQuery.start({ localPort: 4173, streamId: "s-split-query" });
-    expect(handleSplitQuery.publicUrl).toBe("https://demo.example.test?mode=live");
+    expect(handleSplitQuery.publicUrl).toBe("https://demo.example.test/?mode=live");
     await handleSplitQuery.close();
 
     // Skips invalid out-of-range port URLs and resolves the next valid URL.
@@ -1035,108 +1035,61 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
     await handleInvalidPort.close();
   });
 
-  test("extracts HTTPS URLs with fragments directly after authority, port, path, or query including split before #", async () => {
-    const cases: Array<{ output: string; expected: string; id: string }> = [
-      {
-        output: "Forwarding https://demo.example.test#viewer\n",
-        expected: "https://demo.example.test#viewer",
-        id: "s-direct-fragment",
-      },
-      {
-        output: "Forwarding https://demo.example.test:8443#viewer\n",
-        expected: "https://demo.example.test:8443#viewer",
-        id: "s-port-fragment",
-      },
-      {
-        output: "Forwarding https://demo.example.test/live#viewer\n",
-        expected: "https://demo.example.test/live#viewer",
-        id: "s-path-fragment",
-      },
-      {
-        output: "Forwarding https://demo.example.test?mode=live#viewer\n",
-        expected: "https://demo.example.test?mode=live#viewer",
-        id: "s-query-fragment",
-      },
-      {
-        output: "Forwarding https://demo.example.test/live?mode=live#viewer\n",
-        expected: "https://demo.example.test/live?mode=live#viewer",
-        id: "s-path-query-fragment",
-      },
-      {
-        output: "Visit (https://demo.example.test#viewer).\n",
-        expected: "https://demo.example.test#viewer",
-        id: "s-framed-direct-fragment",
-      },
+  test("rejects HTTPS URLs with fragments directly after authority, port, path, or query including split before # and redacts fragments in diagnostics", async () => {
+    const cases: Array<{ output: string; id: string }> = [
+      { output: "Forwarding https://demo.example.test#viewer\n", id: "s-direct-fragment" },
+      { output: "Forwarding https://demo.example.test:8443#viewer\n", id: "s-port-fragment" },
+      { output: "Forwarding https://demo.example.test/live#viewer\n", id: "s-path-fragment" },
+      { output: "Forwarding https://demo.example.test?mode=live#viewer\n", id: "s-query-fragment" },
+      { output: "Forwarding https://demo.example.test/live?mode=live#viewer\n", id: "s-path-query-fragment" },
+      { output: "Visit (https://demo.example.test#viewer).\n", id: "s-framed-direct-fragment" },
     ];
 
-    for (const { output, expected, id } of cases) {
+    for (const { output, id } of cases) {
       const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
       const adapter = new CommandTunnelAdapter({
         commandTemplate: "synthetic-tunnel --port {port}",
-        startupTimeoutMs: 2000,
+        startupTimeoutMs: 120,
         spawnImpl: (() => {
-          setTimeout(() => fake.stdout.write(output), 5);
+          setTimeout(() => {
+            fake.stdout.write(output);
+            fake.emitExit(1, null);
+          }, 5);
           return fake.proc;
         }) as unknown as typeof spawn,
       });
 
-      const handle = await adapter.start({ localPort: 4173, streamId: id });
-      expect(handle.publicUrl).toBe(expected);
-      await handle.close();
+      let caught: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: id });
+      } catch (err) {
+        caught = err as Error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught!.message).toMatch(/\[REDACTED:(?:QUERY|FRAGMENT)\]/);
+      expect(caught!.message).not.toContain("#viewer");
     }
 
-    // Coalesces announcement split across chunks immediately before '#'.
+    // Coalesces announcement split across chunks immediately before '#' and still rejects it instead of publishing prefix.
     const fakeSplitBeforeHash = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapterSplitBeforeHash = new CommandTunnelAdapter({
       commandTemplate: "synthetic-tunnel --port {port}",
-      startupTimeoutMs: 2000,
+      startupTimeoutMs: 150,
       spawnImpl: (() => {
         setTimeout(() => fakeSplitBeforeHash.stdout.write("Forwarding https://demo.example.test"), 5);
-        setTimeout(() => fakeSplitBeforeHash.stdout.write("#viewer\n"), 20);
+        setTimeout(() => {
+          fakeSplitBeforeHash.stdout.write("#viewer\n");
+          fakeSplitBeforeHash.emitExit(1, null);
+        }, 20);
         return fakeSplitBeforeHash.proc;
       }) as unknown as typeof spawn,
     });
-    const handleSplitBeforeHash = await adapterSplitBeforeHash.start({
-      localPort: 4173,
-      streamId: "s-split-before-hash",
-    });
-    expect(handleSplitBeforeHash.publicUrl).toBe("https://demo.example.test#viewer");
-    await handleSplitBeforeHash.close();
-
-    // Also coalesces split immediately before '#' after port and immediately after '#'.
-    const fakeSplitPortHash = createControlledFakeChild({ exitOnTermDelayMs: 5 });
-    const adapterSplitPortHash = new CommandTunnelAdapter({
-      commandTemplate: "synthetic-tunnel --port {port}",
-      startupTimeoutMs: 2000,
-      spawnImpl: (() => {
-        setTimeout(() => fakeSplitPortHash.stdout.write("https://demo.example.test:8443"), 5);
-        setTimeout(() => fakeSplitPortHash.stdout.write("#viewer\n"), 20);
-        return fakeSplitPortHash.proc;
-      }) as unknown as typeof spawn,
-    });
-    const handleSplitPortHash = await adapterSplitPortHash.start({
-      localPort: 4173,
-      streamId: "s-split-port-hash",
-    });
-    expect(handleSplitPortHash.publicUrl).toBe("https://demo.example.test:8443#viewer");
-    await handleSplitPortHash.close();
-
-    const fakeSplitAfterHash = createControlledFakeChild({ exitOnTermDelayMs: 5 });
-    const adapterSplitAfterHash = new CommandTunnelAdapter({
-      commandTemplate: "synthetic-tunnel --port {port}",
-      startupTimeoutMs: 2000,
-      spawnImpl: (() => {
-        setTimeout(() => fakeSplitAfterHash.stdout.write("https://demo.example.test#"), 5);
-        setTimeout(() => fakeSplitAfterHash.stdout.write("viewer\n"), 20);
-        return fakeSplitAfterHash.proc;
-      }) as unknown as typeof spawn,
-    });
-    const handleSplitAfterHash = await adapterSplitAfterHash.start({
-      localPort: 4173,
-      streamId: "s-split-after-hash",
-    });
-    expect(handleSplitAfterHash.publicUrl).toBe("https://demo.example.test#viewer");
-    await handleSplitAfterHash.close();
+    await expect(
+      adapterSplitBeforeHash.start({
+        localPort: 4173,
+        streamId: "s-split-before-hash",
+      }),
+    ).rejects.toThrow(/#\[REDACTED:FRAGMENT\]/);
   });
 
   test("does not consume closing/framing punctuation or trailing sentence periods into URL path or query", async () => {
@@ -1468,15 +1421,17 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
     const cases = [
       {
         publicUrl: "https://demo.example.test?mode=live",
+        expectedShareUrl: "https://demo.example.test/?mode=live",
         expectedContextUrl: "https://demo.example.test/context.md?mode=live",
       },
       {
         publicUrl: "https://demo.example.test:8443/prefix?mode=live",
+        expectedShareUrl: "https://demo.example.test:8443/prefix?mode=live",
         expectedContextUrl: "https://demo.example.test:8443/prefix/context.md?mode=live",
       },
     ];
 
-    for (const { publicUrl, expectedContextUrl } of cases) {
+    for (const { publicUrl, expectedShareUrl, expectedContextUrl } of cases) {
       // Direct Discord helper check.
       const discordMsg = formatDiscordShareMessage({
         shareUrl: publicUrl,
@@ -1525,7 +1480,7 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
           shareUrl: string;
           discordShareText: string;
         };
-        expect(hostState.shareUrl).toBe(publicUrl);
+        expect(hostState.shareUrl).toBe(expectedShareUrl);
         expect(hostState.discordShareText).toContain(expectedContextUrl);
         expect(hostState.discordShareText).not.toContain("?mode=live/context.md");
 
@@ -1537,7 +1492,7 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
           shareUrl: string;
           discordShareText: string | null;
         };
-        expect(shareState.shareUrl).toBe(publicUrl);
+        expect(shareState.shareUrl).toBe(expectedShareUrl);
         expect(shareState.discordShareText).toContain(expectedContextUrl);
         expect(shareState.discordShareText).not.toContain("?mode=live/context.md");
       } finally {
@@ -1579,15 +1534,17 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
         const cases = [
           {
             tunnelUrl: "https://demo.example.test?mode=live",
+            expectedShareUrl: "https://demo.example.test/?mode=live",
             expectedContextUrl: "https://demo.example.test/context.md?mode=live",
           },
           {
             tunnelUrl: "https://demo.example.test:8443/prefix?route=blue&region=jp",
+            expectedShareUrl: "https://demo.example.test:8443/prefix?route=blue&region=jp",
             expectedContextUrl: "https://demo.example.test:8443/prefix/context.md?route=blue&region=jp",
           },
         ];
 
-        for (const { tunnelUrl, expectedContextUrl } of cases) {
+        for (const { tunnelUrl, expectedShareUrl, expectedContextUrl } of cases) {
           const proc = realSpawn(
             process.execPath,
             [
@@ -1644,14 +1601,14 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
               watchCommand: string;
               envLiteralsArmed: number;
             };
-            expect(payload.shareUrl).toBe(tunnelUrl);
+            expect(payload.shareUrl).toBe(expectedShareUrl);
             expect(payload.contextUrl).toBe(expectedContextUrl);
             expect(payload.hostMetaPath).toBe(join(fakeWorkspace, ".peekfeed", "host.json"));
             expect(payload.guestAgentPrompt).toContain(expectedContextUrl);
             expect(payload.discordShareText).toContain(expectedContextUrl);
             expect(payload.contextUrl).not.toContain("?mode=live/context.md");
-            expect(payload.mcpCommand).toBe(`bun run src/cli.ts mcp ${quotePosixShellArg(tunnelUrl)}`);
-            expect(payload.watchCommand).toBe(`bun run src/cli.ts watch ${quotePosixShellArg(tunnelUrl)} --json`);
+            expect(payload.mcpCommand).toBe(`bun run src/cli.ts mcp ${quotePosixShellArg(expectedShareUrl)}`);
+            expect(payload.watchCommand).toBe(`bun run src/cli.ts watch ${quotePosixShellArg(expectedShareUrl)} --json`);
             expect(payload.envLiteralsArmed).toBe(1);
             // Metadata was written in the isolated synthetic workspace, leaving the outside synthetic directory untouched.
             expect(existsSync(join(fakeWorkspace, ".peekfeed", "host.json"))).toBe(true);
@@ -1720,30 +1677,40 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
     expect(multiUrl.searchParams.getAll("tag")).toEqual(["a", "b"]);
   });
 
-  test("guest UI inline appendSharePath replaces colliding token/afterSeq while preserving routing params", () => {
-    const html = renderGuestUiHtml({ shareUrl: "https://demo.example.test?route=edge1&token=stale" });
-    const match = html.match(/function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/);
-    expect(match).not.toBeNull();
-    const appendSharePath = new Function(`${match![0]}; return appendSharePath;`)() as (
-      urlStr: string,
-      suffixPath: string,
-      extraQuery?: string,
-    ) => string;
+  test("guest UI inline buildGuestShareEndpointUrl replaces colliding token/afterSeq while preserving routing params", () => {
+    const extractHelper = (shareUrl: string) => {
+      const html = renderGuestUiHtml({ shareUrl });
+      const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+      const startIdx = scriptBody.indexOf("function getAdvertisedMountPath(");
+      const endIdx = scriptBody.indexOf("function isCrossShellSafeArg(");
+      expect(startIdx).toBeGreaterThan(-1);
+      expect(endIdx).toBeGreaterThan(startIdx);
+      const block = scriptBody.slice(startIdx, endIdx);
+      return new Function(
+        "baseUrl",
+        "window",
+        "location",
+        "document",
+        `${block}\nreturn buildGuestShareEndpointUrl;`,
+      )(
+        shareUrl,
+        { location: { origin: new URL(shareUrl).origin, href: shareUrl } },
+        { origin: new URL(shareUrl).origin, href: shareUrl },
+        { body: { dataset: { shareUrl } } },
+      ) as (endpointPath: string, extraParams?: Record<string, string | undefined>) => string;
+    };
 
     const ctxUrl = new URL(
-      appendSharePath(
-        "https://demo.example.test?route=edge1&token=stale-tok",
-        "/context.md",
-        "token=fresh-tok",
-      ),
+      extractHelper("https://demo.example.test?route=edge1&token=stale-tok")("/context.md", {
+        token: "fresh-tok",
+      }),
     );
     expect(ctxUrl.pathname).toBe("/context.md");
     expect(ctxUrl.searchParams.get("route")).toBe("edge1");
     expect(ctxUrl.searchParams.getAll("token")).toEqual(["fresh-tok"]);
 
     const eventsUrl = new URL(
-      appendSharePath(
-        "https://demo.example.test?route=edge1&afterSeq=0",
+      extractHelper("https://demo.example.test?route=edge1&afterSeq=0")(
         "/api/stream/events?afterSeq=99",
       ),
     );
@@ -2925,7 +2892,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     expect(autoRun.fetchCalls).toContain("https://proxy.example.test/prefix/api/knock?route=blue");
     expect(autoRun.fetchCalls).toContain("https://proxy.example.test/prefix/api/stream/status?route=blue");
     expect(autoRun.fetchCalls).toContain(
-      "https://proxy.example.test/prefix/api/stream/events?route=blue&afterSeq=0&limit=500&waitMs=0",
+      "https://proxy.example.test/prefix/api/stream/events?route=blue&afterSeq=0&limit=500",
     );
     expect(autoRun.eventSourceUrls).toEqual([
       "https://proxy.example.test/prefix/api/stream/sse?route=blue&token=tok-routed-1",
@@ -2948,7 +2915,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       "https://proxy.example.test/prefix/api/knock/g-route-1/status?route=blue&token=stale&afterSeq=99",
     );
     expect(manualRun.fetchCalls).toContain(
-      "https://proxy.example.test/prefix/api/stream/events?route=blue&token=stale&afterSeq=0&limit=500&waitMs=0",
+      "https://proxy.example.test/prefix/api/stream/events?route=blue&token=stale&afterSeq=0&limit=500",
     );
     expect(manualRun.eventSourceUrls).toEqual([
       "https://proxy.example.test/prefix/api/stream/sse?route=blue&token=tok%27special%261",
@@ -2999,7 +2966,8 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       }) as unknown as typeof spawn,
     });
     const cmdHandle = await cmdAdapter.start({ localPort: 4173, streamId: "s-qslash" });
-    expect(cmdHandle.publicUrl).toBe(querySlashUrl);
+    const canonicalQuerySlashUrl = "https://demo.example.test/?route=team/";
+    expect(cmdHandle.publicUrl).toBe(canonicalQuerySlashUrl);
     await cmdHandle.close();
 
     // 3. PeekfeedSidecarServer (constructor & setPublicBaseUrl)
@@ -3017,7 +2985,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     });
     expect(sidecar.shareUrl).toBe("https://demo.example.test/prefix/?route=team/");
     sidecar.setPublicBaseUrl(querySlashUrl);
-    expect(sidecar.shareUrl).toBe(querySlashUrl);
+    expect(sidecar.shareUrl).toBe(canonicalQuerySlashUrl);
 
     // 4. RemoteHttpStreamClient (src/mcp/server.ts)
     const requestedUrls: string[] = [];
@@ -3027,9 +2995,26 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       return new Response(
         JSON.stringify({
           streamId: "s-http-qslash",
+          publisher: { kind: "custom" },
           state: "active",
           admissionMode: "auto",
-          disclosure: { level: "all", includeRawStdout: false },
+          disclosure: {
+            level: "activity_plus_chat",
+            includeRawStdout: false,
+            includeRawFileContent: false,
+            includeSubagentLogs: false,
+            attachmentPolicy: "summary_only",
+            redactPii: true,
+          },
+          allowedGuestViews: ["all"],
+          createdAt: Date.now() - 1000,
+          expiresAt: Date.now() + 60_000,
+          remainingMs: 60_000,
+          viewerCount: 1,
+          pendingKnockCount: 0,
+          activeFiles: [],
+          subagents: [],
+          latestSeq: 0,
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -3048,7 +3033,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       admissionMode: "auto",
       state: "active",
     });
-    expect(discordAuto).toContain("https://demo.example.test?route=team/");
+    expect(discordAuto).toContain("https://demo.example.test/?route=team/");
     expect(discordAuto).toContain("https://demo.example.test/context.md?route=team/");
 
     const discordManualMulti = formatDiscordShareMessage({
@@ -3069,7 +3054,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     );
   });
 
-  test("buildGuestApiUrl preserves page origin on //-prefixed paths and preserves /team/live and /team/guest mounts", () => {
+  test("buildGuestRuntimeUrl preserves page origin on //-prefixed paths and preserves /team/live and /team/guest mounts", () => {
     const evalGuestApiUrl = (opts: {
       locationHref: string;
       shareUrl: string;
@@ -3079,18 +3064,11 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     }): string => {
       const html = renderGuestUiHtml({ shareUrl: opts.shareUrl, pagePath: opts.pagePath });
       const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
-      const normMatch = scriptBody.match(/function normalizeBaseUrl\(urlStr\) \{[\s\S]*?\n    \}/);
-      const appendMatch = scriptBody.match(
-        /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
-      );
-      const resolveMatch = scriptBody.match(/function resolveGuestApiBaseUrl\(\) \{[\s\S]*?\n    \}/);
-      const buildMatch = scriptBody.match(
-        /function buildGuestApiUrl\(endpointPath, extraQuery\) \{[\s\S]*?\n    \}/,
-      );
-      expect(normMatch).not.toBeNull();
-      expect(appendMatch).not.toBeNull();
-      expect(resolveMatch).not.toBeNull();
-      expect(buildMatch).not.toBeNull();
+      const startIdx = scriptBody.indexOf("function getAdvertisedMountPath(");
+      const endIdx = scriptBody.indexOf("function isCrossShellSafeArg(");
+      expect(startIdx).toBeGreaterThan(-1);
+      expect(endIdx).toBeGreaterThan(startIdx);
+      const helperBlock = scriptBody.slice(startIdx, endIdx);
 
       const locUrl = new URL(opts.locationHref);
       const fakeLocation = {
@@ -3112,16 +3090,16 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         "location",
         "document",
         `const baseUrl = "${opts.shareUrl.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}";
-        ${normMatch![0]}
-        ${appendMatch![0]}
-        ${resolveMatch![0]}
-        ${buildMatch![0]}
-        return buildGuestApiUrl;`,
+        ${helperBlock}
+        return buildGuestRuntimeUrl;`,
       )({ location: fakeLocation }, fakeLocation, fakeDoc) as (
         endpointPath: string,
-        extraQuery?: string,
+        extraParams?: Record<string, string | undefined>,
       ) => string;
-      return fn(opts.endpointPath, opts.extraQuery);
+      const extraParams: Record<string, string> | undefined = opts.extraQuery
+        ? Object.fromEntries(new URLSearchParams(opts.extraQuery).entries())
+        : undefined;
+      return fn(opts.endpointPath, extraParams);
     };
 
     // Finding 1: //-prefixed paths must NEVER become protocol-relative cross-origin URLs.
@@ -6001,12 +5979,14 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       try {
         const realAdapter = new CommandTunnelAdapter({
           commandTemplate: [
-            `echo "$PPID" > '${leaderPidFile}'`,
-            `echo "$$" > '${childPidFile}'`,
+            `echo "$$" > '${leaderPidFile}'`,
+            `(exec sleep 30 >/dev/null 2>&1) &`,
+            `echo "$!" > '${childPidFile}'`,
             `echo 'https://real-retry-esrch.example.test'`,
-            `exec sleep 30 >/dev/null 2>&1`,
-          ].join("; "),
+            `wait`,
+          ].join("\n"),
           startupTimeoutMs: 5000,
+          spawnImpl: realSpawn,
           terminateOptions: { termGraceMs: 100, killWaitMs: 100 },
         });
         const realHandle = await realAdapter.start({ localPort: 4173, streamId: "s-real-esrch" });
@@ -7863,7 +7843,7 @@ describe("Astra review regression tests (Windows taskkill retryability, relative
       {
         id: "s-dq-bang",
         chunks: ['"https://demo.example.test/?route=blue!"\n'],
-        expected: "https://demo.example.test?route=blue!",
+        expected: "https://demo.example.test/?route=blue!",
       },
       {
         id: "s-json-bang",
@@ -7873,12 +7853,12 @@ describe("Astra review regression tests (Windows taskkill retryability, relative
       {
         id: "s-sq-bang",
         chunks: ["URL='https://demo.example.test/?route=blue!'\n"],
-        expected: "https://demo.example.test?route=blue!",
+        expected: "https://demo.example.test/?route=blue!",
       },
       {
         id: "s-bt-bang",
         chunks: ["Ready: `https://demo.example.test/?route=blue!`\n"],
-        expected: "https://demo.example.test?route=blue!",
+        expected: "https://demo.example.test/?route=blue!",
       },
       {
         id: "s-dq-trailing-punct-set",
@@ -7893,23 +7873,23 @@ describe("Astra review regression tests (Windows taskkill retryability, relative
       {
         id: "s-dq-chunk-split-before-close-quote",
         chunks: ['{"url":"https://demo.example.test/?route=blue!', '"}'],
-        expected: "https://demo.example.test?route=blue!",
+        expected: "https://demo.example.test/?route=blue!",
       },
       {
         id: "s-dq-chunk-split-before-bang",
         chunks: ['{"url":"https://demo.example.test/?route=blue', '!"}'],
-        expected: "https://demo.example.test?route=blue!",
+        expected: "https://demo.example.test/?route=blue!",
       },
       {
         id: "s-dq-custom-pattern-consuming-quote",
         chunks: ['"https://demo.example.test/?route=blue!"\n'],
-        expected: "https://demo.example.test?route=blue!",
+        expected: "https://demo.example.test/?route=blue!",
         urlPattern: /https:\/\/\S+/,
       },
       {
         id: "s-unquoted-sentence-bang-still-trimmed",
         chunks: ["Visit https://demo.example.test/?route=blue!\n"],
-        expected: "https://demo.example.test?route=blue",
+        expected: "https://demo.example.test/?route=blue",
       },
       {
         id: "s-quoted-sentence-not-quoted-url-still-trimmed",
@@ -8892,8 +8872,23 @@ describe("Astra PR #26 review hardening (TUI shutdown, verifyPublicInfo, MCP ban
           JSON.stringify({
             streamId: "s-mcp-banner-test",
             title: "Synthetic MCP Banner Test",
+            publisher: { kind: "custom" },
             state: "active",
-            disclosure: { level: "activity_plus_chat" },
+            admissionMode: "auto",
+            disclosure: {
+              level: "activity_plus_chat",
+              includeRawStdout: false,
+              includeRawFileContent: false,
+              includeSubagentLogs: false,
+              attachmentPolicy: "summary_only",
+              redactPii: true,
+            },
+            allowedGuestViews: ["all"],
+            createdAt: Date.now() - 1000,
+            expiresAt: Date.now() + 60_000,
+            remainingMs: 60_000,
+            viewerCount: 1,
+            pendingKnockCount: 0,
             latestSeq: 3,
             activeFiles: [],
             subagents: [],
@@ -9280,63 +9275,61 @@ describe("Astra re-review regression tests (TUI startup cleanup/rollback and raw
       appendUrlPath("https://demo.example.test/prefix?", "/api/stream/events?afterSeq=1&limit=20"),
     ).toBe("https://demo.example.test/prefix/api/stream/events?afterSeq=1&limit=20");
 
-    // 2. Browser inline appendSharePath and buildGuestApiUrl preserve exact raw query bytes.
+    // 2. Browser inline buildGuestShareEndpointUrl and buildGuestRuntimeUrl preserve exact raw query bytes.
     const html = renderGuestUiHtml({
       shareUrl: "https://demo.example.test/prefix?route=a%20b&sig=x%2Fy",
       pagePath: "/",
     });
     const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
-    const normMatch = scriptBody.match(/function normalizeBaseUrl\(urlStr\) \{[\s\S]*?\n    \}/);
-    const appendMatch = scriptBody.match(
-      /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
-    );
-    const resolveMatch = scriptBody.match(/function resolveGuestApiBaseUrl\(\) \{[\s\S]*?\n    \}/);
-    const buildMatch = scriptBody.match(
-      /function buildGuestApiUrl\(endpointPath, extraQuery\) \{[\s\S]*?\n    \}/,
-    );
-    expect(normMatch).not.toBeNull();
-    expect(appendMatch).not.toBeNull();
-    expect(resolveMatch).not.toBeNull();
-    expect(buildMatch).not.toBeNull();
+    const startIdx = scriptBody.indexOf("function getAdvertisedMountPath(");
+    const endIdx = scriptBody.indexOf("function isCrossShellSafeArg(");
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const helperBlock = scriptBody.slice(startIdx, endIdx);
 
-    const appendSharePath = new Function(`${appendMatch![0]}; return appendSharePath;`)() as (
-      urlStr: string,
-      suffixPath: string,
-      extraQuery?: string,
-    ) => string;
+    const makeBrowserHelpers = (shareUrl: string, locHref: string) => {
+      const locParsed = new URL(locHref);
+      const fakeLoc = {
+        href: locParsed.href,
+        origin: locParsed.origin,
+        pathname: locParsed.pathname,
+        search: locParsed.search,
+      };
+      return new Function(
+        "baseUrl",
+        "window",
+        "location",
+        "document",
+        `${helperBlock}\nreturn { buildGuestShareEndpointUrl, buildGuestRuntimeUrl };`,
+      )(
+        shareUrl,
+        { location: fakeLoc },
+        fakeLoc,
+        { body: { dataset: { shareUrl, pagePath: "/" } } },
+      ) as {
+        buildGuestShareEndpointUrl: (ep: string, extra?: Record<string, string | undefined>) => string;
+        buildGuestRuntimeUrl: (ep: string, extra?: Record<string, string | undefined>) => string;
+      };
+    };
 
     expect(
-      appendSharePath(
+      makeBrowserHelpers(
         "https://demo.example.test/prefix?route=a%20b&sig=x%2Fy#frag",
-        "/api/stream/events",
-        "afterSeq=5&limit=50",
-      ),
+        "https://demo.example.test/prefix?route=a%20b&sig=x%2Fy",
+      ).buildGuestShareEndpointUrl("/api/stream/events", { afterSeq: "5", limit: "50" }),
     ).toBe("https://demo.example.test/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=5&limit=50");
 
     expect(
-      appendSharePath(
+      makeBrowserHelpers(
         "https://demo.example.test/prefix?route=a%20b&afterSeq=0&sig=x%2Fy",
-        "/api/stream/events?afterSeq=12#ignored",
-        "?limit=25",
-      ),
+        "https://demo.example.test/prefix?route=a%20b&afterSeq=0&sig=x%2Fy",
+      ).buildGuestShareEndpointUrl("/api/stream/events?afterSeq=12#ignored", { limit: "25" }),
     ).toBe("https://demo.example.test/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=12&limit=25");
 
     const locHref = "https://demo.example.test/prefix?route=a%20b&sig=x%2Fy";
-    const locParsed = new URL(locHref);
-    const buildGuestApiUrl = new Function(
-      "baseUrl",
-      "window",
-      "location",
-      "document",
-      `${normMatch![0]}\n${appendMatch![0]}\n${resolveMatch![0]}\n${buildMatch![0]}\nreturn buildGuestApiUrl;`,
-    )(
-      locHref,
-      { location: { href: locParsed.href, origin: locParsed.origin, pathname: locParsed.pathname, search: locParsed.search } },
-      { href: locParsed.href, origin: locParsed.origin, pathname: locParsed.pathname, search: locParsed.search },
-      { body: { dataset: { shareUrl: locHref, pagePath: "/" } } },
-    ) as (endpointPath: string, extraQuery?: string) => string;
+    const { buildGuestRuntimeUrl } = makeBrowserHelpers(locHref, locHref);
 
-    expect(buildGuestApiUrl("/api/stream/events", "afterSeq=9&limit=30")).toBe(
+    expect(buildGuestRuntimeUrl("/api/stream/events", { afterSeq: "9", limit: "30" })).toBe(
       "https://demo.example.test/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=9&limit=30",
     );
 
@@ -9399,7 +9392,7 @@ describe("Astra re-review regression tests (TUI startup cleanup/rollback and raw
         "/prefix/api/knock?route=a%20b&sig=x%2Fy",
         "/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=0&limit=50",
         "/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=5&limit=25",
-        "/prefix/api/stream/search?route=a%20b&sig=x%2Fy&q=alpha+beta",
+        "/prefix/api/stream/search?route=a%20b&sig=x%2Fy&q=alpha+beta&limit=200",
       ]);
     } finally {
       await new Promise<void>((r) => gatewayServer.close(() => r()));
@@ -10201,60 +10194,64 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
       ),
     ).toBe("https://demo.example.test/prefix/api/stream/events?&r=a&&limit=1");
 
-    // 2. Browser inline appendSharePath preserves consecutive, leading, and trailing empty segments.
+    // 2. Browser inline buildGuestShareEndpointUrl preserves consecutive, leading, and trailing empty segments.
     const html = renderGuestUiHtml({
       shareUrl: "https://demo.example.test/prefix?r=a&&sig=b",
       pagePath: "/",
     });
     const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
-    const appendMatch = scriptBody.match(
-      /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
-    );
-    expect(appendMatch).not.toBeNull();
-    const appendSharePath = new Function(`${appendMatch![0]}; return appendSharePath;`)() as (
+    const startIdx = scriptBody.indexOf("function getAdvertisedMountPath(");
+    const endIdx = scriptBody.indexOf("function isCrossShellSafeArg(");
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const helperBlock = scriptBody.slice(startIdx, endIdx);
+    const runShareEndpoint = (
       urlStr: string,
       suffixPath: string,
-      extraQuery?: string,
-    ) => string;
+      extraParams?: Record<string, string | undefined>,
+    ): string => {
+      const origin = new URL(urlStr).origin;
+      const fn = new Function(
+        "baseUrl",
+        "window",
+        "location",
+        "document",
+        `${helperBlock}\nreturn buildGuestShareEndpointUrl;`,
+      )(
+        urlStr,
+        { location: { origin, href: urlStr } },
+        { origin, href: urlStr },
+        { body: { dataset: { shareUrl: urlStr, pagePath: "/" } } },
+      ) as (ep: string, extra?: Record<string, string | undefined>) => string;
+      return fn(suffixPath, extraParams);
+    };
 
     expect(
-      appendSharePath(
-        "https://demo.example.test/prefix?r=a&&sig=b",
-        "/api/stream/events",
-        "limit=1",
-      ),
+      runShareEndpoint("https://demo.example.test/prefix?r=a&&sig=b", "/api/stream/events", {
+        limit: "1",
+      }),
     ).toBe("https://demo.example.test/prefix/api/stream/events?r=a&&sig=b&limit=1");
 
     expect(
-      appendSharePath(
+      runShareEndpoint(
         "https://demo.example.test/prefix?r=a&&afterSeq=0&sig=b",
         "/api/stream/events?afterSeq=5",
-        "limit=1",
+        { limit: "1" },
       ),
     ).toBe("https://demo.example.test/prefix/api/stream/events?r=a&&sig=b&afterSeq=5&limit=1");
 
     expect(
-      appendSharePath(
-        "https://demo.example.test/prefix?&r=a",
-        "/api/stream/events",
-        "limit=1",
-      ),
+      runShareEndpoint("https://demo.example.test/prefix?&r=a", "/api/stream/events", { limit: "1" }),
     ).toBe("https://demo.example.test/prefix/api/stream/events?&r=a&limit=1");
 
     expect(
-      appendSharePath(
-        "https://demo.example.test/prefix?r=a&",
-        "/api/stream/events",
-        "limit=1",
-      ),
+      runShareEndpoint("https://demo.example.test/prefix?r=a&", "/api/stream/events", { limit: "1" }),
     ).toBe("https://demo.example.test/prefix/api/stream/events?r=a&&limit=1");
 
     expect(
-      appendSharePath(
-        "https://demo.example.test/prefix?&r=a&",
-        "/api/stream/events",
-        "limit=1",
-      ),
+      runShareEndpoint("https://demo.example.test/prefix?&r=a&", "/api/stream/events", {
+        limit: "1",
+      }),
     ).toBe("https://demo.example.test/prefix/api/stream/events?&r=a&&limit=1");
 
     // 3. End-to-end HTTP gateway enforcing exact `r=a&&sig=b` routing bytes across knock + pagination.
@@ -10972,34 +10969,37 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
               commandShell: string;
               mcpCommand: string;
               watchCommand: string;
-              mcpCommands: { posix: string; powershell: string; cmd: string };
-              watchCommands: { posix: string; powershell: string; cmd: string };
+              commands: {
+                posix: { mcpCommand: string; watchCommand: string };
+                powershell: { mcpCommand: string; watchCommand: string } | null;
+                cmd: { mcpCommand: string; watchCommand: string } | null;
+              };
             };
-            expect(payload.commandShell).toBe(detectHostShell());
-            expect(payload.mcpCommand).toBe(payload.mcpCommands[detectHostShell()]);
-            expect(payload.watchCommand).toBe(payload.watchCommands[detectHostShell()]);
+            expect(payload.commandShell).toBe(tunnelUrl === plainUrl ? "any" : detectHostShell());
+            expect(payload.mcpCommand).toBe(payload.commands[detectHostShell()]!.mcpCommand);
+            expect(payload.watchCommand).toBe(payload.commands[detectHostShell()]!.watchCommand);
             if (tunnelUrl === plainUrl) {
               // Plain URL must NOT be wrapped in single quotes that break cmd.exe.
               expect(payload.mcpCommand).toBe(`bun run src/cli.ts mcp ${plainUrl}`);
               expect(payload.watchCommand).toBe(`bun run src/cli.ts watch ${plainUrl} --json`);
             }
-            expect(parseWithRealPosixSh(payload.mcpCommands.posix)).toEqual(["mcp", tunnelUrl]);
-            expect(simulatePowerShellArgv(payload.mcpCommands.powershell)).toEqual([
+            expect(parseWithRealPosixSh(payload.commands.posix.mcpCommand)).toEqual(["mcp", tunnelUrl]);
+            expect(simulatePowerShellArgv(payload.commands.powershell!.mcpCommand)).toEqual([
               "bun",
               "run",
               "src/cli.ts",
               "mcp",
               tunnelUrl,
             ]);
-            expect(simulateCmdExeSingleCommandArgv(payload.mcpCommands.cmd, syntheticWinEnv)).toEqual([
+            expect(simulateCmdExeSingleCommandArgv(payload.commands.cmd!.mcpCommand, syntheticWinEnv)).toEqual([
               "bun",
               "run",
               "src/cli.ts",
               "mcp",
               tunnelUrl,
             ]);
-            expect(parseWithRealPosixSh(payload.watchCommands.posix)).toEqual(["watch", tunnelUrl, "--json"]);
-            expect(simulateCmdExeSingleCommandArgv(payload.watchCommands.cmd, syntheticWinEnv)).toEqual([
+            expect(parseWithRealPosixSh(payload.commands.posix.watchCommand)).toEqual(["watch", tunnelUrl, "--json"]);
+            expect(simulateCmdExeSingleCommandArgv(payload.commands.cmd!.watchCommand, syntheticWinEnv)).toEqual([
               "bun",
               "run",
               "src/cli.ts",
@@ -11052,7 +11052,7 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
             );
             bannerProc.stdout?.on("data", (chunk: Buffer) => {
               buf += chunk.toString("utf8");
-              if (buf.includes("Windows cmd.exe")) {
+              if (buf.includes("cmd.exe")) {
                 clearTimeout(timer);
                 resolveOut(buf);
               }
@@ -11065,9 +11065,10 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
               rejectOut(new Error(`Banner CLI exited early (${code}). stdout=${buf} stderr=${errBuf}`));
             });
           });
-          expect(bannerOut).toContain("POSIX / PowerShell : bun run src/cli.ts mcp 'https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%'");
+          expect(bannerOut).toContain("  bun run src/cli.ts mcp 'https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%'");
+          expect(bannerOut).toContain("  PowerShell      : bun run src/cli.ts mcp 'https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%'");
           expect(bannerOut).toContain(
-            'Windows cmd.exe    : bun run src/cli.ts mcp "https://demo.example.test/share?r=a"^%"2Fb&sig=c&env="^%"PATH"^%',
+            `  cmd.exe         : bun run src/cli.ts mcp ${shellQuoteCmd(complexUrl)}`,
           );
         } finally {
           bannerProc.kill("SIGTERM");
@@ -11098,17 +11099,17 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       platform?: string;
     }) => {
       const html = renderGuestUiHtml({ shareUrl: opts.shareUrl });
-      expect(html).toContain('id="shell-tabs"');
-      expect(html).toContain('data-shell="posix"');
+      expect(html).toContain('id="mcp-shell-tabs"');
       expect(html).toContain('data-shell="powershell"');
       expect(html).toContain('data-shell="cmd"');
       const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
-      const elements = new Map<string, { textContent: string; classList: { toggle: () => void; add: () => void; remove: () => void }; addEventListener: () => void }>();
+      const elements = new Map<string, { textContent: string; disabled?: boolean; classList: { toggle: () => void; add: () => void; remove: () => void }; addEventListener: () => void }>();
       const getEl = (id: string) => {
         let el = elements.get(id);
         if (!el) {
           el = {
             textContent: "",
+            disabled: false,
             classList: { toggle: () => {}, add: () => {}, remove: () => {} },
             addEventListener: () => {},
           };
@@ -11120,8 +11121,8 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       const instrumented = `${scriptBody}
       if (${JSON.stringify(opts.guestToken ?? null)}) guestToken = ${JSON.stringify(opts.guestToken ?? null)};
       return {
-        getActiveShell: () => activeShell,
-        setActiveShell: (s) => { activeShell = s; },
+        getActiveWindowsShell: () => activeWindowsShell,
+        setActiveWindowsShell: (s) => { activeWindowsShell = s; },
         setActiveTab: (t) => { activeTab = t; },
         updateAgentSheet,
         buildGuestAgentCopyText,
@@ -11166,29 +11167,33 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
         class {},
         class {},
       ) as {
-        getActiveShell: () => string;
-        setActiveShell: (s: string) => void;
+        getActiveWindowsShell: () => string;
+        setActiveWindowsShell: (s: string) => void;
         setActiveTab: (t: string) => void;
         updateAgentSheet: () => void;
-        buildGuestAgentCopyText: () => string;
+        buildGuestAgentCopyText: (preferredShell?: string) => string;
         getCmdText: () => string;
       };
     };
 
     // 3a. Plain URL in Guest UI: defaults to PowerShell on Windows (never expanding `$name`),
     //     and emits no single quotes for plain URLs in any shell!
-    const plainGuest = evalGuestUiCommands({ shareUrl: "https://demo.example.test", platform: "Win32" });
-    expect(plainGuest.getActiveShell()).toBe("powershell");
-    expect(plainGuest.buildGuestAgentCopyText()).toBe("bun run src/cli.ts mcp https://demo.example.test");
-    for (const shell of ["posix", "powershell", "cmd"]) {
-      plainGuest.setActiveShell(shell);
-      plainGuest.setActiveTab("claude");
-      plainGuest.updateAgentSheet();
-      expect(plainGuest.getCmdText()).toBe("claude mcp add peekfeed -- bun run src/cli.ts mcp https://demo.example.test");
-      plainGuest.setActiveTab("cli");
-      plainGuest.updateAgentSheet();
-      expect(plainGuest.getCmdText()).toBe("bun run src/cli.ts watch https://demo.example.test --json");
+    const plainGuestWin = evalGuestUiCommands({ shareUrl: "https://demo.example.test", platform: "Win32" });
+    expect(plainGuestWin.getActiveWindowsShell()).toBe("powershell");
+    expect(plainGuestWin.buildGuestAgentCopyText()).toBe("bun run src/cli.ts mcp https://demo.example.test");
+    for (const shell of ["powershell", "cmd"]) {
+      plainGuestWin.setActiveWindowsShell(shell);
+      plainGuestWin.setActiveTab("claude");
+      plainGuestWin.updateAgentSheet();
+      expect(plainGuestWin.getCmdText()).toBe("claude mcp add peekfeed -- bun run src/cli.ts mcp https://demo.example.test");
+      plainGuestWin.setActiveTab("cli");
+      plainGuestWin.updateAgentSheet();
+      expect(plainGuestWin.getCmdText()).toBe("bun run src/cli.ts watch https://demo.example.test --json");
     }
+    const plainGuestPosix = evalGuestUiCommands({ shareUrl: "https://demo.example.test", platform: "Linux x86_64" });
+    plainGuestPosix.setActiveTab("claude");
+    plainGuestPosix.updateAgentSheet();
+    expect(plainGuestPosix.getCmdText()).toBe("claude mcp add peekfeed -- bun run src/cli.ts mcp https://demo.example.test");
 
     // 3b. Multi-param + percent-encoded URL + special token in Guest UI across all 3 shells.
     const guestUrl = "https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%";
@@ -11198,15 +11203,15 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       guestToken: guestTok,
       platform: "Win32",
     });
-    expect(complexGuest.getActiveShell()).toBe("powershell");
-    complexGuest.setActiveShell("cmd");
-    expect(simulateCmdExeSingleCommandArgv(complexGuest.buildGuestAgentCopyText(), syntheticWinEnv)).toEqual([
+    expect(complexGuest.getActiveWindowsShell()).toBe("powershell");
+    expect(simulateCmdExeSingleCommandArgv(complexGuest.buildGuestAgentCopyText("cmd"), syntheticWinEnv)).toEqual([
       "bun",
       "run",
       "src/cli.ts",
       "mcp",
       guestUrl,
     ]);
+    complexGuest.setActiveWindowsShell("cmd");
     complexGuest.setActiveTab("claude");
     complexGuest.updateAgentSheet();
     expect(simulateCmdExeSingleCommandArgv(complexGuest.getCmdText(), syntheticWinEnv)).toEqual([
@@ -11224,7 +11229,7 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       guestTok,
     ]);
 
-    complexGuest.setActiveShell("powershell");
+    complexGuest.setActiveWindowsShell("powershell");
     complexGuest.updateAgentSheet();
     expect(simulatePowerShellArgv(complexGuest.getCmdText(), syntheticWinEnv)).toEqual([
       "claude",
@@ -11241,15 +11246,20 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       guestTok,
     ]);
 
-    complexGuest.setActiveShell("posix");
-    complexGuest.setActiveTab("cli");
-    complexGuest.updateAgentSheet();
-    expect(complexGuest.getCmdText()).toBe(`bun run src/cli.ts watch '${guestUrl}' --json`);
+    const complexGuestPosix = evalGuestUiCommands({
+      shareUrl: guestUrl,
+      guestToken: guestTok,
+      platform: "Linux x86_64",
+    });
+    complexGuestPosix.setActiveTab("cli");
+    complexGuestPosix.updateAgentSheet();
+    expect(complexGuestPosix.getCmdText()).toBe(`bun run src/cli.ts watch '${guestUrl}' --json`);
     if (process.platform !== "win32") {
-      expect(parseWithRealPosixSh(complexGuest.getCmdText())).toEqual(["watch", guestUrl, "--json"]);
+      expect(parseWithRealPosixSh(complexGuestPosix.getCmdText())).toEqual(["watch", guestUrl, "--json"]);
     }
 
     // 3c. Guest UI with delayed-expansion `!PF_ROUTE!` and PowerShell `$name` in URL + token.
+    //     cmd.exe refuses `!` (unsafe under delayed expansion) and falls back to PowerShell.
     const delayedUrl = "https://demo.example.test/share?route=!PF_ROUTE!&user=$name&env=%PATH%";
     const delayedTok = "tok!PF_ROUTE!$name'1";
     const delayedGuest = evalGuestUiCommands({
@@ -11257,8 +11267,7 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       guestToken: delayedTok,
       platform: "Win32",
     });
-    // Default Windows shell in Guest UI is PowerShell so `$name` and `!PF_ROUTE!` stay literal.
-    expect(delayedGuest.getActiveShell()).toBe("powershell");
+    expect(delayedGuest.getActiveWindowsShell()).toBe("powershell");
     expect(simulatePowerShellArgv(delayedGuest.buildGuestAgentCopyText(), syntheticWinEnv)).toEqual([
       "bun",
       "run",
@@ -11266,45 +11275,11 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       "mcp",
       delayedUrl,
     ]);
-    delayedGuest.setActiveShell("cmd");
-    expect(
-      simulateCmdExeSingleCommandArgv(delayedGuest.buildGuestAgentCopyText(), syntheticWinEnv, {
-        delayedExpansion: true,
-      }),
-    ).toEqual(["bun", "run", "src/cli.ts", "mcp", delayedUrl]);
-    expect(
-      simulateCmdExeSingleCommandArgv(delayedGuest.buildGuestAgentCopyText(), syntheticWinEnv, {
-        delayedExpansion: false,
-      }),
-    ).toEqual(["bun", "run", "src/cli.ts", "mcp", delayedUrl]);
+    delayedGuest.setActiveWindowsShell("cmd");
     delayedGuest.setActiveTab("claude");
     delayedGuest.updateAgentSheet();
-    const delayedClaudeCmd = delayedGuest.getCmdText();
-    expect(delayedClaudeCmd).not.toContain("!");
-    expect(delayedClaudeCmd).not.toContain("$");
-    expect(
-      simulateCmdExeSingleCommandArgv(delayedClaudeCmd, syntheticWinEnv, {
-        delayedExpansion: true,
-      }),
-    ).toEqual([
-      "claude",
-      "mcp",
-      "add",
-      "peekfeed",
-      "--",
-      "bun",
-      "run",
-      "src/cli.ts",
-      "mcp",
-      delayedUrl,
-      "--token",
-      delayedTok,
-    ]);
-    expect(
-      simulateCmdExeSingleCommandArgv(delayedClaudeCmd, syntheticWinEnv, {
-        delayedExpansion: false,
-      }),
-    ).toEqual([
+    expect(delayedGuest.getActiveWindowsShell()).toBe("powershell");
+    expect(simulatePowerShellArgv(delayedGuest.getCmdText(), syntheticWinEnv)).toEqual([
       "claude",
       "mcp",
       "add",
@@ -11320,11 +11295,14 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     ]);
     delayedGuest.setActiveTab("cli");
     delayedGuest.updateAgentSheet();
-    expect(
-      simulateCmdExeSingleCommandArgv(delayedGuest.getCmdText(), syntheticWinEnv, {
-        delayedExpansion: true,
-      }),
-    ).toEqual(["bun", "run", "src/cli.ts", "watch", delayedUrl, "--json"]);
+    expect(simulatePowerShellArgv(delayedGuest.getCmdText(), syntheticWinEnv)).toEqual([
+      "bun",
+      "run",
+      "src/cli.ts",
+      "watch",
+      delayedUrl,
+      "--json",
+    ]);
 
     // 4. Discord manual message & HTTP /context.md 403 body.
     const discordComplex = formatDiscordShareMessage({
@@ -11332,9 +11310,10 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       admissionMode: "manual",
       state: "active",
     });
-    expect(discordComplex).toContain(`MCP接続 (sh/PowerShell): \`bun run src/cli.ts mcp '${guestUrl}'\``);
+    expect(discordComplex).toContain(`MCP接続: \`bun run src/cli.ts mcp '${guestUrl}'\``);
+    expect(discordComplex).toContain(`MCP接続 (PowerShell): \`bun run src/cli.ts mcp '${guestUrl}'\``);
     expect(discordComplex).toContain(
-      `MCP接続 (cmd.exe): \`bun run src/cli.ts mcp ${quoteCmdShellArg(guestUrl)}\``,
+      `MCP接続 (cmd.exe): \`bun run src/cli.ts mcp ${shellQuoteCmd(guestUrl)}\``,
     );
 
     const plainSession = new SharedStreamSession({
@@ -11377,8 +11356,9 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       const res = await fetch(`${startedRouted.localUrl}/context.md`);
       expect(res.status).toBe(403);
       const body = await res.text();
-      expect(body).toContain(`POSIX / PowerShell : peekfeed mcp '${guestUrl}'`);
-      expect(body).toContain(`Windows cmd.exe    : peekfeed mcp ${quoteCmdShellArg(guestUrl)}`);
+      expect(body).toContain(`peekfeed mcp '${guestUrl}'`);
+      expect(body).toContain(`Windows (PowerShell): peekfeed mcp '${guestUrl}'`);
+      expect(body).toContain(`Windows (cmd.exe): peekfeed mcp ${shellQuoteCmd(guestUrl)}`);
     } finally {
       await routedSidecar.close();
     }
@@ -12456,7 +12436,7 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
       }).structuredContent;
       expect(latestStructured.events.map((e) => e.seq)).toEqual([16, 17, 18, 19, 20]);
       expect(latestStructured.nextCursor).toBe(20);
-      expect(receivedRequestUrls[0]).toBe("/api/stream/events?route=blue&q=stale&limit=5");
+      expect(receivedRequestUrls[0]).toBe("/api/stream/events?route=blue&limit=5&q=stale");
 
       // 2b. Share URL with afterSeq=999 & waitMs=25000: omitted cursor must STILL return latest page
       //     immediately (not empty [] and not hanging for 25s).
@@ -12508,7 +12488,7 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
         structuredContent: { events: Array<{ seq: number }>; nextCursor: number };
       }).structuredContent;
       expect(forwardStructured.events.map((e) => e.seq)).toEqual([11, 12, 13]);
-      expect(receivedRequestUrls[3]).toBe("/api/stream/events?route=blue&q=stale&afterSeq=10&limit=3");
+      expect(receivedRequestUrls[3]).toBe("/api/stream/events?route=blue&afterSeq=10&limit=3&q=stale");
 
       // 2e. peek_search overrides inherited q while preserving route=blue.
       const searchResp = await handleMcpJsonRpcRequest(
@@ -12529,7 +12509,7 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
       expect(searchStructured.count).toBe(1);
       expect(searchStructured.events[0]?.seq).toBe(19);
       expect(receivedRequestUrls[4]).toBe(
-        "/api/stream/search?route=blue&afterSeq=10&limit=1&waitMs=25000&q=needle-target",
+        "/api/stream/search?route=blue&afterSeq=10&limit=200&waitMs=25000&q=needle-target",
       );
     } finally {
       await new Promise<void>((resolveClose) => gatewayServer.close(() => resolveClose()));
@@ -12828,23 +12808,20 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
     }
   });
 
-  test("Finding 2: Browser backlog requests send waitMs=0 and strip inherited waitMs/afterSeq/limit while preserving routing params", async () => {
-    // 1. Unit check on guest UI buildGuestApiUrl with raw/encoded waitMs & empty routing segments.
-    const evalGuestApiUrl = (locationHref: string, endpointPath: string, extraQuery?: string) => {
+  test("Finding 2: Browser backlog requests strip inherited waitMs/afterSeq/limit while preserving routing params", async () => {
+    // 1. Unit check on guest UI buildGuestRuntimeUrl with raw/encoded waitMs & empty routing segments.
+    const evalGuestApiUrl = (
+      locationHref: string,
+      endpointPath: string,
+      extraParams?: Record<string, string | undefined>,
+    ) => {
       const html = renderGuestUiHtml({ shareUrl: locationHref, pagePath: "/" });
       const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
-      const normMatch = scriptBody.match(/function normalizeBaseUrl\(urlStr\) \{[\s\S]*?\n    \}/);
-      const appendMatch = scriptBody.match(
-        /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
-      );
-      const resolveMatch = scriptBody.match(/function resolveGuestApiBaseUrl\(\) \{[\s\S]*?\n    \}/);
-      const buildMatch = scriptBody.match(
-        /function buildGuestApiUrl\(endpointPath, extraQuery\) \{[\s\S]*?\n    \}/,
-      );
-      expect(normMatch).not.toBeNull();
-      expect(appendMatch).not.toBeNull();
-      expect(resolveMatch).not.toBeNull();
-      expect(buildMatch).not.toBeNull();
+      const startIdx = scriptBody.indexOf("function getAdvertisedMountPath(");
+      const endIdx = scriptBody.indexOf("function isCrossShellSafeArg(");
+      expect(startIdx).toBeGreaterThan(-1);
+      expect(endIdx).toBeGreaterThan(startIdx);
+      const helperBlock = scriptBody.slice(startIdx, endIdx);
 
       const locUrl = new URL(locationHref);
       const fakeLoc = {
@@ -12858,23 +12835,23 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
         "window",
         "location",
         "document",
-        `${normMatch![0]}\n${appendMatch![0]}\n${resolveMatch![0]}\n${buildMatch![0]}\nreturn buildGuestApiUrl;`,
+        `${helperBlock}\nreturn buildGuestRuntimeUrl;`,
       )(
         locationHref,
         { location: fakeLoc },
         fakeLoc,
         { body: { dataset: { shareUrl: locationHref, pagePath: "/" } } },
-      ) as (ep: string, extra?: string) => string;
-      return fn(endpointPath, extraQuery);
+      ) as (ep: string, extra?: Record<string, string | undefined>) => string;
+      return fn(endpointPath, extraParams);
     };
 
     expect(
-      evalGuestApiUrl(
-        "https://demo.example.test/?route=blue&waitMs=25000",
-        "/api/stream/events",
-        "afterSeq=0&limit=500&waitMs=0",
-      ),
-    ).toBe("https://demo.example.test/api/stream/events?route=blue&afterSeq=0&limit=500&waitMs=0");
+      evalGuestApiUrl("https://demo.example.test/?route=blue&waitMs=25000", "/api/stream/events", {
+        afterSeq: "0",
+        limit: "500",
+        waitMs: undefined,
+      }),
+    ).toBe("https://demo.example.test/api/stream/events?route=blue&afterSeq=0&limit=500");
 
     expect(
       evalGuestApiUrl(
@@ -12887,7 +12864,7 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
       evalGuestApiUrl(
         "https://demo.example.test/prefix?route=blue&afterSeq=99&waitMs=25000",
         "/api/stream/sse",
-        "token=synthetic-guest-tok",
+        { token: "synthetic-guest-tok" },
       ),
     ).toBe("https://demo.example.test/prefix/api/stream/sse?route=blue&waitMs=25000&token=synthetic-guest-tok");
 
@@ -13083,7 +13060,7 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
         expect(backlogRes.timedOut).toBeUndefined();
         expect(backlogElapsed).toBeLessThan(2_000);
         expect(receivedRequestUrls).toEqual([
-          "/api/stream/events?route=blue&afterSeq=0&limit=500&waitMs=0",
+          "/api/stream/events?route=blue&afterSeq=0&limit=500",
         ]);
 
         // Verify incremental poll with omitted waitMs also does NOT inherit waitMs=25000.
@@ -15991,7 +15968,7 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
       admissionMode: "auto",
       state: "active",
     });
-    expect(discordMsg).toContain(`閲覧: ${signedRoomUrl}`);
+    expect(discordMsg).toContain(`閲覧: <${signedRoomUrl}>`);
     expect(discordMsg).toContain("https://demo.example/room/context.md?sig=fixture");
     expect(discordMsg).not.toContain("/room//context.md");
 
@@ -16003,9 +15980,26 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
       return new Response(
         JSON.stringify({
           streamId: "stream-room-slash-http",
+          publisher: { kind: "custom" },
           state: "active",
           admissionMode: "auto",
-          disclosure: { level: "all", includeRawStdout: false },
+          disclosure: {
+            level: "activity_plus_chat",
+            includeRawStdout: false,
+            includeRawFileContent: false,
+            includeSubagentLogs: false,
+            attachmentPolicy: "summary_only",
+            redactPii: true,
+          },
+          allowedGuestViews: ["all"],
+          createdAt: Date.now() - 1000,
+          expiresAt: Date.now() + 60_000,
+          remainingMs: 60_000,
+          viewerCount: 1,
+          pendingKnockCount: 0,
+          activeFiles: [],
+          subagents: [],
+          latestSeq: 0,
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -16018,24 +16012,27 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
       globalThis.fetch = origFetch;
     }
 
-    // 7. Browser Guest UI inline normalizeBaseUrl + appendSharePath stay consistent.
+    // 7. Browser Guest UI inline buildGuestShareEndpointUrl joins /context.md cleanly without double slashes.
     const html = renderGuestUiHtml({ shareUrl: signedRoomUrl });
     const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
-    const normMatch = scriptBody.match(/function normalizeBaseUrl\(urlStr\) \{[\s\S]*?\n    \}/);
-    const appendMatch = scriptBody.match(
-      /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
-    );
-    expect(normMatch).not.toBeNull();
-    expect(appendMatch).not.toBeNull();
-    const browserHelpers = new Function(
-      `${normMatch![0]}\n${appendMatch![0]}\nreturn { normalizeBaseUrl, appendSharePath };`,
-    )() as {
-      normalizeBaseUrl: (u: string) => string;
-      appendSharePath: (u: string, suffix: string, extra?: string) => string;
-    };
-    expect(browserHelpers.normalizeBaseUrl(signedRoomUrl)).toBe(signedRoomUrl);
-    expect(browserHelpers.normalizeBaseUrl("https://demo.example/")).toBe("https://demo.example");
-    expect(browserHelpers.appendSharePath(signedRoomUrl, "/context.md")).toBe(
+    const startIdx = scriptBody.indexOf("function getAdvertisedMountPath(");
+    const endIdx = scriptBody.indexOf("function isCrossShellSafeArg(");
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const helperBlock = scriptBody.slice(startIdx, endIdx);
+    const buildShareEndpoint = new Function(
+      "baseUrl",
+      "window",
+      "location",
+      "document",
+      `${helperBlock}\nreturn buildGuestShareEndpointUrl;`,
+    )(
+      signedRoomUrl,
+      { location: { origin: "https://demo.example", href: signedRoomUrl } },
+      { origin: "https://demo.example", href: signedRoomUrl },
+      { body: { dataset: { shareUrl: signedRoomUrl } } },
+    ) as (ep: string, extra?: Record<string, string | undefined>) => string;
+    expect(buildShareEndpoint("/context.md")).toBe(
       "https://demo.example/room/context.md?sig=fixture",
     );
   });

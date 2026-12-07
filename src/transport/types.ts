@@ -6,9 +6,40 @@ export interface TransportHandle {
   close(): Promise<void>;
 }
 
+export interface PendingTransportHandle {
+  close: () => Promise<void>;
+}
+
 export interface TransportTeardownError extends Error {
   teardownFailed?: boolean;
   retryCleanup?: () => Promise<void>;
+  pendingHandle?: PendingTransportHandle;
+  teardownError?: unknown;
+}
+
+export type TransportErrorWithPendingHandle = Error & {
+  pendingHandle?: PendingTransportHandle;
+  teardownError?: unknown;
+  teardownFailed?: boolean;
+  retryCleanup?: () => Promise<void>;
+};
+
+export interface TransportStartOptions {
+  localPort: number;
+  streamId: string;
+  expectedLocalPort?: number;
+  /** Optional abort signal to cancel and tear down an in-flight startup. */
+  signal?: AbortSignal;
+  /**
+   * Invoked as soon as a child process is spawned so callers retain a callable
+   * retry handle if startup abort/failure teardown rejects before a handle is returned.
+   */
+  onSpawnedCleanup?: (cleanup: () => Promise<void>) => void | Promise<void>;
+  /**
+   * Optional callback invoked as soon as the underlying tunnel process is spawned,
+   * before startup finishes, so callers can register cleanup immediately.
+   */
+  onPendingHandle?: (handle: PendingTransportHandle) => void | Promise<void>;
 }
 
 /**
@@ -18,15 +49,5 @@ export interface TransportTeardownError extends Error {
  */
 export interface StreamTransportAdapter {
   readonly mode: TransportMode;
-  start(options: {
-    localPort: number;
-    streamId: string;
-    expectedLocalPort?: number;
-    signal?: AbortSignal;
-    /**
-     * Invoked as soon as a child process is spawned so callers retain a callable
-     * retry handle if startup abort/failure teardown rejects before a handle is returned.
-     */
-    onSpawnedCleanup?: (cleanup: () => Promise<void>) => void;
-  }): Promise<TransportHandle>;
+  start(options: TransportStartOptions): Promise<TransportHandle>;
 }

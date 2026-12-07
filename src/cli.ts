@@ -28,27 +28,57 @@ import { parseExactStatId, type FileStatId } from "./adapters/stat-id.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
 import { WorkspaceSensorAdapter } from "./adapters/workspace-sensor.ts";
+import type { GuestAdmissionState } from "./core/admission.ts";
 import {
   DEFAULT_TTL_MS,
   type AdmissionMode,
   type DisclosureLevel,
+  type ProjectedStreamEvent,
   type RawAgentEvent,
   type StreamFreshness,
+  type StreamLifecycleState,
 } from "./core/model.ts";
 import { SharedStreamSession } from "./core/stream.ts";
-import {
-  appendUrlPath,
-  buildShellCommands,
-  detectHostShell,
-  formatLabeledShellCommands,
-  formatSafeUrlForLog,
-} from "./core/url.ts";
 import {
   resolveLocalHostConnection,
   servePublisherMcpOverStdio,
 } from "./mcp/publisher-server.ts";
-import { RemoteHttpStreamClient, serveMcpOverStdio } from "./mcp/server.ts";
+import {
+  buildEndpointUrl,
+  createTokenScrubber,
+  MAX_REMOTE_ERROR_BYTES,
+  MAX_REMOTE_RESPONSE_BYTES,
+  parseProjectedStreamEvent,
+  readBoundedResponseText,
+  RemoteHttpStreamClient,
+  ResponseTooLargeError,
+  serveMcpOverStdio,
+} from "./mcp/server.ts";
 import { EnvLiteralMasker, loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
+import {
+  cleanupShareResourcesWithGetters,
+  createSafeShutdownTrigger,
+  createShareShutdownController,
+  createShutdownHandler,
+  createTransportStartupTracker,
+  type GetterShareCleanupTargets,
+  type ShareShutdownController,
+  type ShareShutdownControllerOptions,
+  type SignalTarget,
+  type TransportStartupTracker,
+} from "./cli-shutdown-compat.ts";
+
+export {
+  createSafeShutdownTrigger,
+  createShareShutdownController,
+  createShutdownHandler,
+  createTransportStartupTracker,
+  type GetterShareCleanupTargets,
+  type ShareShutdownController,
+  type ShareShutdownControllerOptions,
+  type SignalTarget,
+  type TransportStartupTracker,
+};
 import {
   defaultLauncherControlFilePath,
   readLauncherControlFile,
@@ -56,7 +86,6 @@ import {
 import {
   DEFAULT_HOST_FILE,
   publishHostMetadata,
-  resolveHostMetadataPath,
 } from "./server/host-meta.ts";
 import {
   parseFlexibleDurationMs,
@@ -69,11 +98,131 @@ import {
   ensureCloudflaredBinary,
   resolveCloudflaredBinary,
   type TransportHandle,
-  type TransportTeardownError,
 } from "./transport/index.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
-import { formatDiscordShareMessage } from "./web/discord.ts";
+import {
+  canShellQuoteCmd,
+  canShellQuotePowerShell,
+  deriveDefaultContextUrl,
+  formatDiscordShareMessage,
+  isCrossShellSafeArg,
+  isWindowsDualShellSafeArg,
+  shellQuoteCmd,
+  shellQuotePosix,
+  shellQuotePowerShell,
+  shellQuoteWindows,
+} from "./web/discord.ts";
 import { renderLauncherPickerHtml } from "./web/picker-ui.ts";
+
+export type CliCommandShell = "any" | "posix" | "windows" | "powershell" | "cmd" | "unsupported";
+
+export interface ShareCliCommandPair {
+  mcpCommand: string;
+  watchCommand: string;
+}
+
+export interface ShareCliCommands {
+  mcpCommand: string | null;
+  watchCommand: string | null;
+  needsShellQuoting: boolean;
+  commandShell: CliCommandShell;
+  posix: ShareCliCommandPair;
+  powershell: ShareCliCommandPair | null;
+  cmd: ShareCliCommandPair | null;
+}
+
+export function formatShareCliCommands(
+  shareUrl: string,
+  options?: { token?: string; platform?: NodeJS.Platform },
+): ShareCliCommands {
+  const platform = options?.platform ?? process.platform;
+  const token = options?.token;
+  const needsShellQuoting =
+    !isCrossShellSafeArg(shareUrl) || (token !== undefined && !isCrossShellSafeArg(token));
+
+  const buildPair = (quote: (arg: string) => string): ShareCliCommandPair => {
+    const quotedShareUrl = quote(shareUrl);
+    const tokenFlag = token ? ` --token ${quote(token)}` : "";
+    return {
+      mcpCommand: `bun run src/cli.ts mcp ${quotedShareUrl}${tokenFlag}`,
+      watchCommand: `bun run src/cli.ts watch ${quotedShareUrl} --json`,
+    };
+  };
+
+  const posix = buildPair(shellQuotePosix);
+  const powershellSupported =
+    canShellQuotePowerShell(shareUrl) && (token === undefined || canShellQuotePowerShell(token));
+  const powershell = powershellSupported ? buildPair(shellQuotePowerShell) : null;
+  const cmdSupported =
+    canShellQuoteCmd(shareUrl) && (token === undefined || canShellQuoteCmd(token));
+  const cmd = cmdSupported ? buildPair(shellQuoteCmd) : null;
+  const isDualSafeWindows =
+    isWindowsDualShellSafeArg(shareUrl) &&
+    (token === undefined || isWindowsDualShellSafeArg(token));
+  const commandShell: CliCommandShell = !needsShellQuoting
+    ? "any"
+    : platform !== "win32"
+      ? "posix"
+      : isDualSafeWindows
+        ? "windows"
+        : powershell
+          ? "powershell"
+          : cmd
+            ? "cmd"
+            : "unsupported";
+  const primary: ShareCliCommandPair | null =
+    platform === "win32"
+      ? isDualSafeWindows
+        ? buildPair(shellQuoteWindows)
+        : powershell ?? cmd
+      : posix;
+
+  return {
+    mcpCommand: primary?.mcpCommand ?? null,
+    watchCommand: primary?.watchCommand ?? null,
+    needsShellQuoting,
+    commandShell,
+    posix,
+    powershell,
+    cmd,
+  };
+}
+
+export function formatShareMcpOutputLines(
+  safeCommands: ShareCliCommands,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const lines: string[] = [];
+  if (!safeCommands.needsShellQuoting) {
+    lines.push(`  ${safeCommands.mcpCommand ?? safeCommands.posix.mcpCommand}`);
+  } else if (platform === "win32") {
+    if (safeCommands.commandShell === "windows" && safeCommands.mcpCommand) {
+      lines.push(`  ${safeCommands.mcpCommand}`);
+    } else {
+      if (safeCommands.powershell) {
+        lines.push(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
+      }
+      if (safeCommands.cmd) {
+        lines.push(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);
+      }
+      if (!safeCommands.powershell && !safeCommands.cmd) {
+        lines.push(
+          "  (Paste-ready Windows shell command suppressed due to unsafe characters; pass the URL directly.)",
+        );
+      }
+    }
+    lines.push(`  POSIX sh        : ${safeCommands.posix.mcpCommand}`);
+  } else {
+    lines.push(`  ${safeCommands.mcpCommand ?? safeCommands.posix.mcpCommand}`);
+    if (safeCommands.powershell) {
+      lines.push(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
+    }
+    if (safeCommands.cmd) {
+      lines.push(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);
+    }
+  }
+  return lines;
+}
 
 export function formatBindAnnouncement(bound: { agent: string; title: string }): string {
   const safeAgent = sanitizeTerminalText(bound.agent).trim() || "session";
@@ -81,8 +230,29 @@ export function formatBindAnnouncement(bound: { agent: string; title: string }):
   return `[peekfeed] Bound to ${safeAgent} session: ${safeTitle}`;
 }
 
+export function formatRedactedShareUrlForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.origin ||
+      parsed.origin === "null"
+    ) {
+      return "[redacted-url]";
+    }
+    return sanitizeTerminalText(parsed.origin);
+  } catch {
+    return "[redacted-url]";
+  }
+}
+
 export function isValidWatchSeq(seq: unknown): seq is number {
   return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0;
+}
+
+function sanitizeAndScrubToken(value: string, token: string): string {
+  const scrub = (text: string): string => (token ? text.split(token).join("[REDACTED]") : text);
+  return scrub(sanitizeTerminalText(scrub(value)));
 }
 
 /**
@@ -112,13 +282,17 @@ function formatWatchTimestamp(ts: unknown): string {
   return "--:--:--";
 }
 
-export function formatWatchEventLine(ev: unknown): string {
+export function formatWatchEventLine(
+  ev: unknown,
+  scrub: (value: string) => string = (value) => value,
+): string {
+  const sanitize = (value: string): string => scrub(sanitizeTerminalText(scrub(value)));
   const record = ev && typeof ev === "object" ? (ev as Record<string, unknown>) : {};
-  const time = sanitizeTerminalText(formatWatchTimestamp(record.ts));
+  const time = sanitize(formatWatchTimestamp(record.ts));
   const seq = isValidWatchSeq(record.seq) ? String(record.seq) : "?";
   const kind =
     typeof record.kind === "string"
-      ? sanitizeTerminalText(record.kind).trim() || "unknown"
+      ? sanitize(record.kind).trim() || "unknown"
       : "unknown";
   let rawPayload: string;
   try {
@@ -126,8 +300,8 @@ export function formatWatchEventLine(ev: unknown): string {
   } catch {
     rawPayload = "[unserializable]";
   }
-  const payload = sanitizeTerminalText(rawPayload);
-  return sanitizeTerminalText(`[${time}] #${seq} (${kind}) ${payload}`);
+  const payload = sanitize(rawPayload);
+  return sanitize(`[${time}] #${seq} (${kind}) ${payload}`);
 }
 
 export function parseDurationMs(input: string | undefined, fallback = DEFAULT_TTL_MS): number {
@@ -141,496 +315,6 @@ interface ParsedArgs {
   command: string;
   positionals: string[];
   flags: Record<string, string | boolean>;
-}
-
-export interface ShareCleanupTargets {
-  abortStartup?: () => void;
-  waitForPendingTransport?: () => Promise<void>;
-  getPendingTransportCleanup?: () => (() => Promise<void>) | undefined;
-  clearPendingTransportCleanup?: () => void;
-  getRemoveHostMetadata: () => (() => void) | undefined;
-  clearRemoveHostMetadata: () => void;
-  stopSidecars: () => void;
-  getAdapterStops: () => Array<() => Promise<void> | void>;
-  setAdapterStops: (remaining: Array<() => Promise<void> | void>) => void;
-  getTransportHandle: () => TransportHandle | undefined;
-  clearTransportHandle: () => void;
-  closeGuestSidecar: () => Promise<void>;
-  closeHostServer: () => Promise<void>;
-}
-
-function isTransportTeardownFailure(err: unknown): err is TransportTeardownError {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    (err as { teardownFailed?: unknown }).teardownFailed === true
-  );
-}
-
-export interface TransportStartupTracker {
-  readonly signal: AbortSignal;
-  start(
-    startFn: (
-      signal: AbortSignal,
-      onSpawnedCleanup: (cleanup: () => Promise<void>) => void,
-    ) => Promise<TransportHandle>,
-  ): Promise<TransportHandle>;
-  abortStartup(reason?: Error): void;
-  waitForPendingStart(): Promise<void>;
-  getPendingTransportCleanup(): (() => Promise<void>) | undefined;
-  clearPendingTransportCleanup(): void;
-  getTransportHandle(): TransportHandle | undefined;
-  clearTransportHandle(): void;
-}
-
-/**
- * Tracks an in-flight transport startup so shutdown can abort it, await its internal teardown,
- * and retain a callable retry handle if startup teardown fails before a TransportHandle exists.
- */
-export function createTransportStartupTracker(): TransportStartupTracker {
-  const abortController = new AbortController();
-  let transportHandle: TransportHandle | undefined;
-  let pendingTransportStart: Promise<void> | undefined;
-  let pendingTransportCleanup: (() => Promise<void>) | undefined;
-
-  return {
-    get signal() {
-      return abortController.signal;
-    },
-    abortStartup(reason = new Error("Share startup interrupted")) {
-      if (!abortController.signal.aborted) {
-        abortController.abort(reason);
-      }
-    },
-    waitForPendingStart() {
-      return pendingTransportStart ?? Promise.resolve();
-    },
-    getPendingTransportCleanup() {
-      return pendingTransportCleanup;
-    },
-    clearPendingTransportCleanup() {
-      pendingTransportCleanup = undefined;
-    },
-    getTransportHandle() {
-      return transportHandle;
-    },
-    clearTransportHandle() {
-      transportHandle = undefined;
-    },
-    async start(startFn) {
-      let attemptCleanup: (() => Promise<void>) | undefined;
-      const onSpawnedCleanup = (cleanup: () => Promise<void>) => {
-        attemptCleanup = cleanup;
-        pendingTransportCleanup = cleanup;
-      };
-      const startPromise = startFn(abortController.signal, onSpawnedCleanup);
-      const tracked = startPromise.then(
-        (handle) => {
-          if (!transportHandle) {
-            transportHandle = handle;
-          }
-          if (pendingTransportCleanup === attemptCleanup) {
-            pendingTransportCleanup = undefined;
-          }
-        },
-        (err) => {
-          if (isTransportTeardownFailure(err)) {
-            const retryFn =
-              typeof err.retryCleanup === "function" ? err.retryCleanup : attemptCleanup;
-            pendingTransportCleanup = retryFn ?? (() => Promise.reject(err));
-            throw err;
-          }
-          if (pendingTransportCleanup === attemptCleanup) {
-            pendingTransportCleanup = undefined;
-          }
-        },
-      );
-      // Observe `tracked` so a startup teardown failure without a concurrent shutdown never
-      // emits an unhandled promise rejection.
-      tracked.catch(() => {});
-      pendingTransportStart = tracked;
-      try {
-        const handle = await startPromise;
-        transportHandle = handle;
-        if (pendingTransportCleanup === attemptCleanup) {
-          pendingTransportCleanup = undefined;
-        }
-        return handle;
-      } finally {
-        if (pendingTransportStart === tracked) {
-          pendingTransportStart = undefined;
-        }
-      }
-    },
-  };
-}
-
-/**
- * Attempts every teardown step (startup abort, host metadata cleanup, sidecar termination,
- * pending transport teardown, adapter stops, tunnel transport close, and both HTTP listeners)
- * using settlement so one failure never skips remaining cleanups. Retains failed cleanups for
- * retry and propagates any failure.
- */
-export async function cleanupShareResources(targets: ShareCleanupTargets): Promise<void> {
-  const errors: Error[] = [];
-  const pushError = (err: unknown) => {
-    errors.push(err instanceof Error ? err : new Error(String(err)));
-  };
-
-  if (targets.abortStartup) {
-    try {
-      targets.abortStartup();
-    } catch (err) {
-      pushError(err);
-    }
-  }
-
-  const removeMeta = targets.getRemoveHostMetadata();
-  if (removeMeta) {
-    try {
-      removeMeta();
-      targets.clearRemoveHostMetadata();
-    } catch (err) {
-      pushError(err);
-    }
-  }
-
-  try {
-    targets.stopSidecars();
-  } catch (err) {
-    pushError(err);
-  }
-
-  let pendingStartFailed = false;
-  if (targets.waitForPendingTransport) {
-    try {
-      await targets.waitForPendingTransport();
-    } catch (err) {
-      pendingStartFailed = true;
-      pushError(err);
-    }
-  }
-
-  const stops = targets.getAdapterStops();
-  const transport = targets.getTransportHandle();
-  const pendingTransportCleanup =
-    !transport && !pendingStartFailed ? targets.getPendingTransportCleanup?.() : undefined;
-
-  const [adapterResults, transportResult, pendingCleanupResult, guestResult, hostResult] =
-    await Promise.all([
-      Promise.allSettled(stops.map((stop) => Promise.resolve().then(() => stop()))),
-      transport
-        ? Promise.resolve()
-            .then(() => transport.close())
-            .then(
-              () => ({ status: "fulfilled" as const }),
-              (reason) => ({ status: "rejected" as const, reason }),
-            )
-        : Promise.resolve({ status: "fulfilled" as const }),
-      pendingTransportCleanup
-        ? Promise.resolve()
-            .then(() => pendingTransportCleanup())
-            .then(
-              () => ({ status: "fulfilled" as const }),
-              (reason) => ({ status: "rejected" as const, reason }),
-            )
-        : Promise.resolve({ status: "fulfilled" as const }),
-      Promise.resolve()
-        .then(() => targets.closeGuestSidecar())
-        .then(
-          () => ({ status: "fulfilled" as const }),
-          (reason) => ({ status: "rejected" as const, reason }),
-        ),
-      Promise.resolve()
-        .then(() => targets.closeHostServer())
-        .then(
-          () => ({ status: "fulfilled" as const }),
-          (reason) => ({ status: "rejected" as const, reason }),
-        ),
-    ]);
-
-  const remainingStops: Array<() => Promise<void> | void> = [];
-  for (let i = 0; i < adapterResults.length; i += 1) {
-    const result = adapterResults[i]!;
-    if (result.status === "rejected") {
-      remainingStops.push(stops[i]!);
-      pushError(result.reason);
-    }
-  }
-  targets.setAdapterStops(remainingStops);
-
-  if (transportResult.status === "fulfilled") {
-    if (transport) {
-      targets.clearTransportHandle();
-    }
-  } else {
-    pushError(transportResult.reason);
-  }
-
-  if (pendingCleanupResult.status === "fulfilled") {
-    if (pendingTransportCleanup) {
-      targets.clearPendingTransportCleanup?.();
-    }
-  } else {
-    pushError(pendingCleanupResult.reason);
-  }
-
-  if (guestResult.status === "rejected") {
-    pushError(guestResult.reason);
-  }
-  if (hostResult.status === "rejected") {
-    pushError(hostResult.reason);
-  }
-
-  if (errors.length === 1) {
-    throw errors[0]!;
-  }
-  if (errors.length > 1) {
-    throw new AggregateError(
-      errors,
-      `Teardown failed: ${errors.map((e) => e.message).join("; ")}`,
-    );
-  }
-}
-
-/**
- * Coordinates idempotent shutdown while resetting the in-flight guard on failure so a subsequent
- * call or signal can retry teardown instead of silently dropping it.
- */
-export function createShutdownHandler(options: {
-  beforeCleanup?: () => void;
-  cleanup: () => Promise<void>;
-  onSuccess?: () => void;
-  onFailure?: (error: Error) => void;
-}): () => Promise<void> {
-  let inFlight: Promise<void> | undefined;
-  let completed = false;
-
-  return () => {
-    if (completed) {
-      return Promise.resolve();
-    }
-    if (inFlight) {
-      return inFlight;
-    }
-    const attempt = (async () => {
-      const errors: Error[] = [];
-      const pushError = (err: unknown) => {
-        errors.push(err instanceof Error ? err : new Error(String(err)));
-      };
-      try {
-        options.beforeCleanup?.();
-      } catch (err) {
-        pushError(err);
-      }
-      try {
-        await options.cleanup();
-      } catch (err) {
-        pushError(err);
-      }
-      if (errors.length === 1) {
-        throw errors[0]!;
-      }
-      if (errors.length > 1) {
-        throw new AggregateError(
-          errors,
-          `Shutdown failed: ${errors.map((e) => e.message).join("; ")}`,
-        );
-      }
-      completed = true;
-      options.onSuccess?.();
-    })().catch((err) => {
-      const error = err instanceof Error ? err : new Error(String(err));
-      if (inFlight === attempt) {
-        inFlight = undefined;
-      }
-      options.onFailure?.(error);
-      throw error;
-    });
-    inFlight = attempt;
-    return attempt;
-  };
-}
-
-/**
- * Wraps a shutdown handler so fire-and-forget callbacks (signal handlers, timers, TUI keys)
- * never trigger unhandled promise rejections while keeping retryability intact.
- */
-export function createSafeShutdownTrigger(shutdown: () => Promise<void>): () => void {
-  return () => {
-    void shutdown().catch(() => {
-      // Failure is logged and recorded via onFailure / process.exitCode = 1; guard resets so retry works.
-    });
-  };
-}
-
-export interface SignalTarget {
-  on(event: "SIGINT" | "SIGTERM", listener: () => void): unknown;
-  off(event: "SIGINT" | "SIGTERM", listener: () => void): unknown;
-}
-
-export interface ShareShutdownControllerOptions {
-  beforeCleanup?: () => void;
-  cleanup: () => Promise<void>;
-  isAborted: () => boolean;
-  signalTarget?: SignalTarget;
-  onExit?: (code: number) => void;
-  onSetExitCode?: (code: number) => void;
-  onErrorLog?: (message: string) => void;
-  keepaliveIntervalMs?: number;
-}
-
-export interface ShareShutdownController {
-  readonly shutdown: () => Promise<void>;
-  readonly triggerShutdown: () => void;
-  readonly installSignals: () => void;
-  readonly detachSignals: () => void;
-  readonly hasUnconfirmedTeardown: () => boolean;
-  readonly handleStartupError: (err: unknown) => Promise<{ rethrow: boolean }>;
-  readonly handlePostStartupAbort: () => Promise<void>;
-}
-
-/**
- * Coordinates SIGINT/SIGTERM lifecycle, retryable teardown, and startup-error cleanup so
- * signal handlers and the retained tunnel cleanup handle are NEVER discarded while tunnel
- * termination remains unconfirmed.
- */
-export function createShareShutdownController(
-  options: ShareShutdownControllerOptions,
-): ShareShutdownController {
-  const signalTarget = options.signalTarget ?? process;
-  const onExit = options.onExit ?? ((code: number) => process.exit(code));
-  const onSetExitCode =
-    options.onSetExitCode ??
-    ((code: number) => {
-      process.exitCode = code;
-    });
-  const onErrorLog = options.onErrorLog ?? ((message: string) => console.error(message));
-  const keepaliveIntervalMs = options.keepaliveIntervalMs ?? 60_000;
-
-  let signalsInstalled = false;
-  let startupFailed = false;
-  let startupErrorCleanupActive = false;
-  let unconfirmedTeardown = false;
-  let lastShutdownAttempt: Promise<void> | undefined;
-  let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
-
-  const clearKeepalive = () => {
-    if (keepaliveTimer !== undefined) {
-      clearInterval(keepaliveTimer);
-      keepaliveTimer = undefined;
-    }
-  };
-
-  const ensureKeepalive = () => {
-    if (keepaliveTimer === undefined && keepaliveIntervalMs > 0) {
-      keepaliveTimer = setInterval(() => {}, keepaliveIntervalMs);
-    }
-  };
-
-  const detachSignals = () => {
-    if (!signalsInstalled) {
-      return;
-    }
-    signalsInstalled = false;
-    signalTarget.off("SIGINT", triggerShutdown);
-    signalTarget.off("SIGTERM", triggerShutdown);
-  };
-
-  const shutdown = createShutdownHandler({
-    beforeCleanup: options.beforeCleanup,
-    cleanup: options.cleanup,
-    onSuccess: () => {
-      unconfirmedTeardown = false;
-      clearKeepalive();
-      detachSignals();
-      if (!startupErrorCleanupActive) {
-        onExit(startupFailed ? 1 : 0);
-      }
-    },
-    onFailure: (error) => {
-      unconfirmedTeardown = true;
-      onSetExitCode(1);
-      ensureKeepalive();
-      if (!startupErrorCleanupActive) {
-        onErrorLog(
-          `[peekfeed] Shutdown cleanup failed: ${sanitizeTerminalText(error.message)}`,
-        );
-      }
-    },
-  });
-
-  const triggerShutdown = createSafeShutdownTrigger(() => {
-    const attempt = shutdown();
-    lastShutdownAttempt = attempt;
-    return attempt;
-  });
-
-  const installSignals = () => {
-    if (signalsInstalled) {
-      return;
-    }
-    signalsInstalled = true;
-    signalTarget.on("SIGINT", triggerShutdown);
-    signalTarget.on("SIGTERM", triggerShutdown);
-  };
-
-  const handleStartupError = async (err: unknown): Promise<{ rethrow: boolean }> => {
-    if (options.isAborted()) {
-      await (lastShutdownAttempt ?? shutdown()).catch(() => {
-        // Failure is logged and recorded via onFailure / exitCode = 1; signals remain installed for retry.
-      });
-      return { rethrow: false };
-    }
-
-    startupFailed = true;
-    startupErrorCleanupActive = true;
-    let cleanupErr: unknown;
-    let cleanupFailed = false;
-    try {
-      const attempt = shutdown();
-      lastShutdownAttempt = attempt;
-      await attempt;
-    } catch (caught) {
-      cleanupFailed = true;
-      cleanupErr = caught;
-    } finally {
-      startupErrorCleanupActive = false;
-    }
-
-    if (!cleanupFailed) {
-      // Teardown is confirmed and signals were detached in onSuccess; caller may rethrow startup error.
-      return { rethrow: true };
-    }
-
-    // Teardown remains unconfirmed: keep SIGINT/SIGTERM installed and keep the event loop alive
-    // so a subsequent signal/retry can invoke the retained tunnel cleanup handle instead of
-    // propagating to main() -> process.exit(1) and stranding a detached tunnel.
-    const baseMsg = err instanceof Error ? err.message : String(err);
-    const cleanupMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
-    onSetExitCode(1);
-    ensureKeepalive();
-    onErrorLog(
-      `[peekfeed] Error: ${sanitizeTerminalText(baseMsg)}\nCleanup failed: ${sanitizeTerminalText(cleanupMsg)}\n[peekfeed] Tunnel cleanup is still pending; send SIGINT or SIGTERM to retry teardown.`,
-    );
-    return { rethrow: false };
-  };
-
-  const handlePostStartupAbort = async (): Promise<void> => {
-    await (lastShutdownAttempt ?? shutdown()).catch(() => {
-      // Failure is logged and recorded via onFailure / exitCode = 1; signals remain installed for retry.
-    });
-  };
-
-  return {
-    shutdown,
-    triggerShutdown,
-    installSignals,
-    detachSignals,
-    hasUnconfirmedTeardown: () => unconfirmedTeardown,
-    handleStartupError,
-    handlePostStartupAbort,
-  };
 }
 
 const TRUSTED_PEEKFEED_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -771,67 +455,451 @@ Commands:
 `);
 }
 
+const GUEST_ADMISSION_STATES = new Set<string>(["pending", "approved", "denied", "revoked"]);
+const STREAM_LIFECYCLE_STATES = new Set<string>(["active", "expired", "stopped"]);
+
 export async function knockAndWaitForApproval(
   baseUrl: string,
   guestName: string,
   agentName: string,
   log: (msg: string) => void,
+  options?: { pollIntervalMs?: number; timeoutMs?: number },
 ): Promise<{ guestId: string; guestToken: string }> {
-  const knockRes = await fetch(appendUrlPath(baseUrl, "/api/knock"), {
+  const timeoutMs =
+    typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 15_000;
+  const pollIntervalMs =
+    typeof options?.pollIntervalMs === "number" &&
+    Number.isFinite(options.pollIntervalMs) &&
+    options.pollIntervalMs >= 0
+      ? Math.floor(options.pollIntervalMs)
+      : 1000;
+
+  const knockUrl = buildEndpointUrl(baseUrl, "/api/knock");
+  const knockRes = await fetch(knockUrl, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ guestName, agentName }),
     redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!knockRes.ok) {
-    throw new Error(`Knock failed: ${knockRes.status} ${sanitizeTerminalText(await knockRes.text())}`);
+    let errDetail = knockRes.statusText;
+    try {
+      errDetail = await readBoundedResponseText(knockRes, MAX_REMOTE_ERROR_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`Knock failed: ${knockRes.status} response body exceeded size limit`);
+      }
+      // ignore body read failure
+    }
+    throw new Error(`Knock failed: ${knockRes.status} ${sanitizeTerminalText(errDetail)}`);
   }
-  const { guestId, guestToken, state } = (await knockRes.json()) as {
+
+  let knockText: string;
+  try {
+    knockText = await readBoundedResponseText(knockRes, MAX_REMOTE_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new Error(`Knock response exceeded size limit (${knockRes.status})`);
+    }
+    throw new Error(`Invalid JSON response from peekfeed host (${knockRes.status})`);
+  }
+
+  let knockBody: unknown;
+  try {
+    knockBody = JSON.parse(knockText);
+  } catch {
+    throw new Error(`Invalid JSON response from peekfeed host (${knockRes.status})`);
+  }
+  if (
+    !knockBody ||
+    typeof knockBody !== "object" ||
+    Array.isArray(knockBody) ||
+    typeof (knockBody as { guestId?: unknown }).guestId !== "string" ||
+    !(knockBody as { guestId: string }).guestId ||
+    typeof (knockBody as { guestToken?: unknown }).guestToken !== "string" ||
+    !(knockBody as { guestToken: string }).guestToken ||
+    typeof (knockBody as { state?: unknown }).state !== "string" ||
+    !GUEST_ADMISSION_STATES.has((knockBody as { state: string }).state)
+  ) {
+    throw new Error("Invalid JSON response from peekfeed host");
+  }
+  const { guestId, guestToken, state, reason: initialReason } = knockBody as {
     guestId: string;
     guestToken: string;
-    state: string;
+    state: GuestAdmissionState;
+    reason?: unknown;
   };
+  const sanitizeAndScrub = (value: string) => sanitizeAndScrubToken(value, guestToken);
+
   if (state === "approved") {
     log(`[peekfeed] Auto-approved! Connected as "${sanitizeTerminalText(guestName)}".`);
     return { guestId, guestToken };
+  }
+  if (state === "denied" || state === "revoked") {
+    const safeReason =
+      typeof initialReason === "string" && initialReason ? sanitizeAndScrub(initialReason) : "";
+    throw new Error(`Access ${sanitizeAndScrub(state)}${safeReason ? `: ${safeReason}` : ""}`);
   }
   log(
     `[peekfeed] Knocked as "${sanitizeTerminalText(guestName)}" (${sanitizeTerminalText(agentName)}). Waiting for host approval...`,
   );
 
+  const statusUrl = buildEndpointUrl(baseUrl, `/api/knock/${encodeURIComponent(guestId)}/status`);
   while (true) {
-    const statusRes = await fetch(
-      appendUrlPath(baseUrl, `/api/knock/${encodeURIComponent(guestId)}/status`),
-      {
-        headers: { Authorization: `Bearer ${guestToken}` },
+    let statusRes: Response;
+    try {
+      statusRes = await fetch(statusUrl, {
+        headers: { Authorization: `Bearer ${guestToken}`, Accept: "application/json" },
         redirect: "error",
-      },
-    );
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (err instanceof Error) {
+        const safeMessage = sanitizeAndScrub(err.message);
+        if (safeMessage !== err.message) {
+          throw new Error(safeMessage);
+        }
+        throw err;
+      }
+      throw new Error(sanitizeAndScrub(String(err)));
+    }
     if (!statusRes.ok) {
+      try {
+        await readBoundedResponseText(statusRes, MAX_REMOTE_ERROR_BYTES);
+      } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+          throw new Error(
+            `Approval check failed: ${statusRes.status} response body exceeded size limit`,
+          );
+        }
+        // ignore body read failure
+      }
       throw new Error(`Approval check failed: ${statusRes.status}`);
     }
-    const status = (await statusRes.json()) as {
-      state: string;
-      streamState: string;
-      reason?: string;
+    let statusText: string;
+    try {
+      statusText = await readBoundedResponseText(statusRes, MAX_REMOTE_RESPONSE_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`Approval status response exceeded size limit (${statusRes.status})`);
+      }
+      throw new Error(`Invalid JSON response from peekfeed host (${statusRes.status})`);
+    }
+    let statusBody: unknown;
+    try {
+      statusBody = JSON.parse(statusText);
+    } catch {
+      throw new Error(`Invalid JSON response from peekfeed host (${statusRes.status})`);
+    }
+    if (
+      !statusBody ||
+      typeof statusBody !== "object" ||
+      Array.isArray(statusBody) ||
+      typeof (statusBody as { state?: unknown }).state !== "string" ||
+      !GUEST_ADMISSION_STATES.has((statusBody as { state: string }).state) ||
+      typeof (statusBody as { streamState?: unknown }).streamState !== "string" ||
+      !STREAM_LIFECYCLE_STATES.has((statusBody as { streamState: string }).streamState)
+    ) {
+      throw new Error("Invalid JSON response from peekfeed host");
+    }
+    const status = statusBody as {
+      state: GuestAdmissionState;
+      streamState: StreamLifecycleState;
+      reason?: unknown;
     };
+    if (status.streamState !== "active") {
+      throw new Error(`Stream is ${sanitizeAndScrub(status.streamState)}`);
+    }
     if (status.state === "approved") {
       log(`[peekfeed] Approved by host!`);
       return { guestId, guestToken };
     }
     if (status.state === "denied" || status.state === "revoked") {
-      const safeReason = status.reason ? sanitizeTerminalText(status.reason) : "";
-      throw new Error(`Access ${sanitizeTerminalText(status.state)}${safeReason ? `: ${safeReason}` : ""}`);
+      const safeReason =
+        typeof status.reason === "string" && status.reason
+          ? sanitizeAndScrub(status.reason)
+          : "";
+      throw new Error(
+        `Access ${sanitizeAndScrub(status.state)}${safeReason ? `: ${safeReason}` : ""}`,
+      );
     }
-    if (status.streamState !== "active") {
-      throw new Error(`Stream is ${sanitizeTerminalText(status.streamState)}`);
+    if (status.state !== "pending") {
+      throw new Error("Invalid JSON response from peekfeed host");
     }
-    await new Promise((r) => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
 }
 
-export interface RunShareRuntimeOptions {
-  copyToClipboard?: (text: string) => boolean;
+export interface CleanupFailure {
+  resource: string;
+  error: Error;
+}
+
+export interface ShareCleanupTargets {
+  removeHostMetadata?: () => void | Promise<void>;
+  guestSidecar: {
+    stopAndTerminate: (reason: string) => unknown;
+    close: () => Promise<void> | void;
+  };
+  hostServer: {
+    stopAndTerminate: (reason: string) => unknown;
+    close: () => Promise<void> | void;
+  };
+  adapterStops: ReadonlyArray<() => Promise<void> | void>;
+  transportHandle?: { close: () => Promise<void> | void };
+}
+
+export interface ShareShutdownOptions {
+  abortStartup?: () => void;
+  clearExpiryWatcher?: () => void;
+  stopTui?: () => void;
+  cleanup: () => Promise<CleanupFailure[]>;
+  onError?: (message: string) => void;
+  exit?: (code: number) => void;
+  /**
+   * Exit code used once shutdown cleanup succeeds. Can be a number or getter so startup failures
+   * that enter retry-retention still exit non-zero once cleanup eventually succeeds. Defaults to 0.
+   */
+  successExitCode?: number | (() => number);
+  /** Called once cleanup finishes with zero failures, right before `exit(exitCode)`. */
+  onComplete?: (exitCode: number) => void;
+  /**
+   * Called when cleanup fails and the shutdown handle is retained for retry (instead of exiting
+   * immediately and discarding the cleanup handle).
+   */
+  onFailureRetained?: (failures: CleanupFailure[], attempt: number) => void;
+  /**
+   * Optional maximum failed cleanup attempts before forcing `exit(1)`.
+   * Defaults to `Infinity` so failed teardowns always retain the cleanup handle and signal
+   * listeners for retry.
+   */
+  maxFailedAttempts?: number;
+}
+
+function toCleanupError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+export async function cleanupShareResources(
+  targets: ShareCleanupTargets,
+): Promise<CleanupFailure[]>;
+export async function cleanupShareResources(
+  targets: GetterShareCleanupTargets,
+): Promise<void>;
+export async function cleanupShareResources(
+  targets: ShareCleanupTargets | GetterShareCleanupTargets,
+): Promise<CleanupFailure[] | void> {
+  if ("getRemoveHostMetadata" in targets) {
+    return cleanupShareResourcesWithGetters(targets);
+  }
+  const failures: CleanupFailure[] = [];
+
+  const runStep = async (resource: string, fn: (() => unknown) | undefined) => {
+    if (!fn) return;
+    try {
+      await fn();
+    } catch (err) {
+      failures.push({ resource, error: toCleanupError(err) });
+    }
+  };
+
+  await runStep("host metadata", targets.removeHostMetadata);
+  await runStep("guest sidecar stop", () =>
+    targets.guestSidecar.stopAndTerminate("stream_stopped"),
+  );
+  await runStep("host server stop", () =>
+    targets.hostServer.stopAndTerminate("stream_stopped"),
+  );
+
+  const adapterResults = await Promise.allSettled(
+    targets.adapterStops.map((stop) => Promise.resolve().then(() => stop())),
+  );
+  for (let i = 0; i < adapterResults.length; i += 1) {
+    const result = adapterResults[i]!;
+    if (result.status === "rejected") {
+      failures.push({ resource: `adapter[${i}]`, error: toCleanupError(result.reason) });
+    }
+  }
+
+  const closeTasks: Array<{ resource: string; run: () => Promise<void> | void }> = [
+    { resource: "tunnel transport", run: () => targets.transportHandle?.close() },
+    { resource: "guest sidecar close", run: () => targets.guestSidecar.close() },
+    { resource: "host server close", run: () => targets.hostServer.close() },
+  ];
+  const closeResults = await Promise.allSettled(
+    closeTasks.map((task) => Promise.resolve().then(() => task.run())),
+  );
+  for (let i = 0; i < closeResults.length; i += 1) {
+    const result = closeResults[i]!;
+    if (result.status === "rejected") {
+      failures.push({
+        resource: closeTasks[i]!.resource,
+        error: toCleanupError(result.reason),
+      });
+    }
+  }
+
+  return failures;
+}
+
+/**
+ * Stateful retry-safe wrapper around `cleanupShareResources`. Steps that already succeeded are
+ * skipped on subsequent retries, while failed steps (such as a rejecting `transportHandle.close()`)
+ * and newly registered resources remain eligible to retry.
+ */
+export function createShareCleanup(
+  getTargets: () => ShareCleanupTargets,
+): () => Promise<CleanupFailure[]> {
+  const completedSteps = new Set<string>();
+
+  return () => {
+    const current = getTargets();
+    return cleanupShareResources({
+      removeHostMetadata:
+        current.removeHostMetadata && !completedSteps.has("host metadata")
+          ? async () => {
+              await current.removeHostMetadata?.();
+              completedSteps.add("host metadata");
+            }
+          : undefined,
+      guestSidecar: {
+        stopAndTerminate: (reason: string) => {
+          if (completedSteps.has("guest sidecar stop")) return;
+          const res = current.guestSidecar.stopAndTerminate(reason);
+          completedSteps.add("guest sidecar stop");
+          return res;
+        },
+        close: async () => {
+          if (completedSteps.has("guest sidecar close")) return;
+          await current.guestSidecar.close();
+          completedSteps.add("guest sidecar close");
+        },
+      },
+      hostServer: {
+        stopAndTerminate: (reason: string) => {
+          if (completedSteps.has("host server stop")) return;
+          const res = current.hostServer.stopAndTerminate(reason);
+          completedSteps.add("host server stop");
+          return res;
+        },
+        close: async () => {
+          if (completedSteps.has("host server close")) return;
+          await current.hostServer.close();
+          completedSteps.add("host server close");
+        },
+      },
+      adapterStops: current.adapterStops.map((stop, idx) => async () => {
+        const key = `adapter[${idx}]`;
+        if (completedSteps.has(key)) return;
+        await stop();
+        completedSteps.add(key);
+      }),
+      transportHandle:
+        current.transportHandle && !completedSteps.has("tunnel transport")
+          ? {
+              close: async () => {
+                await current.transportHandle?.close();
+                completedSteps.add("tunnel transport");
+              },
+            }
+          : undefined,
+    });
+  };
+}
+
+export function createShareShutdown(options: ShareShutdownOptions): () => Promise<void> {
+  const onError = options.onError ?? ((message: string) => console.error(message));
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  const maxFailedAttempts = options.maxFailedAttempts ?? Number.POSITIVE_INFINITY;
+  let inFlight: Promise<void> | undefined;
+  let completedPromise: Promise<void> | undefined;
+  let failedAttempts = 0;
+
+  return () => {
+    if (completedPromise) return completedPromise;
+    if (inFlight) return inFlight;
+
+    const attemptPromise = (async () => {
+      const failures: CleanupFailure[] = [];
+      try {
+        options.abortStartup?.();
+      } catch (err) {
+        failures.push({ resource: "startup abort", error: toCleanupError(err) });
+      }
+      try {
+        options.clearExpiryWatcher?.();
+      } catch (err) {
+        failures.push({ resource: "expiry watcher", error: toCleanupError(err) });
+      }
+      try {
+        options.stopTui?.();
+      } catch (err) {
+        failures.push({ resource: "tui", error: toCleanupError(err) });
+      }
+      try {
+        failures.push(...(await options.cleanup()));
+      } catch (err) {
+        failures.push({ resource: "cleanup", error: toCleanupError(err) });
+      }
+
+      if (failures.length > 0) {
+        failedAttempts += 1;
+        for (const failure of failures) {
+          onError(
+            `[peekfeed] Shutdown cleanup failed (${failure.resource}): ${sanitizeTerminalText(failure.error.message)}`,
+          );
+        }
+        inFlight = undefined;
+        if (failedAttempts >= maxFailedAttempts) {
+          exit(1);
+          return;
+        }
+        onError(
+          "[peekfeed] Retaining cleanup handle; send SIGINT/SIGTERM (Ctrl+C) again to retry shutdown cleanup.",
+        );
+        options.onFailureRetained?.(failures, failedAttempts);
+        return;
+      }
+
+      const resolvedExitCode =
+        typeof options.successExitCode === "function"
+          ? options.successExitCode()
+          : options.successExitCode;
+      const finalExitCode = typeof resolvedExitCode === "number" ? resolvedExitCode : 0;
+
+      completedPromise = attemptPromise;
+      inFlight = undefined;
+      options.onComplete?.(finalExitCode);
+      exit(finalExitCode);
+    })();
+
+    inFlight = attemptPromise;
+    return attemptPromise;
+  };
+}
+
+export async function handleShareStartupFailure(options: {
+  error: unknown;
+  shutdownTriggeredBySignal: boolean;
+  startupAborted: boolean;
+  activeSignalShutdown?: Promise<void>;
+  markStartupError: (error: Error) => void;
+  shutdown: () => Promise<void>;
+  onError?: (message: string) => void;
+}): Promise<void> {
+  if (options.shutdownTriggeredBySignal || options.startupAborted) {
+    // SIGINT/SIGTERM triggered shutdown during startup; let shutdown() own exit or retry retention.
+    await (options.activeSignalShutdown ?? options.shutdown());
+    return;
+  }
+  const startupFailure = toCleanupError(options.error);
+  options.markStartupError(startupFailure);
+  const onError = options.onError ?? ((message: string) => console.error(message));
+  onError(`[peekfeed] Error: ${sanitizeTerminalText(startupFailure.message)}`);
+  await options.shutdown();
 }
 
 export async function resolveAutoDetectedShareSession(options: {
@@ -1151,6 +1219,10 @@ export async function attachTranscriptShareSource(
   };
 }
 
+export interface RunShareRuntimeOptions {
+  copyToClipboard?: (text: string) => boolean;
+}
+
 export interface RunShareHooks extends RunShareRuntimeOptions {
   discoverOptions?: {
     homeDir?: string;
@@ -1173,7 +1245,7 @@ export interface RunShareHooks extends RunShareRuntimeOptions {
 
 export async function runShare(
   flags: Record<string, string | boolean>,
-  hooks: RunShareHooks = {},
+  hooks?: RunShareHooks,
 ): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
@@ -1225,7 +1297,6 @@ export async function runShare(
   const pollMsFlag = getStringFlag(flags, "poll-ms");
   const pollMs = pollMsFlag !== undefined ? Number(pollMsFlag) : undefined;
   const tunnelMode = getStringFlag(flags, "tunnel") ?? "none";
-  const tunnelBin = getStringFlag(flags, "tunnel-bin");
   const tunnelCmd = getStringFlag(flags, "tunnel-cmd");
   const installTunnel = flags["install-tunnel"] === true;
   const explicitSource = getStringFlag(flags, "source");
@@ -1507,50 +1578,86 @@ export async function runShare(
   const ingestUrl = `${hostStarted.localUrl}/api/host/ingest`;
   const t3IngestUrl = `${ingestUrl}/t3`;
 
-  const transportTracker = createTransportStartupTracker();
-  let adapterStops: Array<() => Promise<void> | void> = [];
+  const startupAbort = new AbortController();
+  let transportHandle: TransportHandle | undefined;
+  let pendingTransportHandle: { close: () => Promise<void> } | undefined;
+  const adapterStops: Array<() => Promise<void> | void> = [];
   let removeHostMetadata: (() => void) | undefined;
   let stopTui: (() => void) | undefined;
   let expiryWatcher: ReturnType<typeof setInterval> | undefined;
+  let retryKeepAlive: ReturnType<typeof setInterval> | undefined;
+
+  const cleanupResources = createShareCleanup(() => ({
+    removeHostMetadata,
+    guestSidecar,
+    hostServer,
+    adapterStops,
+    transportHandle: transportHandle ?? pendingTransportHandle,
+  }));
+
+  const clearRetryKeepAlive = () => {
+    if (retryKeepAlive) {
+      clearInterval(retryKeepAlive);
+      retryKeepAlive = undefined;
+    }
+  };
+
+  let shutdownTriggeredBySignal = false;
+  let activeSignalShutdown: Promise<void> | undefined;
+  let startupError: Error | undefined;
+  const onSignal = () => {
+    shutdownTriggeredBySignal = true;
+    activeSignalShutdown = shutdown();
+    void activeSignalShutdown;
+  };
+  const detachSignalHandlers = () => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  };
+
+  const shutdown = createShareShutdown({
+    abortStartup: () => {
+      if (!startupAbort.signal.aborted) {
+        startupAbort.abort();
+      }
+    },
+    clearExpiryWatcher: () => {
+      if (expiryWatcher) {
+        clearInterval(expiryWatcher);
+        expiryWatcher = undefined;
+      }
+    },
+    stopTui: () => {
+      const stop = stopTui;
+      stopTui = undefined;
+      stop?.();
+    },
+    cleanup: cleanupResources,
+    successExitCode: () => (startupError ? 1 : 0),
+    onComplete: (exitCode) => {
+      clearRetryKeepAlive();
+      detachSignalHandlers();
+      process.exitCode = exitCode;
+    },
+    onFailureRetained: () => {
+      process.exitCode = 1;
+      if (!retryKeepAlive) {
+        // Keep the event loop alive while retaining the cleanup handle so a subsequent
+        // SIGINT/SIGTERM can retry teardown instead of exiting and losing the handle.
+        retryKeepAlive = setInterval(() => {}, 60_000);
+      }
+    },
+  });
+
+  if (!hooks) {
+    // Install signal handlers BEFORE spawning any tunnel so Ctrl+C / SIGTERM during startup
+    // aborts and cleans up in-flight detached tunnel processes instead of exiting and orphaning them.
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+  }
 
   let fatalAdapterError: Error | undefined;
   let onFatalLiveStop: ((err: Error) => void) | undefined;
-
-  const cleanupResources = () =>
-    cleanupShareResources({
-      abortStartup: () => {
-        transportTracker.abortStartup(new Error("Share startup interrupted"));
-      },
-      waitForPendingTransport: () => transportTracker.waitForPendingStart(),
-      getPendingTransportCleanup: () => transportTracker.getPendingTransportCleanup(),
-      clearPendingTransportCleanup: () => {
-        transportTracker.clearPendingTransportCleanup();
-      },
-      getRemoveHostMetadata: () => removeHostMetadata,
-      clearRemoveHostMetadata: () => {
-        removeHostMetadata = undefined;
-      },
-      stopSidecars: () => {
-        const reason =
-          fatalAdapterError instanceof WorkspaceDriftError
-            ? "workspace_drift"
-            : fatalAdapterError
-              ? "source_lost"
-              : "stream_stopped";
-        guestSidecar.stopAndTerminate(reason);
-        hostServer.stopAndTerminate(reason);
-      },
-      getAdapterStops: () => adapterStops,
-      setAdapterStops: (remaining) => {
-        adapterStops = remaining;
-      },
-      getTransportHandle: () => transportTracker.getTransportHandle(),
-      clearTransportHandle: () => {
-        transportTracker.clearTransportHandle();
-      },
-      closeGuestSidecar: () => guestSidecar.close(),
-      closeHostServer: () => hostServer.close(),
-    });
 
   const stopShareForFatalError = (err: Error) => {
     if (fatalAdapterError) return;
@@ -1575,132 +1682,98 @@ export async function runShare(
     onFatalLiveStop?.(err);
   };
 
-  const shutdownController = createShareShutdownController({
-    beforeCleanup: () => {
-      const errors: Error[] = [];
-      const runStep = (fn: () => void) => {
-        try {
-          fn();
-        } catch (err) {
-          errors.push(err instanceof Error ? err : new Error(String(err)));
-        }
-      };
-      runStep(() => transportTracker.abortStartup(new Error("Share shutdown requested")));
-      runStep(() => {
-        if (expiryWatcher) {
-          clearInterval(expiryWatcher);
-          expiryWatcher = undefined;
-        }
-      });
-      runStep(() => {
-        const tuiStop = stopTui;
-        stopTui = undefined;
-        tuiStop?.();
-      });
-      if (errors.length === 1) {
-        throw errors[0]!;
-      }
-      if (errors.length > 1) {
-        throw new AggregateError(
-          errors,
-          `Pre-cleanup failed: ${errors.map((e) => e.message).join("; ")}`,
-        );
-      }
-    },
-    cleanup: cleanupResources,
-    isAborted: () => transportTracker.signal.aborted,
-  });
-  // Install shutdown signal handlers BEFORE launching any detached tunnel process so Ctrl-C /
-  // SIGTERM during startup aborts and awaits full tunnel process-group termination.
-  shutdownController.installSignals();
-
-  const throwIfStartupAborted = () => {
-    if (transportTracker.signal.aborted) {
-      const reason = transportTracker.signal.reason;
-      const err = reason instanceof Error ? reason : new Error("Share startup interrupted");
-      err.name = "AbortError";
-      throw err;
-    }
-  };
-
-  const tunnelLiteralMasker = new EnvLiteralMasker([...envLiterals, hostToken]);
-  const untrustedTunnelDirs =
-    boundWorkspaceDir && boundWorkspaceDir !== workspaceDir
-      ? [workspaceDir, boundWorkspaceDir]
-      : [workspaceDir];
-
-  const hostMetaBaseDir = hooks?.hostMetaBaseDir ?? workspaceDir;
-  let publishedHostMetaPath = resolveHostMetadataPath(hostMetaBaseDir);
-  let readyShareUrl: string | undefined;
+  let shareUrl: string;
+  let contextUrl: string;
+  let guestAgentPrompt: string;
+  let discordShareText: string;
   try {
     verifyCliWorkspacePin();
+    const tunnelLiteralSecretMasker = new EnvLiteralMasker([...envLiterals, hostToken]);
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({
         commandTemplate: tunnelCmd,
         expectedLocalPort: guestStarted.port,
         workspaceRoot: redactionWorkspace,
-        literalSecretMasker: tunnelLiteralMasker,
+        literalSecretMasker: tunnelLiteralSecretMasker,
       });
-      await transportTracker.start((signal, onSpawnedCleanup) =>
-        adapter.start({
-          localPort: guestStarted.port,
-          streamId: session.id,
-          expectedLocalPort: guestStarted.port,
-          signal,
-          onSpawnedCleanup,
-        }),
-      );
+      transportHandle = await adapter.start({
+        localPort: guestStarted.port,
+        streamId: session.id,
+        expectedLocalPort: guestStarted.port,
+        signal: startupAbort.signal,
+        onPendingHandle: (handle) => {
+          pendingTransportHandle = handle;
+        },
+      });
+      pendingTransportHandle = undefined;
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
-      // Never auto-execute cloudflared from an untrusted target --workspace directory;
-      // honor explicit --tunnel-bin overrides as intended.
-      let binaryPath: string | undefined;
-      if (tunnelBin !== undefined) {
-        binaryPath = tunnelBin;
-      } else {
-        binaryPath = resolveCloudflaredBinary({
+      // Never auto-execute cloudflared from an untrusted target --workspace directory.
+      const excludeDirs = [workspaceDir, redactionWorkspace];
+      const tunnelBin = getStringFlag(flags, "tunnel-bin");
+      let binaryPath = resolveCloudflaredBinary({
+        binaryPath: tunnelBin,
+        workspaceDir: TRUSTED_PEEKFEED_ROOT,
+        targetWorkspaceDir: redactionWorkspace,
+        excludeDirs,
+      });
+      if (!binaryPath && installTunnel) {
+        if (startupAbort.signal.aborted) {
+          throw new Error("Share startup aborted");
+        }
+        binaryPath = await ensureCloudflaredBinary({
           workspaceDir: TRUSTED_PEEKFEED_ROOT,
           targetWorkspaceDir: redactionWorkspace,
-          excludeDirs: untrustedTunnelDirs,
+          excludeDirs,
+          signal: startupAbort.signal,
+          onLog: (m) => console.error(sanitizeTerminalText(m)),
         });
-        if (!binaryPath && installTunnel) {
-          binaryPath = await ensureCloudflaredBinary({
-            workspaceDir: TRUSTED_PEEKFEED_ROOT,
-            targetWorkspaceDir: redactionWorkspace,
-            excludeDirs: untrustedTunnelDirs,
-            onLog: (m) => console.error(sanitizeTerminalText(m)),
-            signal: transportTracker.signal,
-          });
-        }
       }
-      throwIfStartupAborted();
+      if (startupAbort.signal.aborted) {
+        throw new Error("Share startup aborted");
+      }
       const adapter = new CloudflareTunnelAdapter({
         binaryPath,
         workspaceDir: TRUSTED_PEEKFEED_ROOT,
         targetWorkspaceDir: redactionWorkspace,
-        excludeDirs: untrustedTunnelDirs,
+        excludeDirs,
         expectedLocalPort: guestStarted.port,
-        literalSecretMasker: tunnelLiteralMasker,
+        literalSecretMasker: tunnelLiteralSecretMasker,
       });
-      await transportTracker.start((signal, onSpawnedCleanup) =>
-        adapter.start({
-          localPort: guestStarted.port,
-          streamId: session.id,
-          expectedLocalPort: guestStarted.port,
-          signal,
-          onSpawnedCleanup,
-        }),
-      );
+      transportHandle = await adapter.start({
+        localPort: guestStarted.port,
+        streamId: session.id,
+        expectedLocalPort: guestStarted.port,
+        signal: startupAbort.signal,
+        onPendingHandle: (handle) => {
+          pendingTransportHandle = handle;
+        },
+      });
+      pendingTransportHandle = undefined;
     } else if (tunnelMode !== "none") {
       throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
     }
 
-    throwIfStartupAborted();
-    verifyCliWorkspacePin();
-    const activeTransport = transportTracker.getTransportHandle();
-    if (activeTransport) {
-      guestSidecar.setPublicBaseUrl(activeTransport.publicUrl);
-      hostServer.setPublicBaseUrl(activeTransport.publicUrl);
+    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+      await (activeSignalShutdown ?? shutdown());
+      return;
     }
+    verifyCliWorkspacePin();
+
+    if (transportHandle) {
+      guestSidecar.setPublicBaseUrl(transportHandle.publicUrl);
+      hostServer.setPublicBaseUrl(transportHandle.publicUrl);
+    }
+
+    // Validate share URL and Discord share formatting BEFORE starting adapters or
+    // publishing host.json so invalid tunnel URLs trigger cleanupResources().
+    shareUrl = guestSidecar.shareUrl;
+    contextUrl = deriveDefaultContextUrl(shareUrl);
+    formatDiscordShareMessage({
+      shareUrl,
+      contextUrl,
+      admissionMode,
+      state: session.getState(),
+    });
 
     const reportAdapterError = (err: Error) => {
       if (err instanceof WorkspaceDriftError || err instanceof SourceLostError) {
@@ -1719,10 +1792,8 @@ export async function runShare(
         sinceTs: shareAll ? undefined : now,
       });
       const [descriptor] = await adapter.discoverSessions();
-      throwIfStartupAborted();
       if (shareAll && descriptor) {
         const history = await adapter.readHistory(descriptor);
-        throwIfStartupAborted();
         for (const ev of history) {
           session.ingest(ev);
         }
@@ -1737,7 +1808,6 @@ export async function runShare(
           reportAdapterError,
         );
         adapterStops.push(stopT3);
-        throwIfStartupAborted();
       }
     } else if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
       verifyCliWorkspacePin();
@@ -1772,7 +1842,6 @@ export async function runShare(
         },
       );
       adapterStops.push(stopTranscript);
-      throwIfStartupAborted();
     }
 
     if (withWorkspace && !isDemo) {
@@ -1791,7 +1860,6 @@ export async function runShare(
       const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(canonicalSensorRoot);
       if (shareAll) {
         const dirty = await sensor.readHistory(sensorDescriptor);
-        throwIfStartupAborted();
         verifyCliWorkspacePin();
         const dirtyCheck = checkRecordBatchContainment(dirty, canonicalSensorRoot);
         if (!dirtyCheck.allowed) {
@@ -1820,30 +1888,7 @@ export async function runShare(
         reportAdapterError,
       );
       adapterStops.push(stopSensor);
-      throwIfStartupAborted();
     }
-    throwIfStartupAborted();
-    verifyCliWorkspacePin();
-    if (fatalAdapterError) {
-      throw fatalAdapterError;
-    }
-    const hostMetadataCleanup = publishHostMetadata(
-      {
-        localUrl: hostStarted.localUrl,
-        hostToken: hostServer.hostToken,
-        ingestUrl,
-        t3IngestUrl,
-        shareUrl: guestSidecar.shareUrl,
-        startedAt: now,
-      },
-      hostMetaBaseDir,
-    );
-    publishedHostMetaPath = hostMetadataCleanup.hostMetaPath;
-    removeHostMetadata = hostMetadataCleanup;
-    throwIfStartupAborted();
-
-    const shareUrl = guestSidecar.shareUrl;
-
     if (agent !== "t3" && !sessionPath && isDemo) {
       const demoEvents: RawAgentEvent[] = [
         {
@@ -1892,122 +1937,166 @@ export async function runShare(
       }
     }
 
-    readyShareUrl = shareUrl;
-    if (!hooks?.onShareReady) {
-      onFatalLiveStop = () => {
-        shutdownController.triggerShutdown();
-      };
-      if (fatalAdapterError) {
-        shutdownController.triggerShutdown();
-        return;
-      }
+    guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
+    discordShareText = formatDiscordShareMessage({
+      shareUrl,
+      contextUrl,
+      goal: session.getHostPreviewStatus().currentGoal,
+      admissionMode,
+      state: session.getState(),
+    });
 
-      expiryWatcher = setInterval(() => {
-        if (session.getState() !== "active") {
-          shutdownController.triggerShutdown();
-        }
-      }, 5000);
+    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+      await (activeSignalShutdown ?? shutdown());
+      return;
+    }
 
-      const contextUrl = appendUrlPath(shareUrl, "/context.md");
-      const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
-      const discordShareText = formatDiscordShareMessage({
+    verifyCliWorkspacePin();
+    if (fatalAdapterError) {
+      throw fatalAdapterError;
+    }
+    const hostMetaBaseDir = hooks?.hostMetaBaseDir ?? workspaceDir;
+    const publishedHostMetaPath = resolve(hostMetaBaseDir, DEFAULT_HOST_FILE);
+    removeHostMetadata = publishHostMetadata(
+      {
+        localUrl: hostStarted.localUrl,
+        hostToken: hostServer.hostToken,
+        ingestUrl,
+        t3IngestUrl,
         shareUrl,
-        contextUrl,
-        goal: session.getHostPreviewStatus().currentGoal,
-        admissionMode,
-        state: session.getState(),
-      });
+        startedAt: now,
+      },
+      hostMetaBaseDir,
+    );
 
-      const hostShell = detectHostShell();
-      const mcpCommands = buildShellCommands("bun run src/cli.ts mcp", shareUrl);
-      const watchCommands = buildShellCommands("bun run src/cli.ts watch", shareUrl, "--json");
-
-      if (jsonOutput) {
-        console.log(
-          JSON.stringify({
-            shareUrl,
-            localUrl: hostStarted.localUrl,
-            guestLocalUrl: guestStarted.localUrl,
-            tunnelActive: Boolean(transportTracker.getTransportHandle()),
-            contextUrl,
-            ...(includeHostToken
-              ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
-              : {}),
-            hostControlUrl: `${hostStarted.localUrl}/api/host`,
-            ingestUrl,
-            t3IngestUrl,
-            hostMetaPath:
-              hooks?.hostMetaBaseDir !== undefined ||
-              workspaceFlag !== undefined ||
-              workspaceDir !== resolve(process.cwd())
-                ? publishedHostMetaPath
-                : DEFAULT_HOST_FILE,
-            admissionMode,
-            disclosureLevel: level,
-            freshness: session.getHostPreviewStatus().freshness,
-            expiresAt: session.getStream().expiresAt,
-            envLiteralsArmed: envLiterals.length,
-            discordShareText,
-            guestAgentPrompt,
-            commandShell: hostShell,
-            mcpCommand: mcpCommands[hostShell],
-            watchCommand: watchCommands[hostShell],
-            mcpCommands,
-            watchCommands,
-          }),
-        );
-      } else if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
-        const tui = new HostTerminalTui({
-          session,
-          shareUrl,
-          hostUiUrl: hostStarted.hostUiUrl,
-          onStop: shutdownController.triggerShutdown,
-          copyToClipboard: hooks.copyToClipboard,
-        });
-        stopTui = tui.start();
-      } else {
-        const safeShareUrl = sanitizeTerminalText(shareUrl);
-        const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
-        const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
-
-        console.log(`\npeekfeed sidecar running!`);
-        console.log(`  Guest Share URL : ${safeShareUrl}${transportTracker.getTransportHandle() ? " (online tunnel)" : " (local only)"}`);
-        console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
-        console.log(`  Admission       : ${admissionMode}`);
-        console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
-        console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
-        console.log(`  .env literals   : ${envLiterals.length} values armed`);
-        console.log(`\nPass to ANY agent (simplest):`);
-        console.log(`  ${safeGuestAgentPrompt}`);
-        console.log(`\nOr connect via Read-only MCP:`);
-        for (const cmdLine of formatLabeledShellCommands("bun run src/cli.ts mcp", safeShareUrl)) {
-          console.log(`  ${cmdLine}`);
-        }
+    if (hooks?.onShareReady) {
+      const cleanupForHooks = async () => {
+        detachSignalHandlers();
+        clearRetryKeepAlive();
+        await cleanupResources();
+      };
+      try {
+        await hooks.onShareReady({ session, shareUrl, cleanup: cleanupForHooks });
+      } finally {
+        await cleanupForHooks();
       }
+      return;
+    }
+
+    onFatalLiveStop = () => {
+      void shutdown();
+    };
+    if (fatalAdapterError) {
+      void shutdown();
+      return;
+    }
+
+    expiryWatcher = setInterval(() => {
+      if (session.getState() !== "active") {
+        void shutdown();
+      }
+    }, 5000);
+
+    const cliCommands = formatShareCliCommands(shareUrl);
+
+    if (jsonOutput) {
+      console.log(
+        JSON.stringify({
+          shareUrl,
+          localUrl: hostStarted.localUrl,
+          guestLocalUrl: guestStarted.localUrl,
+          tunnelActive: Boolean(transportHandle),
+          contextUrl,
+          ...(includeHostToken
+            ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
+            : {}),
+          hostControlUrl: `${hostStarted.localUrl}/api/host`,
+          ingestUrl,
+          t3IngestUrl,
+          hostMetaPath:
+            hooks?.hostMetaBaseDir !== undefined ||
+            workspaceFlag !== undefined ||
+            workspaceDir !== resolve(process.cwd())
+              ? publishedHostMetaPath
+              : DEFAULT_HOST_FILE,
+          admissionMode,
+          disclosureLevel: level,
+          freshness: session.getHostPreviewStatus().freshness,
+          expiresAt: session.getStream().expiresAt,
+          envLiteralsArmed: envLiterals.length,
+          discordShareText,
+          guestAgentPrompt,
+          mcpCommand: cliCommands.mcpCommand,
+          watchCommand: cliCommands.watchCommand,
+          commandShell: cliCommands.commandShell,
+          commands: {
+            posix: cliCommands.posix,
+            powershell: cliCommands.powershell,
+            cmd: cliCommands.cmd,
+          },
+        }),
+      );
+      return;
+    }
+
+    if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
+      const tui = new HostTerminalTui({
+        session,
+        shareUrl,
+        hostUiUrl: hostStarted.hostUiUrl,
+        onStop: shutdown,
+        copyToClipboard: hooks?.copyToClipboard,
+      });
+      stopTui = tui.start();
+      return;
+    }
+
+    const safeShareUrl = sanitizeTerminalText(shareUrl);
+    const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
+    const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
+    const safeCommands = formatShareCliCommands(safeShareUrl);
+
+    console.log(`\npeekfeed sidecar running!`);
+    console.log(`  Guest Share URL : ${safeShareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
+    console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
+    console.log(`  Admission       : ${admissionMode}`);
+    console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
+    console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
+    console.log(`  .env literals   : ${envLiterals.length} values armed`);
+    console.log(`\nPass to ANY agent (simplest):`);
+    console.log(`  ${safeGuestAgentPrompt}`);
+    console.log(`\nOr connect via Read-only MCP:`);
+    for (const line of formatShareMcpOutputLines(safeCommands)) {
+      console.log(line);
     }
   } catch (err) {
-    const { rethrow } = await shutdownController.handleStartupError(err);
-    if (rethrow) {
+    if (
+      !transportHandle &&
+      !pendingTransportHandle &&
+      err &&
+      typeof err === "object" &&
+      "pendingHandle" in err &&
+      err.pendingHandle &&
+      typeof (err.pendingHandle as { close?: unknown }).close === "function"
+    ) {
+      pendingTransportHandle = err.pendingHandle as { close: () => Promise<void> };
+    }
+    if (hooks) {
+      detachSignalHandlers();
+      clearRetryKeepAlive();
+      await cleanupResources();
       throw err;
     }
-    return;
-  }
-
-  if (hooks?.onShareReady && readyShareUrl !== undefined) {
-    try {
-      await hooks.onShareReady({ session, shareUrl: readyShareUrl, cleanup: cleanupResources });
-    } finally {
-      try {
-        await cleanupResources();
-      } finally {
-        shutdownController.detachSignals();
-      }
-    }
-    return;
-  }
-
-  if (transportTracker.signal.aborted) {
-    await shutdownController.handlePostStartupAbort();
+    await handleShareStartupFailure({
+      error: err,
+      shutdownTriggeredBySignal,
+      startupAborted: startupAbort.signal.aborted,
+      activeSignalShutdown,
+      markStartupError: (startupFailure) => {
+        startupError = startupFailure;
+      },
+      shutdown,
+    });
     return;
   }
 }
@@ -2108,6 +2197,146 @@ async function runT3Ingest(flags: Record<string, string | boolean>): Promise<voi
   if (!response.ok) process.exitCode = 1;
 }
 
+const DEFAULT_WATCH_PAGE_LIMIT = 50;
+const WATCH_LIMIT_RECOVERY_SUCCESSES = 2;
+
+export class WatchResponseTooLargeError extends ResponseTooLargeError {
+  readonly status: number;
+
+  constructor(status: number, maxBytes: number) {
+    super(maxBytes);
+    this.name = "WatchResponseTooLargeError";
+    this.message = `Response from peekfeed host exceeded size limit (${status})`;
+    this.status = status;
+  }
+}
+
+export async function fetchWatchEvents(
+  baseUrl: string,
+  guestToken: string,
+  options: { afterSeq: number; limit: number; timeoutMs?: number },
+): Promise<ProjectedStreamEvent[]> {
+  if (
+    typeof options.afterSeq !== "number" ||
+    !Number.isSafeInteger(options.afterSeq) ||
+    options.afterSeq < 0
+  ) {
+    throw new Error("afterSeq must be a non-negative safe integer");
+  }
+  const afterSeq = options.afterSeq;
+  const limit =
+    typeof options.limit === "number" && Number.isFinite(options.limit)
+      ? Math.min(200, Math.max(1, Math.floor(options.limit)))
+      : 50;
+  const timeoutMs =
+    typeof options.timeoutMs === "number" &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 15_000;
+  const requestUrl = buildEndpointUrl(baseUrl, "/api/stream/events", {
+    afterSeq: String(afterSeq),
+    limit: String(limit),
+    waitMs: undefined,
+  });
+  const sanitizeAndScrub = (text: string) => sanitizeAndScrubToken(text, guestToken);
+
+  let res: Response;
+  try {
+    res = await fetch(requestUrl, {
+      headers: {
+        Authorization: `Bearer ${guestToken}`,
+        Accept: "application/json",
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err instanceof Error) {
+      const safeMessage = sanitizeAndScrub(err.message);
+      if (safeMessage !== err.message) {
+        throw new Error(safeMessage);
+      }
+      throw err;
+    }
+    throw new Error(sanitizeAndScrub(String(err)));
+  }
+
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const rawErrorText = await readBoundedResponseText(res, MAX_REMOTE_ERROR_BYTES);
+      const body = JSON.parse(rawErrorText) as { error?: unknown };
+      if (typeof body?.error === "string" && body.error) {
+        detail = body.error;
+      }
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`peekfeed remote error (${res.status}): response body exceeded size limit`);
+      }
+      // ignore body parse failure
+    }
+    throw new Error(`peekfeed remote error (${res.status}): ${sanitizeAndScrub(detail)}`);
+  }
+
+  let rawText: string;
+  try {
+    rawText = await readBoundedResponseText(res, MAX_REMOTE_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new WatchResponseTooLargeError(res.status, err.maxBytes);
+    }
+    throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+  }
+
+  let body: unknown;
+  try {
+    body = JSON.parse(rawText);
+  } catch {
+    throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+  }
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
+    !Array.isArray((body as { events?: unknown }).events)
+  ) {
+    throw new Error("Invalid JSON response from peekfeed host");
+  }
+  const scrubValue = createTokenScrubber(guestToken);
+  return (body as { events: unknown[] }).events
+    .slice(0, limit)
+    .map((ev) => parseProjectedStreamEvent(ev, scrubValue));
+}
+
+export async function fetchWatchEventsAdaptive(
+  baseUrl: string,
+  guestToken: string,
+  options: { afterSeq: number; limit: number; timeoutMs?: number },
+): Promise<{ events: ProjectedStreamEvent[]; effectiveLimit: number }> {
+  let limit =
+    typeof options.limit === "number" && Number.isFinite(options.limit)
+      ? Math.min(200, Math.max(1, Math.floor(options.limit)))
+      : DEFAULT_WATCH_PAGE_LIMIT;
+
+  while (true) {
+    try {
+      const events = await fetchWatchEvents(baseUrl, guestToken, {
+        afterSeq: options.afterSeq,
+        limit,
+        timeoutMs: options.timeoutMs,
+      });
+      return { events, effectiveLimit: limit };
+    } catch (err) {
+      if (err instanceof WatchResponseTooLargeError && limit > 1) {
+        limit = Math.max(1, Math.floor(limit / 2));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 async function runWatch(
   shareUrl: string | undefined,
   flags: Record<string, string | boolean>,
@@ -2122,23 +2351,55 @@ async function runWatch(
   const { guestToken } = await knockAndWaitForApproval(shareUrl, guestName, agentName, (m) =>
     console.error(m),
   );
+  const scrubWatchToken = createTokenScrubber(guestToken);
 
-  const client = new RemoteHttpStreamClient(shareUrl, guestToken);
   let cursor = 0;
+  let pageLimit = DEFAULT_WATCH_PAGE_LIMIT;
+  let consecutiveCleanPages = 0;
 
-  while (true) {
-    const events = await client.getRecentEvents({ afterSeq: cursor, limit: 50 });
-    for (const ev of Array.isArray(events) ? events : []) {
-      if (ev && typeof ev === "object" && isValidWatchSeq(ev.seq) && ev.seq > cursor) {
-        cursor = ev.seq;
+  try {
+    while (true) {
+      const prevCursor = cursor;
+      const { events, effectiveLimit } = await fetchWatchEventsAdaptive(shareUrl, guestToken, {
+        afterSeq: cursor,
+        limit: pageLimit,
+      });
+      if (effectiveLimit < pageLimit) {
+        pageLimit = effectiveLimit;
+        consecutiveCleanPages = 0;
+      } else if (pageLimit < DEFAULT_WATCH_PAGE_LIMIT) {
+        consecutiveCleanPages += 1;
+        if (consecutiveCleanPages >= WATCH_LIMIT_RECOVERY_SUCCESSES) {
+          pageLimit = Math.min(
+            DEFAULT_WATCH_PAGE_LIMIT,
+            pageLimit + Math.max(1, Math.floor(pageLimit / 2)),
+          );
+          consecutiveCleanPages = 0;
+        }
       }
-      if (asJson) {
-        console.log(stringifySafeJsonLine(ev));
-      } else {
-        console.log(formatWatchEventLine(ev));
+      for (const ev of events) {
+        if (
+          ev &&
+          typeof ev === "object" &&
+          !Array.isArray(ev) &&
+          isValidWatchSeq((ev as { seq?: unknown }).seq) &&
+          (ev as { seq: number }).seq > cursor
+        ) {
+          cursor = (ev as { seq: number }).seq;
+        }
+        if (asJson) {
+          console.log(stringifySafeJsonLine(ev));
+        } else {
+          console.log(formatWatchEventLine(ev, scrubWatchToken));
+        }
+      }
+      if (events.length < effectiveLimit || cursor <= prevCursor) {
+        await new Promise((r) => setTimeout(r, 1000));
       }
     }
-    await new Promise((r) => setTimeout(r, 1000));
+  } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    throw new Error(sanitizeAndScrubToken(rawMessage, guestToken));
   }
 }
 
@@ -2166,11 +2427,83 @@ export async function runMcp(
     guestToken = approved.guestToken;
   }
 
-  const client = new RemoteHttpStreamClient(shareUrl, guestToken);
-  log(
-    `[peekfeed] Read-only MCP stdio server ready for ${sanitizeTerminalText(formatSafeUrlForLog(shareUrl))}`,
-  );
-  return serveMcpOverStdio(client, io.input, io.output);
+  try {
+    const client = new RemoteHttpStreamClient(shareUrl, guestToken);
+    log(
+      `[peekfeed] Read-only MCP stdio server ready for ${sanitizeAndScrubToken(formatRedactedShareUrlForLog(shareUrl), guestToken)}`,
+    );
+    return serveMcpOverStdio(client, io.input, io.output);
+  } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    throw new Error(sanitizeAndScrubToken(rawMessage, guestToken));
+  }
+}
+
+export interface PickerShutdownOptions {
+  launcher: { close(): Promise<void> };
+  signalTarget?: Pick<NodeJS.Process, "on" | "off">;
+  onError?: (message: string) => void;
+  exit?: (code: number) => void;
+  setExitCode?: (code: number) => void;
+}
+
+export function attachPickerShutdownHandlers(options: PickerShutdownOptions): {
+  shutdown: () => Promise<void>;
+  detach: () => void;
+  isKeepAliveActive: () => boolean;
+} {
+  const signalTarget = options.signalTarget ?? process;
+  const setExitCode =
+    options.setExitCode ??
+    ((code: number) => {
+      process.exitCode = code;
+    });
+  let retryKeepAlive: ReturnType<typeof setInterval> | undefined;
+  const clearRetryKeepAlive = () => {
+    if (retryKeepAlive) {
+      clearInterval(retryKeepAlive);
+      retryKeepAlive = undefined;
+    }
+  };
+  const onSignal = () => {
+    void shutdown();
+  };
+  const detach = () => {
+    clearRetryKeepAlive();
+    signalTarget.off("SIGINT", onSignal);
+    signalTarget.off("SIGTERM", onSignal);
+  };
+  const shutdown = createShareShutdown({
+    cleanup: async () => {
+      try {
+        await options.launcher.close();
+        return [];
+      } catch (err) {
+        return [{ resource: "launcher", error: toCleanupError(err) }];
+      }
+    },
+    onError: options.onError,
+    exit: options.exit,
+    onComplete: (exitCode) => {
+      detach();
+      setExitCode(exitCode);
+    },
+    onFailureRetained: () => {
+      setExitCode(1);
+      if (!retryKeepAlive) {
+        // Keep the event loop alive while retaining the cleanup handle so a subsequent
+        // SIGINT/SIGTERM can retry launcher.close() instead of exiting and orphaning tunnels.
+        retryKeepAlive = setInterval(() => {}, 60_000);
+      }
+    },
+  });
+  signalTarget.on("SIGINT", onSignal);
+  signalTarget.on("SIGTERM", onSignal);
+  return {
+    shutdown,
+    detach,
+    isKeepAliveActive: () => retryKeepAlive !== undefined,
+  };
 }
 
 async function runPicker(flags: Record<string, string | boolean>): Promise<void> {
@@ -2182,21 +2515,8 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
   const controlFileFlag = getStringFlag(flags, "control-file");
   const controlFilePath = controlFileFlag ? resolve(controlFileFlag) : defaultLauncherControlFilePath(workspaceDir);
   const jsonOutput = flags.json === true;
-  const tunnelBin = getStringFlag(flags, "tunnel-bin");
-  // Never auto-execute cloudflared from an untrusted --workspace directory; honor explicit --tunnel-bin.
-  const tunnelBinaryPath =
-    tunnelBin !== undefined
-      ? tunnelBin
-      : resolveCloudflaredBinary({
-          workspaceDir: TRUSTED_PEEKFEED_ROOT,
-          targetWorkspaceDir: workspaceDir,
-          excludeDirs: [workspaceDir],
-        });
-  const tunnelAvailable = Boolean(
-    tunnelBin !== undefined
-      ? resolveCloudflaredBinary({ binaryPath: tunnelBin })
-      : tunnelBinaryPath,
-  );
+  // Never auto-execute cloudflared from an untrusted --workspace directory.
+  const tunnelBinaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
 
   // Re-entry path (Host UX v3 §4): if a live launcher daemon already owns this workspace,
   // mint a fresh 60s #bootstrap=<tok> URL into the existing Live Pill without stopping the share.
@@ -2228,7 +2548,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
               activeShareId: data.activeShareId,
               expiresAt: data.expiresAt,
               workspaceDir: basename(workspaceDir),
-              tunnelAvailable,
+              tunnelAvailable: Boolean(tunnelBinaryPath),
             }),
           );
         } else {
@@ -2273,7 +2593,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
         localUrl: started.localUrl,
         port: started.port,
         workspaceDir: basename(workspaceDir),
-        tunnelAvailable,
+        tunnelAvailable: Boolean(tunnelBinaryPath),
       }),
     );
   } else {
@@ -2283,15 +2603,11 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     console.log(`\npeekfeed — Host Shutter (127.0.0.1 only)`);
     console.log(`  Open in browser: ${sanitizeTerminalText(started.launcherUrl)}`);
     console.log(`  Workspace:       ${sanitizeTerminalText(basename(workspaceDir))}`);
-    console.log(`  Online tunnel:   ${tunnelAvailable ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
+    console.log(`  Online tunnel:   ${tunnelBinaryPath ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
     console.log(`  Press Ctrl+C to stop.\n`);
   }
 
-  const shutdownController = createShareShutdownController({
-    cleanup: () => launcher.close(),
-    isAborted: () => false,
-  });
-  shutdownController.installSignals();
+  attachPickerShutdownHandlers({ launcher });
 }
 
 async function main(): Promise<void> {
@@ -2311,11 +2627,8 @@ async function main(): Promise<void> {
   } else if (command === "mcp") {
     await runMcp(positionals[0], flags);
   } else if (command === "tunnel" && positionals[0] === "install") {
-    const workspaceFlag = getStringFlag(flags, "workspace");
-    const targetWorkspaceDir = workspaceFlag ? resolve(workspaceFlag) : undefined;
     const bin = await ensureCloudflaredBinary({
       workspaceDir: TRUSTED_PEEKFEED_ROOT,
-      targetWorkspaceDir,
       onLog: (m) => console.log(sanitizeTerminalText(m)),
     });
     console.log(`Installed: ${sanitizeTerminalText(bin)}`);

@@ -111,6 +111,7 @@ export class HostTerminalTui {
   private statusNotice = "";
   private enteringCustomTtl = false;
   private customTtlBuffer = "";
+  private stopping = false;
   private timer?: ReturnType<typeof setInterval>;
 
   constructor(options: HostTuiOptions) {
@@ -121,85 +122,123 @@ export class HostTerminalTui {
     this.copyToClipboard = options.copyToClipboard ?? tryCopyToClipboard;
   }
 
+  private formatErrorNotice(err: unknown, fallback: string): string {
+    const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+    const sanitized = sanitizeTerminalText(raw).trim();
+    return sanitized || fallback;
+  }
+
+  private async triggerStop(): Promise<void> {
+    if (this.stopping) {
+      return;
+    }
+    const selfCoordinated = Boolean(
+      (this.onStop as unknown as Record<symbol, unknown>)[
+        Symbol.for("peekfeed.selfCoordinatedShutdownTrigger")
+      ],
+    );
+    this.stopping = true;
+    try {
+      await this.onStop();
+      if (selfCoordinated) {
+        this.stopping = false;
+      }
+    } catch (err) {
+      this.stopping = false;
+      this.statusNotice = this.formatErrorNotice(err, "停止に失敗しました");
+      this.render();
+    }
+  }
+
   start(): () => void {
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
       return () => {};
     }
 
+    this.stopping = false;
+    const copied = this.copyToClipboard(this.shareUrl);
+    this.statusNotice = copied ? "共有URLをコピーしました" : `URL: ${this.shareUrl}`;
+
     let rawModeEnabled = false;
-    let stdinResumed = false;
-    let keyListenerAttached = false;
-    let onKey: ((chunk: string) => void) | undefined;
+    let resumed = false;
+    let listenerAttached = false;
+
+    const onKey = (chunk: string) => {
+      void this.handleKey(chunk).catch((err) => {
+        this.statusNotice = this.formatErrorNotice(err, "操作に失敗しました");
+        try {
+          this.render();
+        } catch {
+          // ignore render errors during teardown
+        }
+      });
+    };
+
+    const cleanup = (swallowErrors: boolean) => {
+      if (this.timer) {
+        clearInterval(this.timer);
+        this.timer = undefined;
+      }
+      let firstError: unknown;
+      const runStep = (fn: () => void) => {
+        try {
+          fn();
+        } catch (err) {
+          if (!swallowErrors && firstError === undefined) {
+            firstError = err;
+          }
+        }
+      };
+      if (listenerAttached) {
+        listenerAttached = false;
+        runStep(() => {
+          process.stdin.off("data", onKey);
+        });
+      }
+      if (rawModeEnabled) {
+        rawModeEnabled = false;
+        if (process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
+          runStep(() => {
+            process.stdin.setRawMode(false);
+          });
+        }
+      }
+      if (resumed) {
+        resumed = false;
+        if (typeof process.stdin.pause === "function") {
+          runStep(() => {
+            process.stdin.pause();
+          });
+        }
+      }
+      if (firstError !== undefined) {
+        throw firstError;
+      }
+    };
 
     try {
       process.stdin.setRawMode(true);
       rawModeEnabled = true;
       process.stdin.resume();
-      stdinResumed = true;
+      resumed = true;
       process.stdin.setEncoding("utf8");
-
-      onKey = (chunk: string) => {
-        void this.handleKey(chunk);
-      };
       process.stdin.on("data", onKey);
-      keyListenerAttached = true;
-
-      this.copyToClipboard(this.shareUrl);
-      this.statusNotice = "共有URLをコピーしました";
+      listenerAttached = true;
 
       this.render();
       this.timer = setInterval(() => this.render(), 1000);
     } catch (err) {
-      if (this.timer) {
-        clearInterval(this.timer);
-        this.timer = undefined;
-      }
-      if (keyListenerAttached && onKey) {
-        try {
-          process.stdin.off("data", onKey);
-        } catch {
-          // Best-effort rollback on startup failure.
-        }
-      }
-      if (rawModeEnabled && typeof process.stdin.setRawMode === "function") {
-        try {
-          process.stdin.setRawMode(false);
-        } catch {
-          // Best-effort rollback on startup failure.
-        }
-      }
-      if (stdinResumed && typeof process.stdin.pause === "function") {
-        try {
-          process.stdin.pause();
-        } catch {
-          // Best-effort rollback on startup failure.
-        }
-      }
+      cleanup(true);
       throw err;
     }
 
-    const activeOnKey = onKey;
-    let stopped = false;
-    return () => {
-      if (stopped) {
-        return;
-      }
-      stopped = true;
-      if (this.timer) {
-        clearInterval(this.timer);
-        this.timer = undefined;
-      }
-      process.stdin.off("data", activeOnKey);
-      if (process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
-        process.stdin.setRawMode(false);
-      }
-    };
+    return () => cleanup(false);
   }
 
   private async handleKey(chunk: string): Promise<void> {
     // Ctrl-C always stops immediately
     if (chunk === "\x03") {
-      await this.onStop();
+      await this.triggerStop();
       return;
     }
 
@@ -214,7 +253,7 @@ export class HostTerminalTui {
             this.session.setTtlFromNow(ms);
             this.statusNotice = `自動終了を ${input} 後に設定しました`;
           } catch (err) {
-            this.statusNotice = err instanceof Error ? err.message : "時間の形式が不正です";
+            this.statusNotice = this.formatErrorNotice(err, "時間の形式が不正です");
           }
         }
         this.render();
@@ -241,29 +280,42 @@ export class HostTerminalTui {
 
     const key = chunk.toLowerCase();
     if (key === "q") {
-      await this.onStop();
+      await this.triggerStop();
       return;
     }
     if (key === "l" || key === "m") {
-      const curr = this.session.getStream().disclosure.level;
-      const next = DISCLOSURE_MODES[curr].next;
-      this.session.setDisclosure({ level: next });
-      this.statusNotice = DISCLOSURE_MODES[next].label;
+      try {
+        const curr = this.session.getStream().disclosure.level;
+        const next = DISCLOSURE_MODES[curr].next;
+        this.session.setDisclosure({ level: next });
+        this.statusNotice = DISCLOSURE_MODES[next].label;
+      } catch (err) {
+        this.statusNotice = this.formatErrorNotice(err, "公開モードの変更に失敗しました");
+      }
       this.render();
       return;
     }
     if (key === "a") {
-      const next = this.session.getAdmissionMode() === "auto" ? "manual" : "auto";
-      this.session.setAdmissionMode(next);
-      this.statusNotice = next === "auto" ? "承認モード: 自動承認" : "承認モード: 手動ノック";
+      try {
+        const next = this.session.getAdmissionMode() === "auto" ? "manual" : "auto";
+        this.session.setAdmissionMode(next);
+        this.statusNotice = next === "auto" ? "承認モード: 自動承認" : "承認モード: 手動ノック";
+      } catch (err) {
+        this.statusNotice = this.formatErrorNotice(err, "承認モードの変更に失敗しました");
+      }
       this.render();
       return;
     }
     if (chunk === "t") {
-      this.presetIdx = (this.presetIdx + 1) % TTL_PRESETS.length;
-      const preset = TTL_PRESETS[this.presetIdx]!;
-      this.session.setTtlFromNow(parseFlexibleDurationMs(preset));
-      this.statusNotice = `自動終了を ${preset} 後に変更`;
+      const nextPresetIdx = (this.presetIdx + 1) % TTL_PRESETS.length;
+      const preset = TTL_PRESETS[nextPresetIdx]!;
+      try {
+        this.session.setTtlFromNow(parseFlexibleDurationMs(preset));
+        this.presetIdx = nextPresetIdx;
+        this.statusNotice = `自動終了を ${preset} 後に変更`;
+      } catch (err) {
+        this.statusNotice = this.formatErrorNotice(err, "自動終了時間の変更に失敗しました");
+      }
       this.render();
       return;
     }
@@ -274,14 +326,22 @@ export class HostTerminalTui {
       return;
     }
     if (key === "y") {
-      const approved = this.session.approveNextPending();
-      this.statusNotice = approved ? "ノックを1件承認しました" : "待機中のノックはありません";
+      try {
+        const approved = this.session.approveNextPending();
+        this.statusNotice = approved ? "ノックを1件承認しました" : "待機中のノックはありません";
+      } catch (err) {
+        this.statusNotice = this.formatErrorNotice(err, "ノックの承認に失敗しました");
+      }
       this.render();
       return;
     }
     if (key === "n") {
-      const denied = this.session.denyNextPending();
-      this.statusNotice = denied ? "ノックを1件断りました" : "待機中のノックはありません";
+      try {
+        const denied = this.session.denyNextPending();
+        this.statusNotice = denied ? "ノックを1件断りました" : "待機中のノックはありません";
+      } catch (err) {
+        this.statusNotice = this.formatErrorNotice(err, "ノックの拒否に失敗しました");
+      }
       this.render();
       return;
     }

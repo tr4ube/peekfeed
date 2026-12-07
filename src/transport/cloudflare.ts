@@ -21,6 +21,7 @@ import { dirname, isAbsolute, join, parse, resolve, sep as pathSep } from "node:
 import { StringDecoder } from "node:string_decoder";
 import { TunnelDiagnosticLog, type TunnelLiteralSecretMasker } from "./diagnostics.ts";
 import type {
+  PendingTransportHandle,
   StreamTransportAdapter,
   TransportHandle,
   TransportTeardownError,
@@ -118,13 +119,24 @@ export interface CloudflareTunnelOptions {
   protocol?: "http2" | "quic";
   /** Optional custom spawn implementation (for deterministic unit tests). */
   spawnImpl?: typeof spawn;
+  /** Optional custom process probe/signal implementation (for deterministic unit tests). */
+  killImpl?: (pid: number, signal?: NodeJS.Signals | number) => unknown;
+  /** Override SIGTERM grace window in ms for teardown (defaults to 2500ms). */
+  termGraceMs?: number;
+  /** Override post-SIGKILL exit confirmation window in ms for teardown (defaults to 1000ms). */
+  killWaitMs?: number;
   /**
    * When set, `start()` refuses any `localPort` other than this one. Pin it to the guest-only
    * (L2) listener port so the never-tunneled host-control listener (L1) can't be exposed.
    */
   expectedLocalPort?: number;
   /** Optional teardown timing overrides for deterministic unit tests. */
-  terminateOptions?: { termGraceMs?: number; killGraceMs?: number };
+  terminateOptions?: {
+    termGraceMs?: number;
+    killGraceMs?: number;
+    killWaitMs?: number;
+    killImpl?: (pid: number, signal?: NodeJS.Signals | number) => unknown;
+  };
 }
 
 export interface ResolveCloudflaredBinaryOptions {
@@ -1020,21 +1032,66 @@ function hasChildExited(child: ChildProcess): boolean {
   return child.exitCode != null || Boolean(child.signalCode);
 }
 
+function isEsrchError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "ESRCH"
+  );
+}
+
+function probeChildAbsent(
+  pid: number,
+  killFn: (pid: number, signal?: NodeJS.Signals | number) => unknown,
+): boolean {
+  try {
+    killFn(pid, 0);
+    return false;
+  } catch (err) {
+    if (isEsrchError(err)) {
+      return true;
+    }
+    throw err;
+  }
+}
+
 function destroyStdio(child: ChildProcess): void {
-  for (const stream of [child.stdout, child.stderr, child.stdin]) {
+  const streams = new Set<unknown>([
+    child.stdout,
+    child.stderr,
+    child.stdin,
+    ...(Array.isArray(child.stdio) ? child.stdio : []),
+  ]);
+  for (const stream of streams) {
     try {
-      stream?.destroy();
+      if (stream && typeof (stream as { destroy?: () => void }).destroy === "function") {
+        (stream as { destroy: () => void }).destroy();
+      }
     } catch {
       // ignore
     }
   }
 }
 
+const CF_POLL_MS = 25;
+
+export interface TerminateCloudflaredOptions {
+  termGraceMs?: number;
+  killGraceMs?: number;
+  killWaitMs?: number;
+  killImpl?: (pid: number, signal?: NodeJS.Signals | number) => unknown;
+  /** When true, allows process.kill(pid, 0) liveness probes if no custom killImpl was supplied. */
+  probeProcess?: boolean;
+  /** Optional external exited-state predicate (e.g. when a fake child emitted close without exitCode). */
+  isExited?: () => boolean;
+}
+
 const terminatingChildren = new WeakMap<ChildProcess, Promise<void>>();
 
 export function terminateChild(
   child: ChildProcess,
-  options: { termGraceMs?: number; killGraceMs?: number } = {},
+  options: TerminateCloudflaredOptions = {},
 ): Promise<void> {
   const existing = terminatingChildren.get(child);
   if (existing) {
@@ -1042,11 +1099,13 @@ export function terminateChild(
   }
 
   const termGraceMs = options.termGraceMs ?? TERM_GRACE_MS;
-  const killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+  const killGraceMs = options.killGraceMs ?? options.killWaitMs ?? KILL_GRACE_MS;
+  const probeFn = options.killImpl ?? (options.probeProcess ? process.kill : undefined);
   const spawned = child.pid !== undefined;
+  const checkExited = () => hasChildExited(child) || Boolean(options.isExited?.());
 
   const promise = new Promise<void>((resolveDone, rejectDone) => {
-    if (hasChildExited(child)) {
+    if (checkExited()) {
       resolveDone();
       return;
     }
@@ -1054,6 +1113,7 @@ export function terminateChild(
     let settled = false;
     let forceTimer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let pollInterval: ReturnType<typeof setInterval> | undefined;
 
     const cleanup = () => {
       if (forceTimer !== undefined) {
@@ -1064,7 +1124,12 @@ export function terminateChild(
         clearTimeout(killTimer);
         killTimer = undefined;
       }
+      if (pollInterval !== undefined) {
+        clearInterval(pollInterval);
+        pollInterval = undefined;
+      }
       child.removeListener?.("exit", onExit);
+      child.removeListener?.("close", onExit);
     };
 
     const resolveClean = () => {
@@ -1086,7 +1151,7 @@ export function terminateChild(
     };
 
     const handleSignalFailure = (signal: NodeJS.Signals, err?: unknown) => {
-      if (hasChildExited(child)) {
+      if (checkExited()) {
         resolveClean();
         return;
       }
@@ -1095,18 +1160,37 @@ export function terminateChild(
         resolveClean();
         return;
       }
+      if (err !== undefined && isEsrchError(err)) {
+        resolveClean();
+        return;
+      }
+      if (err === undefined && probeFn && child.pid !== undefined) {
+        try {
+          if (probeChildAbsent(child.pid, probeFn)) {
+            resolveClean();
+            return;
+          }
+        } catch (probeErr) {
+          const detail = probeErr instanceof Error ? probeErr.message : String(probeErr);
+          rejectFailure(
+            new Error(`Failed to send ${signal} to cloudflared process (pid=${child.pid}): ${detail}`),
+          );
+          return;
+        }
+      }
       const detail =
         err instanceof Error
           ? err.message
           : err !== undefined
             ? String(err)
-            : "kill returned false";
+            : `kill returned false (${signal} did not succeed and child is still alive)`;
       rejectFailure(
         new Error(`Failed to send ${signal} to cloudflared process (pid=${child.pid}): ${detail}`),
       );
     };
 
     child.once("exit", onExit);
+    child.once("close", onExit);
 
     forceTimer = setTimeout(() => {
       forceTimer = undefined;
@@ -1129,15 +1213,47 @@ export function terminateChild(
         handleSignalFailure("SIGKILL");
         return;
       }
+      if (probeFn && child.pid !== undefined) {
+        const checkAbsence = () => {
+          if (settled) return;
+          if (hasChildExited(child)) {
+            resolveClean();
+            return;
+          }
+          try {
+            if (probeChildAbsent(child.pid!, probeFn)) {
+              resolveClean();
+            }
+          } catch (probeErr) {
+            const detail = probeErr instanceof Error ? probeErr.message : String(probeErr);
+            rejectFailure(new Error(`Failed to confirm cloudflared termination: ${detail}`));
+          }
+        };
+        checkAbsence();
+        if (settled) return;
+        pollInterval = setInterval(checkAbsence, CF_POLL_MS);
+      }
       killTimer = setTimeout(() => {
         killTimer = undefined;
         if (hasChildExited(child)) {
           resolveClean();
           return;
         }
+        if (probeFn && child.pid !== undefined) {
+          try {
+            if (probeChildAbsent(child.pid, probeFn)) {
+              resolveClean();
+              return;
+            }
+          } catch (probeErr) {
+            const detail = probeErr instanceof Error ? probeErr.message : String(probeErr);
+            rejectFailure(new Error(`Failed to confirm cloudflared termination: ${detail}`));
+            return;
+          }
+        }
         rejectFailure(
           new Error(
-            `Failed to confirm cloudflared process termination after SIGKILL${child.pid !== undefined ? ` (pid=${child.pid})` : ""}`,
+            `Failed to confirm cloudflared process termination after SIGKILL: child remained alive after SIGKILL${child.pid !== undefined ? ` (pid=${child.pid})` : ""}`,
           ),
         );
       }, killGraceMs);
@@ -1178,6 +1294,16 @@ export function terminateChild(
   return wrapped;
 }
 
+export function terminateCloudflaredChild(
+  child: ChildProcess,
+  opts: TerminateCloudflaredOptions = {},
+): Promise<void> {
+  return terminateChild(child, {
+    ...opts,
+    probeProcess: opts.probeProcess ?? true,
+  });
+}
+
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
     value !== null &&
@@ -1193,9 +1319,13 @@ function buildCombinedTeardownError(
 ): TransportTeardownError {
   const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
   const teardownMsg = teardownErr instanceof Error ? teardownErr.message : String(teardownErr);
-  const combined = new Error(`${primaryMsg}\n${teardownMsg}`) as TransportTeardownError;
+  const combined = new Error(`${primaryMsg}\n${teardownMsg}`, {
+    cause: primaryErr instanceof Error ? primaryErr : undefined,
+  }) as TransportTeardownError;
   combined.teardownFailed = true;
   combined.retryCleanup = retryCleanup;
+  combined.pendingHandle = { close: retryCleanup };
+  combined.teardownError = teardownErr;
   return combined;
 }
 
@@ -1228,7 +1358,8 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     streamId: string;
     expectedLocalPort?: number;
     signal?: AbortSignal;
-    onSpawnedCleanup?: (cleanup: () => Promise<void>) => void;
+    onSpawnedCleanup?: (cleanup: () => Promise<void>) => void | Promise<void>;
+    onPendingHandle?: (handle: PendingTransportHandle) => void | Promise<void>;
   }): Promise<TransportHandle> {
     assertAllowedLocalPort(
       params.localPort,
@@ -1270,18 +1401,36 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     const child = spawnFn(bin, args, {
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const cleanupChild = () => terminateChild(child, this.options.terminateOptions);
+    let childExitedEarly = false;
+    const terminateOpts: TerminateCloudflaredOptions = {
+      termGraceMs: this.options.terminateOptions?.termGraceMs ?? this.options.termGraceMs,
+      killGraceMs:
+        this.options.terminateOptions?.killGraceMs ??
+        this.options.terminateOptions?.killWaitMs ??
+        this.options.killWaitMs,
+      killImpl: this.options.terminateOptions?.killImpl ?? this.options.killImpl,
+      probeProcess: !this.options.spawnImpl,
+      isExited: () => childExitedEarly,
+    };
+    const cleanupChild = () => terminateChild(child, terminateOpts);
+    const pendingHandle: PendingTransportHandle = { close: cleanupChild };
 
-    let registrationPromise: Promise<unknown> | undefined;
+    const registrationPromises: Array<Promise<unknown>> = [];
     try {
-      const registrationResult: unknown = params.onSpawnedCleanup?.(cleanupChild);
-      if (isPromiseLike(registrationResult)) {
-        registrationPromise = Promise.resolve(registrationResult);
+      const spawnedRes: unknown = params.onSpawnedCleanup?.(cleanupChild);
+      if (isPromiseLike(spawnedRes)) {
+        registrationPromises.push(Promise.resolve(spawnedRes));
+      }
+      const pendingRes: unknown = params.onPendingHandle?.(pendingHandle);
+      if (isPromiseLike(pendingRes)) {
+        registrationPromises.push(Promise.resolve(pendingRes));
       }
     } catch (err) {
       child.once?.("error", () => {});
       return await failWithChildTeardown(err, cleanupChild);
     }
+    const registrationPromise =
+      registrationPromises.length > 0 ? Promise.all(registrationPromises) : undefined;
 
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
 
@@ -1299,8 +1448,13 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         }
       };
 
+      const ignoreLateChildError = () => {
+        // Prevent late spawn errors emitted during teardown from crashing as unhandled events.
+      };
+
       const detachProcessListeners = () => {
         detachStreamListeners();
+        child.on("error", ignoreLateChildError);
         child.off("error", onError);
         child.off("exit", onExit);
       };
@@ -1327,8 +1481,14 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         detachProcessListeners();
         detachSignalListener();
         void cleanupChild().then(
-          () => rejectUrl(err),
-          (teardownErr) => rejectUrl(buildCombinedTeardownError(err, teardownErr, cleanupChild)),
+          () => {
+            child.off("error", ignoreLateChildError);
+            rejectUrl(err);
+          },
+          (teardownErr) => {
+            child.off("error", ignoreLateChildError);
+            rejectUrl(buildCombinedTeardownError(err, teardownErr, cleanupChild));
+          },
         );
       };
 
@@ -1341,7 +1501,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         if (hasChildExited(child)) {
           finishError(
             new Error(
-              `cloudflared exited during startup cleanup registration (code=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}).${formatDiagnosticSuffix()}`,
+              `cloudflared exited during startup cleanup registration (exited before publishing) (code=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}).${formatDiagnosticSuffix()}`,
             ),
           );
           return;
@@ -1349,6 +1509,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         settled = true;
         clearStartupTimer();
         detachProcessListeners();
+        child.off("error", ignoreLateChildError);
         detachSignalListener();
         resolveUrl(discoveredUrl);
       };
@@ -1376,9 +1537,10 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       };
 
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        childExitedEarly = true;
         const message =
           discoveredUrl !== undefined
-            ? `cloudflared exited during startup cleanup registration (code=${code ?? "null"}, signal=${signal ?? "null"}).${formatDiagnosticSuffix()}`
+            ? `cloudflared exited during startup cleanup registration (exited before publishing) (code=${code ?? "null"}, signal=${signal ?? "null"}).${formatDiagnosticSuffix()}`
             : `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}).${formatDiagnosticSuffix()}`;
         finishError(new Error(message));
       };
@@ -1400,6 +1562,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         diagnostics = new TunnelDiagnosticLog({
           workspaceRoot: this.options.targetWorkspaceDir ?? this.options.workspaceDir,
           literalSecretMasker: this.options.literalSecretMasker,
+          continueAfterOversizedLine: true,
         });
 
         const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {

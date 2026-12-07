@@ -1,6 +1,24 @@
 import { EnvLiteralMasker } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { sanitizeTerminalText } from "../tui/host-tui.ts";
+import {
+  advanceDiagnosticYamlFlowDepth,
+  COMMENT_ONLY_LINE_RE,
+  createOverflowLineTracker,
+  detectDiagnosticYamlSecretMappingLine,
+  detectExplicitYamlKeyLine,
+  findUnescapedQuote,
+  INCOMPLETE_URL_CREDENTIALS_RE,
+  isDiagnosticSecretKeyName,
+  parseDiagnosticYamlSecretKeyAt,
+  scanDiagnosticDoubleQuotedKeyFragment,
+  skipDiagnosticYamlProperties,
+  YAML_BLOCK_SCALAR_AFTER_COLON_RE,
+  YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE,
+  YAML_PROPERTY_ONLY_AFTER_COLON_RE,
+  YAML_PROPERTY_ONLY_LINE_RE,
+  type PendingFoldedKeyState,
+} from "./diagnostic-yaml-state.ts";
 
 const DEFAULT_MAX_DIAGNOSTIC_CHARS = 2000;
 const DEFAULT_MAX_LINE_CHARS = 512;
@@ -115,6 +133,12 @@ export interface TunnelDiagnosticLogOptions {
    * so unlabeled, low-entropy secrets printed by tunnel subprocesses are redacted before retention.
    */
   literalSecretMasker?: TunnelLiteralSecretMasker;
+  /**
+   * When true, encountering a line longer than `maxPendingLineChars` emits the truncation marker,
+   * tracks multiline secret state across the discarded overflow bytes, and continues processing
+   * subsequent lines instead of permanently suppressing the stream. Defaults to false.
+   */
+  continueAfterOversizedLine?: boolean;
 }
 
 function applyLiteralSecretMasker(
@@ -1570,7 +1594,7 @@ function redactUriCredentials(text: string): { text: string; edits: TextEdit[] }
       i += 1;
     }
 
-    if (lastAt > authStart) {
+    if (lastAt >= authStart) {
       out += text.slice(chunkStart, authStart) + "[REDACTED:CREDENTIALS]";
       edits.push({ start: authStart, end: lastAt, replacement: "[REDACTED:CREDENTIALS]" });
       chunkStart = lastAt;
@@ -2429,8 +2453,8 @@ function redactLineSecretFields(line: string): {
       (isYamlMapping && YAML_PROPERTY_BLOCK_SCALAR_HEADER_RE.test(trimmed))
     ) {
       return {
-        text: line,
-        edits: [],
+        text: `${prefix}[REDACTED:SECRET]`,
+        edits: [{ start: valOffset, end: line.length, replacement: "[REDACTED:SECRET]" }],
         secretContinuation: blockContinuation,
         unclosedQuote: null,
       };
@@ -2708,6 +2732,21 @@ function applyLineStructuralPreRedaction(
   const uriRedacted = redactUriCredentials(cleanLine);
   let text = uriRedacted.text;
   project(uriRedacted.edits);
+
+  const incompleteUriRedacted = applyRegexEdits(text, INCOMPLETE_URL_CREDENTIALS_RE, (m) => {
+    const schemePrefix = m[1]!;
+    const rest = m[0].slice(schemePrefix.length);
+    if (rest.startsWith("[REDACTED:")) {
+      return null;
+    }
+    return {
+      start: m.index + schemePrefix.length,
+      end: m.index + m[0].length,
+      replacement: "[REDACTED:CREDENTIALS]",
+    };
+  });
+  text = incompleteUriRedacted.text;
+  project(incompleteUriRedacted.edits);
 
   const urlRedacted = redactUrlQueryAndFragment(text);
   text = urlRedacted.text;
@@ -3233,6 +3272,12 @@ interface StructuralState {
   pendingSecretContinuation: SecretContinuationIndent | null;
   pendingArraySecretValue: boolean;
   inArrayBlockComment: boolean;
+  pendingExplicitKeyIndent: number | null;
+  pendingExplicitKeyIsFlow: boolean;
+  pendingExplicitQuestionIndent: number | null;
+  pendingExplicitQuestionIsFlow: boolean;
+  pendingFoldedKey: PendingFoldedKeyState | null;
+  yamlFlowDepth: number;
 }
 
 interface ActiveCrossingMatch {
@@ -3358,6 +3403,7 @@ export class TunnelDiagnosticLog {
   private readonly maxTotalChars: number;
   private readonly maxLineChars: number;
   private readonly maxPendingLineChars: number;
+  private readonly continueAfterOversizedLine: boolean;
   private readonly workspaceRoot?: string;
   private readonly literalSecretMasker?: TunnelLiteralSecretMasker;
   private readonly literalSpanMatcher: EnvLiteralMasker | null;
@@ -3377,6 +3423,7 @@ export class TunnelDiagnosticLog {
       256,
       options.maxPendingLineChars ?? DEFAULT_MAX_PENDING_LINE_CHARS,
     );
+    this.continueAfterOversizedLine = options.continueAfterOversizedLine ?? false;
     this.workspaceRoot = options.workspaceRoot;
     this.literalSecretMasker = options.literalSecretMasker;
     const extractedLiterals = extractMaskerLiterals(options.literalSecretMasker);
@@ -3395,11 +3442,18 @@ export class TunnelDiagnosticLog {
   createStreamCollector(): TunnelStreamDiagnosticCollector {
     let pendingLine = "";
     let streamSuppressed = false;
+    let overflowTracker: ReturnType<typeof createOverflowLineTracker> | null = null;
     let inPrivateKeyBlock = false;
     let pendingUnclosedQuote: QuoteDelimiter | null = null;
     let pendingSecretContinuation: SecretContinuationIndent | null = null;
     let pendingArraySecretValue = false;
     let inArrayBlockComment = false;
+    let pendingExplicitKeyIndent: number | null = null;
+    let pendingExplicitKeyIsFlow = false;
+    let pendingExplicitQuestionIndent: number | null = null;
+    let pendingExplicitQuestionIsFlow = false;
+    let pendingFoldedKey: PendingFoldedKeyState | null = null;
+    let yamlFlowDepth = 0;
     let heldLines: string[] = [];
     let heldChars = 0;
     let activeMatch: ActiveCrossingMatch | null = null;
@@ -3410,12 +3464,35 @@ export class TunnelDiagnosticLog {
       this.appendRedactedLine(line);
     };
 
+    const scrubLine = (line: string) =>
+      scrubDiagnosticLine(
+        line,
+        this.workspaceRoot,
+        this.literalSecretMasker,
+        this.literalSpanMatcher,
+        this.hasOpaqueLiteralMasker,
+      );
+
+    const clearPendingYamlKeyStates = () => {
+      pendingExplicitKeyIndent = null;
+      pendingExplicitKeyIsFlow = false;
+      pendingExplicitQuestionIndent = null;
+      pendingExplicitQuestionIsFlow = false;
+      pendingFoldedKey = null;
+    };
+
     const snapshotState = (): StructuralState => ({
       inPrivateKeyBlock,
       pendingUnclosedQuote,
       pendingSecretContinuation,
       pendingArraySecretValue,
       inArrayBlockComment,
+      pendingExplicitKeyIndent,
+      pendingExplicitKeyIsFlow,
+      pendingExplicitQuestionIndent,
+      pendingExplicitQuestionIsFlow,
+      pendingFoldedKey,
+      yamlFlowDepth,
     });
 
     const restoreState = (state: StructuralState): void => {
@@ -3424,10 +3501,17 @@ export class TunnelDiagnosticLog {
       pendingSecretContinuation = state.pendingSecretContinuation;
       pendingArraySecretValue = state.pendingArraySecretValue;
       inArrayBlockComment = state.inArrayBlockComment;
+      pendingExplicitKeyIndent = state.pendingExplicitKeyIndent;
+      pendingExplicitKeyIsFlow = state.pendingExplicitKeyIsFlow;
+      pendingExplicitQuestionIndent = state.pendingExplicitQuestionIndent;
+      pendingExplicitQuestionIsFlow = state.pendingExplicitQuestionIsFlow;
+      pendingFoldedKey = state.pendingFoldedKey;
+      yamlFlowDepth = state.yamlFlowDepth;
     };
 
     const suppressOversizedStream = () => {
       pendingLine = "";
+      overflowTracker = null;
       heldLines = [];
       heldChars = 0;
       activeMatch = null;
@@ -3437,7 +3521,125 @@ export class TunnelDiagnosticLog {
       pendingSecretContinuation = null;
       pendingArraySecretValue = false;
       inArrayBlockComment = false;
+      clearPendingYamlKeyStates();
+      yamlFlowDepth = 0;
       this.appendRedactedLine(TRUNCATED_OVERSIZED_STREAM);
+    };
+
+    const beginOverflowLine = (firstChunk: string, secondChunk?: string) => {
+      pendingLine = "";
+      this.appendRedactedLine(TRUNCATED_OVERSIZED_STREAM);
+      overflowTracker = createOverflowLineTracker({
+        inPrivateKeyBlock,
+        openQuotedSecretQuote:
+          pendingUnclosedQuote === '"' || pendingUnclosedQuote === "'" ? pendingUnclosedQuote : null,
+        yamlSecretBlockIndent:
+          pendingSecretContinuation !== null &&
+          pendingSecretContinuation.mode === "block" &&
+          !pendingSecretContinuation.allowEqualIndentSequence
+            ? pendingSecretContinuation.keyIndent
+            : null,
+        pendingSecretKeyIndent:
+          pendingSecretContinuation !== null && pendingSecretContinuation.allowEqualIndentSequence
+            ? pendingSecretContinuation.keyIndent
+            : null,
+        pendingSecretKeyIsFlow: false,
+        pendingExplicitKeyIndent,
+        pendingExplicitKeyIsFlow,
+        pendingExplicitQuestionIndent,
+        pendingExplicitQuestionIsFlow,
+        pendingFoldedKey,
+        pendingSecretSeqIndent: null,
+        yamlFlowDepth,
+      });
+      if (firstChunk) {
+        overflowTracker.feed(firstChunk);
+      }
+      if (secondChunk) {
+        overflowTracker.feed(secondChunk);
+      }
+    };
+
+    const finishOverflowLine = () => {
+      if (!overflowTracker) {
+        return;
+      }
+      const next = overflowTracker.finish();
+      overflowTracker = null;
+      inPrivateKeyBlock = next.inPrivateKeyBlock;
+      pendingUnclosedQuote = next.openQuotedSecretQuote;
+      pendingExplicitKeyIndent = next.pendingExplicitKeyIndent;
+      pendingExplicitKeyIsFlow = next.pendingExplicitKeyIsFlow;
+      pendingExplicitQuestionIndent = next.pendingExplicitQuestionIndent;
+      pendingExplicitQuestionIsFlow = next.pendingExplicitQuestionIsFlow;
+      pendingFoldedKey = next.pendingFoldedKey;
+      yamlFlowDepth = next.yamlFlowDepth;
+      pendingArraySecretValue = false;
+      inArrayBlockComment = false;
+      if (next.yamlSecretBlockIndent !== null) {
+        pendingSecretContinuation = {
+          itemIndent: next.yamlSecretBlockIndent,
+          keyIndent: next.yamlSecretBlockIndent,
+          mode: "block",
+        };
+      } else if (next.pendingSecretSeqIndent !== null) {
+        pendingSecretContinuation = {
+          itemIndent: next.pendingSecretSeqIndent,
+          keyIndent: next.pendingSecretSeqIndent,
+          mode: "block",
+          allowEqualIndentSequence: true,
+        };
+      } else if (next.pendingSecretKeyIndent !== null) {
+        pendingSecretContinuation = {
+          itemIndent: next.pendingSecretKeyIndent,
+          keyIndent: next.pendingSecretKeyIndent,
+          mode: "block",
+          allowEqualIndentSequence: true,
+        };
+      } else {
+        pendingSecretContinuation = null;
+      }
+    };
+
+    const scrubExplicitColonValue = (
+      leadingPrefix: string,
+      afterColon: string,
+      colonIndent: number,
+      isFlow: boolean,
+    ): string => {
+      if (!isFlow && YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterColon)) {
+        pendingSecretContinuation = {
+          itemIndent: colonIndent,
+          keyIndent: colonIndent,
+          mode: "block",
+        };
+        return `${leadingPrefix} [REDACTED:SECRET]`;
+      }
+      if (YAML_PROPERTY_ONLY_AFTER_COLON_RE.test(afterColon)) {
+        pendingSecretContinuation = {
+          itemIndent: colonIndent,
+          keyIndent: colonIndent,
+          mode: "block",
+          allowEqualIndentSequence: !isFlow,
+        };
+        return `${leadingPrefix}${afterColon ? scrubLine(afterColon).text : ""}`;
+      }
+      const synthetic = isFlow ? `{password:${afterColon}` : `password:${afterColon}`;
+      const scrubbedResult = scrubLine(synthetic);
+      if (scrubbedResult.unclosedQuote !== null) {
+        pendingUnclosedQuote = scrubbedResult.unclosedQuote;
+      } else if (!isFlow) {
+        pendingSecretContinuation = {
+          itemIndent: colonIndent,
+          keyIndent: colonIndent,
+          mode: "plain",
+        };
+      }
+      const syntheticPrefix = isFlow ? "{password:" : "password:";
+      if (scrubbedResult.text.startsWith(syntheticPrefix)) {
+        return `${leadingPrefix}${scrubbedResult.text.slice(syntheticPrefix.length)}`;
+      }
+      return `${leadingPrefix} [REDACTED:SECRET]`;
     };
 
     const commitCompleteLine = (cleanLine: string, emitSink: ((line: string) => void) | null) => {
@@ -3596,10 +3798,216 @@ export class TunnelDiagnosticLog {
         if (isBlank) {
           return;
         }
+        const trimmedCont = workingLine.trimStart();
+        if (
+          (trimmedCont[0] === '"' || trimmedCont[0] === "'") &&
+          findUnescapedQuote(trimmedCont, 1, trimmedCont[0]) === -1
+        ) {
+          pendingUnclosedQuote = trimmedCont[0];
+          pendingSecretContinuation = null;
+        }
         if (emitSink) {
           emitSink("[REDACTED:SECRET]");
         }
         return;
+      }
+
+      const prevFlowDepth = yamlFlowDepth;
+      const leadingWsMatch = /^([ \t]*)/.exec(workingLine);
+      const leadingWs = leadingWsMatch ? leadingWsMatch[1]! : "";
+      const trimmedLine = workingLine.slice(leadingWs.length);
+
+      if (pendingFoldedKey !== null) {
+        const savedFolded = pendingFoldedKey;
+        const frag = scanDiagnosticDoubleQuotedKeyFragment(
+          workingLine,
+          leadingWs.length,
+          savedFolded.decoded,
+        );
+        if (frag?.status === "folded") {
+          pendingFoldedKey = { ...savedFolded, decoded: frag.decoded };
+          if (emitSink) {
+            const scrubbed = scrubLine(workingLine).text.trimEnd();
+            if (scrubbed.length > 0) emitSink(scrubbed);
+          }
+          return;
+        }
+        pendingFoldedKey = null;
+        if (frag?.status === "closed") {
+          yamlFlowDepth = advanceDiagnosticYamlFlowDepth(
+            workingLine.slice(frag.afterQuotePos),
+            prevFlowDepth,
+          );
+          if (isDiagnosticSecretKeyName(frag.decoded)) {
+            const rest = workingLine.slice(frag.afterQuotePos);
+            if (savedFolded.mode === "explicit") {
+              if (/^[ \t]*(?:#.*)?$/.test(rest)) {
+                pendingExplicitKeyIndent = savedFolded.indent;
+                pendingExplicitKeyIsFlow = savedFolded.isFlow;
+                if (emitSink) {
+                  const scrubbed = scrubLine(workingLine).text.trimEnd();
+                  if (scrubbed.length > 0) emitSink(scrubbed);
+                }
+                return;
+              }
+              const inlineColon = /^([ \t]*:)(.*)$/.exec(rest);
+              if (inlineColon) {
+                const out = scrubExplicitColonValue(
+                  scrubLine(workingLine.slice(0, frag.afterQuotePos)).text + inlineColon[1]!,
+                  inlineColon[2]!,
+                  savedFolded.indent,
+                  savedFolded.isFlow,
+                ).trimEnd();
+                if (emitSink && out.length > 0) emitSink(out);
+                return;
+              }
+            } else {
+              const sepMatch = /^([ \t]*[:=])(.*)$/.exec(rest);
+              if (sepMatch) {
+                const sep = sepMatch[1]!.trim();
+                const afterSep = sepMatch[2]!;
+                const prefixText =
+                  scrubLine(workingLine.slice(0, frag.afterQuotePos)).text + sepMatch[1]!;
+                if (sep === ":" && YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterSep)) {
+                  pendingSecretContinuation = {
+                    itemIndent: savedFolded.indent,
+                    keyIndent: savedFolded.indent,
+                    mode: "block",
+                  };
+                  if (emitSink) emitSink(`${prefixText} [REDACTED:SECRET]`.trimEnd());
+                  return;
+                }
+                const out = scrubExplicitColonValue(
+                  prefixText,
+                  afterSep,
+                  savedFolded.indent,
+                  savedFolded.isFlow,
+                ).trimEnd();
+                if (emitSink && out.length > 0) emitSink(out);
+                return;
+              }
+            }
+          }
+          if (emitSink) {
+            const scrubbed = scrubLine(workingLine).text.trimEnd();
+            if (scrubbed.length > 0) emitSink(scrubbed);
+          }
+          return;
+        }
+      }
+
+      if (pendingExplicitQuestionIndent !== null) {
+        if (isBlank) {
+          return;
+        }
+        if (COMMENT_ONLY_LINE_RE.test(workingLine)) {
+          if (emitSink) {
+            const scrubbed = scrubLine(workingLine).text.trimEnd();
+            if (scrubbed.length > 0) emitSink(scrubbed);
+          }
+          return;
+        }
+        if (pendingExplicitQuestionIsFlow || lineIndent > pendingExplicitQuestionIndent) {
+          if (
+            YAML_PROPERTY_ONLY_LINE_RE.test(workingLine) ||
+            (!pendingExplicitQuestionIsFlow &&
+              YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(trimmedLine))
+          ) {
+            yamlFlowDepth = advanceDiagnosticYamlFlowDepth(workingLine, prevFlowDepth);
+            if (emitSink) {
+              const scrubbed = scrubLine(workingLine).text.trimEnd();
+              if (scrubbed.length > 0) emitSink(scrubbed);
+            }
+            return;
+          }
+          const afterProps = skipDiagnosticYamlProperties(workingLine, leadingWs.length);
+          if (afterProps < workingLine.length && workingLine[afterProps] === '"') {
+            const frag = scanDiagnosticDoubleQuotedKeyFragment(workingLine, afterProps + 1, "");
+            if (frag?.status === "folded") {
+              pendingFoldedKey = {
+                decoded: frag.decoded,
+                mode: "explicit",
+                indent: pendingExplicitQuestionIndent,
+                isFlow: pendingExplicitQuestionIsFlow,
+              };
+              pendingExplicitQuestionIndent = null;
+              pendingExplicitQuestionIsFlow = false;
+              if (emitSink) {
+                const scrubbed = scrubLine(workingLine).text.trimEnd();
+                if (scrubbed.length > 0) emitSink(scrubbed);
+              }
+              return;
+            }
+          }
+          const afterKey = parseDiagnosticYamlSecretKeyAt(workingLine, leadingWs.length);
+          if (afterKey !== -1 && /^[ \t]*(?:#.*)?$/.test(workingLine.slice(afterKey))) {
+            pendingExplicitKeyIndent = pendingExplicitQuestionIndent;
+            pendingExplicitKeyIsFlow = pendingExplicitQuestionIsFlow;
+            pendingExplicitQuestionIndent = null;
+            pendingExplicitQuestionIsFlow = false;
+            yamlFlowDepth = advanceDiagnosticYamlFlowDepth(workingLine, prevFlowDepth);
+            if (emitSink) {
+              const scrubbed = scrubLine(workingLine).text.trimEnd();
+              if (scrubbed.length > 0) emitSink(scrubbed);
+            }
+            return;
+          }
+        }
+        pendingExplicitQuestionIndent = null;
+        pendingExplicitQuestionIsFlow = false;
+      }
+
+      if (pendingExplicitKeyIndent !== null) {
+        if (isBlank) {
+          return;
+        }
+        if (COMMENT_ONLY_LINE_RE.test(workingLine)) {
+          if (emitSink) {
+            const scrubbed = scrubLine(workingLine).text.trimEnd();
+            if (scrubbed.length > 0) emitSink(scrubbed);
+          }
+          return;
+        }
+        const isFlowExplicit = pendingExplicitKeyIsFlow;
+        const validColon = isFlowExplicit
+          ? trimmedLine.startsWith(":")
+          : lineIndent >= pendingExplicitKeyIndent &&
+            (trimmedLine === ":" || /^:[ \t]/.test(trimmedLine));
+        if (validColon) {
+          pendingExplicitKeyIndent = null;
+          pendingExplicitKeyIsFlow = false;
+          const afterColon = trimmedLine.slice(1);
+          const result = scrubExplicitColonValue(
+            `${leadingWs}:`,
+            afterColon,
+            lineIndent,
+            isFlowExplicit,
+          ).trimEnd();
+          yamlFlowDepth = advanceDiagnosticYamlFlowDepth(workingLine, prevFlowDepth);
+          if (isFlowExplicit && yamlFlowDepth > 0 && pendingUnclosedQuote === null) {
+            const trailingExplicit = detectExplicitYamlKeyLine(afterColon, prevFlowDepth);
+            if (trailingExplicit?.kind === "secret_key") {
+              pendingExplicitKeyIndent = trailingExplicit.indent;
+              pendingExplicitKeyIsFlow = true;
+            } else if (trailingExplicit?.kind === "question_only") {
+              pendingExplicitQuestionIndent = trailingExplicit.indent;
+              pendingExplicitQuestionIsFlow = true;
+            } else if (trailingExplicit?.kind === "folded_key") {
+              pendingFoldedKey = {
+                decoded: trailingExplicit.decoded,
+                mode: "explicit",
+                indent: trailingExplicit.indent,
+                isFlow: true,
+              };
+            }
+          }
+          if (emitSink && result.length > 0) {
+            emitSink(result);
+          }
+          return;
+        }
+        pendingExplicitKeyIndent = null;
+        pendingExplicitKeyIsFlow = false;
       }
 
       let leadingArrayUnclosedQuote: QuoteDelimiter | null = null;
@@ -3609,13 +4017,7 @@ export class TunnelDiagnosticLog {
         inArrayBlockComment = arrayStep.inBlockComment;
         if (arrayStep.keepPending) {
           if (emitSink) {
-            const scrubbedComment = scrubDiagnosticLine(
-              workingLine,
-              this.workspaceRoot,
-              this.literalSecretMasker,
-              this.literalSpanMatcher,
-              this.hasOpaqueLiteralMasker,
-            ).text.trimEnd();
+            const scrubbedComment = scrubLine(workingLine).text.trimEnd();
             if (scrubbedComment.length > 0) {
               emitSink(scrubbedComment);
             }
@@ -3626,24 +4028,79 @@ export class TunnelDiagnosticLog {
         workingLine = arrayStep.line;
       }
 
-      const scrubbedResult = scrubDiagnosticLine(
-        workingLine,
-        this.workspaceRoot,
-        this.literalSecretMasker,
-        this.literalSpanMatcher,
-        this.hasOpaqueLiteralMasker,
-      );
+      const mappingLine = detectDiagnosticYamlSecretMappingLine(workingLine);
+      if (mappingLine?.kind === "block_scalar") {
+        clearPendingYamlKeyStates();
+        pendingSecretContinuation = {
+          itemIndent: mappingLine.indent,
+          keyIndent: mappingLine.indent,
+          mode: "block",
+        };
+        yamlFlowDepth = advanceDiagnosticYamlFlowDepth(workingLine, prevFlowDepth);
+        if (emitSink) {
+          const sanitizedPrefix = scrubLine(workingLine.slice(0, mappingLine.prefixEnd)).text;
+          emitSink(`${sanitizedPrefix} [REDACTED:SECRET]`.trimEnd());
+        }
+        return;
+      }
+
+      const scrubbedResult = scrubLine(workingLine);
       const effectiveUnclosedQuote = scrubbedResult.unclosedQuote ?? leadingArrayUnclosedQuote;
       if (effectiveUnclosedQuote !== null) {
+        clearPendingYamlKeyStates();
         pendingUnclosedQuote = effectiveUnclosedQuote;
       } else if (scrubbedResult.secretContinuation !== null) {
+        clearPendingYamlKeyStates();
         pendingSecretContinuation = scrubbedResult.secretContinuation;
+      } else if (
+        mappingLine?.kind === "unterminated_quote" &&
+        scrubbedResult.text === workingLine
+      ) {
+        clearPendingYamlKeyStates();
+        pendingUnclosedQuote = mappingLine.quote;
+      } else if (mappingLine?.kind === "folded_key") {
+        clearPendingYamlKeyStates();
+        pendingFoldedKey = {
+          decoded: mappingLine.decoded,
+          mode: "mapping",
+          indent: mappingLine.indent,
+          isFlow: false,
+        };
+      } else if (mappingLine?.kind === "key_only") {
+        clearPendingYamlKeyStates();
+        pendingSecretContinuation = {
+          itemIndent: mappingLine.indent,
+          keyIndent: mappingLine.indent,
+          mode: "block",
+          allowEqualIndentSequence: true,
+        };
       } else if (
         TRAILING_SECRET_KEY_RE.test(workingLine) ||
         SENSITIVE_HEADER_LINE_RE.test(workingLine)
       ) {
+        clearPendingYamlKeyStates();
         pendingSecretContinuation = { itemIndent: lineIndent, keyIndent: lineIndent, mode: "block" };
+      } else {
+        const explicitKey = detectExplicitYamlKeyLine(workingLine, prevFlowDepth);
+        if (explicitKey?.kind === "secret_key") {
+          clearPendingYamlKeyStates();
+          pendingExplicitKeyIndent = explicitKey.indent;
+          pendingExplicitKeyIsFlow = explicitKey.isFlow;
+        } else if (explicitKey?.kind === "question_only") {
+          clearPendingYamlKeyStates();
+          pendingExplicitQuestionIndent = explicitKey.indent;
+          pendingExplicitQuestionIsFlow = explicitKey.isFlow;
+        } else if (explicitKey?.kind === "folded_key") {
+          clearPendingYamlKeyStates();
+          pendingFoldedKey = {
+            decoded: explicitKey.decoded,
+            mode: "explicit",
+            indent: explicitKey.indent,
+            isFlow: explicitKey.isFlow,
+          };
+        }
       }
+      yamlFlowDepth = advanceDiagnosticYamlFlowDepth(workingLine, prevFlowDepth);
 
       if (scrubbedResult.pendingArraySecretValue) {
         pendingArraySecretValue = true;
@@ -4128,9 +4585,24 @@ export class TunnelDiagnosticLog {
         let pos = 0;
         while (pos < text.length) {
           const nlIdx = text.indexOf("\n", pos);
+          if (overflowTracker !== null) {
+            if (nlIdx === -1) {
+              overflowTracker.feed(text.slice(pos));
+              return;
+            }
+            const seg = text.slice(pos, nlIdx);
+            overflowTracker.feed(seg.endsWith("\r") ? seg.slice(0, -1) : seg);
+            finishOverflowLine();
+            pos = nlIdx + 1;
+            continue;
+          }
           if (nlIdx === -1) {
             const remainder = text.slice(pos);
             if (pendingLine.length + remainder.length > this.maxPendingLineChars) {
+              if (this.continueAfterOversizedLine && heldLines.length === 0 && activeMatch === null) {
+                beginOverflowLine(pendingLine, remainder);
+                return;
+              }
               suppressOversizedStream();
               return;
             }
@@ -4140,6 +4612,17 @@ export class TunnelDiagnosticLog {
 
           const segment = text.slice(pos, nlIdx);
           if (pendingLine.length + segment.length > this.maxPendingLineChars) {
+            if (this.continueAfterOversizedLine && heldLines.length === 0 && activeMatch === null) {
+              const trimmedSeg = segment.endsWith("\r") ? segment.slice(0, -1) : segment;
+              const trimmedPending =
+                trimmedSeg.length === 0 && pendingLine.endsWith("\r")
+                  ? pendingLine.slice(0, -1)
+                  : pendingLine;
+              beginOverflowLine(trimmedPending, trimmedSeg);
+              finishOverflowLine();
+              pos = nlIdx + 1;
+              continue;
+            }
             suppressOversizedStream();
             return;
           }
