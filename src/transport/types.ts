@@ -6,6 +6,11 @@ export interface TransportHandle {
   close(): Promise<void>;
 }
 
+export interface TransportTeardownError extends Error {
+  teardownFailed?: boolean;
+  retryCleanup?: () => Promise<void>;
+}
+
 /**
  * Pluggable transport contract so v0 can ship with a local host sidecar + ephemeral
  * HTTPS/WSS tunnel (e.g. Cloudflare Quick Tunnel) and later support an E2E-encrypted
@@ -18,5 +23,10 @@ export interface StreamTransportAdapter {
     streamId: string;
     expectedLocalPort?: number;
     signal?: AbortSignal;
+    /**
+     * Invoked as soon as a child process is spawned so callers retain a callable
+     * retry handle if startup abort/failure teardown rejects before a handle is returned.
+     */
+    onSpawnedCleanup?: (cleanup: () => Promise<void>) => void;
   }): Promise<TransportHandle>;
 }

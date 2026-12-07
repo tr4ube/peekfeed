@@ -3,7 +3,6 @@ import {
   accessSync,
   closeSync,
   constants,
-  existsSync,
   fchmodSync,
   mkdirSync,
   mkdtempSync,
@@ -14,7 +13,11 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
+import type {
+  StreamTransportAdapter,
+  TransportHandle,
+  TransportTeardownError,
+} from "./types.ts";
 
 const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.trycloudflare\.com/gi;
 /**
@@ -86,6 +89,8 @@ export interface CloudflareTunnelOptions {
    * (L2) listener port so the never-tunneled host-control listener (L1) can't be exposed.
    */
   expectedLocalPort?: number;
+  /** Optional teardown timing overrides for deterministic unit tests. */
+  terminateOptions?: { termGraceMs?: number; killGraceMs?: number };
 }
 
 export function getLocalCloudflaredPath(workspaceDir = process.cwd()): string {
@@ -98,7 +103,7 @@ export function resolveCloudflaredBinary(options: {
   workspaceDir?: string;
 } = {}): string | undefined {
   if (options.binaryPath) {
-    return existsSync(options.binaryPath) ? options.binaryPath : undefined;
+    return isExecutableFile(options.binaryPath) ? options.binaryPath : undefined;
   }
 
   const localBin = getLocalCloudflaredPath(options.workspaceDir);
@@ -495,6 +500,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     streamId: string;
     expectedLocalPort?: number;
     signal?: AbortSignal;
+    onSpawnedCleanup?: (cleanup: () => Promise<void>) => void;
   }): Promise<TransportHandle> {
     assertValidLocalPort(params.localPort);
     const expectedPort = this.options.expectedLocalPort ?? params.expectedLocalPort;
@@ -530,6 +536,8 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     const child = spawnFn(bin, args, {
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const cleanupChild = () => terminateChild(child, this.options.terminateOptions);
+    params.onSpawnedCleanup?.(cleanupChild);
 
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
 
@@ -553,13 +561,14 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         clearTimeout(timer);
         detachListeners();
         if (err) {
-          void terminateChild(child).then(
+          void cleanupChild().then(
             () => rejectUrl(err),
             (teardownErr) => {
               const combined = new Error(
                 `${err.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-              );
-              (combined as Error & { teardownFailed?: boolean }).teardownFailed = true;
+              ) as TransportTeardownError;
+              combined.teardownFailed = true;
+              combined.retryCleanup = cleanupChild;
               rejectUrl(combined);
             },
           );
@@ -669,12 +678,13 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     if (params.signal?.aborted) {
       const abortErr = createAbortError(params.signal.reason);
       try {
-        await terminateChild(child);
+        await cleanupChild();
       } catch (teardownErr) {
         const combined = new Error(
           `${abortErr.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-        );
-        (combined as Error & { teardownFailed?: boolean }).teardownFailed = true;
+        ) as TransportTeardownError;
+        combined.teardownFailed = true;
+        combined.retryCleanup = cleanupChild;
         throw combined;
       }
       throw abortErr;
@@ -683,7 +693,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     return {
       mode: "local_tunnel",
       publicUrl,
-      close: () => terminateChild(child),
+      close: () => cleanupChild(),
     };
   }
 }

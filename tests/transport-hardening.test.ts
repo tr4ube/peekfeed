@@ -17,7 +17,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn as realSpawn, type ChildProcess, type spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { cleanupShareResources, createSafeShutdownTrigger, createShutdownHandler } from "../src/cli.ts";
+import {
+  cleanupShareResources,
+  createSafeShutdownTrigger,
+  createShutdownHandler,
+  createTransportStartupTracker,
+} from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { appendUrlPath, normalizeBaseUrl, quotePosixShellArg } from "../src/core/url.ts";
 import { RemoteHttpStreamClient } from "../src/mcp/server.ts";
@@ -475,6 +480,14 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
       // 6. When only directory / broken-symlink / non-executable candidates exist, returns undefined.
       process.env.PATH = `${pathDir1}${sep}${pathDir2}${sep}${pathDir3}`;
       expect(resolveCloudflaredBinary({ workspaceDir })).toBeUndefined();
+
+      // 7. Explicit binaryPath must also satisfy isExecutableFile() (reject directory, broken symlink, 0644 file).
+      expect(resolveCloudflaredBinary({ binaryPath: join(pathDir1, binName) })).toBeUndefined();
+      if (process.platform !== "win32") {
+        expect(resolveCloudflaredBinary({ binaryPath: join(pathDir2, binName) })).toBeUndefined();
+        expect(resolveCloudflaredBinary({ binaryPath: join(pathDir3, binName) })).toBeUndefined();
+      }
+      expect(resolveCloudflaredBinary({ binaryPath: realFile })).toBe(realFile);
     } finally {
       process.env.PATH = prevPath;
       rmSync(dir, { recursive: true, force: true });
@@ -3186,9 +3199,10 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     // Zero signals sent during either close() attempt!
     expect(signalsA).toEqual([{ pgid: -9101, sig: 0 }]);
 
-    // Case B: Leader is alive at first close(); SIGTERM kills leader while descendant survives and
-    // SIGKILL times out -> first close() rejects. On delayed retry, leader has already exited and
-    // group was NOT confirmed gone -> retry MUST fail closed without re-signalling -9102.
+    // Case B: Leader stays alive through SIGTERM (holding PGID), SIGKILL kills leader while
+    // a stubborn descendant keeps the group alive until timeout -> first close() sends SIGTERM +
+    // SIGKILL and rejects. On delayed retry, leader has already exited and group was NOT confirmed
+    // gone -> retry MUST fail closed without re-signalling -9102.
     const signalsB: Array<{ pgid: number; sig: NodeJS.Signals | 0 }> = [];
     const fakeB = createControlledFakeChild({ pid: 9102 });
     const adapterB = new CommandTunnelAdapter({
@@ -3204,9 +3218,9 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         killWaitMs: 30,
         processKill: (pgid, sig) => {
           signalsB.push({ pgid, sig });
-          if (sig === "SIGTERM") {
-            // Leader dies on SIGTERM while a stubborn descendant keeps the group alive.
-            fakeB.emitExit(null, "SIGTERM");
+          if (sig === "SIGKILL") {
+            // Leader dies on SIGKILL while a stubborn descendant keeps the group alive.
+            fakeB.emitExit(null, "SIGKILL");
           }
         },
       },
@@ -3248,7 +3262,115 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     expect(signalsC).toEqual([{ pgid: -9103, sig: 0 }]);
     await handleC.close();
     expect(signalsC).toEqual([{ pgid: -9103, sig: 0 }]);
+
+    // Case D (ownership loss DURING the SIGTERM grace period, group NOT confirmed gone):
+    // Leader dies on SIGTERM while a descendant survives the exit probe (groupGone stays false).
+    // Even though the group still looks alive, PGID ownership is lost: terminate() MUST NOT
+    // escalate to SIGKILL on -9104 and MUST fail closed.
+    const signalsD: Array<{ pgid: number; sig: NodeJS.Signals | 0 }> = [];
+    const fakeD = createControlledFakeChild({ pid: 9104 });
+    const adapterD = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fakeD.stdout.write("https://pgid-grace-loss-d.example.test\n"));
+        return fakeD.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: false,
+        termGraceMs: 60,
+        killWaitMs: 50,
+        processKill: (pgid, sig) => {
+          signalsD.push({ pgid, sig });
+          if (sig === "SIGTERM") {
+            // Leader exits mid-grace while exit probe still sees a descendant alive.
+            setTimeout(() => fakeD.emitExit(null, "SIGTERM"), 10);
+          }
+        },
+      },
+    });
+    const handleD = await adapterD.start({ localPort: 4173, streamId: "s-pgid-d" });
+    await expect(handleD.close()).rejects.toThrow(/group leader exited during teardown on POSIX.*SIGKILL.*reassigned PGID/i);
+    expect(signalsD.some((s) => s.sig === "SIGTERM")).toBe(true);
+    expect(signalsD.some((s) => s.sig === "SIGKILL")).toBe(false);
+
+    // Case E (ownership loss DURING the SIGTERM grace period, group CONFIRMED gone at leader exit):
+    // Leader exits during grace and exit probe gets ESRCH (groupGone = true). Even if the OS
+    // immediately reassigns PGID 9105 before the next poll, terminate() consults groupKnownGone()
+    // and succeeds cleanly without sending SIGKILL.
+    const signalsE: Array<{ pgid: number; sig: NodeJS.Signals | 0 }> = [];
+    const fakeE = createControlledFakeChild({ pid: 9105 });
+    let exitProbeDone = false;
+    const adapterE = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fakeE.stdout.write("https://pgid-grace-gone-e.example.test\n"));
+        return fakeE.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: false,
+        termGraceMs: 80,
+        killWaitMs: 50,
+        processKill: (pgid, sig) => {
+          signalsE.push({ pgid, sig });
+          if (sig === "SIGTERM") {
+            setTimeout(() => {
+              fakeE.emitExit(null, "SIGTERM");
+            }, 10);
+            return;
+          }
+          if (sig === 0 && fakeE.hasExited() && !exitProbeDone) {
+            // Exit listener's synchronous probe confirms group is gone (ESRCH).
+            exitProbeDone = true;
+            throw makeErrno("ESRCH", "No such process");
+          }
+          // Before exit (or after PGID reassignment): signal 0 does not throw.
+        },
+      },
+    });
+    const handleE = await adapterE.start({ localPort: 4173, streamId: "s-pgid-e" });
+    await handleE.close();
+    expect(signalsE.some((s) => s.sig === "SIGTERM")).toBe(true);
+    expect(signalsE.some((s) => s.sig === "SIGKILL")).toBe(false);
   });
+
+  posixTest(
+    "POSIX CommandTunnelAdapter supervisor traps SIGTERM to pin PGID through SIGKILL for stubborn descendants",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "peekfeed-sup-stubborn-"));
+      const stubbornPidFile = join(dir, "stubborn.pid");
+      let stubbornPid = 0;
+      try {
+        const adapter = new CommandTunnelAdapter({
+          commandTemplate: `(trap '' TERM; exec sleep 30) & echo $! > '${stubbornPidFile}'; echo https://supervisor-stubborn.example.test; wait`,
+          startupTimeoutMs: 5000,
+          terminateOptions: {
+            termGraceMs: 120,
+            killWaitMs: 1000,
+          },
+        });
+        const handle = await adapter.start({ localPort: 4173, streamId: "s-sup-stubborn" });
+        expect(handle.publicUrl).toBe("https://supervisor-stubborn.example.test");
+
+        stubbornPid = Number.parseInt(readFileSync(stubbornPidFile, "utf8").trim(), 10);
+        expect(pidAlive(stubbornPid)).toBe(true);
+
+        // Supervisor ignores/traps SIGTERM so PGID stays pinned until SIGKILL kills both atomically.
+        await handle.close();
+        expect(pidAlive(stubbornPid)).toBe(false);
+      } finally {
+        if (stubbornPid && pidAlive(stubbornPid)) {
+          try {
+            process.kill(stubbornPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   posixTest(
     "POSIX CommandTunnelAdapter supervisor keeps PGID owned even after wrapper and worker exit before close()",
@@ -3643,6 +3765,585 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         }
         await guestSidecar.close().catch(() => {});
         await hostServer.close().catch(() => {});
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("failed startup teardown retains retry cleanup handle for second shutdown and emits no unhandled rejection", async () => {
+    const makeErrno = (code: string, msg: string) => {
+      const err = new Error(msg) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    // Part 1: Abort during CommandTunnelAdapter.start() fails first teardown (EPERM),
+    // retains retry handle across shutdown attempts, and second shutdown genuinely retries and succeeds.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const session = new SharedStreamSession({
+      id: "s-startup-retry",
+      title: "Startup teardown retry test",
+      admissionMode: "auto",
+      disclosure: { level: "all" },
+    });
+    const guestSidecar = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      hostToken: "synthetic-startup-retry-token",
+      listenerMode: "guest_only",
+    });
+    const hostServer = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      hostToken: "synthetic-startup-retry-token",
+      listenerMode: "combined",
+      guestSidecar,
+    });
+
+    try {
+      const guestStarted = await guestSidecar.start();
+      await hostServer.start();
+
+      let termAttempts = 0;
+      const fake = createControlledFakeChild({ pid: 9401 });
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 5000,
+        spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+        terminateOptions: {
+          isWindows: false,
+          termGraceMs: 40,
+          killWaitMs: 40,
+          processKill: (_pgid, sig) => {
+            if (sig === "SIGTERM") {
+              termAttempts += 1;
+              if (termAttempts === 1) {
+                throw makeErrno("EPERM", "Operation not permitted on first startup abort");
+              }
+              fake.emitExit(null, "SIGTERM");
+              return;
+            }
+            if (sig === 0 && fake.hasExited()) {
+              throw makeErrno("ESRCH", "No such process");
+            }
+          },
+        },
+      });
+
+      const tracker = createTransportStartupTracker();
+      let successCalls = 0;
+      const failures: string[] = [];
+
+      const shutdown = createShutdownHandler({
+        beforeCleanup: () => {
+          tracker.abortStartup(new Error("Share shutdown requested"));
+        },
+        cleanup: () =>
+          cleanupShareResources({
+            abortStartup: () => tracker.abortStartup(new Error("Share startup interrupted")),
+            waitForPendingTransport: () => tracker.waitForPendingStart(),
+            getPendingTransportCleanup: () => tracker.getPendingTransportCleanup(),
+            clearPendingTransportCleanup: () => tracker.clearPendingTransportCleanup(),
+            getRemoveHostMetadata: () => undefined,
+            clearRemoveHostMetadata: () => {},
+            stopSidecars: () => {
+              guestSidecar.stopAndTerminate("stream_stopped");
+              hostServer.stopAndTerminate("stream_stopped");
+            },
+            getAdapterStops: () => [],
+            setAdapterStops: () => {},
+            getTransportHandle: () => tracker.getTransportHandle(),
+            clearTransportHandle: () => tracker.clearTransportHandle(),
+            closeGuestSidecar: () => guestSidecar.close(),
+            closeHostServer: () => hostServer.close(),
+          }),
+        onSuccess: () => {
+          successCalls += 1;
+        },
+        onFailure: (err) => {
+          failures.push(err.message);
+        },
+      });
+
+      const startOutcome = tracker
+        .start((signal, onSpawnedCleanup) =>
+          adapter.start({
+            localPort: guestStarted.port,
+            streamId: session.id,
+            expectedLocalPort: guestStarted.port,
+            signal,
+            onSpawnedCleanup,
+          }),
+        )
+        .then(
+          () => null,
+          (err) => (err instanceof Error ? err : new Error(String(err))),
+        );
+
+      // First shutdown aborts startup; teardown fails with EPERM -> MUST reject, NOT call onSuccess,
+      // and MUST retain the callable retry handle!
+      await expect(shutdown()).rejects.toThrow(/Operation not permitted on first startup abort/);
+      const startErr = await startOutcome;
+      expect(startErr).toBeInstanceOf(Error);
+      expect(startErr!.message).toMatch(/Operation not permitted on first startup abort/);
+      expect(termAttempts).toBe(1);
+      expect(successCalls).toBe(0);
+      expect(failures).toHaveLength(1);
+      expect(fake.hasExited()).toBe(false);
+      expect(tracker.getPendingTransportCleanup()).toBeDefined();
+
+      // Second shutdown genuinely retries the retained cleanup handle, terminates the process, and succeeds!
+      await shutdown();
+      expect(termAttempts).toBe(2);
+      expect(fake.hasExited()).toBe(true);
+      expect(successCalls).toBe(1);
+      expect(tracker.getPendingTransportCleanup()).toBeUndefined();
+
+      // Part 2: Failed startup teardown with NO concurrent shutdown must NOT emit unhandledRejection,
+      // and must still retain a working retry handle on the tracker.
+      let cfKillAttempts = 0;
+      const fakeCf = createControlledFakeChild({
+        pid: 9402,
+        exitOnTermDelayMs: null,
+        exitOnKillDelayMs: null,
+        onKill: (sig) => {
+          cfKillAttempts += 1;
+          if (cfKillAttempts === 1) {
+            return false;
+          }
+          fakeCf.emitExit(null, sig);
+          return true;
+        },
+      });
+      const cfAdapter = new CloudflareTunnelAdapter({
+        binaryPath: "/synthetic/cloudflared",
+        startupTimeoutMs: 30,
+        spawnImpl: (() => fakeCf.proc) as unknown as typeof spawn,
+        terminateOptions: { termGraceMs: 30, killGraceMs: 30 },
+      });
+      const tracker2 = createTransportStartupTracker();
+      await expect(
+        tracker2.start((signal, onSpawnedCleanup) =>
+          cfAdapter.start({
+            localPort: 4173,
+            streamId: "s-cf-retry",
+            signal,
+            onSpawnedCleanup,
+          }),
+        ),
+      ).rejects.toThrow(/Failed to send SIGTERM/);
+      // Flush microtasks/timers to surface any unhandled rejection.
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+      expect(fakeCf.hasExited()).toBe(false);
+      expect(tracker2.getPendingTransportCleanup()).toBeDefined();
+
+      // Retrying via cleanupShareResources terminates fakeCf cleanly.
+      await cleanupShareResources({
+        waitForPendingTransport: () => tracker2.waitForPendingStart(),
+        getPendingTransportCleanup: () => tracker2.getPendingTransportCleanup(),
+        clearPendingTransportCleanup: () => tracker2.clearPendingTransportCleanup(),
+        getRemoveHostMetadata: () => undefined,
+        clearRemoveHostMetadata: () => {},
+        stopSidecars: () => {},
+        getAdapterStops: () => [],
+        setAdapterStops: () => {},
+        getTransportHandle: () => tracker2.getTransportHandle(),
+        clearTransportHandle: () => tracker2.clearTransportHandle(),
+        closeGuestSidecar: async () => {},
+        closeHostServer: async () => {},
+      });
+      expect(cfKillAttempts).toBe(2);
+      expect(fakeCf.hasExited()).toBe(true);
+      expect(tracker2.getPendingTransportCleanup()).toBeUndefined();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await guestSidecar.close().catch(() => {});
+      await hostServer.close().catch(() => {});
+    }
+  });
+
+  test("PeekfeedLauncherServer.close() immediately cuts off active share A guests and aborts pending replacement tunnel B in parallel", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-launcher-abort-b-"));
+    try {
+      let startCall = 0;
+      let latestStreamId = "";
+      let shareATransportClosed = false;
+      let shareBSignal: AbortSignal | undefined;
+      let shareBEntered!: () => void;
+      const shareBEnteredPromise = new Promise<void>((r) => {
+        shareBEntered = r;
+      });
+      let shareBAborted!: () => void;
+      const shareBAbortedPromise = new Promise<void>((r) => {
+        shareBAborted = r;
+      });
+      let releaseShareBAbortCleanup!: () => void;
+
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: tempDir,
+        port: 0,
+        disableControlFile: true,
+        consentConfigDir: join(tempDir, "consent"),
+        renderHtml: () => "<html></html>",
+        tunnelFactory: async ({ streamId, signal }) => {
+          startCall += 1;
+          latestStreamId = streamId;
+          if (startCall === 1) {
+            return {
+              mode: "local_tunnel",
+              publicUrl: "https://share-a.example.test",
+              close: async () => {
+                shareATransportClosed = true;
+              },
+            };
+          }
+          shareBSignal = signal;
+          shareBEntered();
+          // Replacement B stays pending until aborted via shutdown signal, then holds cleanup on a gate.
+          await new Promise<void>((_resolve, reject) => {
+            const onAbort = () => {
+              shareBAborted();
+              new Promise<void>((r) => {
+                releaseShareBAbortCleanup = r;
+              }).then(() => reject(new Error("replacement B aborted")));
+            };
+            if (signal?.aborted) {
+              onAbort();
+              return;
+            }
+            signal?.addEventListener("abort", onAbort, { once: true });
+          });
+          throw new Error("unreachable");
+        },
+        publicInfoFetcher: async () =>
+          new Response(JSON.stringify({ streamId: latestStreamId }), { status: 200 }),
+      });
+
+      const started = await launcher.start();
+      const origin = started.localUrl;
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bootRes.status).toBe(200);
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      const startOnline = (clientRequestId: string, admissionMode: "auto" | "manual" = "auto") =>
+        fetch(`${origin}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            Origin: origin,
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId,
+            target: { kind: "demo" },
+            admissionMode,
+            online: true,
+          }),
+        });
+
+      // Start active share A and connect a real guest SSE stream to share A.
+      const resA = await startOnline("cccccccc-1111-4111-8111-111111111111", "auto");
+      expect(resA.status).toBe(200);
+      const shareA = (await resA.json()) as { shareId: string; localUrl: string };
+      expect((await fetch(`${shareA.localUrl}/api/info`)).status).toBe(200);
+
+      const joinRes = await fetch(`${shareA.localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "SyntheticGuest" }),
+      });
+      expect(joinRes.status).toBe(201);
+      const { guestToken } = (await joinRes.json()) as { guestToken: string };
+      expect(typeof guestToken).toBe("string");
+
+      const sseRes = await fetch(
+        `${shareA.localUrl}/api/stream/sse?token=${encodeURIComponent(guestToken)}`,
+      );
+      expect(sseRes.status).toBe(200);
+      const reader = sseRes.body!.getReader();
+      let sseEnded = false;
+      const drainSse = (async () => {
+        try {
+          while (true) {
+            const { done } = await reader.read();
+            if (done) break;
+          }
+        } catch {
+          // Stream closed / aborted by server shutdown.
+        } finally {
+          sseEnded = true;
+        }
+      })();
+
+      // Kick off replacement B -> blocks inside tunnelFactory waiting for AbortSignal.
+      const reqB = startOnline("cccccccc-2222-4222-8222-222222222222", "auto").catch(() => null);
+      await shareBEnteredPromise;
+      expect(shareBSignal).toBeDefined();
+      expect(shareBSignal?.aborted).toBe(false);
+
+      // Now close the picker while guest is active on A and B is still pending!
+      let closeSettled = false;
+      const closePromise = launcher.close().then(() => {
+        closeSettled = true;
+      });
+
+      // Replacement B's AbortSignal must fire immediately.
+      await shareBAbortedPromise;
+      expect(shareBSignal?.aborted).toBe(true);
+
+      // EVEN BEFORE B's abort cleanup completes, active share A MUST already be cut off!
+      const deadline = Date.now() + 2000;
+      while ((!sseEnded || !shareATransportClosed) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(sseEnded).toBe(true);
+      expect(shareATransportClosed).toBe(true);
+      await expect(fetch(`${shareA.localUrl}/api/info`)).rejects.toThrow();
+      // close() still waits for B's abort cleanup to finish.
+      expect(closeSettled).toBe(false);
+
+      // Finish B's abort cleanup -> close() resolves cleanly.
+      releaseShareBAbortCleanup();
+      await closePromise;
+      await reqB;
+      await drainSse;
+      expect(closeSettled).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  posixTest(
+    "PeekfeedLauncherServer.close() aborts built-in CloudflareTunnelAdapter startup immediately without waiting for timeout",
+    async () => {
+      const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-launcher-cf-abort-"));
+      const fakeCf = join(tempDir, "fake-cloudflared.sh");
+      const cfPidFile = join(tempDir, "cf.pid");
+      const cfReadyFile = join(tempDir, "cf-ready");
+      let cfPid = 0;
+
+      try {
+        writeFileSync(
+          fakeCf,
+          `#!/bin/sh\necho $$ > '${cfPidFile}'\ntouch '${cfReadyFile}'\nexec sleep 30\n`,
+          "utf8",
+        );
+        chmodSync(fakeCf, 0o755);
+
+        const launcher = new PeekfeedLauncherServer({
+          workspaceDir: tempDir,
+          port: 0,
+          disableControlFile: true,
+          consentConfigDir: join(tempDir, "consent"),
+          tunnelBinaryPath: fakeCf,
+          renderHtml: () => "<html></html>",
+        });
+
+        const started = await launcher.start();
+        const origin = started.localUrl;
+        const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            Origin: origin,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        });
+        const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+        // Start a local active share A first.
+        const resA = await fetch(`${origin}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            Origin: origin,
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId: "dddddddd-1111-4111-8111-111111111111",
+            target: { kind: "demo" },
+            online: false,
+          }),
+        });
+        expect(resA.status).toBe(200);
+        const shareA = (await resA.json()) as { localUrl: string };
+
+        // Start online replacement B using built-in CloudflareTunnelAdapter (hangs sleeping).
+        const reqB = fetch(`${origin}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            Origin: origin,
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId: "dddddddd-2222-4222-8222-222222222222",
+            target: { kind: "demo" },
+            online: true,
+          }),
+        }).catch(() => null);
+
+        const readyDeadline = Date.now() + 5000;
+        while (!existsSync(cfReadyFile) && Date.now() < readyDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        expect(existsSync(cfReadyFile)).toBe(true);
+        cfPid = Number.parseInt(readFileSync(cfPidFile, "utf8").trim(), 10);
+        expect(pidAlive(cfPid)).toBe(true);
+
+        const closeStart = Date.now();
+        await launcher.close();
+        const elapsed = Date.now() - closeStart;
+        await reqB;
+
+        // Must abort and finish well below Cloudflare's 20s startup timeout, terminating both A and fakeCf.
+        expect(elapsed).toBeLessThan(5000);
+        expect(pidAlive(cfPid)).toBe(false);
+        await expect(fetch(`${shareA.localUrl}/api/info`)).rejects.toThrow();
+      } finally {
+        if (cfPid && pidAlive(cfPid)) {
+          try {
+            process.kill(cfPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  posixTest(
+    "publishHostMetadata serializes concurrent cross-process publication and cleanup so A cannot delete B's host.json",
+    async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-hostmeta-lock-"));
+      const repoRoot = resolve(import.meta.dir, "..");
+      const hostMetaModulePath = resolve(repoRoot, "src", "server", "host-meta.ts");
+      const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+      try {
+        let childB: ReturnType<typeof realSpawn> | undefined;
+        let childBStderr = "";
+        let hostJsonTokenDuringHook = "";
+
+        const cleanupA = publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:43001",
+            hostToken: "synthetic-token-process-A",
+            ingestUrl: "http://127.0.0.1:43001/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:43001/api/host/ingest/t3",
+            shareUrl: "http://127.0.0.1:43002",
+            startedAt: Date.now(),
+          },
+          tempRoot,
+          {
+            onBeforeCleanupUnlink: () => {
+              // While process A holds `.peekfeed/host.json.lock` right between token verification
+              // and unlinkSync, launch a real child process B that publishes newer host metadata.
+              const script = `
+                import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
+                publishHostMetadata({
+                  localUrl: "http://127.0.0.1:43003",
+                  hostToken: "synthetic-token-process-B",
+                  ingestUrl: "http://127.0.0.1:43003/api/host/ingest",
+                  t3IngestUrl: "http://127.0.0.1:43003/api/host/ingest/t3",
+                  shareUrl: "http://127.0.0.1:43004",
+                  startedAt: Date.now(),
+                }, ${JSON.stringify(tempRoot)});
+              `;
+              childB = realSpawn(process.execPath, ["-e", script], {
+                cwd: repoRoot,
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              childB.stderr?.on("data", (d: Buffer) => {
+                childBStderr += d.toString("utf8");
+              });
+              // Give process B time to start and attempt publication while A still holds the lock.
+              Atomics.wait(sleepBuf, 0, 0, 250);
+              // Because A holds the lock, B must NOT have overwritten host.json before A's unlink!
+              hostJsonTokenDuringHook = (
+                JSON.parse(readFileSync(cleanupA.hostMetaPath, "utf8")) as { hostToken: string }
+              ).hostToken;
+            },
+          },
+        );
+
+        cleanupA();
+
+        expect(childB).toBeDefined();
+        expect(hostJsonTokenDuringHook).toBe("synthetic-token-process-A");
+
+        const exitCodeB = await new Promise<number | null>((resolveExit, rejectExit) => {
+          if (childB!.exitCode !== null || childB!.signalCode !== null) {
+            resolveExit(childB!.exitCode);
+            return;
+          }
+          const timer = setTimeout(() => {
+            rejectExit(new Error(`Process B did not finish publishing. stderr=${childBStderr}`));
+          }, 5000);
+          childB!.once("exit", (code) => {
+            clearTimeout(timer);
+            resolveExit(code);
+          });
+        });
+
+        expect(exitCodeB).toBe(0);
+        // Process B's host.json MUST survive intact after A's cleanup and B's publication!
+        expect(existsSync(cleanupA.hostMetaPath)).toBe(true);
+        const finalMeta = JSON.parse(readFileSync(cleanupA.hostMetaPath, "utf8")) as {
+          hostToken: string;
+          localUrl: string;
+        };
+        expect(finalMeta.hostToken).toBe("synthetic-token-process-B");
+        expect(finalMeta.localUrl).toBe("http://127.0.0.1:43003");
+        // Lockfile must be cleanly released with no leftover lock files.
+        expect(existsSync(join(tempRoot, ".peekfeed", "host.json.lock"))).toBe(false);
+        expect(existsSync(join(tempRoot, ".peekfeed", "host.json.lock.reclaim"))).toBe(false);
+
+        // Stale lockfile left by a dead PID must be safely reclaimed automatically.
+        const staleLockPath = join(tempRoot, ".peekfeed", "host.json.lock");
+        writeFileSync(
+          staleLockPath,
+          `${JSON.stringify({ pid: 99999999, token: "dead-owner", createdAt: Date.now() })}\n`,
+          { mode: 0o600 },
+        );
+        const cleanupC = publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:43005",
+            hostToken: "synthetic-token-process-C",
+            ingestUrl: "http://127.0.0.1:43005/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:43005/api/host/ingest/t3",
+            shareUrl: "http://127.0.0.1:43006",
+            startedAt: Date.now(),
+          },
+          tempRoot,
+        );
+        expect(
+          (JSON.parse(readFileSync(cleanupC.hostMetaPath, "utf8")) as { hostToken: string }).hostToken,
+        ).toBe("synthetic-token-process-C");
+        cleanupC();
+        expect(existsSync(cleanupC.hostMetaPath)).toBe(false);
+        expect(existsSync(staleLockPath)).toBe(false);
+      } finally {
         rmSync(tempRoot, { recursive: true, force: true });
       }
     },

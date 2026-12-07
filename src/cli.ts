@@ -49,6 +49,7 @@ import {
   ensureCloudflaredBinary,
   resolveCloudflaredBinary,
   type TransportHandle,
+  type TransportTeardownError,
 } from "./transport/index.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
 import { formatDiscordShareMessage } from "./web/discord.ts";
@@ -125,6 +126,8 @@ interface ParsedArgs {
 export interface ShareCleanupTargets {
   abortStartup?: () => void;
   waitForPendingTransport?: () => Promise<void>;
+  getPendingTransportCleanup?: () => (() => Promise<void>) | undefined;
+  clearPendingTransportCleanup?: () => void;
   getRemoveHostMetadata: () => (() => void) | undefined;
   clearRemoveHostMetadata: () => void;
   stopSidecars: () => void;
@@ -134,6 +137,112 @@ export interface ShareCleanupTargets {
   clearTransportHandle: () => void;
   closeGuestSidecar: () => Promise<void>;
   closeHostServer: () => Promise<void>;
+}
+
+function isTransportTeardownFailure(err: unknown): err is TransportTeardownError {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { teardownFailed?: unknown }).teardownFailed === true
+  );
+}
+
+export interface TransportStartupTracker {
+  readonly signal: AbortSignal;
+  start(
+    startFn: (
+      signal: AbortSignal,
+      onSpawnedCleanup: (cleanup: () => Promise<void>) => void,
+    ) => Promise<TransportHandle>,
+  ): Promise<TransportHandle>;
+  abortStartup(reason?: Error): void;
+  waitForPendingStart(): Promise<void>;
+  getPendingTransportCleanup(): (() => Promise<void>) | undefined;
+  clearPendingTransportCleanup(): void;
+  getTransportHandle(): TransportHandle | undefined;
+  clearTransportHandle(): void;
+}
+
+/**
+ * Tracks an in-flight transport startup so shutdown can abort it, await its internal teardown,
+ * and retain a callable retry handle if startup teardown fails before a TransportHandle exists.
+ */
+export function createTransportStartupTracker(): TransportStartupTracker {
+  const abortController = new AbortController();
+  let transportHandle: TransportHandle | undefined;
+  let pendingTransportStart: Promise<void> | undefined;
+  let pendingTransportCleanup: (() => Promise<void>) | undefined;
+
+  return {
+    get signal() {
+      return abortController.signal;
+    },
+    abortStartup(reason = new Error("Share startup interrupted")) {
+      if (!abortController.signal.aborted) {
+        abortController.abort(reason);
+      }
+    },
+    waitForPendingStart() {
+      return pendingTransportStart ?? Promise.resolve();
+    },
+    getPendingTransportCleanup() {
+      return pendingTransportCleanup;
+    },
+    clearPendingTransportCleanup() {
+      pendingTransportCleanup = undefined;
+    },
+    getTransportHandle() {
+      return transportHandle;
+    },
+    clearTransportHandle() {
+      transportHandle = undefined;
+    },
+    async start(startFn) {
+      let attemptCleanup: (() => Promise<void>) | undefined;
+      const onSpawnedCleanup = (cleanup: () => Promise<void>) => {
+        attemptCleanup = cleanup;
+        pendingTransportCleanup = cleanup;
+      };
+      const startPromise = startFn(abortController.signal, onSpawnedCleanup);
+      const tracked = startPromise.then(
+        (handle) => {
+          if (!transportHandle) {
+            transportHandle = handle;
+          }
+          if (pendingTransportCleanup === attemptCleanup) {
+            pendingTransportCleanup = undefined;
+          }
+        },
+        (err) => {
+          if (isTransportTeardownFailure(err)) {
+            const retryFn =
+              typeof err.retryCleanup === "function" ? err.retryCleanup : attemptCleanup;
+            pendingTransportCleanup = retryFn ?? (() => Promise.reject(err));
+            throw err;
+          }
+          if (pendingTransportCleanup === attemptCleanup) {
+            pendingTransportCleanup = undefined;
+          }
+        },
+      );
+      // Observe `tracked` so a startup teardown failure without a concurrent shutdown never
+      // emits an unhandled promise rejection.
+      tracked.catch(() => {});
+      pendingTransportStart = tracked;
+      try {
+        const handle = await startPromise;
+        transportHandle = handle;
+        if (pendingTransportCleanup === attemptCleanup) {
+          pendingTransportCleanup = undefined;
+        }
+        return handle;
+      } finally {
+        if (pendingTransportStart === tracked) {
+          pendingTransportStart = undefined;
+        }
+      }
+    },
+  };
 }
 
 /**
@@ -172,40 +281,53 @@ export async function cleanupShareResources(targets: ShareCleanupTargets): Promi
     pushError(err);
   }
 
+  let pendingStartFailed = false;
   if (targets.waitForPendingTransport) {
     try {
       await targets.waitForPendingTransport();
     } catch (err) {
+      pendingStartFailed = true;
       pushError(err);
     }
   }
 
   const stops = targets.getAdapterStops();
   const transport = targets.getTransportHandle();
+  const pendingTransportCleanup =
+    !transport && !pendingStartFailed ? targets.getPendingTransportCleanup?.() : undefined;
 
-  const [adapterResults, transportResult, guestResult, hostResult] = await Promise.all([
-    Promise.allSettled(stops.map((stop) => Promise.resolve().then(() => stop()))),
-    transport
-      ? Promise.resolve()
-          .then(() => transport.close())
-          .then(
-            () => ({ status: "fulfilled" as const }),
-            (reason) => ({ status: "rejected" as const, reason }),
-          )
-      : Promise.resolve({ status: "fulfilled" as const }),
-    Promise.resolve()
-      .then(() => targets.closeGuestSidecar())
-      .then(
-        () => ({ status: "fulfilled" as const }),
-        (reason) => ({ status: "rejected" as const, reason }),
-      ),
-    Promise.resolve()
-      .then(() => targets.closeHostServer())
-      .then(
-        () => ({ status: "fulfilled" as const }),
-        (reason) => ({ status: "rejected" as const, reason }),
-      ),
-  ]);
+  const [adapterResults, transportResult, pendingCleanupResult, guestResult, hostResult] =
+    await Promise.all([
+      Promise.allSettled(stops.map((stop) => Promise.resolve().then(() => stop()))),
+      transport
+        ? Promise.resolve()
+            .then(() => transport.close())
+            .then(
+              () => ({ status: "fulfilled" as const }),
+              (reason) => ({ status: "rejected" as const, reason }),
+            )
+        : Promise.resolve({ status: "fulfilled" as const }),
+      pendingTransportCleanup
+        ? Promise.resolve()
+            .then(() => pendingTransportCleanup())
+            .then(
+              () => ({ status: "fulfilled" as const }),
+              (reason) => ({ status: "rejected" as const, reason }),
+            )
+        : Promise.resolve({ status: "fulfilled" as const }),
+      Promise.resolve()
+        .then(() => targets.closeGuestSidecar())
+        .then(
+          () => ({ status: "fulfilled" as const }),
+          (reason) => ({ status: "rejected" as const, reason }),
+        ),
+      Promise.resolve()
+        .then(() => targets.closeHostServer())
+        .then(
+          () => ({ status: "fulfilled" as const }),
+          (reason) => ({ status: "rejected" as const, reason }),
+        ),
+    ]);
 
   const remainingStops: Array<() => Promise<void> | void> = [];
   for (let i = 0; i < adapterResults.length; i += 1) {
@@ -223,6 +345,14 @@ export async function cleanupShareResources(targets: ShareCleanupTargets): Promi
     }
   } else {
     pushError(transportResult.reason);
+  }
+
+  if (pendingCleanupResult.status === "fulfilled") {
+    if (pendingTransportCleanup) {
+      targets.clearPendingTransportCleanup?.();
+    }
+  } else {
+    pushError(pendingCleanupResult.reason);
   }
 
   if (guestResult.status === "rejected") {
@@ -708,55 +838,23 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const ingestUrl = `${hostStarted.localUrl}/api/host/ingest`;
   const t3IngestUrl = `${ingestUrl}/t3`;
 
-  let transportHandle: TransportHandle | undefined;
+  const transportTracker = createTransportStartupTracker();
   let adapterStops: Array<() => Promise<void> | void> = [];
   let removeHostMetadata: (() => void) | undefined;
   let stopTui: (() => void) | undefined;
   let expiryWatcher: ReturnType<typeof setInterval> | undefined;
-  const startupAbortController = new AbortController();
-  let pendingTransportStart: Promise<void> | undefined;
-
-  const isTransportTeardownFailure = (err: unknown): boolean =>
-    typeof err === "object" &&
-    err !== null &&
-    (err as { teardownFailed?: unknown }).teardownFailed === true;
-
-  const startTransportWithShutdown = async (
-    startFn: (signal: AbortSignal) => Promise<TransportHandle>,
-  ): Promise<TransportHandle> => {
-    const startPromise = startFn(startupAbortController.signal);
-    const tracked = startPromise.then(
-      (handle) => {
-        if (!transportHandle) {
-          transportHandle = handle;
-        }
-      },
-      (err) => {
-        if (isTransportTeardownFailure(err)) {
-          throw err;
-        }
-      },
-    );
-    pendingTransportStart = tracked;
-    try {
-      const handle = await startPromise;
-      transportHandle = handle;
-      return handle;
-    } finally {
-      if (pendingTransportStart === tracked) {
-        pendingTransportStart = undefined;
-      }
-    }
-  };
+  let lastShutdownAttempt: Promise<void> | undefined;
 
   const cleanupResources = () =>
     cleanupShareResources({
       abortStartup: () => {
-        if (!startupAbortController.signal.aborted) {
-          startupAbortController.abort(new Error("Share startup interrupted"));
-        }
+        transportTracker.abortStartup(new Error("Share startup interrupted"));
       },
-      waitForPendingTransport: () => pendingTransportStart ?? Promise.resolve(),
+      waitForPendingTransport: () => transportTracker.waitForPendingStart(),
+      getPendingTransportCleanup: () => transportTracker.getPendingTransportCleanup(),
+      clearPendingTransportCleanup: () => {
+        transportTracker.clearPendingTransportCleanup();
+      },
       getRemoveHostMetadata: () => removeHostMetadata,
       clearRemoveHostMetadata: () => {
         removeHostMetadata = undefined;
@@ -769,9 +867,9 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       setAdapterStops: (remaining) => {
         adapterStops = remaining;
       },
-      getTransportHandle: () => transportHandle,
+      getTransportHandle: () => transportTracker.getTransportHandle(),
       clearTransportHandle: () => {
-        transportHandle = undefined;
+        transportTracker.clearTransportHandle();
       },
       closeGuestSidecar: () => guestSidecar.close(),
       closeHostServer: () => hostServer.close(),
@@ -779,9 +877,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   const shutdown = createShutdownHandler({
     beforeCleanup: () => {
-      if (!startupAbortController.signal.aborted) {
-        startupAbortController.abort(new Error("Share shutdown requested"));
-      }
+      transportTracker.abortStartup(new Error("Share shutdown requested"));
       if (expiryWatcher) {
         clearInterval(expiryWatcher);
         expiryWatcher = undefined;
@@ -799,15 +895,19 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     },
   });
 
-  const triggerShutdown = createSafeShutdownTrigger(shutdown);
+  const triggerShutdown = createSafeShutdownTrigger(() => {
+    const attempt = shutdown();
+    lastShutdownAttempt = attempt;
+    return attempt;
+  });
   // Install shutdown signal handlers BEFORE launching any detached tunnel process so Ctrl-C /
   // SIGTERM during startup aborts and awaits full tunnel process-group termination.
   process.on("SIGINT", triggerShutdown);
   process.on("SIGTERM", triggerShutdown);
 
   const throwIfStartupAborted = () => {
-    if (startupAbortController.signal.aborted) {
-      const reason = startupAbortController.signal.reason;
+    if (transportTracker.signal.aborted) {
+      const reason = transportTracker.signal.reason;
       const err = reason instanceof Error ? reason : new Error("Share startup interrupted");
       err.name = "AbortError";
       throw err;
@@ -821,12 +921,13 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         commandTemplate: tunnelCmd,
         expectedLocalPort: guestStarted.port,
       });
-      transportHandle = await startTransportWithShutdown((signal) =>
+      await transportTracker.start((signal, onSpawnedCleanup) =>
         adapter.start({
           localPort: guestStarted.port,
           streamId: session.id,
           expectedLocalPort: guestStarted.port,
           signal,
+          onSpawnedCleanup,
         }),
       );
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
@@ -836,7 +937,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         binaryPath = await ensureCloudflaredBinary({
           workspaceDir: TRUSTED_PEEKFEED_ROOT,
           onLog: (m) => console.error(sanitizeTerminalText(m)),
-          signal: startupAbortController.signal,
+          signal: transportTracker.signal,
         });
       }
       throwIfStartupAborted();
@@ -845,12 +946,13 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         workspaceDir: TRUSTED_PEEKFEED_ROOT,
         expectedLocalPort: guestStarted.port,
       });
-      transportHandle = await startTransportWithShutdown((signal) =>
+      await transportTracker.start((signal, onSpawnedCleanup) =>
         adapter.start({
           localPort: guestStarted.port,
           streamId: session.id,
           expectedLocalPort: guestStarted.port,
           signal,
+          onSpawnedCleanup,
         }),
       );
     } else if (tunnelMode !== "none") {
@@ -858,9 +960,10 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     }
 
     throwIfStartupAborted();
-    if (transportHandle) {
-      guestSidecar.setPublicBaseUrl(transportHandle.publicUrl);
-      hostServer.setPublicBaseUrl(transportHandle.publicUrl);
+    const activeTransport = transportTracker.getTransportHandle();
+    if (activeTransport) {
+      guestSidecar.setPublicBaseUrl(activeTransport.publicUrl);
+      hostServer.setPublicBaseUrl(activeTransport.publicUrl);
     }
 
     const reportAdapterError = (err: Error) => {
@@ -965,8 +1068,8 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     publishedHostMetaPath = hostMetadataCleanup.hostMetaPath;
     removeHostMetadata = hostMetadataCleanup;
   } catch (err) {
-    if (startupAbortController.signal.aborted) {
-      await shutdown().catch(() => {
+    if (transportTracker.signal.aborted) {
+      await (lastShutdownAttempt ?? shutdown()).catch(() => {
         // Failure is logged and recorded via onFailure / process.exitCode = 1; guard resets for retry.
       });
       return;
@@ -983,8 +1086,8 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     throw err;
   }
 
-  if (startupAbortController.signal.aborted) {
-    await shutdown().catch(() => {
+  if (transportTracker.signal.aborted) {
+    await (lastShutdownAttempt ?? shutdown()).catch(() => {
       // Failure is logged and recorded via onFailure / process.exitCode = 1.
     });
     return;
@@ -1062,7 +1165,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         shareUrl,
         localUrl: hostStarted.localUrl,
         guestLocalUrl: guestStarted.localUrl,
-        tunnelActive: Boolean(transportHandle),
+        tunnelActive: Boolean(transportTracker.getTransportHandle()),
         contextUrl,
         ...(includeHostToken
           ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
@@ -1104,7 +1207,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
 
   console.log(`\npeekfeed sidecar running!`);
-  console.log(`  Guest Share URL : ${safeShareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
+  console.log(`  Guest Share URL : ${safeShareUrl}${transportTracker.getTransportHandle() ? " (online tunnel)" : " (local only)"}`);
   console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
   console.log(`  Admission       : ${admissionMode}`);
   console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
