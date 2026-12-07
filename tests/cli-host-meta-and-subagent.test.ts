@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -14,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parsePortFlag } from "../src/cli.ts";
 import type { ProjectedStreamEvent, SubagentTrack } from "../src/core/model.ts";
@@ -1274,6 +1275,306 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces POSIX ancestor ownership, permission, and non-symlink verification", () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const base = makeTempDir("host-meta-posix-perms");
+    const exposedWs = makeTempDir("host-meta-exposed-ws");
+    const linkTarget = makeTempDir("host-meta-ancestor-link-target");
+    try {
+      // 1. World-writable workspace directly under /tmp is rejected.
+      chmodSync(exposedWs, 0o777);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-world-ws", 46001), exposedWs),
+      ).toThrow(/world-writable/);
+      expect(existsSync(resolve(exposedWs, ".peekfeed"))).toBe(false);
+
+      // 2. Non-root sticky world-writable directory (0o1777 owned by current user) is rejected
+      // (sticky bit only exempts root-owned ancestors like /tmp).
+      if (process.getuid() !== 0) {
+        chmodSync(exposedWs, 0o1777);
+        expect(() =>
+          publishHostMetadata(sampleMeta("dummy-token-user-sticky", 46003), exposedWs),
+        ).toThrow(/world-writable/);
+        expect(existsSync(resolve(exposedWs, ".peekfeed"))).toBe(false);
+      }
+
+      // 3. Exposed group-writable workspace directly under /tmp (no 0700 private ancestor) is rejected.
+      chmodSync(exposedWs, 0o775);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-group-ws", 46005), exposedWs),
+      ).toThrow(/group-writable/);
+      expect(existsSync(resolve(exposedWs, ".peekfeed"))).toBe(false);
+
+      // 4. Group-writable .peekfeed under a 0755 workspace directly under /tmp is rejected.
+      chmodSync(exposedWs, 0o755);
+      const exposedPeekfeed = resolve(exposedWs, ".peekfeed");
+      mkdirSync(exposedPeekfeed, { mode: 0o700 });
+      chmodSync(exposedPeekfeed, 0o775);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-group-peekfeed", 46007), exposedWs),
+      ).toThrow(/group-writable/);
+      expect(existsSync(resolve(exposedPeekfeed, "host.json"))).toBe(false);
+
+      // 5. World-writable workspace and world-writable .peekfeed are rejected even inside a 0700 root.
+      const nestedWorldWs = resolve(base, "world-ws");
+      mkdirSync(nestedWorldWs, { mode: 0o700 });
+      chmodSync(nestedWorldWs, 0o777);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-nested-world", 46009), nestedWorldWs),
+      ).toThrow(/world-writable/);
+
+      const nestedSafeWs = resolve(base, "safe-ws");
+      mkdirSync(resolve(nestedSafeWs, ".peekfeed"), { recursive: true, mode: 0o700 });
+      chmodSync(resolve(nestedSafeWs, ".peekfeed"), 0o777);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-peekfeed-world", 46011), nestedSafeWs),
+      ).toThrow(/world-writable/);
+
+      // 6. Symlinked workspace ancestor is rejected fail-closed without touching the target.
+      const symWs = resolve(base, "ws-link");
+      symlinkSync(linkTarget, symWs);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-sym-ancestor", 46013), symWs),
+      ).toThrow(/non-directory or symlink/);
+      expect(existsSync(resolve(linkTarget, ".peekfeed"))).toBe(false);
+
+      // 7. Legitimate 0755 workspace under root-owned sticky /tmp with 0700 .peekfeed succeeds.
+      chmodSync(exposedPeekfeed, 0o700);
+      const cleanupExposed = publishHostMetadata(
+        sampleMeta("dummy-token-valid-755", 46015),
+        exposedWs,
+      );
+      expect(JSON.parse(readFileSync(resolve(exposedPeekfeed, "host.json"), "utf8")).hostToken).toBe(
+        "dummy-token-valid-755",
+      );
+      cleanupExposed();
+      expect(existsSync(resolve(exposedPeekfeed, "host.json"))).toBe(false);
+
+      // 8. Legitimate 0775 workspace confined under a 0700 current-user-owned ancestor succeeds.
+      const confinedWs = resolve(base, "upg-ws");
+      mkdirSync(confinedWs, { mode: 0o755 });
+      chmodSync(confinedWs, 0o775);
+      const cleanupConfined = publishHostMetadata(
+        sampleMeta("dummy-token-confined-775", 46017),
+        confinedWs,
+      );
+      expect(
+        JSON.parse(readFileSync(resolve(confinedWs, ".peekfeed/host.json"), "utf8")).hostToken,
+      ).toBe("dummy-token-confined-775");
+      cleanupConfined();
+      expect(existsSync(resolve(confinedWs, ".peekfeed/host.json"))).toBe(false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+      rmSync(exposedWs, { recursive: true, force: true });
+      rmSync(linkTarget, { recursive: true, force: true });
+    }
+  });
+
+  test("aborts fail-closed and leaves replacement tree untouched when .peekfeed, ancestor, or stageDir is swapped mid-publication or before cleanup", () => {
+    const dir = makeTempDir("host-meta-swap-race");
+    const victimDir = makeTempDir("host-meta-swap-victim");
+    const movedRoot = makeTempDir("host-meta-swap-moved");
+    try {
+      // Case 1: .peekfeed is swapped with a symlink to victimDir AFTER initial validation and staging,
+      // right BEFORE publication (renameSync) and finally cleanup.
+      const ws1 = resolve(dir, "ws-symlink-swap");
+      mkdirSync(ws1, { mode: 0o700 });
+      const peekfeed1 = resolve(ws1, ".peekfeed");
+      const victim1 = resolve(victimDir, "victim-1");
+      mkdirSync(victim1, { mode: 0o700 });
+      writeFileSync(resolve(victim1, "host.json"), "victim-host-json\n", { mode: 0o600 });
+      writeFileSync(resolve(victim1, "host.lock"), "victim-host-lock\n", { mode: 0o600 });
+
+      let observedStageName1 = "";
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-swap-symlink", 46101), ws1, {
+          onBeforeMetadataPublish: ({ stageDir }) => {
+            observedStageName1 = basename(stageDir);
+            const victimStageDir = resolve(victim1, observedStageName1);
+            mkdirSync(victimStageDir, { mode: 0o700 });
+            writeFileSync(resolve(victimStageDir, "host.json"), "victim-staged-file\n", {
+              mode: 0o600,
+            });
+            writeFileSync(resolve(victimStageDir, "precious.txt"), "do-not-delete\n", {
+              mode: 0o600,
+            });
+            renameSync(peekfeed1, resolve(movedRoot, "moved-1"));
+            symlinkSync(victim1, peekfeed1);
+          },
+        }),
+      ).toThrow(/non-directory or symlink/);
+
+      expect(observedStageName1).toMatch(/^host-/);
+      expect(lstatSync(peekfeed1).isSymbolicLink()).toBe(true);
+      expect(readFileSync(resolve(victim1, "host.json"), "utf8")).toBe("victim-host-json\n");
+      expect(readFileSync(resolve(victim1, "host.lock"), "utf8")).toBe("victim-host-lock\n");
+      expect(readFileSync(resolve(victim1, observedStageName1, "host.json"), "utf8")).toBe(
+        "victim-staged-file\n",
+      );
+      expect(readFileSync(resolve(victim1, observedStageName1, "precious.txt"), "utf8")).toBe(
+        "do-not-delete\n",
+      );
+
+      // Case 2: .peekfeed is replaced with a DIFFERENT real directory (same pathname, new inode)
+      // right BEFORE staging (onBeforeStage).
+      const ws2 = resolve(dir, "ws-before-stage-swap");
+      mkdirSync(ws2, { mode: 0o700 });
+      const peekfeed2 = resolve(ws2, ".peekfeed");
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-before-stage-swap", 46103), ws2, {
+          onBeforeStage: () => {
+            renameSync(peekfeed2, resolve(movedRoot, "moved-2"));
+            mkdirSync(peekfeed2, { mode: 0o700 });
+            writeFileSync(resolve(peekfeed2, "keep.txt"), "keep-before-stage\n", { mode: 0o600 });
+          },
+        }),
+      ).toThrow(/validated directory was replaced/);
+      expect(readdirSync(peekfeed2)).toEqual(["keep.txt"]);
+      expect(readFileSync(resolve(peekfeed2, "keep.txt"), "utf8")).toBe("keep-before-stage\n");
+
+      // Case 3: .peekfeed is replaced with a DIFFERENT real directory (same pathname, new inode)
+      // holding decoy host.json, host.lock, and matching host-XXXXXX dir right BEFORE publication.
+      const ws3 = resolve(dir, "ws-realdir-swap");
+      mkdirSync(ws3, { mode: 0o700 });
+      const peekfeed3 = resolve(ws3, ".peekfeed");
+      let observedStageName3 = "";
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-realdir-swap", 46105), ws3, {
+          onBeforeMetadataPublish: ({ stageDir }) => {
+            observedStageName3 = basename(stageDir);
+            renameSync(peekfeed3, resolve(movedRoot, "moved-3"));
+            mkdirSync(peekfeed3, { mode: 0o700 });
+            writeFileSync(resolve(peekfeed3, "host.json"), "replacement-host-json\n", {
+              mode: 0o600,
+            });
+            writeFileSync(resolve(peekfeed3, "host.lock"), "replacement-host-lock\n", {
+              mode: 0o600,
+            });
+            const decoyStageDir = resolve(peekfeed3, observedStageName3);
+            mkdirSync(decoyStageDir, { mode: 0o700 });
+            writeFileSync(resolve(decoyStageDir, "host.json"), "replacement-staged-json\n", {
+              mode: 0o600,
+            });
+            writeFileSync(resolve(decoyStageDir, "precious.txt"), "replacement-precious\n", {
+              mode: 0o600,
+            });
+          },
+        }),
+      ).toThrow(/validated directory was replaced/);
+
+      expect(observedStageName3).toMatch(/^host-/);
+      expect(readFileSync(resolve(peekfeed3, "host.json"), "utf8")).toBe("replacement-host-json\n");
+      expect(readFileSync(resolve(peekfeed3, "host.lock"), "utf8")).toBe("replacement-host-lock\n");
+      expect(readFileSync(resolve(peekfeed3, observedStageName3, "host.json"), "utf8")).toBe(
+        "replacement-staged-json\n",
+      );
+      expect(readFileSync(resolve(peekfeed3, observedStageName3, "precious.txt"), "utf8")).toBe(
+        "replacement-precious\n",
+      );
+
+      // Case 4: .peekfeed is replaced right BEFORE finally stage-directory cleanup (onBeforeStageCleanup)
+      // with a replacement directory containing an EMPTY decoy directory matching basename(stageDir).
+      // Verified cleanup must refuse to rmdirSync the replacement directory's decoy dir.
+      const ws4 = resolve(dir, "ws-cleanup-swap");
+      mkdirSync(ws4, { mode: 0o700 });
+      const peekfeed4 = resolve(ws4, ".peekfeed");
+      let observedStageName4 = "";
+      const meta4 = sampleMeta("dummy-token-cleanup-swap", 46107);
+      const cleanup4 = publishHostMetadata(meta4, ws4, {
+        onBeforeStageCleanup: ({ stageDir }) => {
+          observedStageName4 = basename(stageDir);
+          renameSync(peekfeed4, resolve(movedRoot, "moved-4"));
+          mkdirSync(peekfeed4, { mode: 0o700 });
+          mkdirSync(resolve(peekfeed4, observedStageName4), { mode: 0o700 });
+          writeFileSync(resolve(peekfeed4, "host.json"), `${JSON.stringify(meta4)}\n`, {
+            mode: 0o600,
+          });
+        },
+      });
+      expect(observedStageName4).toMatch(/^host-/);
+      expect(existsSync(resolve(peekfeed4, observedStageName4))).toBe(true);
+      expect(lstatSync(resolve(peekfeed4, observedStageName4)).isDirectory()).toBe(true);
+
+      // Returned cleanup() must ALSO refuse to touch or lock the replaced .peekfeed directory,
+      // even though it contains a decoy host.json with the identical hostToken.
+      cleanup4();
+      expect(readFileSync(resolve(peekfeed4, "host.json"), "utf8")).toBe(
+        `${JSON.stringify(meta4)}\n`,
+      );
+      expect(existsSync(resolve(peekfeed4, "host.lock"))).toBe(false);
+      expect(existsSync(resolve(peekfeed4, observedStageName4))).toBe(true);
+
+      // Case 5: An ANCESTOR directory above workspace is replaced with a symlink mid-publication.
+      const projParent = resolve(dir, "proj-parent");
+      const ws5 = resolve(projParent, "ws-ancestor-swap");
+      mkdirSync(ws5, { recursive: true, mode: 0o700 });
+      const victimParent = resolve(victimDir, "victim-parent");
+      const victimPeekfeed5 = resolve(victimParent, "ws-ancestor-swap", ".peekfeed");
+      mkdirSync(victimPeekfeed5, { recursive: true, mode: 0o700 });
+      writeFileSync(resolve(victimPeekfeed5, "host.json"), "victim-ancestor-host\n", {
+        mode: 0o600,
+      });
+
+      let observedStageName5 = "";
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-ancestor-swap", 46109), ws5, {
+          onBeforeMetadataPublish: ({ stageDir }) => {
+            observedStageName5 = basename(stageDir);
+            const victimStage5 = resolve(victimPeekfeed5, observedStageName5);
+            mkdirSync(victimStage5, { mode: 0o700 });
+            writeFileSync(resolve(victimStage5, "precious.txt"), "victim-ancestor-precious\n", {
+              mode: 0o600,
+            });
+            renameSync(projParent, resolve(movedRoot, "moved-5"));
+            symlinkSync(victimParent, projParent);
+          },
+        }),
+      ).toThrow(/non-directory or symlink/);
+
+      expect(observedStageName5).toMatch(/^host-/);
+      expect(readFileSync(resolve(victimPeekfeed5, "host.json"), "utf8")).toBe(
+        "victim-ancestor-host\n",
+      );
+      expect(readFileSync(resolve(victimPeekfeed5, observedStageName5, "precious.txt"), "utf8")).toBe(
+        "victim-ancestor-precious\n",
+      );
+
+      // Case 6: Staging directory itself is swapped inside the same .peekfeed right before publication.
+      const ws6 = resolve(dir, "ws-stagedir-swap");
+      mkdirSync(ws6, { mode: 0o700 });
+      const peekfeed6 = resolve(ws6, ".peekfeed");
+      let swappedStageDir6 = "";
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-stagedir-swap", 46111), ws6, {
+          onBeforeMetadataPublish: ({ stageDir }) => {
+            swappedStageDir6 = stageDir;
+            renameSync(stageDir, resolve(movedRoot, "moved-6"));
+            mkdirSync(stageDir, { mode: 0o700 });
+            writeFileSync(resolve(stageDir, "host.json"), "decoy-stage-file\n", { mode: 0o600 });
+            writeFileSync(resolve(stageDir, "precious.txt"), "decoy-stage-precious\n", {
+              mode: 0o600,
+            });
+          },
+        }),
+      ).toThrow(/staging directory was replaced/);
+
+      expect(existsSync(resolve(peekfeed6, "host.json"))).toBe(false);
+      expect(existsSync(resolve(peekfeed6, "host.lock"))).toBe(false);
+      expect(readFileSync(resolve(swappedStageDir6, "host.json"), "utf8")).toBe(
+        "decoy-stage-file\n",
+      );
+      expect(readFileSync(resolve(swappedStageDir6, "precious.txt"), "utf8")).toBe(
+        "decoy-stage-precious\n",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(victimDir, { recursive: true, force: true });
+      rmSync(movedRoot, { recursive: true, force: true });
     }
   });
 });
