@@ -18,6 +18,7 @@ import {
   resolveExplicitSourcePath, type DiscoveredSession,
 } from "../src/adapters/discover.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
+import { formatStatId } from "../src/adapters/stat-id.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
 
 const fixtures: string[] = [];
@@ -941,13 +942,14 @@ describe("Antigravity discovery", () => {
     expect(await discoverSessions({ ...options, antigravityBrainDir: brain })).toEqual([]);
     const grant = consentStore.grant("antigravity", brain);
     const sessions = await discoverSessions(options);
-    const workspaceStat = lstatSync(workspaceDir);
-    const fileStat = lstatSync(source);
+    const workspaceStat = lstatSync(workspaceDir, { bigint: true });
+    const fileStat = lstatSync(source, { bigint: true });
     expect(sessions).toHaveLength(4);
     const agreedSession = sessions.find((s) => s.sourceLocation === source);
     expect(agreedSession).toMatchObject({
       sourceLocation: source, resolvable: true, matchesWorkspace: true, resolvedWorkspaceDir: workspaceDir,
-      dev: fileStat.dev, ino: fileStat.ino, wsDev: workspaceStat.dev, wsIno: workspaceStat.ino,
+      dev: formatStatId(fileStat.dev), ino: formatStatId(fileStat.ino),
+      wsDev: formatStatId(workspaceStat.dev), wsIno: formatStatId(workspaceStat.ino),
     });
     for (const unverifiedName of ["oversized-mixed-prefix.jsonl", "conflict.jsonl", "conflict-across-lines.jsonl"]) {
       const session = sessions.find((s) => s.sourceLocation === join(brain, unverifiedName));

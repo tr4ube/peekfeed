@@ -1028,7 +1028,7 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
 
     const started = await startV3Launcher({
       maxPreviewBytes: 2048,
-      tunnelFactory: async ({ localPort, expectedLocalPort }) => {
+      tunnelFactory: async ({ localPort, expectedLocalPort, streamId }) => {
         expect(localPort).toBe(expectedLocalPort);
         const proxy = createServer(async (req, res) => {
           if (req.url === "/api/info") {
@@ -1042,11 +1042,10 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
                 };
               });
             }
-            if (failTunnel) {
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ streamId: "wrong-id" }));
-              return;
-            }
+            // Revocation can close the candidate sidecar while the synthetic response is held.
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ streamId: failTunnel ? "wrong-id" : streamId }));
+            return;
           }
           const upstream = await fetch(`http://127.0.0.1:${localPort}${req.url}`);
           res.writeHead(upstream.status, {

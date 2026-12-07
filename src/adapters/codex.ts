@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
-import type { EventContext, RawAgentEvent } from "../core/model.ts";
+import { isValidDateTimestamp, type EventContext, type RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import {
   statDevBigInt,
@@ -35,6 +35,14 @@ import {
   type ObservedByteFingerprint,
   type PinnedFsOps,
 } from "./jsonl-tailer.ts";
+import {
+  isEligibleParsedTimestamp,
+  parseRecordTimestamp,
+  stampParsedTimestamp,
+  type ParsedRecordTimestamp,
+  type ParseLineOptions,
+  type RecordTimestampPolicy,
+} from "./timestamp.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -56,19 +64,6 @@ interface CodexRolloutLine {
   timestamp?: string | number;
   type?: string;
   payload?: Record<string, unknown>;
-}
-
-function parseTs(value: string | number | undefined, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-  return fallback;
 }
 
 function extractCodexContentText(content: unknown): string {
@@ -159,7 +154,7 @@ function stripTaggedBlocks(text: string, allowedNames: (name: string) => boolean
  */
 export function scrubCodexMessageText(text: string, role: string): string {
   if (typeof text !== "string" || text === "") return "";
-  const harnessRole = role !== "assistant";
+  const harnessRole = role.trim().toLowerCase() !== "assistant";
   let out = text;
   if (harnessRole) {
     // An AGENTS.md header whose body is not wrapped in <INSTRUCTIONS> is dropped to end of text.
@@ -243,10 +238,196 @@ function pickString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
-function commandToString(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(String).join(" ");
+type StructuredCommand =
+  | { kind: "string"; raw: string; text: string }
+  | { kind: "argv"; argv: string[]; text: string };
+
+const VERIFIED_POSIX_SHELL_RE =
+  /^(?:(?:\/usr(?:\/local)?|\/opt\/homebrew)?\/bin\/)?(?:ba|z|da|k|a)?sh$/;
+const VERIFIED_WIN_CMD_RE =
+  /^(?:[a-zA-Z]:[\\/]Windows[\\/]System32[\\/])?cmd(?:\.exe)?$/i;
+const VERIFIED_WIN_POWERSHELL_RE =
+  /^(?:(?:[a-zA-Z]:[\\/]Windows[\\/]System32[\\/]WindowsPowerShell[\\/]v1\.0[\\/]|[a-zA-Z]:[\\/]Program Files[\\/]PowerShell[\\/]\d+[\\/])|(?:(?:\/usr(?:\/local)?|\/opt\/homebrew)?\/bin\/))?(?:powershell|pwsh)(?:\.exe)?$/i;
+const VERIFIED_POWERSHELL_PRE_FLAGS = new Set([
+  "-noprofile",
+  "-nologo",
+  "-noninteractive",
+]);
+
+function parseExplicitStructuredCommand(
+  value: unknown,
+): { command?: StructuredCommand; invalid: boolean } {
+  if (typeof value === "string") {
+    return value.trim() !== ""
+      ? { command: { kind: "string", raw: value, text: value }, invalid: false }
+      : { invalid: true };
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0 || !value.every((part) => typeof part === "string")) {
+      return { invalid: true };
+    }
+    const argv = value as string[];
+    const text = argv.join(" ");
+    return text.trim() !== ""
+      ? { command: { kind: "argv", argv: [...argv], text }, invalid: false }
+      : { invalid: true };
+  }
+  return { invalid: true };
+}
+
+interface CompletionProvenance {
+  dirs: string[];
+  commands: StructuredCommand[];
+  files: string[];
+  touchedFiles: string[];
+  invalid: boolean;
+}
+
+function extractCompletionProvenance(payload?: Record<string, unknown>): CompletionProvenance {
+  const dirs: string[] = [];
+  const commands: StructuredCommand[] = [];
+  const files: string[] = [];
+  const touchedFiles: string[] = [];
+  let invalid = false;
+
+  if (!payload) {
+    return { dirs, commands, files, touchedFiles, invalid };
+  }
+
+  for (const key of CODEX_DIR_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
+    const value = payload[key];
+    if (typeof value === "string" && value.trim() !== "") {
+      dirs.push(value);
+    } else {
+      invalid = true;
+    }
+  }
+
+  for (const key of ["command", "cmd"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
+    const parsed = parseExplicitStructuredCommand(payload[key]);
+    if (parsed.invalid || !parsed.command) {
+      invalid = true;
+    } else {
+      commands.push(parsed.command);
+    }
+  }
+
+  for (const key of CODEX_FILE_PATH_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
+    const value = payload[key];
+    if (typeof value === "string" && value.trim() !== "") {
+      files.push(value);
+    } else {
+      invalid = true;
+    }
+  }
+
+  for (const key of ["touchedFiles", "touched_files"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
+    const value = payload[key];
+    if (!Array.isArray(value)) {
+      invalid = true;
+      continue;
+    }
+    for (const item of value) {
+      if (typeof item === "string" && item.trim() !== "") {
+        touchedFiles.push(item);
+      } else {
+        invalid = true;
+      }
+    }
+  }
+
+  return { dirs, commands, files, touchedFiles, invalid };
+}
+
+function parseStructuredCommand(value: unknown): StructuredCommand | undefined {
+  if (typeof value === "string") {
+    return value.trim() !== "" ? { kind: "string", raw: value, text: value } : undefined;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    if (value.every((part) => typeof part === "string")) {
+      const argv = value as string[];
+      const text = argv.join(" ");
+      return text.trim() !== "" ? { kind: "argv", argv: [...argv], text } : undefined;
+    }
+    const text = value.map(String).join(" ");
+    return text.trim() !== "" ? { kind: "string", raw: text, text } : undefined;
+  }
   return undefined;
+}
+
+/**
+ * Unwraps a verified shell wrapper argv (e.g. `["bash", "-lc", "<cmd>"]`, `["sh", "-c", "<cmd>"]`,
+ * `["/bin/zsh", "-lc", "<cmd>"]`, `["cmd.exe", "/c", "<cmd>"]`, `["pwsh", "-NoProfile", "-Command", "<cmd>"]`)
+ * into its exact inner command string. Returns undefined for unverified executables, extra flags,
+ * or trailing positional arguments so non-trivial wrappers still fail closed.
+ */
+function unwrapVerifiedShellWrapper(argv: readonly string[]): string | undefined {
+  if (argv.length < 3) return undefined;
+  const bin = argv[0]!;
+  if (VERIFIED_POSIX_SHELL_RE.test(bin)) {
+    if (
+      argv.length === 3 &&
+      (argv[1] === "-c" || argv[1] === "-lc" || argv[1] === "-cl") &&
+      argv[2]!.trim() !== ""
+    ) {
+      return argv[2]!;
+    }
+    if (argv.length === 4 && argv[1] === "-l" && argv[2] === "-c" && argv[3]!.trim() !== "") {
+      return argv[3]!;
+    }
+    return undefined;
+  }
+  if (VERIFIED_WIN_CMD_RE.test(bin)) {
+    if (argv.length === 3 && argv[1]!.toLowerCase() === "/c" && argv[2]!.trim() !== "") {
+      return argv[2]!;
+    }
+    return undefined;
+  }
+  if (VERIFIED_WIN_POWERSHELL_RE.test(bin)) {
+    let idx = 1;
+    const seenFlags = new Set<string>();
+    while (idx < argv.length - 2) {
+      const flag = argv[idx]!.toLowerCase();
+      if (!VERIFIED_POWERSHELL_PRE_FLAGS.has(flag) || seenFlags.has(flag)) {
+        return undefined;
+      }
+      seenFlags.add(flag);
+      idx += 1;
+    }
+    if (idx !== argv.length - 2) return undefined;
+    const cmdFlag = argv[idx]!.toLowerCase();
+    const inner = argv[idx + 1]!;
+    if ((cmdFlag === "-command" || cmdFlag === "-c") && inner.trim() !== "") {
+      return inner;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function commandsMatch(a: StructuredCommand, b: StructuredCommand): boolean {
+  if (a.kind === "string" && b.kind === "string") {
+    return a.raw === b.raw;
+  }
+  if (a.kind === "argv" && b.kind === "argv") {
+    if (a.argv.length === b.argv.length && a.argv.every((part, i) => part === b.argv[i])) {
+      return true;
+    }
+    const ua = unwrapVerifiedShellWrapper(a.argv);
+    const ub = unwrapVerifiedShellWrapper(b.argv);
+    return ua !== undefined && ub !== undefined && ua === ub;
+  }
+  if (a.kind === "string" && b.kind === "argv") {
+    return unwrapVerifiedShellWrapper(b.argv) === a.raw;
+  }
+  if (a.kind === "argv" && b.kind === "string") {
+    return unwrapVerifiedShellWrapper(a.argv) === b.raw;
+  }
+  return false;
 }
 
 /**
@@ -259,14 +440,44 @@ interface CallTrack {
   primaryDir?: string;
   /** The first file path any start named, anchored to that start's own directory. */
   primaryFile?: string;
+  /** The first non-empty structured command any start named. */
+  primaryCommand?: StructuredCommand;
+  /** Distinct stringified command forms observed across matching starts (e.g. unwrapped + shell wrapper). */
+  observedCommands: string[];
+  /** Distinct non-empty commands were observed across starts for this call_id; fail closed. */
+  commandConflict: boolean;
   /** The first EXPLICIT directory any start named; preferred for attributing the completion. */
   firstExplicitDir?: string;
   /** Distinct EFFECTIVE directories (implicit session cwd or explicit workdir) of all starts. */
   observedDirs: string[];
   /** Distinct file paths any start named, each resolved against its own start's directory. */
   observedFiles: string[];
-  /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named; the lists are incomplete. */
+  /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named, or provenance was truncated. */
   overflowed: boolean;
+  /** Whether at least one eligible-timestamp start (dated or `tsOmitted`) has been emitted. */
+  emittedEligibleStart: boolean;
+  /** Whether at least one concrete dated start has been emitted. */
+  emittedDatedStart: boolean;
+  /** Subset of `observedDirs` already emitted on an eligible start (bounded by `observedDirs`). */
+  emittedEligibleDirs: Set<string>;
+  /** Subset of `observedFiles` already emitted on an eligible start (bounded by `observedFiles`). */
+  emittedEligibleFiles: Set<string>;
+  /** Command already emitted on an eligible start (when non-conflicting). */
+  emittedEligibleCommand?: StructuredCommand;
+  /** Subset of `observedDirs` already emitted on a concrete dated start (bounded by `observedDirs`). */
+  emittedDatedDirs: Set<string>;
+  /** Subset of `observedFiles` already emitted on a concrete dated start (bounded by `observedFiles`). */
+  emittedDatedFiles: Set<string>;
+  /** Command already emitted on a concrete dated start (when non-conflicting). */
+  emittedDatedCommand?: StructuredCommand;
+}
+
+function buildCodexToolSummary(name: string, command: string | undefined, filePath: string | undefined): string {
+  return command
+    ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
+    : filePath
+      ? `${name} ${filePath}`
+      : `${name} call`;
 }
 
 interface PendingCall {
@@ -280,12 +491,122 @@ interface PendingCall {
   preShare?: boolean;
 }
 
+interface PendingSubagent {
+  title: string;
+  parentEventId: string;
+  context: EventContext;
+  explicitDir: boolean;
+  observedDirs: string[];
+  overflowed: boolean;
+  /** True when the subagent call opened before a `from_now` sharing cutoff. */
+  preShare?: boolean;
+}
+
+function mergePendingSubagent(existing: PendingSubagent, incoming: PendingSubagent): PendingSubagent {
+  let overflowed =
+    existing.overflowed ||
+    incoming.overflowed ||
+    Boolean(existing.context.observedPathsOverflowed) ||
+    Boolean(incoming.context.observedPathsOverflowed);
+
+  if (
+    existing.explicitDir &&
+    incoming.explicitDir &&
+    existing.context.repoPath !== incoming.context.repoPath
+  ) {
+    overflowed = true;
+  }
+
+  const primaryRepoPath = existing.explicitDir
+    ? existing.context.repoPath ?? incoming.context.repoPath
+    : incoming.explicitDir
+      ? incoming.context.repoPath ?? existing.context.repoPath
+      : existing.context.repoPath ?? incoming.context.repoPath;
+
+  const observedDirs: string[] = [];
+  const addObservedDir = (dir: string | undefined): void => {
+    if (dir === undefined || dir.trim() === "" || observedDirs.includes(dir)) return;
+    if (observedDirs.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+      overflowed = true;
+      return;
+    }
+    observedDirs.push(dir);
+  };
+  for (const dir of existing.observedDirs) addObservedDir(dir);
+  addObservedDir(existing.context.repoPath);
+  for (const dir of incoming.observedDirs) addObservedDir(dir);
+  addObservedDir(incoming.context.repoPath);
+
+  const mergedContext = cloneContext(existing.context);
+  if (primaryRepoPath !== undefined) {
+    mergedContext.repoPath = primaryRepoPath;
+  }
+  if (mergedContext.branch === undefined && incoming.context.branch !== undefined) {
+    mergedContext.branch = incoming.context.branch;
+  } else if (
+    mergedContext.branch !== undefined &&
+    incoming.context.branch !== undefined &&
+    mergedContext.branch !== incoming.context.branch
+  ) {
+    overflowed = true;
+  }
+  if (mergedContext.sourcePath === undefined && incoming.context.sourcePath !== undefined) {
+    mergedContext.sourcePath = incoming.context.sourcePath;
+  }
+
+  const extraCandidates: string[] = [
+    ...observedDirs,
+    ...(incoming.context.extraPaths ?? []),
+  ];
+  if (
+    incoming.context.sourcePath !== undefined &&
+    incoming.context.sourcePath !== mergedContext.sourcePath
+  ) {
+    extraCandidates.push(incoming.context.sourcePath);
+  }
+  appendExtraPaths(mergedContext, extraCandidates);
+  if (mergedContext.observedPathsOverflowed) {
+    overflowed = true;
+  }
+
+  const extraCommands: string[] = [];
+  const addCommand = (cmd: string): void => {
+    if (extraCommands.includes(cmd)) return;
+    if (extraCommands.length >= MAX_OBSERVED_COMMANDS_PER_CALL) {
+      overflowed = true;
+      return;
+    }
+    extraCommands.push(cmd);
+  };
+  for (const cmd of existing.context.extraCommands ?? []) addCommand(cmd);
+  for (const cmd of incoming.context.extraCommands ?? []) addCommand(cmd);
+  if (extraCommands.length > 0) mergedContext.extraCommands = extraCommands;
+  else delete mergedContext.extraCommands;
+
+  if (overflowed) {
+    mergedContext.observedPathsOverflowed = true;
+  }
+
+  const preShare = Boolean(existing.preShare || incoming.preShare);
+  return {
+    title: existing.preShare ? existing.title : incoming.title,
+    parentEventId: existing.parentEventId,
+    context: mergedContext,
+    explicitDir: existing.explicitDir || incoming.explicitDir,
+    observedDirs,
+    overflowed,
+    ...(preShare ? { preShare: true } : {}),
+  };
+}
+
 type MessageSource = "event_msg" | "response_item";
 export const MAX_TRACKED_CALL_IDS = 4096;
 export const MAX_PENDING_CALLS = 4096;
 export const MAX_PENDING_SUBAGENTS = 1024;
 /** Cap on distinct observed directories + files retained per call; beyond it the call fails closed. */
 const MAX_OBSERVED_PATHS_PER_CALL = 64;
+/** Cap on distinct observed command forms retained per call; beyond it the call fails closed. */
+const MAX_OBSERVED_COMMANDS_PER_CALL = 16;
 
 /** Add a path to one of a track's lists, flagging overflow instead of growing past the cap. */
 function recordObserved(track: CallTrack, list: string[], path: string): void {
@@ -297,10 +618,21 @@ function recordObserved(track: CallTrack, list: string[], path: string): void {
   list.push(path);
 }
 
-/** Copy a context so later mutation of one emitted event can never alias another (incl. `extraPaths`). */
+/** Add a command form to a track's observed command list, flagging overflow past the cap. */
+function recordObservedCommand(track: CallTrack, commandText: string): void {
+  if (track.observedCommands.includes(commandText)) return;
+  if (track.observedCommands.length >= MAX_OBSERVED_COMMANDS_PER_CALL) {
+    track.overflowed = true;
+    return;
+  }
+  track.observedCommands.push(commandText);
+}
+
+/** Copy a context so later mutation of one emitted event can never alias another (incl. `extraPaths` / `extraCommands`). */
 function cloneContext(context: EventContext): EventContext {
   const copy: EventContext = { ...context };
   if (context.extraPaths) copy.extraPaths = [...context.extraPaths];
+  if (context.extraCommands) copy.extraCommands = [...context.extraCommands];
   return copy;
 }
 
@@ -585,6 +917,17 @@ const MIRROR_NEUTRAL_EVENT_MSGS = new Set([
 ]);
 const MIRROR_NEUTRAL_RESPONSE_ITEMS = new Set(["message", "reasoning"]);
 
+export interface CodexSessionParserOptions {
+  /** Default timestamp policy used when `parseLine` is called without explicit options. */
+  timestampPolicy?: RecordTimestampPolicy;
+  /**
+   * When true, context-dependent events whose effective `context.repoPath` is unknown
+   * (no prior `session_meta`/`turn_context` cwd and no explicit call `workdir`/`cwd`)
+   * are withheld rather than emitted with an empty context.
+   */
+  requireKnownCwd?: boolean;
+}
+
 /**
  * Stateful parser for Codex CLI rollout JSONL records (`session_meta`, `turn_context`,
  * `response_item`, `event_msg`).
@@ -595,34 +938,90 @@ const MIRROR_NEUTRAL_RESPONSE_ITEMS = new Set(["message", "reasoning"]);
 export class CodexSessionParser {
   private context: EventContext = {};
   private readonly pendingCalls = new Map<string, PendingCall>();
-  private readonly pendingSubagents = new Map<
-    string,
-    { title: string; parentEventId: string; context: EventContext; preShare?: boolean }
-  >();
+  private readonly pendingSubagents = new Map<string, PendingSubagent>();
   /** call_ids that already completed, retained (bounded FIFO) to dedupe late mirrored starts. */
   private readonly startedCalls = new Map<string, CallTrack>();
   /**
    * The current run of identical emitted messages still awaiting their mirror from the other
    * record source. Scoped to the current turn: cleared by any turn/tool boundary or other message.
+   * Tracks dated and undated (`tsOmitted`) counts separately so an undated copy never suppresses a
+   * paired dated mirror that time-based cutoffs (`from_now`, `time_window`) require.
    */
-  private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
+  private pendingMirror:
+    | { source: MessageSource; role: string; text: string; datedCount: number; undatedCount: number }
+    | undefined;
   private seq = 0;
+  private defaultTimestampPolicy: RecordTimestampPolicy;
+  private readonly requireKnownCwd: boolean;
+  /** Set when historical records were skipped (e.g. oversized line or priming disabled) so call provenance fails closed. */
+  private provenanceTruncated = false;
+
+  constructor(options?: CodexSessionParserOptions) {
+    this.defaultTimestampPolicy = options?.timestampPolicy ?? "live";
+    this.requireKnownCwd = options?.requireKnownCwd === true;
+  }
+
+  /** Switches the default timestamp policy (e.g. `"history"` -> `"live"`) without resetting session state. */
+  setTimestampPolicy(policy: RecordTimestampPolicy): void {
+    this.defaultTimestampPolicy = policy;
+  }
+
+  /** Returns the currently active working directory tracked from `session_meta` / `turn_context`. */
+  get currentCwd(): string | undefined {
+    return this.context.repoPath;
+  }
+
+  /** Clears the tracked working directory and taints call provenance when prior records were skipped. */
+  markContextUnknown(): void {
+    this.context = {
+      ...this.context,
+      repoPath: undefined,
+    };
+    this.provenanceTruncated = true;
+    for (const call of this.pendingCalls.values()) {
+      call.track.overflowed = true;
+    }
+    for (const track of this.startedCalls.values()) {
+      track.overflowed = true;
+    }
+    for (const sub of this.pendingSubagents.values()) {
+      sub.overflowed = true;
+    }
+  }
 
   clone(): CodexSessionParser {
-    const copy = new CodexSessionParser();
+    const copy = new CodexSessionParser({
+      timestampPolicy: this.defaultTimestampPolicy,
+      requireKnownCwd: this.requireKnownCwd,
+    });
     copy.context = cloneContext(this.context);
     copy.seq = this.seq;
+    copy.provenanceTruncated = this.provenanceTruncated;
     if (this.pendingMirror) {
       copy.pendingMirror = { ...this.pendingMirror };
     }
+    const cloneCommand = (
+      cmd: StructuredCommand | undefined,
+    ): StructuredCommand | undefined => {
+      if (!cmd) return undefined;
+      return cmd.kind === "argv" ? { ...cmd, argv: [...cmd.argv] } : { ...cmd };
+    };
     const clonedTracks = new Map<CallTrack, CallTrack>();
     const cloneTrack = (track: CallTrack): CallTrack => {
       let existing = clonedTracks.get(track);
       if (!existing) {
         existing = {
           ...track,
+          primaryCommand: cloneCommand(track.primaryCommand),
+          observedCommands: [...track.observedCommands],
           observedDirs: [...track.observedDirs],
           observedFiles: [...track.observedFiles],
+          emittedEligibleDirs: new Set(track.emittedEligibleDirs),
+          emittedEligibleFiles: new Set(track.emittedEligibleFiles),
+          emittedEligibleCommand: cloneCommand(track.emittedEligibleCommand),
+          emittedDatedDirs: new Set(track.emittedDatedDirs),
+          emittedDatedFiles: new Set(track.emittedDatedFiles),
+          emittedDatedCommand: cloneCommand(track.emittedDatedCommand),
         };
         clonedTracks.set(track, existing);
       }
@@ -642,6 +1041,7 @@ export class CodexSessionParser {
       copy.pendingSubagents.set(callId, {
         ...sub,
         context: cloneContext(sub.context),
+        observedDirs: [...sub.observedDirs],
       });
     }
     return copy;
@@ -686,6 +1086,8 @@ export class CodexSessionParser {
       call.command = undefined;
       call.filePath = undefined;
       call.summary = "Prior tool call";
+      call.track.primaryCommand = undefined;
+      call.track.observedCommands.length = 0;
     }
     for (const sub of this.pendingSubagents.values()) {
       sub.preShare = true;
@@ -769,8 +1171,10 @@ export class CodexSessionParser {
 
   private setPendingSubagent(
     callId: string,
-    subagent: { title: string; parentEventId: string; context: EventContext; preShare?: boolean },
-  ): void {
+    subagent: PendingSubagent,
+  ): PendingSubagent {
+    const existing = this.pendingSubagents.get(callId);
+    const next = existing ? mergePendingSubagent(existing, subagent) : subagent;
     this.pendingSubagents.delete(callId);
     if (this.pendingSubagents.size >= MAX_PENDING_SUBAGENTS) {
       const oldest = this.pendingSubagents.keys().next().value;
@@ -778,7 +1182,8 @@ export class CodexSessionParser {
         this.pendingSubagents.delete(oldest);
       }
     }
-    this.pendingSubagents.set(callId, subagent);
+    this.pendingSubagents.set(callId, next);
+    return next;
   }
 
   /**
@@ -787,45 +1192,101 @@ export class CodexSessionParser {
    * source, but only within the same turn: a mirror must match the pending run's role and text and
    * arrive before any turn/tool boundary or other message. Repeats from the same source (a user
    * genuinely saying "yes" twice) are kept and pair up one-to-one with their mirrors.
+   *
+   * An undated (`tsOmitted`) pending entry must NOT suppress a paired dated mirror from the other
+   * source, because time-based cutoffs (`from_now`, `time_window`) reject the undated copy; a
+   * dated pending entry CAN suppress a subsequent undated mirror since the dated copy was already
+   * emitted.
    */
-  private isMirroredMessage(source: MessageSource, role: string, text: string): boolean {
+  private isMirroredMessage(
+    source: MessageSource,
+    role: string,
+    text: string,
+    hasConcreteTs: boolean,
+  ): boolean {
     const pending = this.pendingMirror;
     if (pending && pending.role === role && pending.text === text) {
       if (pending.source !== source) {
-        pending.count -= 1;
-        if (pending.count === 0) this.pendingMirror = undefined;
+        if (hasConcreteTs) {
+          if (pending.datedCount > 0) {
+            pending.datedCount -= 1;
+            if (pending.datedCount === 0 && pending.undatedCount === 0) {
+              this.pendingMirror = undefined;
+            }
+            return true;
+          }
+          // Only undated (`tsOmitted`) entries are pending from the other source: pair one off
+          // without suppressing this dated mirror so time-based cutoffs keep the concrete timestamp.
+          if (pending.undatedCount > 0) {
+            pending.undatedCount -= 1;
+            if (pending.datedCount === 0 && pending.undatedCount === 0) {
+              this.pendingMirror = undefined;
+            }
+          }
+          return false;
+        }
+        // Incoming mirror is undated (`tsOmitted`): either an undated or a dated copy was already
+        // emitted from the other source, so suppress this undated duplicate. Prefer pairing against
+        // an undated entry first so remaining dated entries can still dedupe dated mirrors.
+        if (pending.undatedCount > 0) {
+          pending.undatedCount -= 1;
+        } else {
+          pending.datedCount -= 1;
+        }
+        if (pending.datedCount === 0 && pending.undatedCount === 0) {
+          this.pendingMirror = undefined;
+        }
         return true;
       }
-      pending.count += 1;
+      if (hasConcreteTs) {
+        pending.datedCount += 1;
+      } else {
+        pending.undatedCount += 1;
+      }
       return false;
     }
-    this.pendingMirror = { source, role, text, count: 1 };
+    this.pendingMirror = {
+      source,
+      role,
+      text,
+      datedCount: hasConcreteTs ? 1 : 0,
+      undatedCount: hasConcreteTs ? 0 : 1,
+    };
     return false;
   }
 
   private messageEvent(
     source: MessageSource,
     id: string,
-    ts: number,
+    parsedTs: ParsedRecordTimestamp,
     role: "user" | "assistant" | "system" | "developer",
     rawText: string,
   ): RawAgentEvent[] {
     const text = scrubCodexMessageText(rawText, role);
+    const eligibleTs = isEligibleParsedTimestamp(parsedTs);
     if (!text) {
       // A scrubbed-away record still ends the pending mirror run, so it can't pair across it.
-      this.pendingMirror = undefined;
+      if (eligibleTs) {
+        this.pendingMirror = undefined;
+      }
       return [];
     }
-    if (this.isMirroredMessage(source, role, text)) return [];
-    return [{ id, ts, kind: "message", role, text, context: cloneContext(this.context) }];
+    if (!eligibleTs) {
+      // An ineligible/invalid-timestamp record is always rejected by ingestion; never let it
+      // update or consume `pendingMirror` and suppress a valid mirror from the other source.
+      return [{ id, ts: parsedTs.ts, kind: "message", role, text, context: cloneContext(this.context) }];
+    }
+    const hasConcreteTs = isValidDateTimestamp(parsedTs.ts);
+    if (this.isMirroredMessage(source, role, text, hasConcreteTs)) return [];
+    return [{ id, ts: parsedTs.ts, kind: "message", role, text, context: cloneContext(this.context) }];
   }
 
   private startToolCall(
     id: string,
-    ts: number,
+    parsedTs: ParsedRecordTimestamp,
     callId: string,
     name: string,
-    command: string | undefined,
+    structuredCommand: StructuredCommand | undefined,
     rawFilePaths: readonly string[],
     call: {
       context: EventContext;
@@ -834,6 +1295,9 @@ export class CodexSessionParser {
       overflowed: boolean;
     },
   ): RawAgentEvent[] {
+    const ts = parsedTs.ts;
+    const eligibleTs = isEligibleParsedTimestamp(parsedTs);
+    const hasConcreteTs = isValidDateTimestamp(ts);
     const { context, explicitDir, observedDirs, overflowed: dirOverflowed } = call;
     const dir = context.repoPath;
     // Anchor every relative file path against every directory observed on THIS start (absolute or
@@ -859,43 +1323,64 @@ export class CodexSessionParser {
     const track: CallTrack = prior ?? {
       primaryDir: dir,
       primaryFile: absFile,
+      observedCommands: [],
+      commandConflict: false,
       observedDirs: [],
       observedFiles: [],
-      overflowed: false,
+      overflowed: this.provenanceTruncated,
+      emittedEligibleStart: false,
+      emittedDatedStart: false,
+      emittedEligibleDirs: new Set(),
+      emittedEligibleFiles: new Set(),
+      emittedDatedDirs: new Set(),
+      emittedDatedFiles: new Set(),
     };
 
-    // A mirrored start (function_call vs. exec_command_begin) is dropped only when EVERY effective
-    // directory and EVERY file path alias it carries was already observed for this call.
-    const dirsSeen = observedDirs.every((observedDir) => track.observedDirs.includes(observedDir));
-    const filesSeen = resolvedFiles.every((file) => track.observedFiles.includes(file));
+    const normalizedCommand = structuredCommand?.text;
     const incomingOverflow = dirOverflowed || filesOverflowed;
+    // Always record observed directories, files, and command provenance BEFORE deduplication
+    // (even when this start has an ineligible timestamp) so the call's completion and fail-closed
+    // guards inspect every path and command across all mirrored starts.
     for (const observedDir of observedDirs) recordObserved(track, track.observedDirs, observedDir);
+    if (dir !== undefined) recordObserved(track, track.observedDirs, dir);
     if (explicitDir && track.firstExplicitDir === undefined) track.firstExplicitDir = dir;
     for (const file of resolvedFiles) recordObserved(track, track.observedFiles, file);
+    if (absFile !== undefined) recordObserved(track, track.observedFiles, absFile);
     if (incomingOverflow) track.overflowed = true;
-    if (prior && dirsSeen && filesSeen && !incomingOverflow) return [];
+    if (structuredCommand !== undefined) {
+      recordObservedCommand(track, structuredCommand.text);
+      if (track.primaryCommand === undefined) {
+        track.primaryCommand = structuredCommand;
+      } else if (!commandsMatch(track.primaryCommand, structuredCommand)) {
+        track.commandConflict = true;
+      }
+    }
 
-    name = pending && !pending.preShare ? pending.name : name;
-    command = command ?? pending?.command;
-    const summary = command
-      ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
-      : primaryRawFile
-        ? `${name} ${primaryRawFile}`
-        : `${name} call`;
-    // A start arriving after its call already completed is still emitted but opens no new call.
-    if (!prior) {
-      this.setPendingCall(callId, {
-        name,
-        command,
-        filePath: absFile,
-        summary,
-        context: cloneContext(context),
-        track,
-      });
-    } else if (pending) {
-      if (command && !pending.command && !pending.preShare) {
-        pending.command = command;
-        pending.summary = summary;
+    const collidingSub = this.pendingSubagents.get(callId);
+    if (collidingSub) {
+      track.overflowed = true;
+      collidingSub.overflowed = true;
+      collidingSub.context.observedPathsOverflowed = true;
+      for (const subDir of collidingSub.observedDirs) {
+        recordObserved(track, track.observedDirs, subDir);
+      }
+      if (collidingSub.context.repoPath !== undefined) {
+        recordObserved(track, track.observedDirs, collidingSub.context.repoPath);
+      }
+      for (const subExtra of collidingSub.context.extraPaths ?? []) {
+        recordObserved(track, track.observedFiles, subExtra);
+      }
+      for (const subCmd of collidingSub.context.extraCommands ?? []) {
+        recordObservedCommand(track, subCmd);
+      }
+    }
+
+    if (pending) {
+      if (track.commandConflict) {
+        pending.command = undefined;
+      } else if (track.primaryCommand !== undefined && !pending.command && !pending.preShare) {
+        pending.command = track.primaryCommand.text;
+        pending.summary = buildCodexToolSummary(pending.name, track.primaryCommand.text, pending.filePath);
       }
       if (absFile !== undefined && track.primaryFile === undefined) {
         track.primaryFile = absFile;
@@ -903,20 +1388,127 @@ export class CodexSessionParser {
           pending.filePath = absFile;
         }
       }
-    } else {
+    } else if (prior) {
       this.recordCompletedCall(callId, track);
     }
-    // The emitted start carries all directories and file aliases from THIS record (O(1) bounded);
-    // the completion carries the call's full observed set across all starts, built once from track.
-    const eventContext = cloneContext(context);
-    if (resolvedFiles.length > 0) {
-      appendExtraPaths(
-        eventContext,
-        resolvedFiles,
-        absFile !== undefined ? [absFile] : [],
-      );
+
+    // A mirrored start (function_call vs. exec_command_begin) is dropped only when EVERY effective
+    // directory, EVERY file path alias, and non-conflicting command it carries were already emitted
+    // for this call with at least as strong timestamp eligibility:
+    // - Malformed-timestamp starts (`!eligibleTs`) are always rejected by ingestion, so they never
+    //   mark a start as emitted and never suppress a subsequent valid start.
+    // - Omitted-timestamp starts (`tsOmitted`) suppress duplicate undated starts, but never suppress
+    //   a subsequent dated start that time-based cutoffs (`from_now`, `time_window`) require.
+    // - Concrete dated starts suppress both subsequent dated and undated duplicates of the same
+    //   directories, files, and command (including verified shell wrappers around the exact command).
+    const dirsEmitted =
+      observedDirs.every((observedDir) =>
+        hasConcreteTs
+          ? track.emittedDatedDirs.has(observedDir)
+          : track.emittedEligibleDirs.has(observedDir),
+      ) &&
+      (dir === undefined ||
+        (hasConcreteTs ? track.emittedDatedDirs.has(dir) : track.emittedEligibleDirs.has(dir)));
+    const filesEmitted =
+      resolvedFiles.every((file) =>
+        hasConcreteTs
+          ? track.emittedDatedFiles.has(file)
+          : track.emittedEligibleFiles.has(file),
+      ) &&
+      (absFile === undefined ||
+        (hasConcreteTs ? track.emittedDatedFiles.has(absFile) : track.emittedEligibleFiles.has(absFile)));
+    const commandEmitted =
+      structuredCommand === undefined ||
+      (!track.commandConflict &&
+        (hasConcreteTs
+          ? track.emittedDatedCommand !== undefined && commandsMatch(track.emittedDatedCommand, structuredCommand)
+          : track.emittedEligibleCommand !== undefined && commandsMatch(track.emittedEligibleCommand, structuredCommand)));
+    const priorEmitted = hasConcreteTs ? track.emittedDatedStart : track.emittedEligibleStart;
+    if (
+      eligibleTs &&
+      priorEmitted &&
+      dirsEmitted &&
+      filesEmitted &&
+      commandEmitted &&
+      !track.commandConflict &&
+      !incomingOverflow
+    ) {
+      return [];
     }
-    if (track.overflowed) eventContext.observedPathsOverflowed = true;
+
+    name = pending && !pending.preShare ? pending.name : name;
+    const effectiveCommand = track.commandConflict
+      ? normalizedCommand ?? track.primaryCommand?.text
+      : normalizedCommand ?? (pending && !pending.preShare ? pending.command : undefined) ?? track.primaryCommand?.text;
+    const effectiveStructuredCommand = track.commandConflict
+      ? structuredCommand ?? track.primaryCommand
+      : structuredCommand ?? track.primaryCommand;
+    const summary = buildCodexToolSummary(name, effectiveCommand, primaryRawFile);
+    // A start arriving after its call already completed is still emitted but opens no new call.
+    if (!prior) {
+      this.setPendingCall(callId, {
+        name,
+        command: track.commandConflict ? undefined : effectiveCommand,
+        filePath: absFile,
+        summary,
+        context: cloneContext(context),
+        track,
+      });
+    }
+    if (eligibleTs) {
+      track.emittedEligibleStart = true;
+      for (const observedDir of observedDirs) {
+        if (track.observedDirs.includes(observedDir)) {
+          track.emittedEligibleDirs.add(observedDir);
+        }
+      }
+      if (dir !== undefined && track.observedDirs.includes(dir)) {
+        track.emittedEligibleDirs.add(dir);
+      }
+      for (const file of resolvedFiles) {
+        if (track.observedFiles.includes(file)) {
+          track.emittedEligibleFiles.add(file);
+        }
+      }
+      if (absFile !== undefined && track.observedFiles.includes(absFile)) {
+        track.emittedEligibleFiles.add(absFile);
+      }
+      if (!track.commandConflict && effectiveStructuredCommand !== undefined) {
+        track.emittedEligibleCommand = effectiveStructuredCommand;
+      }
+      if (hasConcreteTs) {
+        track.emittedDatedStart = true;
+        for (const observedDir of observedDirs) {
+          if (track.observedDirs.includes(observedDir)) {
+            track.emittedDatedDirs.add(observedDir);
+          }
+        }
+        if (dir !== undefined && track.observedDirs.includes(dir)) {
+          track.emittedDatedDirs.add(dir);
+        }
+        for (const file of resolvedFiles) {
+          if (track.observedFiles.includes(file)) {
+            track.emittedDatedFiles.add(file);
+          }
+        }
+        if (absFile !== undefined && track.observedFiles.includes(absFile)) {
+          track.emittedDatedFiles.add(absFile);
+        }
+        if (!track.commandConflict && effectiveStructuredCommand !== undefined) {
+          track.emittedDatedCommand = effectiveStructuredCommand;
+        }
+      }
+    }
+    // Keep earlier starts' path provenance on every emitted start so retries cannot shed it.
+    const eventContext = cloneContext(context);
+    appendExtraPaths(
+      eventContext,
+      [...track.observedDirs, ...track.observedFiles],
+      absFile !== undefined ? [absFile] : [],
+    );
+    const startExtraCommands = track.observedCommands.filter((observed) => observed !== effectiveCommand);
+    if (startExtraCommands.length > 0) eventContext.extraCommands = startExtraCommands;
+    if (track.overflowed || track.commandConflict) eventContext.observedPathsOverflowed = true;
     return [
       {
         id: `${id}:call`,
@@ -925,28 +1517,121 @@ export class CodexSessionParser {
         toolName: name,
         summary,
         filePath: absFile,
-        command,
+        command: effectiveCommand,
         context: eventContext,
       },
     ];
   }
 
-  private finishToolCall(id: string, ts: number, callId: string, output: string): RawAgentEvent[] {
+  private finishToolCall(
+    id: string,
+    ts: number,
+    callId: string,
+    output: string,
+    payload?: Record<string, unknown>,
+  ): RawAgentEvent[] {
     const call = this.pendingCalls.get(callId);
     if (!call) return [];
     this.pendingCalls.delete(callId);
     this.recordCompletedCall(callId, call.track);
     const context = cloneContext(call.context);
     const { track } = call;
-    // The completion is attributed to the first explicit directory any start named (else the first
-    // start's own directory). Every other observed directory and every file beyond the primary one
-    // goes into `extraPaths`, so scope, drift and blocklist checks see ALL of them, and `sourcePath`
-    // keeps its transcript-path meaning. Built once per call, so it is O(K) in the capped set.
+
+    const endProv = extractCompletionProvenance(payload);
+    if (endProv.invalid) {
+      track.overflowed = true;
+    }
+
+    const retainedStartDirs = [...track.observedDirs];
+    const retainedStartDir =
+      track.firstExplicitDir ?? call.context.repoPath ?? track.primaryDir ?? retainedStartDirs[0];
+    if (retainedStartDir !== undefined && !retainedStartDirs.includes(retainedStartDir)) {
+      retainedStartDirs.push(retainedStartDir);
+    }
+    const currentSessionDirs = this.activeSessionDirs;
+    let firstEndDir: string | undefined;
+    for (const rawDir of endProv.dirs) {
+      const dirBase = retainedStartDir ?? this.context.repoPath;
+      if (!isAbsolute(rawDir) && (!dirBase || !isAbsolute(dirBase))) {
+        track.overflowed = true;
+      }
+      const resolvedDir = resolveCallDir(rawDir, dirBase) ?? rawDir;
+      if (firstEndDir === undefined) {
+        firstEndDir = resolvedDir;
+      }
+      recordObserved(track, track.observedDirs, resolvedDir);
+      if (!isAbsolute(rawDir)) {
+        for (const altDirBase of [...retainedStartDirs, ...currentSessionDirs]) {
+          if (altDirBase === dirBase) continue;
+          if (!isAbsolute(altDirBase)) {
+            track.overflowed = true;
+          }
+          const altResolvedDir = resolveCallDir(rawDir, altDirBase);
+          if (altResolvedDir) {
+            recordObserved(track, track.observedDirs, altResolvedDir);
+          }
+        }
+      }
+      if (track.firstExplicitDir === undefined) {
+        track.firstExplicitDir = resolvedDir;
+      } else if (track.firstExplicitDir !== resolvedDir) {
+        track.overflowed = true;
+      }
+    }
+
+    for (const structuredCommand of endProv.commands) {
+      recordObservedCommand(track, structuredCommand.text);
+      if (track.primaryCommand === undefined) {
+        track.primaryCommand = structuredCommand;
+      } else if (!commandsMatch(track.primaryCommand, structuredCommand)) {
+        track.commandConflict = true;
+      }
+    }
+
+    const endFileBase = firstEndDir ?? retainedStartDir ?? this.context.repoPath;
+    const altEndFileBases: string[] = [];
+    const addAltFileBase = (candidate: string | undefined): void => {
+      if (candidate !== undefined && candidate !== endFileBase && !altEndFileBases.includes(candidate)) {
+        altEndFileBases.push(candidate);
+      }
+    };
+    for (const observedDir of track.observedDirs) {
+      addAltFileBase(observedDir);
+    }
+    for (const sessionDir of currentSessionDirs) {
+      addAltFileBase(sessionDir);
+    }
+
+    const recordCompletionPath = (rawPath: string, setPrimaryFile: boolean): void => {
+      const absPath = resolveCallDir(rawPath, endFileBase) ?? rawPath;
+      recordObserved(track, track.observedFiles, absPath);
+      if (setPrimaryFile && track.primaryFile === undefined) {
+        track.primaryFile = absPath;
+      }
+      if (!isAbsolute(rawPath)) {
+        for (const altBase of altEndFileBases) {
+          const altAbs = resolveCallDir(rawPath, altBase);
+          if (altAbs) recordObserved(track, track.observedFiles, altAbs);
+        }
+      }
+    };
+    for (const rawFile of endProv.files) {
+      recordCompletionPath(rawFile, true);
+    }
+    for (const rawTouched of endProv.touchedFiles) {
+      recordCompletionPath(rawTouched, false);
+    }
+
+    // The completion is attributed to the first explicit directory any start or completion named
+    // (else the first start's own directory). Every other observed directory and every file beyond
+    // the primary one goes into `extraPaths`, so scope, drift and blocklist checks see ALL of them,
+    // and `sourcePath` keeps its transcript-path meaning. Built once per call, so it is O(K) in
+    // the capped set.
     const dirs = new Set<string>(track.observedDirs);
     if (track.primaryDir !== undefined) dirs.add(track.primaryDir);
     const repoPath = track.firstExplicitDir ?? track.primaryDir;
     if (repoPath !== undefined) context.repoPath = repoPath;
-    // The primary file was anchored to its own start's directory when that start was parsed.
+    // The primary file was anchored to its own record's directory when that record was parsed.
     // For calls opened before the `from_now` cutoff, suppress historical display fields while
     // retaining ALL observed directories and files in `context` for drift/blocklist checks.
     const filePath = call.preShare ? undefined : (call.filePath ?? track.primaryFile);
@@ -968,23 +1653,198 @@ export class CodexSessionParser {
     const extraPaths = [...extraPathSet];
     if (extraPaths.length > 0) context.extraPaths = extraPaths;
     else delete context.extraPaths;
-    if (track.overflowed) context.observedPathsOverflowed = true;
+    const command =
+      call.preShare || track.commandConflict ? undefined : (call.command ?? track.primaryCommand?.text);
+    const extraCommands = track.observedCommands.filter((observed) => observed !== command);
+    if (extraCommands.length > 0) context.extraCommands = extraCommands;
+    else delete context.extraCommands;
+    if (track.overflowed || track.commandConflict) context.observedPathsOverflowed = true;
+    const summaryBase =
+      !call.preShare && !track.commandConflict && !call.command && command !== undefined
+        ? buildCodexToolSummary(call.name, command, filePath)
+        : call.summary;
     return [
       {
         id: `${id}:out`,
         ts,
         kind: "tool_call",
         toolName: call.preShare ? "prior_tool_call" : call.name,
-        summary: call.preShare ? "Prior tool call (completed)" : `${call.summary} (completed)`,
+        summary: call.preShare ? "Prior tool call (completed)" : `${summaryBase} (completed)`,
         filePath,
-        command: call.preShare ? undefined : call.command,
+        command,
         rawStdout: output || undefined,
         context,
       },
     ];
   }
 
-  parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+  private finishSubagentCall(
+    id: string,
+    ts: number,
+    callId: string,
+    sub: PendingSubagent,
+    output: string,
+    payload?: Record<string, unknown>,
+  ): RawAgentEvent[] {
+    const context = cloneContext(sub.context);
+    const endProv = extractCompletionProvenance(payload);
+    let overflowed = sub.overflowed || Boolean(context.observedPathsOverflowed) || endProv.invalid;
+
+    const observedDirs: string[] = [];
+    const observedFiles: string[] = [];
+    const recordPath = (list: string[], path: string): void => {
+      if (list.includes(path)) return;
+      if (observedDirs.length + observedFiles.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+        overflowed = true;
+        return;
+      }
+      list.push(path);
+    };
+
+    const retainedStartDirs: string[] = [];
+    for (const startDir of sub.observedDirs) {
+      if (!retainedStartDirs.includes(startDir)) retainedStartDirs.push(startDir);
+      recordPath(observedDirs, startDir);
+    }
+    const retainedStartDir = sub.context.repoPath ?? retainedStartDirs[0];
+    if (retainedStartDir !== undefined) {
+      if (!retainedStartDirs.includes(retainedStartDir)) retainedStartDirs.push(retainedStartDir);
+      recordPath(observedDirs, retainedStartDir);
+    }
+
+    const currentSessionDirs = this.activeSessionDirs;
+    let firstExplicitDir = sub.explicitDir ? retainedStartDir : undefined;
+    let firstEndDir: string | undefined;
+    for (const rawDir of endProv.dirs) {
+      const dirBase = firstExplicitDir ?? retainedStartDir ?? this.context.repoPath;
+      if (!isAbsolute(rawDir) && (!dirBase || !isAbsolute(dirBase))) {
+        overflowed = true;
+      }
+      const resolvedDir = resolveCallDir(rawDir, dirBase) ?? rawDir;
+      if (firstEndDir === undefined) {
+        firstEndDir = resolvedDir;
+      }
+      recordPath(observedDirs, resolvedDir);
+      if (!isAbsolute(rawDir)) {
+        for (const altDirBase of [...retainedStartDirs, ...currentSessionDirs]) {
+          if (altDirBase === dirBase) continue;
+          if (!isAbsolute(altDirBase)) {
+            overflowed = true;
+          }
+          const altResolvedDir = resolveCallDir(rawDir, altDirBase);
+          if (altResolvedDir) {
+            recordPath(observedDirs, altResolvedDir);
+          }
+        }
+      }
+      if (firstExplicitDir === undefined) {
+        firstExplicitDir = resolvedDir;
+      } else if (firstExplicitDir !== resolvedDir) {
+        overflowed = true;
+      }
+    }
+
+    let primaryCommand: StructuredCommand | undefined;
+    const observedCommands: string[] = [];
+    for (const priorCommand of sub.context.extraCommands ?? []) {
+      if (!observedCommands.includes(priorCommand)) {
+        if (observedCommands.length >= MAX_OBSERVED_COMMANDS_PER_CALL) {
+          overflowed = true;
+        } else {
+          observedCommands.push(priorCommand);
+        }
+      }
+    }
+    for (const structuredCommand of endProv.commands) {
+      if (!observedCommands.includes(structuredCommand.text)) {
+        if (observedCommands.length >= MAX_OBSERVED_COMMANDS_PER_CALL) {
+          overflowed = true;
+        } else {
+          observedCommands.push(structuredCommand.text);
+        }
+      }
+      if (primaryCommand === undefined) {
+        primaryCommand = structuredCommand;
+      } else if (!commandsMatch(primaryCommand, structuredCommand)) {
+        overflowed = true;
+      }
+    }
+
+    const endFileBase = firstEndDir ?? firstExplicitDir ?? retainedStartDir ?? this.context.repoPath;
+    const altEndFileBases: string[] = [];
+    const addAltFileBase = (candidate: string | undefined): void => {
+      if (candidate !== undefined && candidate !== endFileBase && !altEndFileBases.includes(candidate)) {
+        altEndFileBases.push(candidate);
+      }
+    };
+    for (const observedDir of observedDirs) {
+      addAltFileBase(observedDir);
+    }
+    for (const sessionDir of currentSessionDirs) {
+      addAltFileBase(sessionDir);
+    }
+
+    const touchedFiles: string[] = [];
+    const recordCompletionPath = (rawPath: string): void => {
+      const absPath = resolveCallDir(rawPath, endFileBase) ?? rawPath;
+      recordPath(observedFiles, absPath);
+      if (!touchedFiles.includes(absPath) && touchedFiles.length < MAX_OBSERVED_PATHS_PER_CALL) {
+        touchedFiles.push(absPath);
+      }
+      if (!isAbsolute(rawPath)) {
+        for (const altBase of altEndFileBases) {
+          const altAbs = resolveCallDir(rawPath, altBase);
+          if (altAbs) recordPath(observedFiles, altAbs);
+        }
+      }
+    };
+    for (const rawFile of endProv.files) {
+      recordCompletionPath(rawFile);
+    }
+    for (const rawTouched of endProv.touchedFiles) {
+      recordCompletionPath(rawTouched);
+    }
+
+    const repoPath = firstExplicitDir ?? retainedStartDir;
+    if (repoPath !== undefined) context.repoPath = repoPath;
+
+    const extraPathSet = new Set<string>();
+    for (const existing of context.extraPaths ?? []) {
+      if (existing !== repoPath) extraPathSet.add(existing);
+    }
+    for (const observed of observedDirs) {
+      if (observed !== repoPath) extraPathSet.add(observed);
+    }
+    for (const observed of observedFiles) {
+      extraPathSet.add(observed);
+    }
+    if (touchedFiles.length > 0 && repoPath !== undefined) {
+      extraPathSet.add(repoPath);
+    }
+    const extraPaths = [...extraPathSet];
+    if (extraPaths.length > 0) context.extraPaths = extraPaths;
+    else delete context.extraPaths;
+    if (observedCommands.length > 0) context.extraCommands = observedCommands;
+    if (overflowed) context.observedPathsOverflowed = true;
+
+    return [
+      {
+        id: `${id}:subdone`,
+        ts,
+        kind: "subagent_event",
+        parentEventId: sub.parentEventId,
+        childId: callId,
+        title: sub.title,
+        status: "done",
+        ...(touchedFiles.length > 0 ? { touchedFiles } : {}),
+        summary: output.length > 240 ? `${output.slice(0, 237)}...` : output || "Completed",
+        rawTranscript: output || undefined,
+        context,
+      },
+    ];
+  }
+
+  parseLine(rawLine: string, fallbackOrOptions?: number | ParseLineOptions): RawAgentEvent[] {
     let record: CodexRolloutLine;
     try {
       record = JSON.parse(rawLine) as CodexRolloutLine;
@@ -995,9 +1855,24 @@ export class CodexSessionParser {
       return [];
     }
 
+    const effectiveOptions =
+      fallbackOrOptions !== undefined
+        ? fallbackOrOptions
+        : this.defaultTimestampPolicy === "history"
+          ? { timestampPolicy: "history" as const }
+          : undefined;
+    const parsedTs = parseRecordTimestamp(record.timestamp, effectiveOptions);
+    const events = this.parseRecord(record, parsedTs);
+    const filtered = this.requireKnownCwd
+      ? events.filter((ev) => typeof ev.context?.repoPath === "string" && ev.context.repoPath.trim().length > 0)
+      : events;
+    return stampParsedTimestamp(filtered, parsedTs);
+  }
+
+  private parseRecord(record: CodexRolloutLine, parsedTs: ParsedRecordTimestamp): RawAgentEvent[] {
+    const ts = parsedTs.ts;
     this.seq += 1;
     const id = `codex-${this.seq}`;
-    const ts = parseTs(record.timestamp, fallbackTs);
     const payload =
       record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
         ? record.payload
@@ -1012,6 +1887,19 @@ export class CodexSessionParser {
     if (!mirrorNeutral) this.pendingMirror = undefined;
 
     if (record.type === "session_meta" || record.type === "turn_context") {
+      const payloadIsMalformed =
+        record.payload !== undefined &&
+        (record.payload === null || typeof record.payload !== "object" || Array.isArray(record.payload));
+      if (payloadIsMalformed) {
+        const nextContext: EventContext = {
+          ...this.context,
+          repoPath: undefined,
+        };
+        delete nextContext.extraPaths;
+        delete nextContext.observedPathsOverflowed;
+        this.context = nextContext;
+        return [];
+      }
       const recordObj = record as Record<string, unknown>;
       const sessionDirs: string[] = [];
       const seenDirs = new Set<string>();
@@ -1025,14 +1913,23 @@ export class CodexSessionParser {
         }
       }
       const effectiveDir = sessionDirs[0];
+      const hasExplicitSessionDir = CODEX_SESSION_DIR_KEYS.some(
+        (key) =>
+          (Object.prototype.hasOwnProperty.call(payload, key) && payload[key] !== undefined) ||
+          (Object.prototype.hasOwnProperty.call(recordObj, key) && recordObj[key] !== undefined),
+      );
       const git =
-        payload.git && typeof payload.git === "object"
+        payload.git && typeof payload.git === "object" && !Array.isArray(payload.git)
           ? (payload.git as Record<string, unknown>)
           : undefined;
-      const branch = typeof git?.branch === "string" ? git.branch : undefined;
+      const hasExplicitBranch =
+        git !== undefined &&
+        Object.prototype.hasOwnProperty.call(git, "branch") &&
+        git.branch !== undefined;
+      const nextBranch = hasExplicitBranch ? pickString(git.branch) : this.context.branch;
       const nextContext: EventContext = {
         ...this.context,
-        branch: branch ?? this.context.branch,
+        branch: nextBranch,
       };
       if (effectiveDir !== undefined) {
         nextContext.repoPath = effectiveDir;
@@ -1041,6 +1938,10 @@ export class CodexSessionParser {
         if (sessionDirs.length > 1) {
           appendExtraPaths(nextContext, sessionDirs.slice(1));
         }
+      } else if (hasExplicitSessionDir) {
+        nextContext.repoPath = undefined;
+        delete nextContext.extraPaths;
+        delete nextContext.observedPathsOverflowed;
       } else if (this.context.extraPaths) {
         nextContext.extraPaths = [...this.context.extraPaths];
       }
@@ -1051,10 +1952,10 @@ export class CodexSessionParser {
     if (record.type === "event_msg") {
       const msgType = typeof payload.type === "string" ? payload.type : "";
       if (msgType === "user_message" && typeof payload.message === "string") {
-        return this.messageEvent("event_msg", `${id}:user`, ts, "user", payload.message);
+        return this.messageEvent("event_msg", `${id}:user`, parsedTs, "user", payload.message);
       }
       if (msgType === "agent_message" && typeof payload.message === "string") {
-        return this.messageEvent("event_msg", `${id}:agent`, ts, "assistant", payload.message);
+        return this.messageEvent("event_msg", `${id}:agent`, parsedTs, "assistant", payload.message);
       }
       if (msgType === "task_started" && typeof payload.goal === "string" && payload.goal.trim()) {
         return [
@@ -1069,11 +1970,11 @@ export class CodexSessionParser {
       }
       if (msgType === "exec_command_begin") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : id;
-        const command = commandToString(payload.command);
+        const command = parseStructuredCommand(payload.command);
         const rawFiles = collectObjectStrings(payload, CODEX_FILE_PATH_KEYS);
         return this.startToolCall(
           id,
-          ts,
+          parsedTs,
           callId,
           "exec_command",
           command,
@@ -1089,7 +1990,7 @@ export class CodexSessionParser {
       }
       if (msgType === "exec_command_end" && typeof payload.call_id === "string") {
         const output = pickString(payload.aggregated_output, payload.formatted_output, payload.stdout) ?? "";
-        return this.finishToolCall(id, ts, payload.call_id, output);
+        return this.finishToolCall(id, ts, payload.call_id, output, payload);
       }
       return [];
     }
@@ -1098,12 +1999,31 @@ export class CodexSessionParser {
       const itemType = typeof payload.type === "string" ? payload.type : "";
 
       if (itemType === "message") {
-        const roleRaw = typeof payload.role === "string" ? payload.role : "assistant";
-        const role =
-          roleRaw === "user" || roleRaw === "assistant" || roleRaw === "system" || roleRaw === "developer"
-            ? roleRaw
-            : "assistant";
-        return this.messageEvent("response_item", `${id}:msg`, ts, role, extractCodexContentText(payload.content));
+        let role: "user" | "assistant" | "system" | "developer";
+        if (payload.role === undefined) {
+          role = "assistant";
+        } else if (typeof payload.role === "string") {
+          const normalizedRole = payload.role.trim().toLowerCase();
+          if (
+            normalizedRole === "user" ||
+            normalizedRole === "assistant" ||
+            normalizedRole === "system" ||
+            normalizedRole === "developer"
+          ) {
+            role = normalizedRole;
+          } else {
+            if (isEligibleParsedTimestamp(parsedTs)) {
+              this.pendingMirror = undefined;
+            }
+            return [];
+          }
+        } else {
+          if (isEligibleParsedTimestamp(parsedTs)) {
+            this.pendingMirror = undefined;
+          }
+          return [];
+        }
+        return this.messageEvent("response_item", `${id}:msg`, parsedTs, role, extractCodexContentText(payload.content));
       }
 
       if (itemType === "local_shell_call") {
@@ -1118,10 +2038,10 @@ export class CodexSessionParser {
         ];
         return this.startToolCall(
           id,
-          ts,
+          parsedTs,
           callId,
           "local_shell",
-          commandToString(action.command),
+          parseStructuredCommand(action.command),
           rawFiles,
           this.callContext(
             action.working_directory,
@@ -1166,15 +2086,66 @@ export class CodexSessionParser {
             (typeof args?.title === "string" && args.title) ||
             "Codex subagent";
           const subContext = cloneContext(context);
+          let startOverflowed =
+            this.provenanceTruncated || call.overflowed || Boolean(subContext.observedPathsOverflowed);
           if (rawFiles.length > 0) {
             const { files: resolvedSubFiles, overflowed: subFilesOverflowed } = resolveCallFilePaths(
               rawFiles,
               call.observedDirs,
             );
             appendExtraPaths(subContext, resolvedSubFiles);
-            if (subFilesOverflowed) subContext.observedPathsOverflowed = true;
+            if (subFilesOverflowed || subContext.observedPathsOverflowed) {
+              startOverflowed = true;
+            }
           }
-          this.setPendingSubagent(callId, { title, parentEventId: id, context: cloneContext(subContext) });
+          const startObservedDirs: string[] = [];
+          for (const observedDir of call.observedDirs) {
+            if (!startObservedDirs.includes(observedDir)) startObservedDirs.push(observedDir);
+          }
+          if (subContext.repoPath !== undefined && !startObservedDirs.includes(subContext.repoPath)) {
+            startObservedDirs.push(subContext.repoPath);
+          }
+          const collidingCall = this.pendingCalls.get(callId);
+          if (collidingCall) {
+            startOverflowed = true;
+            collidingCall.track.overflowed = true;
+            for (const callDir of collidingCall.track.observedDirs) {
+              if (startObservedDirs.includes(callDir)) continue;
+              if (startObservedDirs.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+                startOverflowed = true;
+              } else {
+                startObservedDirs.push(callDir);
+              }
+            }
+            const callExtras: string[] = [
+              ...collidingCall.track.observedDirs,
+              ...collidingCall.track.observedFiles,
+              ...(collidingCall.context.extraPaths ?? []),
+            ];
+            if (collidingCall.context.repoPath !== undefined) {
+              callExtras.push(collidingCall.context.repoPath);
+            }
+            if (collidingCall.filePath !== undefined) {
+              callExtras.push(collidingCall.filePath);
+            }
+            appendExtraPaths(subContext, callExtras);
+            const callCommands: string[] = [...(subContext.extraCommands ?? [])];
+            for (const cmd of collidingCall.track.observedCommands) {
+              if (!callCommands.includes(cmd) && callCommands.length < MAX_OBSERVED_COMMANDS_PER_CALL) {
+                callCommands.push(cmd);
+              }
+            }
+            if (callCommands.length > 0) subContext.extraCommands = callCommands;
+          }
+          if (startOverflowed) subContext.observedPathsOverflowed = true;
+          const storedSub = this.setPendingSubagent(callId, {
+            title,
+            parentEventId: id,
+            context: subContext,
+            explicitDir: call.explicitDir,
+            observedDirs: startObservedDirs,
+            overflowed: startOverflowed,
+          });
           return [
             {
               id: `${id}:substart`,
@@ -1185,7 +2156,7 @@ export class CodexSessionParser {
               title,
               status: "running",
               rawToolLog: typeof args?.task === "string" ? args.task : undefined,
-              context: subContext,
+              context: cloneContext(storedSub.context),
             },
           ];
         }
@@ -1231,8 +2202,8 @@ export class CodexSessionParser {
           ];
         }
 
-        const command = typeof args?.cmd === "string" ? args.cmd : commandToString(args?.command);
-        return this.startToolCall(id, ts, callId, name, command, rawFiles, call);
+        const command = parseStructuredCommand(args?.cmd) ?? parseStructuredCommand(args?.command);
+        return this.startToolCall(id, parsedTs, callId, name, command, rawFiles, call);
       }
 
       if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
@@ -1242,23 +2213,10 @@ export class CodexSessionParser {
         const sub = this.pendingSubagents.get(callId);
         if (sub) {
           this.pendingSubagents.delete(callId);
-          return [
-            {
-              id: `${id}:subdone`,
-              ts,
-              kind: "subagent_event",
-              parentEventId: sub.parentEventId,
-              childId: callId,
-              title: sub.title,
-              status: "done",
-              summary: output.length > 240 ? `${output.slice(0, 237)}...` : output || "Completed",
-              rawTranscript: output || undefined,
-              context: cloneContext(sub.context),
-            },
-          ];
+          return this.finishSubagentCall(id, ts, callId, sub, output, payload);
         }
 
-        return this.finishToolCall(id, ts, callId, output);
+        return this.finishToolCall(id, ts, callId, output, payload);
       }
     }
 
@@ -1400,7 +2358,7 @@ export class CodexCliAdapter implements PublisherAdapter {
     const events: RawAgentEvent[] = [];
 
     const consumeLine = (trimmed: string) => {
-      const recordEvents = parser.parseLine(trimmed);
+      const recordEvents = parser.parseLine(trimmed, { timestampPolicy: "history" });
       if (canonicalWorkspaceRoot !== undefined) {
         const ctxCheck = verifyContextWorkspaceContainment(
           parser.currentContext,
@@ -1714,7 +2672,7 @@ export class CodexCliAdapter implements PublisherAdapter {
               maxFileBytes: DEFAULT_MAX_PREFIX_VERIFY_BYTES,
             },
             (trimmed) => {
-              parser.parseLine(trimmed);
+              parser.parseLine(trimmed, { timestampPolicy: "history" });
             },
           );
         fromNowCutoffOffset = explicitMaxBytes ?? fileSize;

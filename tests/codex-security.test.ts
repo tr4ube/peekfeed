@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CodexSessionParser, scrubCodexMessageText } from "../src/adapters/codex.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
-import type { RawAgentEvent } from "../src/core/model.ts";
+import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent } from "../src/core/model.ts";
 import { evaluateScope } from "../src/core/scope.ts";
+import { SharedStreamSession } from "../src/core/stream.ts";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
 
 function feed(parser: CodexSessionParser, ...records: unknown[]): RawAgentEvent[] {
   return records.flatMap((r, i) => parser.parseLine(JSON.stringify(r), 1_000 + i));
@@ -340,7 +342,11 @@ describe("Codex adapter: completion preserves every observed directory and file"
       readCall("/ws/c.txt"),
       end(),
     );
-    expect(blocklist.checkEvent(split(fileEvents).completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    const { starts, completions } = split(fileEvents);
+    expect(starts).toHaveLength(4);
+    expect(starts[3]!.context?.extraPaths).toContain("/ws/.env");
+    expect(blocklist.checkEvent(starts[3]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(blocklist.checkEvent(completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
   });
 
   test("emitted events never alias extraPaths", () => {
@@ -354,11 +360,10 @@ describe("Codex adapter: completion preserves every observed directory and file"
       end(),
     );
     const { starts, completions } = split(events);
-    // Intermediate starts carry only their own directory (O(1)); the completion carries them all.
     expect(starts[2]!.context!.repoPath).toBe("/outside/one");
-    expect(starts[2]!.context!.extraPaths).toBeUndefined();
+    expect(starts[2]!.context!.extraPaths).toEqual(["/ws", "/ws/sub"]);
     expect(starts[3]!.context!.repoPath).toBe("/outside/two");
-    expect(starts[3]!.context!.extraPaths).toBeUndefined();
+    expect(starts[3]!.context!.extraPaths).toEqual(["/ws", "/ws/sub", "/outside/one"]);
     expect(completions[0]!.context!.repoPath).toBe("/ws");
     expect(completions[0]!.context!.extraPaths).toEqual(["/ws/sub", "/outside/one", "/outside/two"]);
     expect(completions[0]!.context!.extraPaths).not.toBe(starts[3]!.context!.extraPaths);
@@ -694,11 +699,11 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
     expect(verifyEventWorkspaceContainment(completion, "/ws")).toMatchObject({ allowed: false, reason: "workspace_drift" });
     expect(evaluateScope(completion, scope("/ws"))).toEqual({ allowed: false, reason: "repo_mismatch" });
     expect(new PathSourceBlocklist().checkEvent(completion)).toEqual({ blocked: true, reason: "blocked_path" });
-    // Every start emitted after the overflow is flagged as well; early starts stay clean and O(1).
+    // Every start emitted after the overflow is flagged as well.
     const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
     expect(starts.at(-1)!.context!.observedPathsOverflowed).toBe(true);
     expect(starts[0]!.context!.observedPathsOverflowed).toBeUndefined();
-    for (const start of starts) expect(start.context!.extraPaths).toBeUndefined();
+    for (const start of starts) expect(start.context!.extraPaths?.length ?? 0).toBeLessThanOrEqual(64);
   });
 
   test("file paths count toward the per-call cap too", () => {
@@ -783,5 +788,1970 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
       allowed: false,
       reason: "repo_mismatch",
     });
+  });
+
+  test("mirrored start supplying a blocked command updates provenance before dedup and blocks raw stdout on completion", () => {
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/ws" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/ws" });
+    const t1 = "2026-12-07T10:00:01.000Z";
+    const t2 = "2026-12-07T10:00:02.000Z";
+
+    // Case 1: first start omits command; dated mirror supplies blocked `cat .env`; completion emits secret stdout.
+    const events = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "function_call", name: "shell", call_id: "cmd-merge-1", arguments: JSON.stringify({}) },
+      },
+      {
+        type: "event_msg",
+        timestamp: t1,
+        payload: { type: "exec_command_begin", call_id: "cmd-merge-1", command: ["cat", ".env"], cwd: "/ws" },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: { type: "exec_command_end", call_id: "cmd-merge-1", stdout: "SYNTHETIC_ENV_SECRET_MERGE_1" },
+      },
+    );
+
+    const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+    const completions = completionsOf(events);
+    expect(starts).toHaveLength(2);
+    expect(starts[1]!.kind === "tool_call" && starts[1]!.command).toBe("cat .env");
+    expect(completions).toHaveLength(1);
+    expect(completions[0]!.kind === "tool_call" && completions[0]!.command).toBe("cat .env");
+
+    // Both the command-bearing start and the completion carrying rawStdout MUST be dropped by blocklist & projection.
+    expect(blocklist.checkEvent(starts[1]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(blocklist.checkEvent(completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(starts[1]!, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(pipeline.project(completions[0]!, 2, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // Case 2: mirrored start supplying `cat .env` has an omitted or malformed timestamp.
+    for (const mirrorTs of [undefined, "not-a-timestamp"] as const) {
+      const parser = new CodexSessionParser({ timestampPolicy: "history" });
+      const resEvents = feed(
+        parser,
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "cmd-merge-ts", arguments: JSON.stringify({}) },
+        },
+        {
+          type: "event_msg",
+          ...(mirrorTs !== undefined ? { timestamp: mirrorTs } : {}),
+          payload: { type: "exec_command_begin", call_id: "cmd-merge-ts", command: ["cat", ".env"], cwd: "/ws" },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: { type: "exec_command_end", call_id: "cmd-merge-ts", stdout: "SYNTHETIC_ENV_SECRET_MERGE_TS" },
+        },
+      );
+      const comp = completionsOf(resEvents)[0]!;
+      expect(comp.kind === "tool_call" && comp.command).toBe("cat .env");
+      expect(pipeline.project(comp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    // End-to-end SharedStreamSession check with raw stdout enabled: secret stdout never reaches guests.
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: "cmd-merge-session" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: rawDisclosure,
+      workspaceRoot: "/ws",
+    });
+    session.ingestBatch(events);
+    expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain("SYNTHETIC_ENV_SECRET_MERGE_1");
+  });
+
+  test("conflicting commands across mirrored starts fail closed on both the conflicting start and raw-stdout completion", () => {
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/ws" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/ws" });
+    const t1 = "2026-12-07T10:10:01.000Z";
+    const t2 = "2026-12-07T10:10:02.000Z";
+
+    for (const [firstCmd, secondCmd, secretOut] of [
+      [["echo", "safe"], ["cat", ".env"], "SYNTHETIC_CONFLICT_DOTENV_SECRET"],
+      [["echo", "first"], ["echo", "second"], "SYNTHETIC_CONFLICT_BENIGN_STDOUT"],
+    ] as const) {
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "cmd-conflict",
+            arguments: JSON.stringify({ command: firstCmd, workdir: "/ws" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t1,
+          payload: { type: "exec_command_begin", call_id: "cmd-conflict", command: secondCmd, cwd: "/ws" },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: { type: "exec_command_end", call_id: "cmd-conflict", stdout: secretOut },
+        },
+      );
+
+      const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+      const completion = completionsOf(events)[0]!;
+      expect(starts).toHaveLength(2);
+      expect(starts[1]!.context?.observedPathsOverflowed).toBe(true);
+      expect(completion.context?.observedPathsOverflowed).toBe(true);
+
+      // Both conflicting start and completion fail closed across blocklist, scope, drift, and projection.
+      expect(blocklist.checkEvent(starts[1]!)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(blocklist.checkEvent(completion)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(starts[1]!, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      expect(pipeline.project(completion, 2, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      expect(evaluateScope(completion, { cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: "cmd-conflict-session" },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: rawDisclosure,
+        workspaceRoot: "/ws",
+      });
+      session.ingestBatch(events);
+      expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain(secretOut);
+    }
+
+    // Positive control: matching benign commands still deduplicate to a single start and emit completion stdout.
+    const benignEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "shell",
+          call_id: "cmd-same",
+          arguments: JSON.stringify({ command: ["echo", "hello"], workdir: "/ws" }),
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: t1,
+        payload: { type: "exec_command_begin", call_id: "cmd-same", command: ["echo", "hello"], cwd: "/ws" },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: { type: "exec_command_end", call_id: "cmd-same", stdout: "hello" },
+      },
+    );
+    const benignStarts = benignEvents.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+    expect(benignStarts).toHaveLength(1);
+    const benignComp = completionsOf(benignEvents)[0]!;
+    const projectedBenign = pipeline.project(benignComp, 1, rawDisclosure);
+    expect(projectedBenign.status).toBe("emitted");
+    if (projectedBenign.status === "emitted" && projectedBenign.event.kind === "activity") {
+      expect(projectedBenign.event.payload.rawStdout).toBe("hello");
+    }
+  });
+
+  test("verified shell wrappers match unwrapped commands and retain both forms for security checks without false-positive overflow", () => {
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/ws" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/ws" });
+    const t1 = "2026-12-07T10:15:01.000Z";
+    const t2 = "2026-12-07T10:15:02.000Z";
+
+    const verifiedWrappers: Array<readonly string[]> = [
+      ["bash", "-lc", "pwd"],
+      ["/bin/bash", "-lc", "pwd"],
+      ["sh", "-c", "pwd"],
+      ["/bin/zsh", "-lc", "pwd"],
+      ["bash", "-l", "-c", "pwd"],
+      ["cmd.exe", "/c", "pwd"],
+      ["pwsh", "-NoProfile", "-Command", "pwd"],
+    ];
+
+    for (const wrapper of verifiedWrappers) {
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "exec_command",
+            call_id: "wrap-ok",
+            arguments: JSON.stringify({ cmd: "pwd", workdir: "/ws" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t1,
+          payload: { type: "exec_command_begin", call_id: "wrap-ok", command: wrapper, cwd: "/ws" },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: { type: "exec_command_end", call_id: "wrap-ok", stdout: "/ws" },
+        },
+      );
+
+      const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+      const completion = completionsOf(events)[0]!;
+      expect(starts).toHaveLength(1);
+      expect(starts[0]!.context?.observedPathsOverflowed).toBeUndefined();
+      expect(completion.context?.observedPathsOverflowed).toBeUndefined();
+      expect(completion.kind === "tool_call" && completion.command).toBe("pwd");
+      expect(completion.context?.extraCommands).toEqual([wrapper.join(" ")]);
+      expect(blocklist.checkEvent(completion)).toEqual({ blocked: false });
+      expect(evaluateScope(completion, { cutoff: { mode: "all" } })).toEqual({ allowed: true });
+      expect(pipeline.project(completion, 1, rawDisclosure).status).toBe("emitted");
+    }
+
+    // Reverse order (wrapper first, unwrapped string second) also matches and retains both forms.
+    const reverseEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "event_msg",
+        timestamp: t1,
+        payload: { type: "exec_command_begin", call_id: "wrap-rev", command: ["bash", "-lc", "pwd"], cwd: "/ws" },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "wrap-rev",
+          arguments: JSON.stringify({ cmd: "pwd", workdir: "/ws" }),
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: { type: "exec_command_end", call_id: "wrap-rev", stdout: "/ws" },
+      },
+    );
+    const revCompletion = completionsOf(reverseEvents)[0]!;
+    expect(revCompletion.context?.observedPathsOverflowed).toBeUndefined();
+    expect(revCompletion.kind === "tool_call" && revCompletion.command).toBe("bash -lc pwd");
+    expect(revCompletion.context?.extraCommands).toEqual(["pwd"]);
+
+    // Blocked command wrapped in a verified shell still fails blocklist on both start and completion.
+    const blockedWrap = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "wrap-blocked",
+          arguments: JSON.stringify({ cmd: "cat .env", workdir: "/ws" }),
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: t1,
+        payload: { type: "exec_command_begin", call_id: "wrap-blocked", command: ["bash", "-lc", "cat .env"], cwd: "/ws" },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: { type: "exec_command_end", call_id: "wrap-blocked", stdout: "SYNTHETIC_WRAP_ENV_SECRET" },
+      },
+    );
+    const blockedComp = completionsOf(blockedWrap)[0]!;
+    expect(blockedComp.context?.observedPathsOverflowed).toBeUndefined();
+    expect(blockedComp.context?.extraCommands).toEqual(["bash -lc cat .env"]);
+    expect(blocklist.checkEvent(blockedComp)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(blockedComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // Unverified wrappers, extra flags, extra args, different inner commands, or flattened strings still conflict.
+    const conflictingMirrors: unknown[] = [
+      ["bash", "-lc", "cat .env"],
+      ["bash", "-lc", "pwd", "extra-arg"],
+      ["bash", "--rcfile", "/etc/passwd", "-lc", "pwd"],
+      ["/tmp/evil-bash", "-lc", "pwd"],
+      "bash -lc pwd",
+    ];
+    for (const badMirror of conflictingMirrors) {
+      const badEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "exec_command",
+            call_id: "wrap-conflict",
+            arguments: JSON.stringify({ cmd: "pwd", workdir: "/ws" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t1,
+          payload: { type: "exec_command_begin", call_id: "wrap-conflict", command: badMirror, cwd: "/ws" },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: { type: "exec_command_end", call_id: "wrap-conflict", stdout: "SYNTHETIC_BAD_WRAP_STDOUT" },
+        },
+      );
+      const badStarts = badEvents.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+      const badComp = completionsOf(badEvents)[0]!;
+      expect(badStarts).toHaveLength(2);
+      expect(badStarts[1]!.context?.observedPathsOverflowed).toBe(true);
+      expect(badComp.context?.observedPathsOverflowed).toBe(true);
+      expect(blocklist.checkEvent(badComp)).toEqual({ blocked: true, reason: "blocked_path" });
+    }
+  });
+
+  test("normalizes padded and mixed-case system/developer roles and drops unrecognized explicit roles from guest projection", () => {
+    const t1 = "2026-12-07T10:20:01.000Z";
+    const events = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: " Developer ", content: [{ type: "input_text", text: "SYNTHETIC_PADDED_DEV_PROMPT" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: "\tDEVELOPER\n", content: [{ type: "input_text", text: "SYNTHETIC_UPPER_DEV_PROMPT" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: " System ", content: [{ type: "input_text", text: "SYNTHETIC_PADDED_SYS_PROMPT" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: "SYSTEM", content: [{ type: "input_text", text: "SYNTHETIC_UPPER_SYS_PROMPT" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: "tool", content: [{ type: "input_text", text: "SYNTHETIC_UNKNOWN_ROLE_TOOL" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: "   ", content: [{ type: "input_text", text: "SYNTHETIC_BLANK_ROLE" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: null, content: [{ type: "input_text", text: "SYNTHETIC_NULL_ROLE" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: " User ", content: [{ type: "input_text", text: "Visible padded user chat" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: " Assistant ", content: [{ type: "output_text", text: "Visible padded assistant chat" }] },
+      },
+    );
+
+    const parsedMsgs = messages(events);
+    expect(parsedMsgs.filter((m) => m.role === "developer")).toHaveLength(2);
+    expect(parsedMsgs.filter((m) => m.role === "system")).toHaveLength(2);
+    expect(parsedMsgs.filter((m) => m.role === "user")).toEqual([{ role: "user", text: "Visible padded user chat" }]);
+    expect(parsedMsgs.filter((m) => m.role === "assistant")).toEqual([
+      { role: "assistant", text: "Visible padded assistant chat" },
+    ]);
+
+    for (const level of ["activity_plus_chat", "chat_only"] as const) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: `role-norm-${level}` },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { ...DEFAULT_DISCLOSURE_CONFIG, level },
+        workspaceRoot: "/ws",
+      });
+      session.ingestBatch(events);
+      const guestVisible = session.getHostPreviewEvents();
+      const serialized = JSON.stringify(guestVisible);
+      expect(serialized).not.toContain("SYNTHETIC_PADDED_DEV_PROMPT");
+      expect(serialized).not.toContain("SYNTHETIC_UPPER_DEV_PROMPT");
+      expect(serialized).not.toContain("SYNTHETIC_PADDED_SYS_PROMPT");
+      expect(serialized).not.toContain("SYNTHETIC_UPPER_SYS_PROMPT");
+      expect(serialized).not.toContain("SYNTHETIC_UNKNOWN_ROLE_TOOL");
+      expect(serialized).not.toContain("SYNTHETIC_BLANK_ROLE");
+      expect(serialized).not.toContain("SYNTHETIC_NULL_ROLE");
+      expect(serialized).toContain("Visible padded user chat");
+      expect(serialized).toContain("Visible padded assistant chat");
+    }
+  });
+
+  test("exec_command_end merges end-only, conflicting, and invalid provenance before emitting raw stdout", () => {
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/fixture" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/fixture" });
+    const t1 = "2026-12-07T10:30:01.000Z";
+    const t2 = "2026-12-07T10:30:02.000Z";
+
+    // 1. End-only provenance: empty function_call in /fixture, exec_command_end supplies foreign cwd and blocked command.
+    const endOnlyEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "function_call", name: "shell", call_id: "end-only-1", arguments: JSON.stringify({}) },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: {
+          type: "exec_command_end",
+          call_id: "end-only-1",
+          cwd: "/other",
+          command: ["cat", "denied.key"],
+          stdout: "SYNTHETIC_END_ONLY_KEY_SECRET",
+        },
+      },
+    );
+    const endOnlyComp = completionsOf(endOnlyEvents)[0]!;
+    expect(endOnlyComp.kind === "tool_call" && endOnlyComp.command).toBe("cat denied.key");
+    expect(endOnlyComp.context?.repoPath).toBe("/other");
+    expect(endOnlyComp.context?.extraPaths).toContain("/fixture");
+    expect(verifyEventWorkspaceContainment(endOnlyComp, "/fixture")).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/other",
+    });
+    expect(evaluateScope(endOnlyComp, scope("/fixture"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+    expect(blocklist.checkEvent(endOnlyComp)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(endOnlyComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    const endOnlySession = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: "end-only-session" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: rawDisclosure,
+      workspaceRoot: "/fixture",
+    });
+    endOnlySession.ingestBatch(endOnlyEvents);
+    expect(JSON.stringify(endOnlySession.getHostPreviewEvents())).not.toContain("SYNTHETIC_END_ONLY_KEY_SECRET");
+
+    // 2. Conflicting explicit cwd between start and exec_command_end fails closed across all guards.
+    const conflictCwdEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "shell",
+          call_id: "end-conflict-cwd",
+          arguments: JSON.stringify({ cmd: "echo ok", workdir: "/fixture" }),
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: {
+          type: "exec_command_end",
+          call_id: "end-conflict-cwd",
+          cwd: "/other",
+          command: ["echo", "ok"],
+          stdout: "SYNTHETIC_CONFLICT_CWD_STDOUT",
+        },
+      },
+    );
+    const conflictCwdComp = completionsOf(conflictCwdEvents)[0]!;
+    expect(conflictCwdComp.context?.extraPaths).toContain("/other");
+    expect(conflictCwdComp.context?.observedPathsOverflowed).toBe(true);
+    expect(verifyEventWorkspaceContainment(conflictCwdComp, "/fixture")).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+    });
+    expect(evaluateScope(conflictCwdComp, { cutoff: { mode: "all" } })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+    expect(blocklist.checkEvent(conflictCwdComp)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(conflictCwdComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // 3. Conflicting command between start and exec_command_end fails closed across all guards.
+    for (const [endCmd, secretOut] of [
+      [["cat", "denied.key"], "SYNTHETIC_END_CONFLICT_KEY"],
+      [["echo", "other"], "SYNTHETIC_END_CONFLICT_BENIGN"],
+    ] as const) {
+      const conflictCmdEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "end-conflict-cmd",
+            arguments: JSON.stringify({ cmd: "echo safe", workdir: "/fixture" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-conflict-cmd",
+            cwd: "/fixture",
+            command: endCmd,
+            stdout: secretOut,
+          },
+        },
+      );
+      const conflictCmdComp = completionsOf(conflictCmdEvents)[0]!;
+      expect(conflictCmdComp.kind === "tool_call" && conflictCmdComp.command).toBeUndefined();
+      expect(conflictCmdComp.context?.observedPathsOverflowed).toBe(true);
+      expect(conflictCmdComp.context?.extraCommands).toEqual(["echo safe", endCmd.join(" ")]);
+      expect(verifyEventWorkspaceContainment(conflictCmdComp, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(conflictCmdComp, { cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(blocklist.checkEvent(conflictCmdComp)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(conflictCmdComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    // 4. Explicitly invalid cwd, command, or touchedFiles on exec_command_end fails closed.
+    const invalidEndPayloads: Array<Record<string, unknown>> = [
+      { cwd: null },
+      { cwd: "" },
+      { cwd: "   " },
+      { cwd: 123 },
+      { command: null },
+      { command: "" },
+      { command: [] },
+      { command: ["cat", null] },
+      { command: 123 },
+      { touchedFiles: "denied.key" },
+      { touchedFiles: [123] },
+    ];
+    for (const extraFields of invalidEndPayloads) {
+      const invalidEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "end-invalid",
+            arguments: JSON.stringify({ cmd: "echo ok", workdir: "/fixture" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-invalid",
+            stdout: "SYNTHETIC_INVALID_END_STDOUT",
+            ...extraFields,
+          },
+        },
+      );
+      const invalidComp = completionsOf(invalidEvents)[0]!;
+      expect(invalidComp.context?.observedPathsOverflowed).toBe(true);
+      expect(verifyEventWorkspaceContainment(invalidComp, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(invalidComp, { cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(blocklist.checkEvent(invalidComp)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(invalidComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    // 5. End-record touchedFiles naming out-of-scope or blocked paths are checked before emitting output.
+    const touchedOutside = completionsOf(
+      feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "end-touched-out", arguments: JSON.stringify({}) },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-touched-out",
+            touchedFiles: ["/other/secret.txt"],
+            stdout: "SYNTHETIC_TOUCHED_OUTSIDE",
+          },
+        },
+      ),
+    )[0]!;
+    expect(touchedOutside.context?.extraPaths).toContain("/other/secret.txt");
+    expect(verifyEventWorkspaceContainment(touchedOutside, "/fixture")).toMatchObject({
+      allowed: false,
+      offendingPath: "/other/secret.txt",
+    });
+
+    const touchedDenied = completionsOf(
+      feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "end-touched-key", arguments: JSON.stringify({}) },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-touched-key",
+            touchedFiles: ["denied.key"],
+            stdout: "SYNTHETIC_TOUCHED_DENIED_KEY",
+          },
+        },
+      ),
+    )[0]!;
+    expect(touchedDenied.context?.extraPaths).toContain("/fixture/denied.key");
+    expect(blocklist.checkEvent(touchedDenied)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(touchedDenied, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // 6. Positive control: matching explicit cwd and verified shell-wrapped command on exec_command_end pass cleanly.
+    const benignComp = completionsOf(
+      feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "end-ok",
+            arguments: JSON.stringify({ cmd: "echo ok", workdir: "/fixture" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-ok",
+            cwd: "/fixture",
+            command: ["bash", "-lc", "echo ok"],
+            stdout: "ok",
+          },
+        },
+      ),
+    )[0]!;
+    expect(benignComp.context?.observedPathsOverflowed).toBeUndefined();
+    expect(benignComp.context?.repoPath).toBe("/fixture");
+    expect(benignComp.kind === "tool_call" && benignComp.command).toBe("echo ok");
+    expect(benignComp.context?.extraCommands).toEqual(["bash -lc echo ok"]);
+    expect(verifyEventWorkspaceContainment(benignComp, "/fixture")).toEqual({ allowed: true });
+    expect(evaluateScope(benignComp, scope("/fixture"))).toEqual({ allowed: true });
+    const projectedOk = pipeline.project(benignComp, 1, rawDisclosure);
+    expect(projectedOk.status).toBe("emitted");
+    if (projectedOk.status === "emitted" && projectedOk.event.kind === "activity") {
+      expect(projectedOk.event.payload.rawStdout).toBe("ok");
+    }
+  });
+
+  test("explicitly malformed cwd clears trusted directory under requireKnownCwd until a valid context restores it", () => {
+    const t1 = "2026-12-07T10:40:01.000Z";
+    const t2 = "2026-12-07T10:40:02.000Z";
+    const t3 = "2026-12-07T10:40:03.000Z";
+    const t4 = "2026-12-07T10:40:04.000Z";
+
+    // Explicit invalid cwd values on turn_context must clear /fixture and withhold subsequent messages.
+    for (const badCwd of [null, "", "   ", 123, {}, []] as const) {
+      const parser = new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: true });
+      const beforeBad = feed(
+        parser,
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        { type: "event_msg", timestamp: t1, payload: { type: "agent_message", message: "Initial in-scope message" } },
+      );
+      expect(parser.currentCwd).toBe("/fixture");
+      expect(messages(beforeBad)).toEqual([{ role: "assistant", text: "Initial in-scope message" }]);
+
+      const afterBad = feed(
+        parser,
+        { type: "turn_context", timestamp: t2, payload: { cwd: badCwd } },
+        { type: "event_msg", timestamp: t3, payload: { type: "agent_message", message: "Must not inherit /fixture" } },
+      );
+      expect(parser.currentCwd).toBeUndefined();
+      expect(afterBad).toEqual([]);
+
+      // Recovery: a subsequent valid turn_context restores /fixture and resumes emission.
+      const recovered = feed(
+        parser,
+        { type: "turn_context", timestamp: t3, payload: { cwd: "/fixture" } },
+        { type: "event_msg", timestamp: t4, payload: { type: "agent_message", message: "Recovered in-scope message" } },
+      );
+      expect(parser.currentCwd).toBe("/fixture");
+      expect(messages(recovered)).toEqual([{ role: "assistant", text: "Recovered in-scope message" }]);
+      expect(recovered[0]?.context?.repoPath).toBe("/fixture");
+    }
+
+    // session_meta with explicitly invalid cwd also clears a previously trusted cwd.
+    const metaParser = new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: true });
+    feed(metaParser, { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } });
+    expect(metaParser.currentCwd).toBe("/fixture");
+    const afterBadMeta = feed(
+      metaParser,
+      { type: "session_meta", timestamp: t2, payload: { cwd: null } },
+      { type: "event_msg", timestamp: t3, payload: { type: "agent_message", message: "Withheld after bad session_meta" } },
+    );
+    expect(metaParser.currentCwd).toBeUndefined();
+    expect(afterBadMeta).toEqual([]);
+
+    // Absent cwd property on turn_context preserves the previously known cwd.
+    const absentParser = new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: true });
+    const afterAbsent = feed(
+      absentParser,
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      { type: "turn_context", timestamp: t2, payload: { git: { branch: "feat" } } },
+      { type: "event_msg", timestamp: t3, payload: { type: "agent_message", message: "Preserved across absent cwd" } },
+    );
+    expect(absentParser.currentCwd).toBe("/fixture");
+    expect(messages(afterAbsent)).toEqual([{ role: "assistant", text: "Preserved across absent cwd" }]);
+    expect(afterAbsent[0]?.context).toEqual({ repoPath: "/fixture", branch: "feat" });
+
+    // Even when requireKnownCwd is false, malformed cwd must not inherit /fixture on emitted events.
+    const nonStrict = feed(
+      new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: false }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      { type: "turn_context", timestamp: t2, payload: { cwd: null } },
+      { type: "event_msg", timestamp: t3, payload: { type: "agent_message", message: "Unknown cwd message" } },
+    );
+    expect(nonStrict).toHaveLength(1);
+    expect(nonStrict[0]?.context?.repoPath).toBeUndefined();
+    expect(evaluateScope(nonStrict[0]!, scope("/fixture"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+  });
+
+  test("relative completion path checks retained call start directory and current cwd across turn_context move", () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-relcomp-"));
+    const workspaceDir = join(rootDir, "ws");
+    const outsideDir = join(rootDir, "outside");
+    const dirA = join(workspaceDir, "a");
+    const dirB = join(workspaceDir, "b");
+    const dirC = join(workspaceDir, "c");
+    const t1 = "2026-12-07T10:50:01.000Z";
+    const t2 = "2026-12-07T10:50:02.000Z";
+    const t3 = "2026-12-07T10:50:03.000Z";
+
+    try {
+      mkdirSync(dirA, { recursive: true });
+      mkdirSync(dirB, { recursive: true });
+      mkdirSync(dirC, { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+      const outsideSecret = join(outsideDir, "secret.txt");
+      writeFileSync(outsideSecret, "SYNTHETIC_OUTSIDE_SECRET", "utf8");
+      // /ws/a/result.txt is an outward symlink; /ws/b/result.txt is safely in-workspace.
+      symlinkSync(outsideSecret, join(dirA, "result.txt"));
+      writeFileSync(join(dirB, "result.txt"), "safe in-workspace file", "utf8");
+      writeFileSync(join(dirC, "safe.txt"), "safe in-workspace file c", "utf8");
+
+      // 1. Completion emits relative `path: "result.txt"` after turn_context moved to /ws/b -> blocked as workspace_drift.
+      const pathEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: dirA } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "rel-path-1", arguments: JSON.stringify({}) },
+        },
+        { type: "turn_context", timestamp: t2, payload: { cwd: dirB } },
+        {
+          type: "event_msg",
+          timestamp: t3,
+          payload: {
+            type: "exec_command_end",
+            call_id: "rel-path-1",
+            path: "result.txt",
+            stdout: "SYNTHETIC_LEAK_VIA_START_DIR_SYMLINK",
+          },
+        },
+      );
+      const pathComp = completionsOf(pathEvents)[0]!;
+      expect(pathComp.kind === "tool_call" && pathComp.filePath).toBe(join(dirA, "result.txt"));
+      expect(pathComp.context?.extraPaths).toContain(join(dirB, "result.txt"));
+      expect(verifyEventWorkspaceContainment(pathComp, workspaceDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(dirA, "result.txt"),
+      });
+
+      // 2. Same scenario with relative `touchedFiles: ["result.txt"]` -> also blocked as workspace_drift.
+      const touchedEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: dirA } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "rel-touched-1", arguments: JSON.stringify({}) },
+        },
+        { type: "turn_context", timestamp: t2, payload: { cwd: dirB } },
+        {
+          type: "event_msg",
+          timestamp: t3,
+          payload: {
+            type: "exec_command_end",
+            call_id: "rel-touched-1",
+            touchedFiles: ["result.txt"],
+            stdout: "SYNTHETIC_LEAK_VIA_TOUCHED_SYMLINK",
+          },
+        },
+      );
+      const touchedComp = completionsOf(touchedEvents)[0]!;
+      expect(touchedComp.context?.extraPaths).toContain(join(dirA, "result.txt"));
+      expect(touchedComp.context?.extraPaths).toContain(join(dirB, "result.txt"));
+      expect(verifyEventWorkspaceContainment(touchedComp, workspaceDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(dirA, "result.txt"),
+      });
+
+      // 3. Reverse direction: call starts in /ws/b (in-workspace), turn_context moves to /ws/a (outward symlink) -> also blocked.
+      const reverseEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: dirB } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "rel-rev-1", arguments: JSON.stringify({}) },
+        },
+        { type: "turn_context", timestamp: t2, payload: { cwd: dirA } },
+        {
+          type: "event_msg",
+          timestamp: t3,
+          payload: {
+            type: "exec_command_end",
+            call_id: "rel-rev-1",
+            path: "result.txt",
+            stdout: "SYNTHETIC_LEAK_VIA_CURRENT_CWD_SYMLINK",
+          },
+        },
+      );
+      const reverseComp = completionsOf(reverseEvents)[0]!;
+      expect(reverseComp.kind === "tool_call" && reverseComp.filePath).toBe(join(dirB, "result.txt"));
+      expect(reverseComp.context?.extraPaths).toContain(join(dirA, "result.txt"));
+      expect(verifyEventWorkspaceContainment(reverseComp, workspaceDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(dirA, "result.txt"),
+      });
+
+      // 4. Positive control: both start dir and current cwd resolve within workspace -> allowed.
+      const okEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: dirC } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "rel-ok-1", arguments: JSON.stringify({}) },
+        },
+        { type: "turn_context", timestamp: t2, payload: { cwd: dirB } },
+        {
+          type: "event_msg",
+          timestamp: t3,
+          payload: {
+            type: "exec_command_end",
+            call_id: "rel-ok-1",
+            path: "safe.txt",
+            stdout: "ok",
+          },
+        },
+      );
+      const okComp = completionsOf(okEvents)[0]!;
+      expect(okComp.kind === "tool_call" && okComp.filePath).toBe(join(dirC, "safe.txt"));
+      expect(verifyEventWorkspaceContainment(okComp, workspaceDir)).toEqual({ allowed: true });
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  test("spawn_agent completions enforce completion provenance (out-of-scope cwd, blocked touchedFiles, invalid cwd)", () => {
+    const t1 = "2026-12-07T11:00:01.000Z";
+    const t2 = "2026-12-07T11:00:02.000Z";
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/fixture" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/fixture" });
+    const subagentLogsDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeSubagentLogs: true,
+    };
+
+    const subagentDoneOf = (events: RawAgentEvent[]) =>
+      events.filter((ev) => ev.kind === "subagent_event" && ev.status === "done");
+
+    const assertNoLeakInSession = (
+      events: RawAgentEvent[],
+      secret: string,
+      sessionScope: Parameters<typeof evaluateScope>[1],
+    ) => {
+      for (const disclosure of [DEFAULT_DISCLOSURE_CONFIG, subagentLogsDisclosure]) {
+        const session = new SharedStreamSession({
+          publisher: { kind: "codex", sessionId: "subagent-prov-test" },
+          scope: sessionScope,
+          disclosure,
+          workspaceRoot: "/fixture",
+        });
+        session.ingestBatch(events);
+        const serialized = JSON.stringify(session.getHostPreviewEvents());
+        expect(serialized).not.toContain(secret);
+      }
+    };
+
+    // (a) Out-of-scope cwd on spawn_agent completion must fail drift-guard and project scope with zero summary/transcript leak.
+    const outsideSecret = "SYNTHETIC_SUBAGENT_OUTSIDE_CWD_SECRET";
+    const outsideEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: "sub-out-1",
+          arguments: JSON.stringify({ role: "Reviewer", task: "Check repo" }),
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: t2,
+        payload: {
+          type: "function_call_output",
+          call_id: "sub-out-1",
+          cwd: "/outside",
+          output: outsideSecret,
+        },
+      },
+    );
+    const outsideDone = subagentDoneOf(outsideEvents)[0]!;
+    expect(outsideDone.context?.repoPath).toBe("/outside");
+    expect(outsideDone.context?.extraPaths).toContain("/fixture");
+    expect(verifyEventWorkspaceContainment(outsideDone, "/fixture")).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/outside",
+    });
+    expect(evaluateScope(outsideDone, scope("/fixture"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+    assertNoLeakInSession(outsideEvents, outsideSecret, scope("/fixture"));
+
+    // Explicit start workdir conflicting with completion cwd fails closed across all guards even without repo filter.
+    const conflictSecret = "SYNTHETIC_SUBAGENT_CONFLICT_CWD_SECRET";
+    const conflictEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: "sub-conflict-1",
+          arguments: JSON.stringify({ role: "Reviewer", task: "Check repo", workdir: "/fixture" }),
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: t2,
+        payload: {
+          type: "function_call_output",
+          call_id: "sub-conflict-1",
+          cwd: "/outside",
+          output: conflictSecret,
+        },
+      },
+    );
+    const conflictDone = subagentDoneOf(conflictEvents)[0]!;
+    expect(conflictDone.context?.observedPathsOverflowed).toBe(true);
+    expect(conflictDone.context?.extraPaths).toContain("/outside");
+    expect(verifyEventWorkspaceContainment(conflictDone, "/fixture")).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+    });
+    expect(blocklist.checkEvent(conflictDone)).toEqual({ blocked: true, reason: "blocked_path" });
+    assertNoLeakInSession(conflictEvents, conflictSecret, { kind: "session", cutoff: { mode: "all" } });
+
+    // (b) Blocked touchedFiles: [".env"] on spawn_agent completion must be dropped before summary/rawTranscript reach guests.
+    const envSecret = "SYNTHETIC_SUBAGENT_BLOCKED_ENV_SECRET";
+    const blockedTouchedEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: "sub-env-1",
+          arguments: JSON.stringify({ role: "Reviewer", task: "Inspect config" }),
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: t2,
+        payload: {
+          type: "function_call_output",
+          call_id: "sub-env-1",
+          touchedFiles: [".env"],
+          output: envSecret,
+        },
+      },
+    );
+    const blockedTouchedDone = subagentDoneOf(blockedTouchedEvents)[0]!;
+    expect(blockedTouchedDone.kind === "subagent_event" && blockedTouchedDone.touchedFiles).toEqual(["/fixture/.env"]);
+    expect(blockedTouchedDone.context?.extraPaths).toContain("/fixture/.env");
+    expect(blocklist.checkEvent(blockedTouchedDone)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(blockedTouchedDone, 1, DEFAULT_DISCLOSURE_CONFIG)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+    expect(pipeline.project(blockedTouchedDone, 1, subagentLogsDisclosure)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+    assertNoLeakInSession(blockedTouchedEvents, envSecret, { kind: "session", cutoff: { mode: "all" } });
+
+    // Blocked command on spawn_agent completion is also attached to extraCommands and dropped.
+    const cmdSecret = "SYNTHETIC_SUBAGENT_BLOCKED_CMD_SECRET";
+    const blockedCmdEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: "sub-cmd-1",
+          arguments: JSON.stringify({ role: "Reviewer", task: "Run check" }),
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: t2,
+        payload: {
+          type: "function_call_output",
+          call_id: "sub-cmd-1",
+          command: ["cat", ".env"],
+          output: cmdSecret,
+        },
+      },
+    );
+    const blockedCmdDone = subagentDoneOf(blockedCmdEvents)[0]!;
+    expect(blockedCmdDone.context?.extraCommands).toEqual(["cat .env"]);
+    expect(blocklist.checkEvent(blockedCmdDone)).toEqual({ blocked: true, reason: "blocked_path" });
+    assertNoLeakInSession(blockedCmdEvents, cmdSecret, { kind: "session", cutoff: { mode: "all" } });
+
+    // (c) Invalid cwd: null (and other malformed provenance) on spawn_agent completion must fail closed.
+    const invalidSecret = "SYNTHETIC_SUBAGENT_INVALID_CWD_SECRET";
+    for (const extraFields of [{ cwd: null }, { cwd: "" }, { touchedFiles: ".env" }, { command: null }] as const) {
+      const invalidEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-invalid-1",
+            arguments: JSON.stringify({ role: "Reviewer", task: "Check repo" }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-invalid-1",
+            output: invalidSecret,
+            ...extraFields,
+          },
+        },
+      );
+      const invalidDone = subagentDoneOf(invalidEvents)[0]!;
+      expect(invalidDone.context?.observedPathsOverflowed).toBe(true);
+      expect(verifyEventWorkspaceContainment(invalidDone, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(invalidDone, { kind: "session", cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(blocklist.checkEvent(invalidDone)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(invalidDone, 1, DEFAULT_DISCLOSURE_CONFIG)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+      expect(pipeline.project(invalidDone, 1, subagentLogsDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+      assertNoLeakInSession(invalidEvents, invalidSecret, { kind: "session", cutoff: { mode: "all" } });
+    }
+
+    // Positive control: benign in-scope spawn_agent completion still emits cleanly.
+    const benignEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: "sub-ok-1",
+          arguments: JSON.stringify({ role: "Reviewer", task: "Verify tests", workdir: "/fixture" }),
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: t2,
+        payload: {
+          type: "function_call_output",
+          call_id: "sub-ok-1",
+          cwd: "/fixture",
+          touchedFiles: ["src/app.ts"],
+          command: ["echo", "ok"],
+          output: "All checks passed cleanly",
+        },
+      },
+    );
+    const benignDone = subagentDoneOf(benignEvents)[0]!;
+    expect(benignDone.context?.observedPathsOverflowed).toBeUndefined();
+    expect(benignDone.context?.repoPath).toBe("/fixture");
+    expect(benignDone.kind === "subagent_event" && benignDone.touchedFiles).toEqual(["/fixture/src/app.ts"]);
+    expect(benignDone.context?.extraCommands).toEqual(["echo ok"]);
+    expect(verifyEventWorkspaceContainment(benignDone, "/fixture")).toEqual({ allowed: true });
+    expect(evaluateScope(benignDone, scope("/fixture"))).toEqual({ allowed: true });
+    expect(blocklist.checkEvent(benignDone)).toEqual({ blocked: false });
+    expect(benignDone.kind === "subagent_event" && benignDone.rawTranscript).toBe("All checks passed cleanly");
+    const projectedOk = pipeline.project(benignDone, 1, subagentLogsDisclosure);
+    expect(projectedOk.status).toBe("emitted");
+    if (projectedOk.status === "emitted" && projectedOk.event.kind === "subagent_summary") {
+      expect(projectedOk.event.payload.summary).toBe("All checks passed cleanly");
+      expect(projectedOk.event.payload.transcript).toBe("All checks passed cleanly");
+    }
+  });
+
+  test("completion records enforce full shared directory and file-path alias lists (target_path, directory, invalid dir)", () => {
+    const t1 = "2026-12-07T11:10:01.000Z";
+    const t2 = "2026-12-07T11:10:02.000Z";
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/fixture" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/fixture" });
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const subagentLogsDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeSubagentLogs: true,
+    };
+    const subagentDoneOf = (events: RawAgentEvent[]) =>
+      events.filter((ev) => ev.kind === "subagent_event" && ev.status === "done");
+
+    const assertSessionNoLeak = (
+      events: RawAgentEvent[],
+      secret: string,
+      sessionScope: Parameters<typeof evaluateScope>[1],
+      disclosures: (typeof DEFAULT_DISCLOSURE_CONFIG)[],
+    ) => {
+      for (const disclosure of disclosures) {
+        const session = new SharedStreamSession({
+          publisher: { kind: "codex", sessionId: "alias-prov-test" },
+          scope: sessionScope,
+          disclosure,
+          workspaceRoot: "/fixture",
+        });
+        session.ingestBatch(events);
+        expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain(secret);
+      }
+    };
+
+    // 1. In-scope tool call completing with out-of-scope target_path or directory alias.
+    for (const [label, extraFields, expectedOffending, secret] of [
+      [
+        "tool target_path outside workspace",
+        { target_path: "/outside/secret.txt" },
+        "/outside/secret.txt",
+        "SYNTHETIC_TOOL_TARGET_PATH_SECRET",
+      ],
+      [
+        "tool directory outside workspace",
+        { directory: "/outside" },
+        "/outside",
+        "SYNTHETIC_TOOL_DIRECTORY_SECRET",
+      ],
+    ] as const) {
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: `alias-${label}`,
+            arguments: JSON.stringify({ cmd: "echo ok" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: `alias-${label}`,
+            stdout: secret,
+            ...extraFields,
+          },
+        },
+      );
+      const comp = completionsOf(events)[0]!;
+      expect(verifyEventWorkspaceContainment(comp, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: expectedOffending,
+      });
+      expect(evaluateScope(comp, scope("/fixture"))).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      assertSessionNoLeak(events, secret, scope("/fixture"), [DEFAULT_DISCLOSURE_CONFIG, rawDisclosure]);
+    }
+
+    // 2. In-scope tool call completing with invalid alias values (dir: null, directory: "", target_path: 123).
+    for (const extraFields of [{ dir: null }, { directory: "" }, { target_path: 123 }, { dest_path: "   " }] as const) {
+      const secret = "SYNTHETIC_TOOL_INVALID_ALIAS_SECRET";
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "alias-tool-invalid",
+            arguments: JSON.stringify({ cmd: "echo ok", workdir: "/fixture" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "alias-tool-invalid",
+            stdout: secret,
+            ...extraFields,
+          },
+        },
+      );
+      const comp = completionsOf(events)[0]!;
+      expect(comp.context?.observedPathsOverflowed).toBe(true);
+      expect(verifyEventWorkspaceContainment(comp, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(comp, { kind: "session", cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(blocklist.checkEvent(comp)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(comp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      assertSessionNoLeak(events, secret, { kind: "session", cutoff: { mode: "all" } }, [
+        DEFAULT_DISCLOSURE_CONFIG,
+        rawDisclosure,
+      ]);
+    }
+
+    // 3. In-scope spawn_agent completing with out-of-scope target_path or directory alias.
+    for (const [label, extraFields, expectedOffending, secret] of [
+      [
+        "subagent target_path outside workspace",
+        { target_path: "/outside/secret.txt" },
+        "/outside/secret.txt",
+        "SYNTHETIC_SUBAGENT_TARGET_PATH_SECRET",
+      ],
+      [
+        "subagent directory outside workspace",
+        { directory: "/outside" },
+        "/outside",
+        "SYNTHETIC_SUBAGENT_DIRECTORY_SECRET",
+      ],
+    ] as const) {
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: `sub-alias-${label}`,
+            arguments: JSON.stringify({ role: "Reviewer", task: "Check repo" }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call_output",
+            call_id: `sub-alias-${label}`,
+            output: secret,
+            ...extraFields,
+          },
+        },
+      );
+      const done = subagentDoneOf(events)[0]!;
+      expect(verifyEventWorkspaceContainment(done, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: expectedOffending,
+      });
+      expect(evaluateScope(done, scope("/fixture"))).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      assertSessionNoLeak(events, secret, scope("/fixture"), [DEFAULT_DISCLOSURE_CONFIG, subagentLogsDisclosure]);
+    }
+
+    // 4. In-scope spawn_agent completing with invalid alias values (dir: null, directory: "", target_path: null).
+    for (const extraFields of [{ dir: null }, { directory: "" }, { target_path: null }] as const) {
+      const secret = "SYNTHETIC_SUBAGENT_INVALID_ALIAS_SECRET";
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alias-invalid",
+            arguments: JSON.stringify({ role: "Reviewer", task: "Check repo" }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alias-invalid",
+            output: secret,
+            ...extraFields,
+          },
+        },
+      );
+      const done = subagentDoneOf(events)[0]!;
+      expect(done.context?.observedPathsOverflowed).toBe(true);
+      expect(verifyEventWorkspaceContainment(done, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(done, { kind: "session", cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(blocklist.checkEvent(done)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(done, 1, subagentLogsDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      assertSessionNoLeak(events, secret, { kind: "session", cutoff: { mode: "all" } }, [
+        DEFAULT_DISCLOSURE_CONFIG,
+        subagentLogsDisclosure,
+      ]);
+    }
+  });
+
+  test("spawn_agent completions retain all start observedDirs when resolving relative completion paths", () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-subalt-"));
+    const repoDir = join(rootDir, "repo");
+    const subDir = join(repoDir, "sub");
+    const nestedDir = join(repoDir, "nested");
+    const outsideReport = join(rootDir, "report");
+    const t1 = "2026-12-07T11:20:01.000Z";
+    const t2 = "2026-12-07T11:20:02.000Z";
+    const t3 = "2026-12-07T11:20:03.000Z";
+    const subagentLogsDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeSubagentLogs: true,
+    };
+    const subagentDoneOf = (events: RawAgentEvent[]) =>
+      events.filter((ev) => ev.kind === "subagent_event" && ev.status === "done");
+
+    try {
+      mkdirSync(subDir, { recursive: true });
+      mkdirSync(nestedDir, { recursive: true });
+      writeFileSync(join(repoDir, "report"), "in-workspace report", "utf8");
+      writeFileSync(outsideReport, "SYNTHETIC_OUTSIDE_REPORT", "utf8");
+
+      const assertNoLeakInRepo = (events: RawAgentEvent[], secret: string) => {
+        for (const disclosure of [DEFAULT_DISCLOSURE_CONFIG, subagentLogsDisclosure]) {
+          const session = new SharedStreamSession({
+            publisher: { kind: "codex", sessionId: "subagent-alt-dir-test" },
+            scope: scope(repoDir),
+            disclosure,
+            workspaceRoot: repoDir,
+          });
+          session.ingestBatch(events);
+          expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain(secret);
+        }
+      };
+
+      // 1. Primary start dir <repo>/sub + alternate start dir <repo> (session cwd is <repo>/sub so <repo> is ONLY in start observedDirs).
+      // Completion names touchedFiles: ["../report"] -> primary <repo>/sub/../report stays in-workspace,
+      // while alternate <repo>/../report resolves to <root>/report and fails with workspace_drift.
+      const altDirSecret = "SYNTHETIC_SUBAGENT_ALT_DIR_REPORT_SECRET";
+      const altDirEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alt-1",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report",
+              workdir: subDir,
+              dir: repoDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alt-1",
+            touchedFiles: ["../report"],
+            output: altDirSecret,
+          },
+        },
+      );
+      const altDirDone = subagentDoneOf(altDirEvents)[0]!;
+      expect(altDirDone.context?.extraPaths).toContain(`${repoDir}/../report`);
+      const altDrift = verifyEventWorkspaceContainment(altDirDone, repoDir);
+      expect(altDrift.allowed).toBe(false);
+      if (!altDrift.allowed) {
+        expect(altDrift.reason).toBe("workspace_drift");
+        expect(resolve(altDrift.offendingPath)).toBe(outsideReport);
+      }
+      expect(evaluateScope(altDirDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakInRepo(altDirEvents, altDirSecret);
+
+      // 2. Same escape when start inherits multiple session dirs (<repo>/sub + <repo>) and turn_context moves to <repo>/sub,
+      // even if completion explicitly repeats cwd: <repo>/sub.
+      const inheritedSecret = "SYNTHETIC_SUBAGENT_INHERITED_ALT_DIR_SECRET";
+      const inheritedEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir, projectPath: repoDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alt-2",
+            arguments: JSON.stringify({ role: "Reviewer", task: "Inspect report" }),
+          },
+        },
+        { type: "turn_context", timestamp: t2, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alt-2",
+            cwd: subDir,
+            touchedFiles: ["../report"],
+            output: inheritedSecret,
+          },
+        },
+      );
+      const inheritedDone = subagentDoneOf(inheritedEvents)[0]!;
+      expect(inheritedDone.context?.extraPaths).toContain(`${repoDir}/../report`);
+      const inheritedDrift = verifyEventWorkspaceContainment(inheritedDone, repoDir);
+      expect(inheritedDrift.allowed).toBe(false);
+      if (!inheritedDrift.allowed) {
+        expect(inheritedDrift.reason).toBe("workspace_drift");
+        expect(resolve(inheritedDrift.offendingPath)).toBe(outsideReport);
+      }
+      expect(evaluateScope(inheritedDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakInRepo(inheritedEvents, inheritedSecret);
+
+      // 3. Relative completion dir (`dir: ".."`) also resolves against alternate start dir <repo> -> escapes to <root>.
+      const relDirSecret = "SYNTHETIC_SUBAGENT_REL_END_DIR_SECRET";
+      const relDirEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir, projectPath: repoDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alt-3",
+            arguments: JSON.stringify({ role: "Reviewer", task: "Check dir" }),
+          },
+        },
+        { type: "turn_context", timestamp: t2, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alt-3",
+            dir: "..",
+            output: relDirSecret,
+          },
+        },
+      );
+      const relDirDone = subagentDoneOf(relDirEvents)[0]!;
+      expect(relDirDone.context?.extraPaths).toContain(`${repoDir}/..`);
+      const relDirDrift = verifyEventWorkspaceContainment(relDirDone, repoDir);
+      expect(relDirDrift.allowed).toBe(false);
+      if (!relDirDrift.allowed) {
+        expect(relDirDrift.reason).toBe("workspace_drift");
+        expect(resolve(relDirDrift.offendingPath)).toBe(rootDir);
+      }
+      expect(evaluateScope(relDirDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakInRepo(relDirEvents, relDirSecret);
+
+      // 4. Positive control: both retained start dirs stay inside <repo> after resolving ../report.
+      const safeEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alt-ok",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report",
+              workdir: subDir,
+              dir: nestedDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alt-ok",
+            touchedFiles: ["../report"],
+            output: "Report verified cleanly",
+          },
+        },
+      );
+      const safeDone = subagentDoneOf(safeEvents)[0]!;
+      expect(safeDone.context?.extraPaths).toContain(`${nestedDir}/../report`);
+      expect(verifyEventWorkspaceContainment(safeDone, repoDir)).toEqual({ allowed: true });
+      expect(evaluateScope(safeDone, scope(repoDir))).toEqual({ allowed: true });
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  test("duplicate pending spawn_agent starts preserve first start observedDirs and fail closed on conflicts", () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-subdup-"));
+    const repoDir = join(rootDir, "repo");
+    const subDir = join(repoDir, "sub");
+    const nestedDir = join(repoDir, "nested");
+    const outsideReport = join(rootDir, "report");
+    const t1 = "2026-12-07T12:00:01.000Z";
+    const t2 = "2026-12-07T12:00:02.000Z";
+    const t3 = "2026-12-07T12:00:03.000Z";
+    const subagentLogsDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeSubagentLogs: true,
+    };
+    const subagentDoneOf = (events: RawAgentEvent[]) =>
+      events.filter((ev) => ev.kind === "subagent_event" && ev.status === "done");
+    const subagentRunningOf = (events: RawAgentEvent[]) =>
+      events.filter((ev) => ev.kind === "subagent_event" && ev.status === "running");
+
+    try {
+      mkdirSync(subDir, { recursive: true });
+      mkdirSync(nestedDir, { recursive: true });
+      writeFileSync(join(repoDir, "report"), "in-workspace report", "utf8");
+      writeFileSync(outsideReport, "SYNTHETIC_OUTSIDE_REPORT", "utf8");
+
+      const assertNoLeakToGuests = (events: RawAgentEvent[], secret: string) => {
+        for (const disclosure of [DEFAULT_DISCLOSURE_CONFIG, subagentLogsDisclosure]) {
+          const session = new SharedStreamSession({
+            publisher: { kind: "codex", sessionId: "subagent-dup-call-id-test" },
+            scope: scope(repoDir),
+            disclosure,
+            workspaceRoot: repoDir,
+          });
+          session.ingestBatch(events);
+          expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain(secret);
+          const guest = session.knock({ displayName: "guest-dup" });
+          session.approveGuest(guest.guestId);
+          const guestEvents = session.getRecentEventsForGuest(guest.guestId);
+          expect(JSON.stringify(guestEvents)).not.toContain(secret);
+        }
+      };
+
+      // 1. Exact duplicate pending call_id provenance drop regression:
+      // First spawn_agent start names both <root>/repo/sub and <root>/repo;
+      // second spawn_agent start with the same call_id "sub-dup" names only <root>/repo/sub;
+      // completion names touchedFiles: ["../report"] -> must still resolve against <root>/repo -> <root>/report and block.
+      const dupSecret = "SYNTHETIC_SUBAGENT_DUP_START_SECRET";
+      const dupEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report",
+              workdir: subDir,
+              dir: repoDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report retry",
+              workdir: subDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup",
+            touchedFiles: ["../report"],
+            output: dupSecret,
+          },
+        },
+      );
+      const dupDone = subagentDoneOf(dupEvents)[0]!;
+      expect(dupDone.context?.extraPaths).toContain(repoDir);
+      expect(dupDone.context?.extraPaths).toContain(`${repoDir}/../report`);
+      const dupDrift = verifyEventWorkspaceContainment(dupDone, repoDir);
+      expect(dupDrift.allowed).toBe(false);
+      if (!dupDrift.allowed) {
+        expect(dupDrift.reason).toBe("workspace_drift");
+        expect(resolve(dupDrift.offendingPath)).toBe(outsideReport);
+      }
+      expect(evaluateScope(dupDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakToGuests(dupEvents, dupSecret);
+
+      // 2. First start names a file outside the workspace; second start omits path -> completion still blocks.
+      const fileSecret = "SYNTHETIC_SUBAGENT_DUP_FILE_SECRET";
+      const fileEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-file",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Read file",
+              workdir: subDir,
+              path: outsideReport,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-file",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Read file retry",
+              workdir: subDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup-file",
+            output: fileSecret,
+          },
+        },
+      );
+      const fileDone = subagentDoneOf(fileEvents)[0]!;
+      expect(fileDone.context?.extraPaths).toContain(outsideReport);
+      expect(verifyEventWorkspaceContainment(fileDone, repoDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: outsideReport,
+      });
+      assertNoLeakToGuests(fileEvents, fileSecret);
+
+      const envPath = join(repoDir, ".env");
+      const retryTitle = "Synthetic retry title";
+      const retryTask = "Synthetic retry task";
+      const envEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: repoDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-env",
+            arguments: JSON.stringify({ path: envPath }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-env",
+            arguments: JSON.stringify({ title: retryTitle, task: retryTask }),
+          },
+        },
+      );
+      const envStarts = subagentRunningOf(envEvents);
+      expect(envStarts).toHaveLength(2);
+      const retry = envStarts[1]!;
+      expect(retry).toMatchObject({ title: retryTitle, rawToolLog: retryTask });
+      expect(retry.context?.extraPaths).toContain(envPath);
+      const pipeline = new RedactionPipeline({ workspaceRoot: repoDir });
+      for (const disclosure of [DEFAULT_DISCLOSURE_CONFIG, subagentLogsDisclosure]) {
+        expect(pipeline.project(retry, 2, disclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      }
+      assertNoLeakToGuests(envEvents, retryTitle);
+      assertNoLeakToGuests(envEvents, retryTask);
+
+      // 3. Conflicting explicit primary directories on duplicate pending call_id fail closed on both start and completion.
+      const conflictSecret = "SYNTHETIC_SUBAGENT_DUP_CONFLICT_SECRET";
+      const conflictEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-conflict",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Check sub",
+              workdir: subDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-conflict",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Check nested",
+              workdir: nestedDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup-conflict",
+            output: conflictSecret,
+          },
+        },
+      );
+      const conflictStarts = subagentRunningOf(conflictEvents);
+      expect(conflictStarts).toHaveLength(2);
+      expect(conflictStarts[1]!.context?.observedPathsOverflowed).toBe(true);
+      const conflictDone = subagentDoneOf(conflictEvents)[0]!;
+      expect(conflictDone.context?.observedPathsOverflowed).toBe(true);
+      expect(conflictDone.context?.extraPaths).toContain(nestedDir);
+      expect(verifyEventWorkspaceContainment(conflictDone, repoDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(conflictDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakToGuests(conflictEvents, conflictSecret);
+
+      // 4. Cross-map pending call_id collision (shell tool call then spawn_agent with same call_id) fails closed.
+      const crossSecret = "SYNTHETIC_SUBAGENT_CROSS_COLLISION_SECRET";
+      const crossEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "sub-dup-cross",
+            arguments: JSON.stringify({ cmd: "cat ../report", workdir: repoDir }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-cross",
+            arguments: JSON.stringify({ role: "Reviewer", task: "Check sub", workdir: subDir }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup-cross",
+            touchedFiles: ["../report"],
+            output: crossSecret,
+          },
+        },
+      );
+      const crossDone = subagentDoneOf(crossEvents)[0]!;
+      expect(crossDone.context?.observedPathsOverflowed).toBe(true);
+      expect(crossDone.context?.extraPaths).toContain(repoDir);
+      expect(verifyEventWorkspaceContainment(crossDone, repoDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      assertNoLeakToGuests(crossEvents, crossSecret);
+
+      // 5. Positive control: duplicate spawn_agent starts whose merged observedDirs all stay inside <repo>.
+      const okEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-ok",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report",
+              workdir: subDir,
+              dir: nestedDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-ok",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report retry",
+              workdir: subDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup-ok",
+            touchedFiles: ["../report"],
+            output: "Report verified cleanly",
+          },
+        },
+      );
+      const okDone = subagentDoneOf(okEvents)[0]!;
+      expect(okDone.context?.extraPaths).toContain(`${nestedDir}/../report`);
+      expect(verifyEventWorkspaceContainment(okDone, repoDir)).toEqual({ allowed: true });
+      expect(evaluateScope(okDone, scope(repoDir))).toEqual({ allowed: true });
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
   });
 });

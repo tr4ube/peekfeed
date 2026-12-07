@@ -1,6 +1,6 @@
 import { lstatSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import type { RawAgentEvent } from "../core/model.ts";
+import { isValidDateTimestamp, type RawAgentEvent } from "../core/model.ts";
 import {
   canonicalizeWorkspaceRoot,
   checkRecordBatchContainment,
@@ -41,20 +41,59 @@ const VALID_KINDS = new Set([
  * Parses a harness-independent `RawAgentEvent` JSON line.
  * Any agent (Cursor, OpenCode, Gemini CLI, custom bot, or shell wrapper) can emit
  * standard JSONL lines matching `RawAgentEvent` and plug straight into peekfeed.
+ *
+ * When `ts` is omitted (`undefined`), `fallbackTs` (default `Date.now()`) is used when it is a
+ * valid JavaScript `Date`-representable timestamp (`|ts| <= 8_640_000_000_000_000`).
+ * When `fallbackTs` is `NaN` (used by `readHistory` so historical lines never receive a fabricated
+ * `Date.now()`), `ts` is `NaN` and `tsOmitted: true` is set so time-based cutoffs (`from_now`,
+ * `time_window`) reject the record while non-time-based cutoffs (`all`, `last_n`, `since_event`)
+ * can admit it with a fallback display timestamp.
+ * When `ts` is explicitly defined but not a finite `Date`-representable number (e.g. `"unknown"`,
+ * `null`, `1e20`, or `-1e20`), `NaN` is preserved without `tsOmitted` (and any JSON-supplied
+ * `tsOmitted` is stripped) so ingestion fails closed under every cutoff mode.
  */
-export function parseGenericEventLine(rawLine: string, fallbackSeq = 0): RawAgentEvent | null {
+export function parseGenericEventLine(
+  rawLine: string,
+  fallbackSeq = 0,
+  fallbackTs: number = Date.now(),
+): RawAgentEvent | null {
   let obj: Record<string, unknown>;
   try {
     obj = JSON.parse(rawLine) as Record<string, unknown>;
   } catch {
     return null;
   }
-  if (!obj || typeof obj !== "object" || typeof obj.kind !== "string" || !VALID_KINDS.has(obj.kind)) {
+  if (
+    !obj ||
+    typeof obj !== "object" ||
+    Array.isArray(obj) ||
+    typeof obj.kind !== "string" ||
+    !VALID_KINDS.has(obj.kind)
+  ) {
     return null;
   }
   const id = typeof obj.id === "string" && obj.id ? obj.id : `generic-${fallbackSeq}`;
-  const ts = typeof obj.ts === "number" && Number.isFinite(obj.ts) ? obj.ts : Date.now();
-  return { ...obj, id, ts } as unknown as RawAgentEvent;
+  // Strip any untrusted JSON-supplied tsOmitted so invalid-ts lines can never spoof it.
+  const { tsOmitted: _ignoredTsOmitted, ...rest } = obj;
+  let ts: number;
+  let tsOmitted: true | undefined;
+  if (obj.ts === undefined) {
+    if (isValidDateTimestamp(fallbackTs)) {
+      ts = fallbackTs;
+    } else {
+      ts = Number.NaN;
+      if (Number.isNaN(fallbackTs)) {
+        tsOmitted = true;
+      }
+    }
+  } else if (isValidDateTimestamp(obj.ts)) {
+    ts = obj.ts;
+  } else {
+    ts = Number.NaN;
+  }
+  return (
+    tsOmitted ? { ...rest, id, ts, tsOmitted } : { ...rest, id, ts }
+  ) as unknown as RawAgentEvent;
 }
 
 interface GenericHistoryHandoff {
@@ -188,7 +227,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         const trimmed = raw.subarray(cursor, lineEnd).toString("utf8").trim();
         if (trimmed) {
           seq += 1;
-          const ev = parseGenericEventLine(trimmed, seq);
+          const ev = parseGenericEventLine(trimmed, seq, Number.NaN);
           if (ev) {
             if (canonicalWorkspaceRoot !== undefined) {
               const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
@@ -227,7 +266,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
           }
           if (isValidJson) {
             seq += 1;
-            const ev = parseGenericEventLine(trimmed, seq);
+            const ev = parseGenericEventLine(trimmed, seq, Number.NaN);
             if (ev) {
               if (canonicalWorkspaceRoot !== undefined) {
                 const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
@@ -284,7 +323,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       },
       (trimmed) => {
         seq += 1;
-        const ev = parseGenericEventLine(trimmed, seq);
+        const ev = parseGenericEventLine(trimmed, seq, Number.NaN);
         if (ev) {
           if (canonicalWorkspaceRoot !== undefined) {
             const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);

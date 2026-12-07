@@ -58,6 +58,16 @@ export interface DisclosureConfig {
 
 export const DEFAULT_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
+/**
+ * Maximum magnitude (in ms from the Unix epoch) representable by JavaScript `Date`
+ * per ECMA-262 Time Values and Time Range (±8,640,000,000,000,000 ms).
+ */
+export const MAX_DATE_TIME_MS = 8_640_000_000_000_000;
+
+export function isValidDateTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_DATE_TIME_MS;
+}
+
 export const DEFAULT_DISCLOSURE_CONFIG: Readonly<DisclosureConfig> = {
   level: "activity_plus_chat",
   includeRawStdout: false,
@@ -113,6 +123,11 @@ export interface EventContext {
    */
   extraPaths?: string[];
   /**
+   * Additional observed command forms (e.g. a verified shell wrapper alongside the unwrapped command).
+   * Internal-only metadata for blocklist checks; never projected to viewers.
+   */
+  extraCommands?: string[];
+  /**
    * Set when a single tool call named more distinct paths than the adapter retains. The retained
    * list is then incomplete, so drift, scope and blocklist checks must fail closed. Internal-only.
    */
@@ -155,6 +170,8 @@ export type SubagentStatus = "running" | "done" | "failed";
 export interface RawGoalUpdateEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set by local history adapters when `ts` was omitted in the source record. */
+  tsOmitted?: true;
   kind: "goal_update";
   goal: string;
   context?: EventContext;
@@ -163,6 +180,8 @@ export interface RawGoalUpdateEvent {
 export interface RawToolCallEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set by local history adapters when `ts` was omitted in the source record. */
+  tsOmitted?: true;
   kind: "tool_call";
   toolName: string;
   summary: string;
@@ -178,6 +197,8 @@ export interface RawToolCallEvent {
 export interface RawFileChangeEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set by local history adapters when `ts` was omitted in the source record. */
+  tsOmitted?: true;
   kind: "file_change";
   filePath: string;
   changeType: "create" | "modify" | "delete" | "rename";
@@ -192,6 +213,8 @@ export type ChatRole = "user" | "assistant" | "system" | "developer";
 export interface RawMessageEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set by local history adapters when `ts` was omitted in the source record. */
+  tsOmitted?: true;
   kind: "message";
   role: ChatRole;
   speaker?: EventSpeaker;
@@ -204,6 +227,8 @@ export interface RawMessageEvent {
 export interface RawSubagentEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set by local history adapters when `ts` was omitted in the source record. */
+  tsOmitted?: true;
   kind: "subagent_event";
   parentEventId: string;
   parentChildId?: string;

@@ -1,6 +1,7 @@
 export * from "./core/model.ts";
 export * from "./core/scope.ts";
 export * from "./core/url.ts";
+export * from "./core/win32-handle-ops.ts";
 export * from "./core/subagent.ts";
 export * from "./core/admission.ts";
 export * from "./core/stream.ts";

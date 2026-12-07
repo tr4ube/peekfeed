@@ -37,6 +37,8 @@ export interface DiscoveredSession {
   workspaceHint?: string;
   /** Canonical workspace root verified from session metadata (never sent to guests). */
   resolvedWorkspaceDir?: string;
+  /** Optional lexical workspace alias when the configured/session path resolves via symlinked parents (never sent to guests). */
+  lexicalWorkspaceDir?: string;
   /** Canonical authorized root directory for opt-in sources such as Antigravity brainDir (never sent to guests). */
   authorizedRoot?: string;
   /** Device ID of `authorizedRoot` captured at discovery/selection time (never sent to guests). */
@@ -696,6 +698,7 @@ function describeSession(
   workspace?: VerifiedPath,
   branch?: string,
   workspaceHint = workspace ? basename(workspace.path) : undefined,
+  lexicalWorkspaceDir?: string,
   authorizedRoot?: { path: string; dev: FsIdentityValue; ino: FsIdentityValue },
 ): DiscoveredSession {
   const id = createHash("sha256").update(`${agent}:${source.path}`).digest("hex").slice(0, 32);
@@ -711,6 +714,10 @@ function describeSession(
     branch,
     workspaceHint,
     resolvedWorkspaceDir: workspace?.path,
+    lexicalWorkspaceDir:
+      lexicalWorkspaceDir && workspace && lexicalWorkspaceDir !== workspace.path
+        ? lexicalWorkspaceDir
+        : undefined,
     ...(authorizedRoot !== undefined
       ? {
           authorizedRoot: authorizedRoot.path,
@@ -1283,6 +1290,7 @@ export async function discoverSessionsWithMeta(
     try {
       collect(withVerifiedSource(candidate.sourceLocation, (source) => describeSession(
         candidate.descriptor, "generic", source, true, realWorkspace,
+        undefined, undefined, workspaceDir,
       )));
     } catch (error) {
       if (!isBenignCandidateSourceError(error)) {
@@ -1351,6 +1359,7 @@ export async function discoverSessionsWithMeta(
           const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
           const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace.path, realCwd.path));
           const workspaceHint = realCwd ? basename(realCwd.path) : cwd ? basename(cwd) : undefined;
+          const lexicalCwd = cwd && realCwd ? resolve(cwd) : undefined;
           return describeSession(
             candidate.descriptor,
             candidate.agent,
@@ -1359,6 +1368,7 @@ export async function discoverSessionsWithMeta(
             realCwd,
             branch,
             workspaceHint,
+            lexicalCwd,
           );
         }));
       } else {
@@ -1382,6 +1392,7 @@ export async function discoverSessionsWithMeta(
                 undefined,
                 undefined,
                 undefined,
+                undefined,
                 candidate.authorizedRoot,
               );
             }
@@ -1396,6 +1407,7 @@ export async function discoverSessionsWithMeta(
               source,
               matchesWorkspace,
               resolvedWorkspace,
+              undefined,
               undefined,
               undefined,
               candidate.authorizedRoot,
@@ -1573,9 +1585,19 @@ export async function resolveExplicitSourcePath(
         resolvedWorkspace,
         undefined,
         undefined,
+        undefined,
         { path: consent.realpath, dev: consent.dev, ino: consent.ino },
       );
     }
-    return describeSession(GenericJsonlAdapter.descriptorForFile(path), "generic", source, true, workspace);
+    return describeSession(
+      GenericJsonlAdapter.descriptorForFile(path),
+      "generic",
+      source,
+      true,
+      workspace,
+      undefined,
+      undefined,
+      resolve(options.workspaceDir),
+    );
   }, suppliedPath);
 }
