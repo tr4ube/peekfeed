@@ -14,8 +14,71 @@ export interface ScrubResult {
   categories: RedactionCategory[];
 }
 
-const PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PRIVATE_KEY_LABEL =
+  "(?:[A-Z0-9]{1,16}(?:[ -][A-Z0-9]{1,16}){0,4} )?(?:PRIVATE|SECRET) KEY(?: BLOCK)?";
+
+export const PRIVATE_KEY_BEGIN_SOURCE =
+  `(?:-{5}BEGIN ${PRIVATE_KEY_LABEL}-{5}|-{4} BEGIN ${PRIVATE_KEY_LABEL} -{4})`;
+export const PRIVATE_KEY_END_SOURCE =
+  `(?:-{5}END ${PRIVATE_KEY_LABEL}-{5}|-{4} END ${PRIVATE_KEY_LABEL} -{4})`;
+
+export function scanPrivateKeyBlocks(
+  input: string,
+  maxTailChars = 160,
+): {
+  text: string;
+  completeCount: number;
+  unclosedBeginIdx: number;
+  unclosedTail: string;
+} {
+  if (!input.includes("PRIVATE KEY") && !input.includes("SECRET KEY")) {
+    return { text: input, completeCount: 0, unclosedBeginIdx: -1, unclosedTail: "" };
+  }
+
+  const beginRe = new RegExp(PRIVATE_KEY_BEGIN_SOURCE, "g");
+  const endRe = new RegExp(PRIVATE_KEY_END_SOURCE, "g");
+  const parts: string[] = [];
+  let cursor = 0;
+  let completeCount = 0;
+  let unclosedBeginIdx = -1;
+  let unclosedTail = "";
+  let outLen = 0;
+
+  let beginMatch: RegExpExecArray | null;
+  while ((beginMatch = beginRe.exec(input)) !== null) {
+    const beginStart = beginMatch.index;
+    const beginEnd = beginStart + beginMatch[0].length;
+    endRe.lastIndex = beginEnd;
+    const endMatch = endRe.exec(input);
+    if (!endMatch) {
+      const prefix = input.slice(cursor, beginStart);
+      unclosedBeginIdx = outLen + prefix.length;
+      const tailStart = Math.max(beginEnd, input.length - maxTailChars);
+      unclosedTail = input.slice(tailStart);
+      break;
+    }
+    const endEnd = endMatch.index + endMatch[0].length;
+    const prefix = input.slice(cursor, beginStart);
+    parts.push(prefix, "[REDACTED:PRIVATE_KEY]");
+    outLen += prefix.length + "[REDACTED:PRIVATE_KEY]".length;
+    completeCount += 1;
+    cursor = endEnd;
+    beginRe.lastIndex = endEnd;
+  }
+
+  if (completeCount === 0) {
+    return { text: input, completeCount: 0, unclosedBeginIdx, unclosedTail };
+  }
+  if (cursor < input.length) {
+    parts.push(input.slice(cursor));
+  }
+  return {
+    text: parts.join(""),
+    completeCount,
+    unclosedBeginIdx,
+    unclosedTail,
+  };
+}
 
 // The authority capture stops at `,` `;` `@` quotes, angle brackets and whitespace so a second
 // credential URL in a comma/semicolon-separated list is scanned on its own, never copied verbatim.
@@ -38,7 +101,7 @@ const API_KEY_PATTERNS: readonly RegExp[] = [
   /\bnpm_[A-Za-z0-9]{20,}\b/g,
 ];
 
-const SECRET_FIELD_KEY_PATTERN =
+export const SECRET_FIELD_KEY_PATTERN =
   "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
 
 const JSON_SECRET_FIELD_RE = new RegExp(
@@ -196,10 +259,9 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
     }
   };
 
-  text = text.replace(PRIVATE_KEY_RE, () => {
-    record("private_key");
-    return "[REDACTED:PRIVATE_KEY]";
-  });
+  const privateKeys = scanPrivateKeyBlocks(text);
+  text = privateKeys.text;
+  record("private_key", privateKeys.completeCount);
 
   text = text.replace(CONNECTION_STRING_RE, (full, scheme: string, user: string, pass: string, host: string) => {
     if (ALREADY_REDACTED_EXACT_RE.test(`${user}:${pass}`)) {

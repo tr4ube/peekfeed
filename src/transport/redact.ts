@@ -1,4 +1,9 @@
-import { scrubSecretsAndPii } from "../security/scrubber.ts";
+import {
+  PRIVATE_KEY_END_SOURCE,
+  SECRET_FIELD_KEY_PATTERN,
+  scanPrivateKeyBlocks,
+  scrubSecretsAndPii,
+} from "../security/scrubber.ts";
 
 const ANSI_ESCAPE_RE = new RegExp(
   [
@@ -65,10 +70,19 @@ interface OuterDelimiterState {
   singleQuote: boolean;
 }
 
-const PRIVATE_KEY_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
-const PRIVATE_KEY_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+const PEM_TAIL_CHARS = 160;
+const DISCARD_TAIL_CHARS = 256;
+const PRIVATE_KEY_END_RE = new RegExp(PRIVATE_KEY_END_SOURCE);
 const OPEN_JSON_SECRET_STRING_RE = new RegExp(
-  `("(?:${AUTH_HEADER_NAME_PATTERN}|(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token))"\\s*:\\s*")([^"\\\\]*(?:\\\\.[^"\\\\]*)*)$`,
+  `("(?:${AUTH_HEADER_NAME_PATTERN}|${SECRET_FIELD_KEY_PATTERN})"\\s*:\\s*")([^"\\\\]*(?:\\\\[\\s\\S][^"\\\\]*)*\\\\?)$`,
+  "i",
+);
+const OPEN_JSON_SECRET_KEY_COLON_LINE_RE = new RegExp(
+  `"(?:${AUTH_HEADER_NAME_PATTERN}|${SECRET_FIELD_KEY_PATTERN})"\\s*:\\s*\\n$`,
+  "i",
+);
+const OPEN_YAML_SECRET_LINE_RE = new RegExp(
+  `(?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}[ \\t]*[:=][ \\t]*\\n$`,
   "i",
 );
 
@@ -992,7 +1006,11 @@ function scanShellArgTokenWithState(
   };
 }
 
-function redactCliUserCredentialsWithState(text: string): {
+function redactCliUserCredentialsWithState(
+  text: string,
+  initialOuterSquare = 0,
+  initialOuterBrace = 0,
+): {
   text: string;
   openState: CliOpenState | null;
 } {
@@ -1005,8 +1023,8 @@ function redactCliUserCredentialsWithState(text: string): {
   // Linear-time structured container tracker so `,`, `]`, and `}` act as delimiters
   // only in JSON/array/object contexts and NOT in plain shell arguments.
   let metaPos = 0;
-  let outerSquare = 0;
-  let outerBrace = 0;
+  let outerSquare = initialOuterSquare;
+  let outerBrace = initialOuterBrace;
   let lastNonWsCode = 0;
 
   const advanceMetaTo = (target: number) => {
@@ -1566,22 +1584,152 @@ function redactCliUserCredentialsWithState(text: string): {
   return { text: parts.join(""), openState };
 }
 
+interface DiscardLineContext {
+  outerSquare: number;
+  outerBrace: number;
+}
+
 type StreamActiveState =
-  | { kind: "cli"; state: CliOpenState }
-  | { kind: "pem-key"; tail: string }
-  | { kind: "json-string"; escaped: boolean }
-  | { kind: "discard-line" };
+  | {
+      kind: "cli";
+      state: CliOpenState;
+      returnToDiscardLine?: DiscardLineContext;
+      suppressEmit?: boolean;
+    }
+  | {
+      kind: "pem-key";
+      tail: string;
+      returnToDiscardLine?: DiscardLineContext;
+    }
+  | {
+      kind: "json-string";
+      escaped: boolean;
+      returnToDiscardLine?: DiscardLineContext;
+      suppressEmit?: boolean;
+    }
+  | {
+      kind: "awaiting-json-value";
+      suppressEmit?: boolean;
+    }
+  | {
+      kind: "yaml-secret";
+      sawIndent: boolean;
+      emitted?: boolean;
+      suppressEmit?: boolean;
+    }
+  | {
+      kind: "discard-line";
+      tail: string;
+      outerSquare: number;
+      outerBrace: number;
+    };
+
+function advanceBracketDepth(text: string, ctx: DiscardLineContext): void {
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === 0x5b /* [ */) {
+      ctx.outerSquare += 1;
+    } else if (c === 0x5d /* ] */ && ctx.outerSquare > 0) {
+      ctx.outerSquare -= 1;
+    } else if (c === 0x7b /* { */) {
+      ctx.outerBrace += 1;
+    } else if (c === 0x7d /* } */ && ctx.outerBrace > 0) {
+      ctx.outerBrace -= 1;
+    }
+  }
+}
+
+function attachDiscardLineContext(
+  state: StreamActiveState,
+  ctx: DiscardLineContext,
+): StreamActiveState {
+  if (state.kind === "cli" || state.kind === "pem-key" || state.kind === "json-string") {
+    return { ...state, returnToDiscardLine: ctx };
+  }
+  return state;
+}
+
+function countTrailingBackslashes(value: string): number {
+  let count = 0;
+  for (let k = value.length - 1; k >= 0 && value.charCodeAt(k) === 0x5c; k -= 1) {
+    count += 1;
+  }
+  return count;
+}
+
+function detectDiscardLineOpenState(
+  probe: string,
+  nlEnded: boolean,
+  outerSquare: number,
+  outerBrace: number,
+): StreamActiveState | null {
+  // Strip complete armored private/secret key blocks so closed blocks on the same
+  // oversized line never masquerade as unclosed openers.
+  const pemRemoved = scanPrivateKeyBlocks(probe, PEM_TAIL_CHARS);
+  const cliResult = redactCliUserCredentialsWithState(
+    pemRemoved.text,
+    outerSquare,
+    outerBrace,
+  );
+  const pemAfterCli = scanPrivateKeyBlocks(cliResult.text, PEM_TAIL_CHARS);
+  const openJsonMatch = OPEN_JSON_SECRET_STRING_RE.exec(cliResult.text);
+  const openJsonIdx =
+    openJsonMatch && openJsonMatch.index !== undefined ? openJsonMatch.index : -1;
+
+  if (
+    pemAfterCli.unclosedBeginIdx !== -1 &&
+    (openJsonIdx === -1 || pemAfterCli.unclosedBeginIdx < openJsonIdx)
+  ) {
+    return { kind: "pem-key", tail: pemAfterCli.unclosedTail };
+  }
+
+  if (openJsonMatch && openJsonIdx !== -1) {
+    const valuePart = openJsonMatch[2] ?? "";
+    return {
+      kind: "json-string",
+      escaped: countTrailingBackslashes(valuePart) % 2 === 1,
+      suppressEmit: true,
+    };
+  }
+
+  if (cliResult.openState) {
+    return {
+      kind: "cli",
+      state: cliResult.openState,
+      suppressEmit: true,
+    };
+  }
+
+  if (nlEnded) {
+    if (OPEN_JSON_SECRET_KEY_COLON_LINE_RE.test(cliResult.text)) {
+      return { kind: "awaiting-json-value", suppressEmit: true };
+    }
+    if (OPEN_YAML_SECRET_LINE_RE.test(cliResult.text)) {
+      return { kind: "yaml-secret", sawIndent: false, suppressEmit: true };
+    }
+  }
+
+  return null;
+}
 
 function redactNormalizedTextWithOpenState(normalized: string): {
   text: string;
   openState: StreamActiveState | null;
 } {
-  let text = normalized;
+  // Strip complete armored private/secret key blocks first so single-line auth
+  // header scrubbers cannot erase a BEGIN marker on line 1 and expose line 2+.
+  let text = scanPrivateKeyBlocks(normalized, PEM_TAIL_CHARS).text;
 
   text = text.replace(JSON_AUTH_HEADER_RE, "$1[REDACTED:AUTH]$3");
   text = text.replace(DQ_AUTH_HEADER_RE, "$1$2: [REDACTED:AUTH]$4");
   text = text.replace(SQ_AUTH_HEADER_RE, "$1$2: [REDACTED:AUTH]$4");
-  text = text.replace(UNQUOTED_AUTH_HEADER_RE, "$1: [REDACTED:AUTH]");
+  text = text.replace(UNQUOTED_AUTH_HEADER_RE, (_full, headerName: string, value: string) => {
+    const pemInValue = scanPrivateKeyBlocks(value, PEM_TAIL_CHARS);
+    if (pemInValue.unclosedBeginIdx !== -1) {
+      return `${headerName}: [REDACTED:AUTH] ${pemInValue.text.slice(pemInValue.unclosedBeginIdx)}`;
+    }
+    return `${headerName}: [REDACTED:AUTH]`;
+  });
 
   text = redactUrlTokens(text);
   text = redactRelativeUrlQueries(text);
@@ -1597,38 +1745,44 @@ function redactNormalizedTextWithOpenState(normalized: string): {
     redactLocalPaths: true,
   }).text;
 
+  const pemAfterScrub = scanPrivateKeyBlocks(text, PEM_TAIL_CHARS);
+  const openJsonMatch = OPEN_JSON_SECRET_STRING_RE.exec(text);
+  const openJsonIdx =
+    openJsonMatch && openJsonMatch.index !== undefined ? openJsonMatch.index : -1;
+
+  // Detect unclosed armored private/secret key block vs unclosed JSON secret string
+  // by whichever construct opened earliest before EOF.
+  if (
+    pemAfterScrub.unclosedBeginIdx !== -1 &&
+    (openJsonIdx === -1 || pemAfterScrub.unclosedBeginIdx < openJsonIdx)
+  ) {
+    text = `${text.slice(0, pemAfterScrub.unclosedBeginIdx)}[REDACTED:PRIVATE_KEY]`;
+    return {
+      text,
+      openState: { kind: "pem-key", tail: pemAfterScrub.unclosedTail },
+    };
+  }
+
+  if (openJsonMatch && openJsonIdx !== -1) {
+    const valuePart = openJsonMatch[2] ?? "";
+    const prefix = openJsonMatch[1] ?? "";
+    text = `${text.slice(0, openJsonIdx)}${prefix}[REDACTED:SECRET]`;
+    return {
+      text,
+      openState: { kind: "json-string", escaped: countTrailingBackslashes(valuePart) % 2 === 1 },
+    };
+  }
+
   if (cliResult.openState) {
     return { text, openState: { kind: "cli", state: cliResult.openState } };
   }
 
-  // Detect unclosed PEM private key block that started before EOF.
-  PRIVATE_KEY_BEGIN_RE.lastIndex = 0;
-  let lastPemBeginIdx = -1;
-  let pemMatch: RegExpExecArray | null;
-  while ((pemMatch = PRIVATE_KEY_BEGIN_RE.exec(text)) !== null) {
-    lastPemBeginIdx = pemMatch.index;
-  }
-  if (lastPemBeginIdx !== -1) {
-    const tailAfterBegin = text.slice(lastPemBeginIdx);
-    const keepTail = tailAfterBegin.slice(-96);
-    text = `${text.slice(0, lastPemBeginIdx)}[REDACTED:PRIVATE_KEY]`;
-    return { text, openState: { kind: "pem-key", tail: keepTail } };
+  if (OPEN_JSON_SECRET_KEY_COLON_LINE_RE.test(text)) {
+    return { text, openState: { kind: "awaiting-json-value" } };
   }
 
-  // Detect unclosed JSON auth/secret string that started before EOF.
-  const openJsonMatch = OPEN_JSON_SECRET_STRING_RE.exec(text);
-  if (openJsonMatch && openJsonMatch.index !== undefined) {
-    const valuePart = openJsonMatch[2] ?? "";
-    let trailingBackslashes = 0;
-    for (let k = valuePart.length - 1; k >= 0 && valuePart.charCodeAt(k) === 0x5c; k -= 1) {
-      trailingBackslashes += 1;
-    }
-    const prefix = openJsonMatch[1] ?? "";
-    text = `${text.slice(0, openJsonMatch.index)}${prefix}[REDACTED:SECRET]`;
-    return {
-      text,
-      openState: { kind: "json-string", escaped: trailingBackslashes % 2 === 1 },
-    };
+  if (OPEN_YAML_SECRET_LINE_RE.test(text)) {
+    return { text, openState: { kind: "yaml-secret", sawIndent: false } };
   }
 
   return { text, openState: null };
@@ -2106,10 +2260,29 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
     while (activeState && remaining.length > 0) {
       if (activeState.kind === "cli") {
         const res = consumeCliOpenState(remaining, activeState.state);
-        if (res.emit) {
+        if (res.emit && !activeState.suppressEmit) {
           commitRedacted(res.emit);
         }
-        activeState = res.nextState ? { kind: "cli", state: res.nextState } : null;
+        const sawNewline =
+          res.consumed > 0 && remaining.slice(0, res.consumed).includes("\n");
+        const nextReturnCtx = sawNewline ? undefined : activeState.returnToDiscardLine;
+        if (res.nextState) {
+          activeState = {
+            kind: "cli",
+            state: res.nextState,
+            returnToDiscardLine: nextReturnCtx,
+            suppressEmit: activeState.suppressEmit,
+          };
+        } else if (nextReturnCtx) {
+          activeState = {
+            kind: "discard-line",
+            tail: "",
+            outerSquare: nextReturnCtx.outerSquare,
+            outerBrace: nextReturnCtx.outerBrace,
+          };
+        } else {
+          activeState = null;
+        }
         remaining = remaining.slice(res.consumed);
         continue;
       }
@@ -2118,12 +2291,30 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
         const probe = activeState.tail + remaining;
         const endMatch = PRIVATE_KEY_END_RE.exec(probe);
         if (!endMatch || endMatch.index === undefined) {
-          activeState = { kind: "pem-key", tail: probe.slice(-96) };
+          const nextReturnCtx = remaining.includes("\n")
+            ? undefined
+            : activeState.returnToDiscardLine;
+          activeState = {
+            kind: "pem-key",
+            tail: probe.slice(-PEM_TAIL_CHARS),
+            returnToDiscardLine: nextReturnCtx,
+          };
           return "";
         }
         const endInProbe = endMatch.index + endMatch[0].length;
         const consumedInRemaining = Math.max(0, endInProbe - activeState.tail.length);
-        activeState = null;
+        const sawNewline =
+          consumedInRemaining > 0 &&
+          remaining.slice(0, consumedInRemaining).includes("\n");
+        const nextReturnCtx = sawNewline ? undefined : activeState.returnToDiscardLine;
+        activeState = nextReturnCtx
+          ? {
+              kind: "discard-line",
+              tail: "",
+              outerSquare: nextReturnCtx.outerSquare,
+              outerBrace: nextReturnCtx.outerBrace,
+            }
+          : null;
         remaining = remaining.slice(consumedInRemaining);
         continue;
       }
@@ -2147,32 +2338,159 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
           }
         }
         if (closedAt === -1) {
-          activeState = { kind: "json-string", escaped };
+          const nextReturnCtx = remaining.includes("\n")
+            ? undefined
+            : activeState.returnToDiscardLine;
+          activeState = {
+            kind: "json-string",
+            escaped,
+            returnToDiscardLine: nextReturnCtx,
+            suppressEmit: activeState.suppressEmit,
+          };
           return "";
         }
-        commitRedacted('"');
-        activeState = null;
+        if (!activeState.suppressEmit) {
+          commitRedacted('"');
+        }
+        const sawNewline = remaining.slice(0, closedAt).includes("\n");
+        const nextReturnCtx = sawNewline ? undefined : activeState.returnToDiscardLine;
+        activeState = nextReturnCtx
+          ? {
+              kind: "discard-line",
+              tail: "",
+              outerSquare: nextReturnCtx.outerSquare,
+              outerBrace: nextReturnCtx.outerBrace,
+            }
+          : null;
         remaining = remaining.slice(closedAt);
+        continue;
+      }
+
+      if (activeState.kind === "awaiting-json-value") {
+        let k = 0;
+        while (k < remaining.length && isWhitespaceCode(remaining.charCodeAt(k))) {
+          k += 1;
+        }
+        if (k === remaining.length) {
+          if (!activeState.suppressEmit) {
+            commitRedacted(remaining);
+          }
+          return "";
+        }
+        if (remaining.charCodeAt(k) === 0x22 /* " */) {
+          if (!activeState.suppressEmit) {
+            commitRedacted(`${remaining.slice(0, k + 1)}[REDACTED:SECRET]`);
+          }
+          activeState = {
+            kind: "json-string",
+            escaped: false,
+            suppressEmit: activeState.suppressEmit,
+          };
+          remaining = remaining.slice(k + 1);
+          continue;
+        }
+        if (!activeState.suppressEmit) {
+          commitRedacted(remaining.slice(0, k));
+        }
+        activeState = null;
+        remaining = remaining.slice(k);
+        continue;
+      }
+
+      if (activeState.kind === "yaml-secret") {
+        let k = 0;
+        if (!activeState.sawIndent) {
+          while (k < remaining.length && isHorizontalWhitespace(remaining.charCodeAt(k))) {
+            k += 1;
+          }
+          if (k === 0) {
+            activeState = null;
+            continue;
+          }
+          if (k === remaining.length) {
+            if (!activeState.suppressEmit) {
+              commitRedacted(remaining);
+            }
+            activeState = {
+              kind: "yaml-secret",
+              sawIndent: true,
+              emitted: false,
+              suppressEmit: activeState.suppressEmit,
+            };
+            return "";
+          }
+        }
+        const nlIdx = remaining.indexOf("\n", k);
+        if (nlIdx === k) {
+          if (!activeState.suppressEmit && k > 0) {
+            commitRedacted(remaining.slice(0, k));
+          }
+          activeState = null;
+          remaining = remaining.slice(nlIdx);
+          continue;
+        }
+        if (!activeState.suppressEmit && !activeState.emitted) {
+          commitRedacted(`${remaining.slice(0, k)}[REDACTED:SECRET]`);
+        }
+        if (nlIdx === -1) {
+          activeState = {
+            kind: "yaml-secret",
+            sawIndent: true,
+            emitted: true,
+            suppressEmit: activeState.suppressEmit,
+          };
+          return "";
+        }
+        activeState = null;
+        remaining = remaining.slice(nlIdx);
         continue;
       }
 
       // activeState.kind === "discard-line"
       const nlIdx = remaining.indexOf("\n");
       const discardedPart = nlIdx === -1 ? remaining : remaining.slice(0, nlIdx + 1);
-      // Even inside a discarded oversized line, check whether a multiline CLI credential opened.
-      const cliProbe = redactCliUserCredentialsWithState(discardedPart);
-      if (
-        cliProbe.openState &&
-        (cliProbe.openState.kind !== "shell-token" || cliProbe.openState.quote !== null)
-      ) {
-        activeState = { kind: "cli", state: cliProbe.openState };
+      const probe = activeState.tail + discardedPart;
+      const detected = detectDiscardLineOpenState(
+        probe,
+        nlIdx !== -1,
+        activeState.outerSquare,
+        activeState.outerBrace,
+      );
+      if (detected) {
         if (nlIdx === -1) {
+          const nextDiscardCtx: DiscardLineContext = {
+            outerSquare: activeState.outerSquare,
+            outerBrace: activeState.outerBrace,
+          };
+          advanceBracketDepth(probe, nextDiscardCtx);
+          activeState = attachDiscardLineContext(detected, nextDiscardCtx);
           return "";
         }
+        activeState = detected;
         remaining = remaining.slice(nlIdx + 1);
         continue;
       }
       if (nlIdx === -1) {
+        let nextOuterSquare = activeState.outerSquare;
+        let nextOuterBrace = activeState.outerBrace;
+        let nextTail = probe;
+        if (probe.length > DISCARD_TAIL_CHARS) {
+          const dropLen = probe.length - DISCARD_TAIL_CHARS;
+          const ctx: DiscardLineContext = {
+            outerSquare: nextOuterSquare,
+            outerBrace: nextOuterBrace,
+          };
+          advanceBracketDepth(probe.slice(0, dropLen), ctx);
+          nextOuterSquare = ctx.outerSquare;
+          nextOuterBrace = ctx.outerBrace;
+          nextTail = probe.slice(dropLen);
+        }
+        activeState = {
+          kind: "discard-line",
+          tail: nextTail,
+          outerSquare: nextOuterSquare,
+          outerBrace: nextOuterBrace,
+        };
         return "";
       }
       activeState = null;
@@ -2220,8 +2538,16 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
       }
 
       droppedContent = true;
+      const dropLen = Math.max(0, pending.length - DISCARD_TAIL_CHARS);
+      const ctx: DiscardLineContext = { outerSquare: 0, outerBrace: 0 };
+      advanceBracketDepth(pending.slice(0, dropLen), ctx);
+      activeState = {
+        kind: "discard-line",
+        tail: pending.slice(dropLen),
+        outerSquare: ctx.outerSquare,
+        outerBrace: ctx.outerBrace,
+      };
       pending = "";
-      activeState = { kind: "discard-line" };
       return;
     }
   };

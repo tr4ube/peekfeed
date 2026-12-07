@@ -3968,4 +3968,252 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       await handle.close();
     }
   });
+
+  test("Astra PR #21 discard-line preserves PEM/PGP/SSH, JSON, YAML, and CLI multiline redaction across truncation and chunk splits", () => {
+    // 1. Exact Astra reproduction: discard-line followed by PEM opener on the same oversized line
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" -----BEGIN PRIVATE KEY-----\n");
+      buf.append("synthetic-body\n-----END PRIVATE KEY-----\nready");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-body");
+      expect(out).not.toContain("BEGIN PRIVATE KEY");
+      expect(out).toContain("ready");
+    }
+
+    // 2. PEM opener split across chunk boundaries inside discard-line
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" -----BEGIN ");
+      buf.append("PRIVATE KEY-----\n");
+      buf.append("synthetic-split-opener-body\n-----END PRIVATE KEY-----\nready_split_opener");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-split-opener-body");
+      expect(out).toContain("ready_split_opener");
+    }
+
+    // 3. PEM opener split right across the compactPending -> discard-line transition
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`${".".repeat(3995)} -----BEGIN `);
+      buf.append("RSA PRIVATE KEY-----\nsynthetic-boundary-body\n-----END RSA PRIVATE KEY-----\nready_boundary");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-boundary-body");
+      expect(out).toContain("ready_boundary");
+    }
+
+    // 4. Byte-by-byte streaming inside discard-line for PEM opener and closer
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      const payload =
+        " -----BEGIN EC PRIVATE KEY-----\nsynthetic-byte-body\n-----END EC PRIVATE KEY-----\nready_bytes";
+      for (const ch of payload) {
+        buf.append(ch);
+      }
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-byte-body");
+      expect(out).toContain("ready_bytes");
+    }
+
+    // 5. PEM closer split across chunks on the SAME discarded line returns to discard-line until newline
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`Authorization: ${"a".repeat(4001)}`);
+      buf.append(" -----BEGIN PRIVATE KEY----- synthetic-inline-key -----END ");
+      buf.append("PRIVATE KEY----- synthetic-same-line-auth-tail\nready_same_line_close");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-inline-key");
+      expect(out).not.toContain("synthetic-same-line-auth-tail");
+      expect(out).toContain("ready_same_line_close");
+    }
+
+    // 6. Closed PEM block followed by a split second PEM opener on the same discarded line
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" -----BEGIN PRIVATE KEY----- synthetic-first -----END PRIVATE KEY----- -----BEGIN ");
+      buf.append("OPENSSH PRIVATE KEY-----\nsynthetic-second-key\n-----END OPENSSH ");
+      buf.append("PRIVATE KEY-----\nready_second_pem");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-first");
+      expect(out).not.toContain("synthetic-second-key");
+      expect(out).toContain("ready_second_pem");
+    }
+
+    // 7. Unterminated PEM block opened inside discard-line fails closed at EOF
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" -----BEGIN PRIVATE KEY-----\n");
+      buf.append("synthetic-unterminated-pem-body");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-unterminated-pem-body");
+      expect(out).toBe("[REDACTED:TRUNCATED_OUTPUT]");
+    }
+
+    // 8. PGP private key block and 4-dash SSH2 encrypted private key block with split openers/closers in discard-line
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" -----BEGIN PGP ");
+      buf.append("PRIVATE KEY BLOCK-----\n");
+      buf.append("synthetic-pgp-secret-body\n-----END PGP ");
+      buf.append("PRIVATE KEY BLOCK-----\nready_pgp");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-pgp-secret-body");
+      expect(out).toContain("ready_pgp");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" ---- BEGIN SSH2 ENCRYPTED ");
+      buf.append("PRIVATE KEY ----\n");
+      buf.append("synthetic-ssh2-secret-body\n---- END SSH2 ENCRYPTED ");
+      buf.append("PRIVATE KEY ----\nready_ssh2");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-ssh2-secret-body");
+      expect(out).toContain("ready_ssh2");
+    }
+
+    // 9. Unclosed JSON secret string opened inside discard-line (including split key, escape at chunk boundary, and same-line close)
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(' {"Authoriz');
+      buf.append('ation": "synthetic-json-line1\n');
+      buf.append('synthetic-json-line2"}\nready_json');
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-json-line1");
+      expect(out).not.toContain("synthetic-json-line2");
+      expect(out).toContain("ready_json");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(' {"password": "synthetic-esc\\');
+      buf.append('"synthetic-after-escaped-quote\nsynthetic-esc-line2"}\nready_json_esc');
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-esc");
+      expect(out).not.toContain("synthetic-after-escaped-quote");
+      expect(out).not.toContain("synthetic-esc-line2");
+      expect(out).toContain("ready_json_esc");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`Authorization: ${"a".repeat(4001)}`);
+      buf.append(' {"password": "synthetic-inline-json');
+      buf.append('"} synthetic-same-line-after-json\nready_json_same_line');
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-inline-json");
+      expect(out).not.toContain("synthetic-same-line-after-json");
+      expect(out).toContain("ready_json_same_line");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(' {"password":\n');
+      buf.append('  "synthetic-nextline-json-1\nsynthetic-nextline-json-2"}\nready_json_nextline');
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-nextline-json-1");
+      expect(out).not.toContain("synthetic-nextline-json-2");
+      expect(out).toContain("ready_json_nextline");
+    }
+
+    // 10. CLI -u/--user split openers, shell line continuation inside value, and JSON array argv in discard-line
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" curl --us");
+      buf.append('er "synthetic-cli-1\n');
+      buf.append('synthetic-cli-2"\nready_cli_split');
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-cli-1");
+      expect(out).not.toContain("synthetic-cli-2");
+      expect(out).toContain("ready_cli_split");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" curl -u demo:\\\n");
+      buf.append("synthetic-cli-cont-secret\nready_cli_cont");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-cli-cont-secret");
+      expect(out).toContain("ready_cli_cont");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`["${".".repeat(4001)}`);
+      buf.append('", "--user", "synthetic-arr-1\n');
+      buf.append('synthetic-arr-2"]\nready_cli_arr');
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-arr-1");
+      expect(out).not.toContain("synthetic-arr-2");
+      expect(out).toContain("ready_cli_arr");
+    }
+
+    // 11. YAML indented secret header at end of discarded line (and non-indented next line preserved)
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" password:\n");
+      buf.append("  synthetic-yaml-secret\nready_yaml");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-yaml-secret");
+      expect(out).toContain("ready_yaml");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      buf.append(" password:\n");
+      buf.append("normal_key: ready_yaml_unindented");
+      const out = buf.toRedactedString();
+      expect(out).toContain("normal_key: ready_yaml_unindented");
+    }
+
+    // 12. Unquoted Authorization header on line 1 cannot erase a PEM opener and expose line 2+
+    {
+      const raw =
+        "Authorization: synthetic-auth -----BEGIN PRIVATE KEY-----\nsynthetic-pem-under-auth\n-----END PRIVATE KEY-----\nready_auth_pem";
+      const stateless = redactTunnelDiagnosticOutput(raw);
+      expect(stateless).not.toContain("synthetic-auth");
+      expect(stateless).not.toContain("synthetic-pem-under-auth");
+      expect(stateless).toContain("ready_auth_pem");
+
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`${"ok\n".repeat(1350)}Authorization: synthetic-auth -----BEGIN PRIVATE KEY-----\n`);
+      buf.append("synthetic-pem-under-auth-stream\n-----END PRIVATE KEY-----\nready_auth_pem_stream");
+      const streamed = buf.toRedactedString();
+      expect(streamed).not.toContain("synthetic-auth");
+      expect(streamed).not.toContain("synthetic-pem-under-auth-stream");
+      expect(streamed).toContain("ready_auth_pem_stream");
+    }
+
+    // 13. Bounded-memory / linear-time streaming inside discard-line with large chunked PEM block
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(".".repeat(4001));
+      for (let i = 0; i < 200; i += 1) {
+        buf.append("x".repeat(500));
+      }
+      buf.append(" -----BEGIN PRIVATE KEY-----\n");
+      for (let i = 0; i < 200; i += 1) {
+        buf.append(`synthetic-bulk-line-${i}\n`);
+      }
+      buf.append("-----END PRIVATE KEY-----\nready_bulk");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic-bulk-line-");
+      expect(out).toContain("ready_bulk");
+      expect(out.length).toBeLessThanOrEqual(4000);
+    }
+  });
 });
