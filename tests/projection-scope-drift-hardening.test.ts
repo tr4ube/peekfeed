@@ -7476,4 +7476,188 @@ describe("Astra security & correctness regression hardening", () => {
       ).toBe("emitted");
     }
   });
+
+  test("applies standalonePath scrubbing to all structured path fields in project() and redactProjectedEvent()", () => {
+    const pipeline = new RedactionPipeline();
+    const bareWinHome = String.raw`C:\Users\alice in workspace`;
+    const nestedWinHome = String.raw`C:\Users\alice in workspace\notes.txt`;
+
+    // project() — file_change, tool_call, subagent_event, message attachment name
+    const fileChange = pipeline.project(
+      {
+        id: "sp-fc",
+        ts: 1,
+        kind: "file_change",
+        filePath: bareWinHome,
+        changeType: "modify",
+      },
+      1,
+    );
+    expect(fileChange).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "file_change",
+        payload: { filePath: "[REDACTED:HOME]" },
+        redactions: { count: 1, categories: ["local_path"] },
+      },
+    });
+
+    const malformedFileChange = pipeline.project(
+      {
+        id: "sp-fc-non-string",
+        ts: 2,
+        kind: "file_change",
+        filePath: null as unknown as string,
+        changeType: "modify",
+      },
+      2,
+    );
+    expect(malformedFileChange).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    const toolCall = pipeline.project(
+      {
+        id: "sp-tc",
+        ts: 3,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read path",
+        filePath: bareWinHome,
+      },
+      3,
+    );
+    expect(toolCall).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "activity",
+        payload: { filePath: "[REDACTED:HOME]" },
+      },
+    });
+
+    const subagent = pipeline.project(
+      {
+        id: "sp-sa",
+        ts: 4,
+        kind: "subagent_event",
+        parentEventId: "sp-tc",
+        childId: "child-1",
+        title: "Subagent",
+        status: "done",
+        touchedFiles: [bareWinHome, nestedWinHome],
+      },
+      4,
+    );
+    expect(subagent).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "subagent_summary",
+        payload: { touchedFiles: ["[REDACTED:HOME]", "[REDACTED:HOME]/notes.txt"] },
+      },
+    });
+
+    const chatWithAttachment = pipeline.project(
+      {
+        id: "sp-msg",
+        ts: 5,
+        kind: "message",
+        role: "user",
+        text: "attached",
+        attachments: [
+          {
+            name: bareWinHome,
+            mimeType: "text/plain",
+            kind: "file",
+          },
+        ],
+      },
+      5,
+    );
+    expect(chatWithAttachment).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "chat",
+        payload: {
+          attachments: [{ name: "[REDACTED:HOME]" }],
+        },
+      },
+    });
+
+    // redactProjectedEvent() — file_change, activity, subagent_summary, chat attachment name
+    const reRedactedFileChange = pipeline.redactProjectedEvent({
+      seq: 1,
+      id: "re-fc",
+      ts: 1,
+      kind: "file_change",
+      payload: {
+        filePath: bareWinHome,
+        changeType: "modify",
+        suppressedFields: [],
+      },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(reRedactedFileChange.kind === "file_change" && reRedactedFileChange.payload.filePath).toBe(
+      "[REDACTED:HOME]",
+    );
+
+    const reRedactedActivity = pipeline.redactProjectedEvent({
+      seq: 2,
+      id: "re-act",
+      ts: 2,
+      kind: "activity",
+      payload: {
+        toolName: "Read",
+        summary: "Read",
+        filePath: bareWinHome,
+        suppressedFields: [],
+      },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(reRedactedActivity.kind === "activity" && reRedactedActivity.payload.filePath).toBe("[REDACTED:HOME]");
+
+    const reRedactedSubagent = pipeline.redactProjectedEvent({
+      seq: 3,
+      id: "re-sa",
+      ts: 3,
+      kind: "subagent_summary",
+      payload: {
+        parentEventId: "re-act",
+        childId: "child-1",
+        title: "Subagent",
+        status: "done",
+        touchedFiles: [bareWinHome, nestedWinHome],
+        logsHidden: true,
+      },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(
+      reRedactedSubagent.kind === "subagent_summary" ? reRedactedSubagent.payload.touchedFiles : [],
+    ).toEqual(["[REDACTED:HOME]", "[REDACTED:HOME]/notes.txt"]);
+
+    const reRedactedChat = pipeline.redactProjectedEvent({
+      seq: 4,
+      id: "re-chat",
+      ts: 4,
+      kind: "chat",
+      payload: {
+        role: "user",
+        speaker: { name: "user", kind: "human" },
+        text: "hello",
+        attachments: [
+          {
+            id: "att-1",
+            name: bareWinHome,
+            mimeType: "text/plain",
+            kind: "file",
+            shared: false,
+          },
+        ],
+      },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(
+      reRedactedChat.kind === "chat" ? reRedactedChat.payload.attachments?.[0]?.name : undefined,
+    ).toBe("[REDACTED:HOME]");
+  });
 });

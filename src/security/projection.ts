@@ -377,7 +377,7 @@ export class RedactionPipeline {
             ts: eventTs,
             kind: "file_change",
             payload: {
-              filePath: cleanRequired(rawEvent.filePath, ""),
+              filePath: typeof rawEvent.filePath === "string" ? cleanPath(rawEvent.filePath) : "",
               changeType: isChangeType(rawEvent.changeType) ? rawEvent.changeType : "modify",
               diffSummary: clean(rawEvent.diffSummary),
               diffPatch: clean(rawEvent.diffPatch),
@@ -448,7 +448,7 @@ export class RedactionPipeline {
               const rawSummary = typeof att.summary === "string" ? att.summary : att.altText;
               const attachment: ProjectedAttachment = {
                 id,
-                name: this.redactText(rawName, disclosure, acc),
+                name: cleanPath(rawName),
                 mimeType: this.sanitizeMimeType(att.mimeType, disclosure, acc),
                 kind: att.kind === "image" ? "image" : "file",
                 summary: clean(rawSummary),
@@ -575,6 +575,8 @@ export class RedactionPipeline {
     const clean = (value: string | undefined): string | undefined =>
       value === undefined ? undefined : this.redactText(value, disclosure, acc);
     const cleanStr = (value: string): string => this.redactText(value, disclosure, acc);
+    const cleanPath = (value: string): string =>
+      this.redactText(value, disclosure, acc, { standalonePath: true });
 
     switch (event.kind) {
       case "goal_update":
@@ -596,7 +598,7 @@ export class RedactionPipeline {
             ...event.payload,
             toolName: cleanStr(event.payload.toolName),
             summary: cleanStr(event.payload.summary),
-            filePath: clean(event.payload.filePath),
+            filePath: event.payload.filePath === undefined ? undefined : cleanPath(event.payload.filePath),
             command: clean(event.payload.command),
             diffSummary: clean(event.payload.diffSummary),
             diffPatch: clean(event.payload.diffPatch),
@@ -612,7 +614,7 @@ export class RedactionPipeline {
           id: safeEventId,
           payload: {
             ...event.payload,
-            filePath: cleanStr(event.payload.filePath),
+            filePath: cleanPath(event.payload.filePath),
             diffSummary: clean(event.payload.diffSummary),
             diffPatch: clean(event.payload.diffPatch),
             rawFileContent: clean(event.payload.rawFileContent),
@@ -623,7 +625,7 @@ export class RedactionPipeline {
       case "chat": {
         const attachments = event.payload.attachments?.map((att) => ({
           ...att,
-          name: cleanStr(att.name),
+          name: cleanPath(att.name),
           mimeType: this.sanitizeMimeType(att.mimeType, disclosure, acc),
           summary: clean(att.summary),
         }));
@@ -660,7 +662,7 @@ export class RedactionPipeline {
                 : redactId(event.payload.parentChildId, "subagent"),
             childId: redactId(event.payload.childId, "subagent"),
             title: cleanStr(event.payload.title),
-            touchedFiles: event.payload.touchedFiles.map(cleanStr),
+            touchedFiles: event.payload.touchedFiles.map(cleanPath),
             summary: clean(event.payload.summary),
             transcript: clean(event.payload.transcript),
             toolLog: clean(event.payload.toolLog),
