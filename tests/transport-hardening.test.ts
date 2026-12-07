@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { spawn as realSpawn, spawnSync, type ChildProcess, type spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { connect as netConnect } from "node:net";
 import {
   cleanupShareResources,
   createSafeShutdownTrigger,
@@ -47,9 +48,12 @@ import {
   getLocalCloudflaredPath,
   isAbsolutePathEntry,
   resolveCloudflaredBinary,
+  spawnWindowsJobSupervisedCommand,
+  terminate,
   terminateChild,
   trimTrailingUrlPunctuation,
   type TransportTeardownError,
+  type WindowsJobHandle,
 } from "../src/transport/index.ts";
 import { formatDiscordShareMessage } from "../src/web/discord.ts";
 import { renderGuestUiHtml } from "../src/web/ui.ts";
@@ -9257,6 +9261,579 @@ describe("Astra re-review regression tests (TUI startup cleanup/rollback and raw
       ]);
     } finally {
       await new Promise<void>((r) => gatewayServer.close(() => r()));
+    }
+  });
+});
+
+describe("Astra PR #26 review regression tests (Windows Job Object teardown and dual expectedLocalPort enforcement)", () => {
+  function createMockWindowsJobSupervisorSpawn(options: {
+    mode: "exit-no-descendants" | "exit-with-descendants" | "exit-with-descendants-fail-n";
+    failTerminateCount?: number;
+    exitCode?: number;
+    stderrText?: string;
+    attemptRogueClient?: boolean;
+  }) {
+    const events: string[] = [];
+    let terminateRequests = 0;
+    let descendantsAlive = options.mode !== "exit-no-descendants";
+    const fake = createControlledFakeChild({ pid: 9910, exitOnTermDelayMs: 0 });
+
+    const spawnImpl = ((
+      _bin: string,
+      _args: string[],
+      spawnOpts?: { env?: NodeJS.ProcessEnv },
+    ) => {
+      const pipePath = spawnOpts?.env?.PEEKFEED_JOB_PIPE;
+      const token = spawnOpts?.env?.PEEKFEED_JOB_TOKEN;
+      if (!pipePath || !token) {
+        throw new Error("Missing Windows job supervisor pipe env vars");
+      }
+
+      const startSupervisorClient = () => {
+        const sock = netConnect(pipePath);
+        let buf = "";
+        sock.on("connect", () => {
+          sock.write(`AUTH ${token}\n`);
+        });
+        sock.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          while (true) {
+            const nl = buf.indexOf("\n");
+            if (nl === -1) break;
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            events.push(`recv:${line}`);
+            if (line === "GO") {
+              sock.write("READY 9911\n");
+              if (options.stderrText) {
+                fake.stderr.write(options.stderrText);
+              }
+              const code = options.exitCode ?? 1;
+              if (options.mode === "exit-no-descendants") {
+                fake.stderr.end();
+                fake.stdout.end();
+                sock.write(`CMD_EXIT ${code} 0\n`, () => {
+                  fake.emitExit(code, null);
+                  sock.end();
+                });
+              } else {
+                // Surviving descendants keep stdout/stderr open after inner shell exits.
+                sock.write(`CMD_EXIT ${code} 2\n`);
+              }
+            } else if (line === "TERMINATE") {
+              terminateRequests += 1;
+              if (
+                options.mode === "exit-with-descendants-fail-n" &&
+                terminateRequests <= (options.failTerminateCount ?? 1)
+              ) {
+                sock.write("TERMINATE_ERR TerminateJobObject(5)\n");
+              } else {
+                descendantsAlive = false;
+                fake.stderr.end();
+                fake.stdout.end();
+                sock.write("TERMINATED\n", () => {
+                  fake.emitExit(0, null);
+                  sock.end();
+                });
+              }
+            } else if (line === "ABORT") {
+              descendantsAlive = false;
+              fake.emitExit(0, null);
+              sock.end();
+            }
+          }
+        });
+      };
+
+      if (options.attemptRogueClient) {
+        const rogue = netConnect(pipePath);
+        rogue.on("connect", () => {
+          rogue.write("AUTH wrong-token-attempt\n");
+        });
+        rogue.once("close", () => {
+          events.push("rogue-rejected");
+          startSupervisorClient();
+        });
+      } else {
+        queueMicrotask(startSupervisorClient);
+      }
+
+      return fake.proc;
+    }) as unknown as typeof spawn;
+
+    return {
+      spawnImpl,
+      fake,
+      events,
+      getTerminateRequests: () => terminateRequests,
+      areDescendantsAlive: () => descendantsAlive,
+    };
+  }
+
+  test("Finding 1a: failed Windows tunnel command with no surviving descendants confirms teardown via Job Object and lets CLI exit cleanly", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "pf-winjob-empty-"));
+    const sockPath = join(tempDir, "job.sock");
+    try {
+      const mock = createMockWindowsJobSupervisorSpawn({
+        mode: "exit-no-descendants",
+        exitCode: 1,
+        stderrText: "synthetic tunnel failure: bad flag\n",
+        attemptRogueClient: true,
+      });
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-fail-tunnel --port {port}",
+        startupTimeoutMs: 3000,
+        terminateOptions: { isWindows: true, termGraceMs: 1000 },
+        windowsJobSpawner: ({ command, signal, terminateTimeoutMs }) =>
+          spawnWindowsJobSupervisedCommand({
+            command,
+            spawnImpl: mock.spawnImpl,
+            signal,
+            terminateTimeoutMs,
+            pipePath: sockPath,
+            powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            cmdPath: "C:\\Windows\\System32\\cmd.exe",
+          }),
+      });
+
+      const tracker = createTransportStartupTracker();
+      const signalTarget = new EventEmitter();
+      const exitCodes: number[] = [];
+      const setExitCodes: number[] = [];
+      const errorLogs: string[] = [];
+
+      const shutdownController = createShareShutdownController({
+        signalTarget,
+        onExit: (code) => exitCodes.push(code),
+        onSetExitCode: (code) => setExitCodes.push(code),
+        onErrorLog: (msg) => errorLogs.push(msg),
+        keepaliveIntervalMs: 50,
+        isAborted: () => tracker.signal.aborted,
+        cleanup: () =>
+          cleanupShareResources({
+            abortStartup: () => tracker.abortStartup(),
+            waitForPendingStart: () => tracker.waitForPendingStart(),
+            getPendingTransportCleanup: () => tracker.getPendingTransportCleanup(),
+            clearPendingTransportCleanup: () => tracker.clearPendingTransportCleanup(),
+            getRemoveHostMetadata: () => undefined,
+            clearRemoveHostMetadata: () => {},
+            stopSidecars: () => {},
+            getAdapterStops: () => [],
+            setAdapterStops: () => {},
+            getTransportHandle: () => tracker.getTransportHandle(),
+            clearTransportHandle: () => tracker.clearTransportHandle(),
+            closeGuestSidecar: async () => {},
+            closeHostServer: async () => {},
+          }),
+      });
+      shutdownController.installSignals();
+
+      let startErr: TransportTeardownError | undefined;
+      try {
+        await tracker.start((signal, onSpawnedCleanup) =>
+          adapter.start({
+            localPort: 4173,
+            streamId: "s-win-empty-fail",
+            signal,
+            onSpawnedCleanup,
+          }),
+        );
+      } catch (err) {
+        startErr = err as TransportTeardownError;
+      }
+
+      expect(startErr).toBeDefined();
+      expect(startErr?.message).toMatch(/Tunnel command exited early \(code=1\)/);
+      expect(startErr?.message).toMatch(/synthetic tunnel failure: bad flag/);
+      // Clean teardown: MUST NOT flag teardownFailed or leave pending retry cleanup.
+      expect(startErr?.teardownFailed).toBeUndefined();
+      expect(tracker.getPendingTransportCleanup()).toBeUndefined();
+      expect(mock.events).toContain("rogue-rejected");
+      expect(mock.getTerminateRequests()).toBe(0);
+
+      const outcome = await shutdownController.handleStartupError(startErr);
+      expect(outcome).toEqual({ rethrow: true });
+      expect(shutdownController.hasUnconfirmedTeardown()).toBe(false);
+      expect(signalTarget.listenerCount("SIGINT")).toBe(0);
+      expect(signalTarget.listenerCount("SIGTERM")).toBe(0);
+      expect(exitCodes).toEqual([]);
+      expect(setExitCodes).toEqual([]);
+      expect(errorLogs).toEqual([]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 1b: failed Windows tunnel command with surviving descendants cleans them up via Job Object and lets CLI exit cleanly", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "pf-winjob-desc-"));
+    const sockPath = join(tempDir, "job.sock");
+    try {
+      const mock = createMockWindowsJobSupervisorSpawn({
+        mode: "exit-with-descendants",
+        exitCode: 2,
+        stderrText: "spawned helper then failed\n",
+      });
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-fail-with-descendants --port {port}",
+        startupTimeoutMs: 3000,
+        terminateOptions: { isWindows: true, termGraceMs: 1000 },
+        windowsJobSpawner: ({ command, signal, terminateTimeoutMs }) =>
+          spawnWindowsJobSupervisedCommand({
+            command,
+            spawnImpl: mock.spawnImpl,
+            signal,
+            terminateTimeoutMs,
+            pipePath: sockPath,
+            powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            cmdPath: "C:\\Windows\\System32\\cmd.exe",
+          }),
+      });
+
+      const tracker = createTransportStartupTracker();
+      const signalTarget = new EventEmitter();
+      const shutdownController = createShareShutdownController({
+        signalTarget,
+        onExit: () => {},
+        onSetExitCode: () => {},
+        onErrorLog: () => {},
+        keepaliveIntervalMs: 50,
+        isAborted: () => tracker.signal.aborted,
+        cleanup: () =>
+          cleanupShareResources({
+            abortStartup: () => tracker.abortStartup(),
+            waitForPendingStart: () => tracker.waitForPendingStart(),
+            getPendingTransportCleanup: () => tracker.getPendingTransportCleanup(),
+            clearPendingTransportCleanup: () => tracker.clearPendingTransportCleanup(),
+            getRemoveHostMetadata: () => undefined,
+            clearRemoveHostMetadata: () => {},
+            stopSidecars: () => {},
+            getAdapterStops: () => [],
+            setAdapterStops: () => {},
+            getTransportHandle: () => tracker.getTransportHandle(),
+            clearTransportHandle: () => tracker.clearTransportHandle(),
+            closeGuestSidecar: async () => {},
+            closeHostServer: async () => {},
+          }),
+      });
+      shutdownController.installSignals();
+
+      let startErr: TransportTeardownError | undefined;
+      try {
+        await tracker.start((signal, onSpawnedCleanup) =>
+          adapter.start({
+            localPort: 4173,
+            streamId: "s-win-desc-fail",
+            signal,
+            onSpawnedCleanup,
+          }),
+        );
+      } catch (err) {
+        startErr = err as TransportTeardownError;
+      }
+
+      expect(startErr).toBeDefined();
+      expect(startErr?.message).toMatch(/Tunnel command exited early \(code=2\)/);
+      expect(startErr?.teardownFailed).toBeUndefined();
+      expect(mock.getTerminateRequests()).toBe(1);
+      expect(mock.areDescendantsAlive()).toBe(false);
+      expect(tracker.getPendingTransportCleanup()).toBeUndefined();
+
+      const outcome = await shutdownController.handleStartupError(startErr);
+      expect(outcome).toEqual({ rethrow: true });
+      expect(shutdownController.hasUnconfirmedTeardown()).toBe(false);
+      expect(signalTarget.listenerCount("SIGINT")).toBe(0);
+      expect(signalTarget.listenerCount("SIGTERM")).toBe(0);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 1c: Windows Job Object termination failure retains retryCleanup until retry succeeds, then lets CLI exit cleanly", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "pf-winjob-retry-"));
+    const sockPath = join(tempDir, "job.sock");
+    try {
+      // Fail the first 2 TERMINATE attempts (1 in adapter.start, 1 in handleStartupError)
+      // so createShareShutdownController retains SIGINT/SIGTERM for a user retry, then succeed on the 3rd.
+      const mock = createMockWindowsJobSupervisorSpawn({
+        mode: "exit-with-descendants-fail-n",
+        failTerminateCount: 2,
+        exitCode: 3,
+      });
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-fail-retry-job --port {port}",
+        startupTimeoutMs: 3000,
+        terminateOptions: { isWindows: true, termGraceMs: 1000 },
+        windowsJobSpawner: ({ command, signal, terminateTimeoutMs }) =>
+          spawnWindowsJobSupervisedCommand({
+            command,
+            spawnImpl: mock.spawnImpl,
+            signal,
+            terminateTimeoutMs,
+            pipePath: sockPath,
+            powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            cmdPath: "C:\\Windows\\System32\\cmd.exe",
+          }),
+      });
+
+      const tracker = createTransportStartupTracker();
+      const signalTarget = new EventEmitter();
+      const exitCodes: number[] = [];
+      const setExitCodes: number[] = [];
+      const errorLogs: string[] = [];
+
+      const shutdownController = createShareShutdownController({
+        signalTarget,
+        onExit: (code) => exitCodes.push(code),
+        onSetExitCode: (code) => setExitCodes.push(code),
+        onErrorLog: (msg) => errorLogs.push(msg),
+        keepaliveIntervalMs: 50,
+        isAborted: () => tracker.signal.aborted,
+        cleanup: () =>
+          cleanupShareResources({
+            abortStartup: () => tracker.abortStartup(),
+            waitForPendingStart: () => tracker.waitForPendingStart(),
+            getPendingTransportCleanup: () => tracker.getPendingTransportCleanup(),
+            clearPendingTransportCleanup: () => tracker.clearPendingTransportCleanup(),
+            getRemoveHostMetadata: () => undefined,
+            clearRemoveHostMetadata: () => {},
+            stopSidecars: () => {},
+            getAdapterStops: () => [],
+            setAdapterStops: () => {},
+            getTransportHandle: () => tracker.getTransportHandle(),
+            clearTransportHandle: () => tracker.clearTransportHandle(),
+            closeGuestSidecar: async () => {},
+            closeHostServer: async () => {},
+          }),
+      });
+      shutdownController.installSignals();
+
+      let startErr: TransportTeardownError | undefined;
+      try {
+        await tracker.start((signal, onSpawnedCleanup) =>
+          adapter.start({
+            localPort: 4173,
+            streamId: "s-win-job-retry",
+            signal,
+            onSpawnedCleanup,
+          }),
+        );
+      } catch (err) {
+        startErr = err as TransportTeardownError;
+      }
+
+      expect(startErr).toBeDefined();
+      expect(startErr?.teardownFailed).toBe(true);
+      expect(typeof startErr?.retryCleanup).toBe("function");
+      expect(startErr?.message).toMatch(/TerminateJobObject\(5\)/);
+      expect(mock.getTerminateRequests()).toBe(1);
+      expect(mock.areDescendantsAlive()).toBe(true);
+
+      // 2nd attempt inside handleStartupError also fails -> retains signals & unconfirmed state for retry.
+      const outcome = await shutdownController.handleStartupError(startErr);
+      expect(outcome).toEqual({ rethrow: false });
+      expect(mock.getTerminateRequests()).toBe(2);
+      expect(mock.areDescendantsAlive()).toBe(true);
+      expect(shutdownController.hasUnconfirmedTeardown()).toBe(true);
+      expect(signalTarget.listenerCount("SIGINT")).toBe(1);
+      expect(signalTarget.listenerCount("SIGTERM")).toBe(1);
+      expect(setExitCodes).toContain(1);
+      expect(exitCodes).toEqual([]);
+      expect(errorLogs.some((m) => /Tunnel cleanup is still pending/.test(m))).toBe(true);
+
+      // SIGINT triggers 3rd attempt -> succeeds, detaches signals, clears keepalive, exits with code 1.
+      signalTarget.emit("SIGINT");
+      await new Promise<void>((r) => setTimeout(r, 80));
+      expect(mock.getTerminateRequests()).toBe(3);
+      expect(mock.areDescendantsAlive()).toBe(false);
+      expect(shutdownController.hasUnconfirmedTeardown()).toBe(false);
+      expect(signalTarget.listenerCount("SIGINT")).toBe(0);
+      expect(signalTarget.listenerCount("SIGTERM")).toBe(0);
+      expect(exitCodes).toEqual([1]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 1d: terminate() honors WindowsJobHandle for exited shells and rejects/retries cleanly when tree termination fails", async () => {
+    const fakeExited = createControlledFakeChild({ pid: 7801 });
+    fakeExited.emitExit(1, null);
+    let taskkillCalls = 0;
+
+    // 1. Exited shell + empty job -> confirms immediately without taskkill or terminateTree.
+    let terminateTreeCalls = 0;
+    const emptyJob: WindowsJobHandle = {
+      isTreeGone: () => true,
+      terminateTree: async () => {
+        terminateTreeCalls += 1;
+      },
+    };
+    await terminate(fakeExited.proc, () => false, {
+      isWindows: true,
+      windowsJob: emptyJob,
+      taskkill: async () => {
+        taskkillCalls += 1;
+        return { code: 0 };
+      },
+    });
+    expect(terminateTreeCalls).toBe(0);
+    expect(taskkillCalls).toBe(0);
+
+    // 2. Exited shell + surviving descendants -> invokes terminateTree() (and retries after transient failure).
+    let treeGone = false;
+    let attempts = 0;
+    const retryingJob: WindowsJobHandle = {
+      isTreeGone: () => treeGone,
+      terminateTree: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("TerminateJobObject transient failure");
+        }
+        treeGone = true;
+      },
+    };
+    await expect(
+      terminate(fakeExited.proc, () => false, {
+        isWindows: true,
+        windowsJob: retryingJob,
+        taskkill: async () => {
+          taskkillCalls += 1;
+          return { code: 0 };
+        },
+      }),
+    ).rejects.toThrow(/TerminateJobObject transient failure/);
+    expect(attempts).toBe(1);
+    expect(taskkillCalls).toBe(0);
+
+    await terminate(fakeExited.proc, () => false, {
+      isWindows: true,
+      windowsJob: retryingJob,
+      taskkill: async () => {
+        taskkillCalls += 1;
+        return { code: 0 };
+      },
+    });
+    expect(attempts).toBe(2);
+    expect(taskkillCalls).toBe(0);
+  });
+
+  test("Finding 2a: CommandTunnelAdapter enforces BOTH constructor and call-site expectedLocalPort pins in every conflict direction before spawning", async () => {
+    let spawnCount = 0;
+    const fake = createControlledFakeChild({ pid: 6201, exitOnTermDelayMs: 0 });
+    const guardedSpawn = (() => {
+      spawnCount += 1;
+      queueMicrotask(() => fake.stdout.write("https://dual-pin-cmd.example.test\n"));
+      return fake.proc;
+    }) as unknown as typeof spawn;
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      expectedLocalPort: 41001,
+      spawnImpl: guardedSpawn,
+      terminateOptions: { isWindows: false, termGraceMs: 50, killWaitMs: 50 },
+    });
+
+    // Conflict direction 1: localPort matches constructor pin (A) but violates caller pin (B).
+    await expect(
+      adapter.start({ localPort: 41001, expectedLocalPort: 41002, streamId: "s-conflict-a" }),
+    ).rejects.toThrow(/Refusing to tunnel port 41001.*only the guest-only listener port 41002/);
+
+    // Conflict direction 2: localPort matches caller pin (B) but violates constructor pin (A).
+    await expect(
+      adapter.start({ localPort: 41002, expectedLocalPort: 41002, streamId: "s-conflict-b" }),
+    ).rejects.toThrow(/Refusing to tunnel port 41002.*only the guest-only listener port 41001/);
+
+    // Conflict direction 3: localPort (C) violates both pins (A and B).
+    await expect(
+      adapter.start({ localPort: 41003, expectedLocalPort: 41002, streamId: "s-conflict-c" }),
+    ).rejects.toThrow(/Refusing to tunnel port 41003.*only the guest-only listener port 41001/);
+
+    // Must not have spawned on any conflicting call.
+    expect(spawnCount).toBe(0);
+
+    // Matching BOTH constructor pin (A) and caller pin (A) succeeds.
+    const handle = await adapter.start({
+      localPort: 41001,
+      expectedLocalPort: 41001,
+      streamId: "s-match-both",
+    });
+    expect(spawnCount).toBe(1);
+    expect(handle.publicUrl).toBe("https://dual-pin-cmd.example.test");
+    await handle.close();
+  });
+
+  test("Finding 2b: CloudflareTunnelAdapter enforces BOTH constructor and call-site expectedLocalPort pins in every conflict direction before spawning", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "pf-cf-dual-pin-"));
+    try {
+      const dummyBin = join(tempDir, process.platform === "win32" ? "cloudflared.exe" : "cloudflared");
+      writeFileSync(dummyBin, "#!/bin/sh\nexit 0\n");
+      chmodSync(dummyBin, 0o755);
+
+      let spawnCount = 0;
+      const fake = createControlledFakeChild({ pid: 6202, exitOnTermDelayMs: 0 });
+      const guardedSpawn = (() => {
+        spawnCount += 1;
+        queueMicrotask(() =>
+          fake.stderr.write("2026-01-01 INF | https://dual-pin-cf.trycloudflare.com |\n"),
+        );
+        return fake.proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: dummyBin,
+        expectedLocalPort: 42001,
+        spawnImpl: guardedSpawn,
+        terminateOptions: { termGraceMs: 50, killGraceMs: 50 },
+      });
+
+      // Conflict direction 1: localPort matches constructor pin (A) but violates caller pin (B).
+      await expect(
+        adapter.start({ localPort: 42001, expectedLocalPort: 42002, streamId: "s-cf-conflict-a" }),
+      ).rejects.toThrow(/Refusing to tunnel port 42001.*only the guest-only listener port 42002/);
+
+      // Conflict direction 2: localPort matches caller pin (B) but violates constructor pin (A).
+      await expect(
+        adapter.start({ localPort: 42002, expectedLocalPort: 42002, streamId: "s-cf-conflict-b" }),
+      ).rejects.toThrow(/Refusing to tunnel port 42002.*only the guest-only listener port 42001/);
+
+      // Conflict direction 3: localPort (C) violates both pins (A and B).
+      await expect(
+        adapter.start({ localPort: 42003, expectedLocalPort: 42002, streamId: "s-cf-conflict-c" }),
+      ).rejects.toThrow(/Refusing to tunnel port 42003.*only the guest-only listener port 42001/);
+
+      // Single-pin mismatch when caller omits expectedLocalPort.
+      await expect(
+        adapter.start({ localPort: 42002, streamId: "s-cf-ctor-only" }),
+      ).rejects.toThrow(/Refusing to tunnel port 42002.*only the guest-only listener port 42001/);
+
+      // Single-pin mismatch when constructor omits expectedLocalPort.
+      const callerOnlyAdapter = new CloudflareTunnelAdapter({
+        binaryPath: dummyBin,
+        spawnImpl: guardedSpawn,
+      });
+      await expect(
+        callerOnlyAdapter.start({
+          localPort: 42001,
+          expectedLocalPort: 42002,
+          streamId: "s-cf-call-only",
+        }),
+      ).rejects.toThrow(/Refusing to tunnel port 42001.*only the guest-only listener port 42002/);
+
+      expect(spawnCount).toBe(0);
+
+      // Matching BOTH constructor pin (A) and caller pin (A) succeeds.
+      const handle = await adapter.start({
+        localPort: 42001,
+        expectedLocalPort: 42001,
+        streamId: "s-cf-match-both",
+      });
+      expect(spawnCount).toBe(1);
+      expect(handle.publicUrl).toBe("https://dual-pin-cf.trycloudflare.com");
+      await handle.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

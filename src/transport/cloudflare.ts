@@ -75,6 +75,24 @@ function assertValidLocalPort(port: number): void {
   }
 }
 
+function assertAllowedLocalPort(
+  localPort: number,
+  constructorExpectedPort: number | undefined,
+  callExpectedPort: number | undefined,
+): void {
+  assertValidLocalPort(localPort);
+  if (constructorExpectedPort !== undefined && localPort !== constructorExpectedPort) {
+    throw new Error(
+      `Refusing to tunnel port ${localPort}: only the guest-only listener port ${constructorExpectedPort} may be exposed.`,
+    );
+  }
+  if (callExpectedPort !== undefined && localPort !== callExpectedPort) {
+    throw new Error(
+      `Refusing to tunnel port ${localPort}: only the guest-only listener port ${callExpectedPort} may be exposed.`,
+    );
+  }
+}
+
 export interface CloudflareTunnelOptions {
   /** Explicit path to cloudflared binary. Falls back to `.peekfeed/bin/cloudflared` and `PATH`. */
   binaryPath?: string;
@@ -530,13 +548,11 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     signal?: AbortSignal;
     onSpawnedCleanup?: (cleanup: () => Promise<void>) => void;
   }): Promise<TransportHandle> {
-    assertValidLocalPort(params.localPort);
-    const expectedPort = this.options.expectedLocalPort ?? params.expectedLocalPort;
-    if (expectedPort !== undefined && params.localPort !== expectedPort) {
-      throw new Error(
-        `Refusing to tunnel port ${params.localPort}: only the guest-only listener port ${expectedPort} may be exposed.`,
-      );
-    }
+    assertAllowedLocalPort(
+      params.localPort,
+      this.options.expectedLocalPort,
+      params.expectedLocalPort,
+    );
     if (params.signal?.aborted) {
       throw createAbortError(params.signal.reason);
     }
