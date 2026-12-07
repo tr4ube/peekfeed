@@ -329,6 +329,28 @@ export class PathSourceBlocklist {
     return false;
   }
 
+  private isBlockedRelativeToAnchor(candidatePath: string, anchor: string): boolean {
+    // Check raw prefix-stripped relative tail first so dot-segment traversal through a denied
+    // workspace-relative directory (e.g. `<ws>/private/../public/ok.txt`) stays blocked.
+    const normCandidate = normalizePathForMatch(candidatePath);
+    const normAnchor = normalizePathForMatch(anchor);
+    const anchorPrefix = normAnchor === "/" ? "/" : `${normAnchor}/`;
+    if (normCandidate.startsWith(anchorPrefix)) {
+      const rawRel = normCandidate.slice(anchorPrefix.length);
+      if (rawRel.length > 0 && this.isBlockedRawPath(rawRel)) {
+        return true;
+      }
+    }
+    // Also check the lexically resolved relative path (e.g. `<ws>/sub/../private/link.txt`).
+    if (isWithin(anchor, candidatePath)) {
+      const rel = relative(anchor, candidatePath);
+      if (rel.length > 0 && this.isBlockedRawPath(rel)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Resolves the effective base path for relative path fields on `event` (combining
    * `event.context.repoPath` with the pipeline's `workspaceRoot` when applicable).
@@ -378,11 +400,21 @@ export class PathSourceBlocklist {
     }
 
     // (b) Anchored & lexically resolved path (preserve exact raw spelling; never trim away filenames).
-    const hasBase = typeof basePath === "string" && basePath.length > 0;
+    // When `basePath` is omitted, fall back to `this.workspaceRoot` so direct calls to
+    // `isBlockedPath(relPath)` / `containsBlockedPathReference(...)` still resolve relative symlinks.
+    const effectiveBasePath =
+      typeof basePath === "string" && basePath.length > 0
+        ? !isAbsolutePathSpelling(basePath) && this.workspaceRoot
+          ? isLocalAbsoluteFsPath(this.workspaceRoot)
+            ? joinPreservingSegments(this.workspaceRoot, basePath)
+            : joinLexicalForBlocklist(this.workspaceRoot, basePath)
+          : basePath
+        : this.workspaceRoot;
+    const hasBase = typeof effectiveBasePath === "string" && effectiveBasePath.length > 0;
     const isAbs = isAbsolutePathSpelling(filePath);
     let lexicalCandidate: string | null = null;
     if (!isAbs && hasBase) {
-      const anchored = joinLexicalForBlocklist(basePath, filePath);
+      const anchored = joinLexicalForBlocklist(effectiveBasePath, filePath);
       lexicalCandidate = resolvePathForMatch(normalizeLocalFsPath(anchored)) ?? anchored;
       if (this.isBlockedRawPath(lexicalCandidate)) {
         return true;
@@ -404,7 +436,7 @@ export class PathSourceBlocklist {
       }
     }
 
-    // (c) Canonical destination on disk (resolving symlinks and existing ancestors).
+    // (c) Lexical workspace-relative & canonical on-disk checks (resolving symlinks and ancestors).
     const fsTargets: string[] = [];
     const addFsTarget = (candidate: string): void => {
       const normalized = normalizeLocalFsPath(candidate);
@@ -414,14 +446,14 @@ export class PathSourceBlocklist {
     };
     if (isLocalAbsoluteFsPath(filePath)) {
       addFsTarget(filePath);
-    } else if (!isAbs && hasBase && isLocalAbsoluteFsPath(basePath)) {
-      addFsTarget(joinPreservingSegments(basePath, filePath));
+    } else if (!isAbs && hasBase && isLocalAbsoluteFsPath(effectiveBasePath)) {
+      addFsTarget(joinPreservingSegments(effectiveBasePath, filePath));
     }
     if (trimmed.length > 0 && trimmed !== filePath) {
       if (isLocalAbsoluteFsPath(trimmed)) {
         addFsTarget(trimmed);
-      } else if (!isAbsolutePathSpelling(trimmed) && hasBase && isLocalAbsoluteFsPath(basePath)) {
-        addFsTarget(joinPreservingSegments(basePath, trimmed));
+      } else if (!isAbsolutePathSpelling(trimmed) && hasBase && isLocalAbsoluteFsPath(effectiveBasePath)) {
+        addFsTarget(joinPreservingSegments(effectiveBasePath, trimmed));
       }
     }
     if (lexicalCandidate && isLocalAbsoluteFsPath(lexicalCandidate)) {
@@ -432,8 +464,8 @@ export class PathSourceBlocklist {
     if (this.workspaceRoot && isLocalAbsoluteFsPath(this.workspaceRoot)) {
       anchorCandidates.push(normalizeLocalFsPath(this.workspaceRoot));
     }
-    if (hasBase && isLocalAbsoluteFsPath(basePath)) {
-      const normalizedBase = normalizeLocalFsPath(basePath);
+    if (hasBase && isLocalAbsoluteFsPath(effectiveBasePath)) {
+      const normalizedBase = normalizeLocalFsPath(effectiveBasePath);
       if (!anchorCandidates.includes(normalizedBase)) {
         anchorCandidates.push(normalizedBase);
       }
@@ -460,6 +492,42 @@ export class PathSourceBlocklist {
     };
 
     for (const fsTarget of fsTargets) {
+      // Check workspace-relative deny patterns BEFORE symlink resolution so an absolute path
+      // inside a denied workspace-relative prefix (e.g. `<ws>/private/link-to-benign.txt`)
+      // is blocked even if the symlink points to a benign file outside `private/`.
+      if (anchorCandidates.length > 0) {
+        for (const anchor of anchorCandidates) {
+          if (this.isBlockedRelativeToAnchor(fsTarget, anchor)) {
+            return true;
+          }
+        }
+        const anchorInfo = getCanonicalAnchors();
+        if (anchorInfo.blockedByError) {
+          return true;
+        }
+        for (const canonicalAnchor of anchorInfo.anchors) {
+          if (this.isBlockedRelativeToAnchor(fsTarget, canonicalAnchor)) {
+            return true;
+          }
+        }
+        const parentDir = dirname(fsTarget);
+        const leafName = basename(fsTarget);
+        if (parentDir !== fsTarget && leafName !== "" && leafName !== "." && leafName !== "..") {
+          const parentResult = tryCanonicalizeForBlocklist(parentDir, this.fsOps);
+          if (parentResult.blockedByError) {
+            return true;
+          }
+          for (const canonicalParent of parentResult.canonicalPaths) {
+            const unfollowedLeaf = join(canonicalParent, leafName);
+            for (const canonicalAnchor of anchorInfo.anchors) {
+              if (this.isBlockedRelativeToAnchor(unfollowedLeaf, canonicalAnchor)) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+
       const { canonicalPaths, blockedByError } = tryCanonicalizeForBlocklist(fsTarget, this.fsOps);
       if (blockedByError) {
         return true;
@@ -474,11 +542,8 @@ export class PathSourceBlocklist {
             return true;
           }
           for (const canonicalAnchor of anchorInfo.anchors) {
-            if (isWithin(canonicalAnchor, canonical)) {
-              const rel = relative(canonicalAnchor, canonical);
-              if (rel.length > 0 && this.isBlockedRawPath(rel)) {
-                return true;
-              }
+            if (this.isBlockedRelativeToAnchor(canonical, canonicalAnchor)) {
+              return true;
             }
           }
         }

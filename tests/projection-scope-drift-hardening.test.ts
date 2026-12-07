@@ -1109,10 +1109,15 @@ describe("verifyEventWorkspaceContainment hardening", () => {
     });
 
     // Relative event.context.repoPath (including symlinks and dot segments) resolves relative to workspace.
+    const nestedDotRepoPath = `packages${sep}nested${sep}..`;
+    const nestedSubDotRepoPath = `packages${sep}nested${sep}..${sep}sub`;
+    expect(nestedDotRepoPath.replaceAll("\\", "/")).toContain("/nested/..");
+    expect(nestedSubDotRepoPath.replaceAll("\\", "/")).toContain("/nested/../");
     for (const relRepoPath of [
       join("packages", "sub"),
       join("packages", "link-sub"),
-      join("packages", "nested", ".."),
+      nestedDotRepoPath,
+      nestedSubDotRepoPath,
     ]) {
       expect(verifyEventWorkspaceContainment(makeSubMsg("escape/secret.png", relRepoPath), workspace)).toEqual({
         allowed: false,
@@ -3093,9 +3098,12 @@ describe("Astra security & correctness regression hardening", () => {
     symlinkSync(envFile, join(tmpWs, "link-to-env"));
 
     const dblLink = `/${join(tmpWs, "link-to-env")}`;
-    const dblTraversalLink = `/${join(tmpWs, "sub", "..", "link-to-env")}`;
+    const dblTraversalLink = `/${tmpWs}/sub/../link-to-env`;
     const dblSafe = `/${join(tmpWs, "safe.txt")}`;
     expect(dblLink.startsWith("//")).toBe(true);
+    expect(dblTraversalLink.startsWith("//")).toBe(true);
+    expect(dblTraversalLink).toContain("/sub/../");
+    expect(dblTraversalLink).not.toBe(dblLink);
     expect(dblSafe.startsWith("//")).toBe(true);
 
     const blocklist = new PathSourceBlocklist({ workspaceRoot: tmpWs });
@@ -3277,5 +3285,280 @@ describe("Astra security & correctness regression hardening", () => {
     expect(envEvent.payload.attachments![0]!.mimeType).toBe("application/octet-stream");
     expect(envEvent.redactions.categories).toContain("env_literal");
     expect(JSON.stringify(envEvent)).not.toContain(synthEnv);
+  });
+
+  test("17. POSIX double-slash project filter (//...) enforces on-disk canonical containment across preview and ingest", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const ws = mkdtempSync(join(realpathSync(tmpdir()), "pf-posix-dbl-scope-"));
+    tempDirs.push(ws);
+
+    const projectA = join(ws, "project-a");
+    const projectASub = join(projectA, "sub");
+    const projectB = join(ws, "project-b");
+    mkdirSync(projectASub, { recursive: true });
+    mkdirSync(projectB, { recursive: true });
+
+    const siblingSecret = join(projectB, "secret.txt");
+    const inProjectSafe = join(projectA, "safe.txt");
+    writeFileSync(siblingSecret, "sibling-project-secret\n");
+    writeFileSync(inProjectSafe, "in-project-safe\n");
+    symlinkSync(siblingSecret, join(projectA, "link-to-sibling.txt"));
+    symlinkSync(projectB, join(projectA, "link-to-sibling-dir"));
+
+    const dblProjectA = `/${projectA}`;
+    const dblEscapeFile = `/${projectA}/link-to-sibling.txt`;
+    const dblTraversalEscape = `/${projectA}/sub/../link-to-sibling.txt`;
+    const dblSafeFile = `/${projectA}/safe.txt`;
+    expect(dblProjectA.startsWith("//")).toBe(true);
+    expect(dblEscapeFile.startsWith("//")).toBe(true);
+    expect(dblTraversalEscape.startsWith("//")).toBe(true);
+    expect(dblTraversalEscape).toContain("/sub/../");
+
+    const dblScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: dblProjectA },
+    };
+
+    expect(isPathWithin(dblEscapeFile, dblProjectA)).toBe(false);
+    expect(isPathWithin(dblTraversalEscape, dblProjectA)).toBe(false);
+    expect(isPathWithin("link-to-sibling.txt", dblProjectA, dblProjectA)).toBe(false);
+    expect(isPathWithin("link-to-sibling-dir/secret.txt", dblProjectA, dblProjectA)).toBe(false);
+    expect(isPathWithin(dblSafeFile, dblProjectA)).toBe(true);
+    expect(isPathWithin("safe.txt", dblProjectA, dblProjectA)).toBe(true);
+
+    const escapeAbsEvent: RawAgentEvent = {
+      id: "dbl-scope-esc-abs",
+      ts: 100,
+      kind: "file_change",
+      filePath: dblEscapeFile,
+      changeType: "modify",
+    };
+    const escapeTraversalEvent: RawAgentEvent = {
+      id: "dbl-scope-esc-trav",
+      ts: 101,
+      kind: "file_change",
+      filePath: dblTraversalEscape,
+      changeType: "modify",
+    };
+    const escapeRelEvent: RawAgentEvent = {
+      id: "dbl-scope-esc-rel",
+      ts: 102,
+      kind: "message",
+      role: "assistant",
+      text: "Sibling attachment",
+      context: { repoPath: dblProjectA },
+      attachments: [
+        {
+          id: "att-dbl-esc",
+          name: "secret.txt",
+          mimeType: "text/plain",
+          kind: "file",
+          sourcePath: "link-to-sibling-dir/secret.txt",
+        },
+      ],
+    };
+    const safeAbsEvent: RawAgentEvent = {
+      id: "dbl-scope-safe",
+      ts: 103,
+      kind: "file_change",
+      filePath: dblSafeFile,
+      changeType: "modify",
+    };
+
+    for (const ev of [escapeAbsEvent, escapeTraversalEvent, escapeRelEvent]) {
+      expect(evaluateScope(ev, dblScope)).toEqual({ allowed: false, reason: "repo_mismatch" });
+    }
+    expect(evaluateScope(safeAbsEvent, dblScope)).toEqual({ allowed: true });
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: dblScope,
+      clock: () => 1_000,
+    });
+    for (const ev of [escapeAbsEvent, escapeTraversalEvent, escapeRelEvent]) {
+      expect(session.previewEvent(ev)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+      expect(session.ingest(ev)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    }
+    expect(session.previewEvent(safeAbsEvent).status).toBe("emitted");
+    expect(session.ingest(safeAbsEvent).status).toBe("emitted");
+  });
+
+  test("18. blocklist direct isBlockedPath and containsBlockedPathReference fall back to workspaceRoot when basePath is omitted", () => {
+    if (sep !== "/") {
+      return;
+    }
+    const ws = createFixtureDir();
+    const envFile = join(ws, ".env");
+    const safeFile = join(ws, "safe.txt");
+    writeFileSync(envFile, "SYNTH_DIRECT_SECRET=1\n");
+    writeFileSync(safeFile, "safe content\n");
+    symlinkSync(envFile, join(ws, "rel-link"));
+
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: ws });
+
+    expect(blocklist.isBlockedPath("rel-link")).toBe(true);
+    expect(blocklist.isBlockedPath("  rel-link  ")).toBe(true);
+    expect(blocklist.containsBlockedPathReference("cat rel-link")).toBe(true);
+    expect(blocklist.containsBlockedPathReference('cat "rel-link"')).toBe(true);
+    expect(blocklist.isBlockedPath("safe.txt")).toBe(false);
+    expect(blocklist.containsBlockedPathReference("cat safe.txt")).toBe(false);
+  });
+
+  test("19. workspace-relative deny patterns (private/**) block lexical paths inside private/ even when symlinks point to benign files", () => {
+    if (sep !== "/") {
+      return;
+    }
+    const ws = createFixtureDir();
+    const privateDir = join(ws, "private");
+    const publicDir = join(ws, "public");
+    const subDir = join(ws, "sub");
+    mkdirSync(privateDir, { recursive: true });
+    mkdirSync(publicDir, { recursive: true });
+    mkdirSync(subDir, { recursive: true });
+
+    const publicReadme = join(publicDir, "readme.txt");
+    writeFileSync(publicReadme, "benign readme\n");
+    const privateLinkToBenign = join(privateDir, "link-to-benign.txt");
+    symlinkSync(publicReadme, privateLinkToBenign);
+
+    const traversalToPrivateLink = `${ws}/sub/../private/link-to-benign.txt`;
+    expect(traversalToPrivateLink).toContain("/sub/../");
+
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns: ["private/**"],
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns: ["private/**"] },
+    });
+
+    expect(blocklist.isBlockedPath("private/link-to-benign.txt")).toBe(true);
+    expect(blocklist.isBlockedPath(privateLinkToBenign)).toBe(true);
+    expect(blocklist.isBlockedPath(traversalToPrivateLink)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(blocklist.isBlockedPath(`/${privateLinkToBenign}`)).toBe(true);
+    }
+    expect(blocklist.containsBlockedPathReference(`cat ${privateLinkToBenign}`)).toBe(true);
+    expect(blocklist.isBlockedPath(publicReadme)).toBe(false);
+    expect(blocklist.isBlockedPath("public/readme.txt")).toBe(false);
+
+    expect(
+      pipeline.project(
+        { id: "priv-lex-fc", ts: 1, kind: "file_change", filePath: privateLinkToBenign, changeType: "modify" },
+        1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      pipeline.project(
+        { id: "pub-benign-fc", ts: 2, kind: "file_change", filePath: publicReadme, changeType: "modify" },
+        2,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ).status,
+    ).toBe("emitted");
+  });
+
+  test("20. absolute project filter with workspaceRoot anchors relative event repoPath and target paths", () => {
+    const virtualScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "/ws/app" },
+    };
+    const inAppEvent: RawAgentEvent = {
+      id: "abs-filter-rel-repo-ok",
+      ts: 100,
+      kind: "file_change",
+      filePath: "src/main.ts",
+      changeType: "modify",
+      context: { repoPath: "app" },
+    };
+    const inAppContextOnly: RawAgentEvent = {
+      id: "abs-filter-rel-repo-msg",
+      ts: 101,
+      kind: "message",
+      role: "assistant",
+      text: "Working in app",
+      context: { repoPath: "app" },
+    };
+    const otherRepoEvent: RawAgentEvent = {
+      id: "abs-filter-rel-repo-other",
+      ts: 102,
+      kind: "file_change",
+      filePath: "src/main.ts",
+      changeType: "modify",
+      context: { repoPath: "other" },
+    };
+    const escapingRelTarget: RawAgentEvent = {
+      id: "abs-filter-rel-repo-escape",
+      ts: 103,
+      kind: "file_change",
+      filePath: "../other/secret.ts",
+      changeType: "modify",
+      context: { repoPath: "app" },
+    };
+
+    expect(evaluateScope(inAppEvent, virtualScope, { workspaceRoot: "/ws" })).toEqual({ allowed: true });
+    expect(evaluateScope(inAppContextOnly, virtualScope, { workspaceRoot: "/ws" })).toEqual({ allowed: true });
+    expect(evaluateScope(otherRepoEvent, virtualScope, { workspaceRoot: "/ws" })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+    expect(evaluateScope(escapingRelTarget, virtualScope, { workspaceRoot: "/ws" })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+
+    const virtualSession = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      workspaceRoot: "/ws",
+      scope: virtualScope,
+      clock: () => 1_000,
+    });
+    expect(virtualSession.previewEvent(inAppEvent).status).toBe("emitted");
+    expect(virtualSession.ingest(inAppEvent).status).toBe("emitted");
+    expect(virtualSession.ingest(inAppContextOnly).status).toBe("emitted");
+    expect(virtualSession.previewEvent(otherRepoEvent)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    expect(virtualSession.ingest(otherRepoEvent)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    expect(virtualSession.ingest(escapingRelTarget)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+
+    // On-disk canonical containment also applies when workspaceRoot and /ws/app exist on disk.
+    if (sep === "/") {
+      const ws = createFixtureDir();
+      const appDir = join(ws, "app");
+      const otherDir = join(ws, "other");
+      mkdirSync(join(appDir, "src"), { recursive: true });
+      mkdirSync(otherDir, { recursive: true });
+      writeFileSync(join(appDir, "src", "main.ts"), "export const ok = true;\n");
+      writeFileSync(join(otherDir, "secret.ts"), "export const secret = true;\n");
+      symlinkSync(join(otherDir, "secret.ts"), join(appDir, "escape.ts"));
+
+      const diskSession = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        workspaceRoot: ws,
+        scope: {
+          kind: "project",
+          cutoff: { mode: "all" },
+          filter: { repoPath: join(ws, "app") },
+        },
+        clock: () => 1_000,
+      });
+
+      expect(diskSession.previewEvent(inAppEvent).status).toBe("emitted");
+      expect(diskSession.ingest(inAppEvent).status).toBe("emitted");
+      expect(
+        diskSession.ingest({
+          id: "abs-filter-disk-symlink-escape",
+          ts: 104,
+          kind: "file_change",
+          filePath: "escape.ts",
+          changeType: "modify",
+          context: { repoPath: "app" },
+        }),
+      ).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    }
   });
 });
