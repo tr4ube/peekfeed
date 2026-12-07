@@ -1230,6 +1230,9 @@ const PICKER_SCRIPT = `
     let activeShareRequestSeq = 0;
     const sessionsReadTimeouts = new Set();
     let sessionsRequestSeq = 0;
+    let activeSessionsFetch = null;
+    let lastCompletedSessionsSeq = 0;
+    let lastCompletedSessionsOk = false;
     const consentsReadTimeouts = new Set();
     let consentsRequestSeq = 0;
     let sessionBearer = "";
@@ -1569,6 +1572,7 @@ const PICKER_SCRIPT = `
 
     function invalidateSessionReads(reason) {
       sessionsRequestSeq += 1;
+      activeSessionsFetch = null;
       for (const reqTimeout of Array.from(sessionsReadTimeouts)) {
         sessionsReadTimeouts.delete(reqTimeout);
         activeReadTimeouts.delete(reqTimeout);
@@ -2609,33 +2613,67 @@ const PICKER_SCRIPT = `
       const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Sessions fetch");
       activeReadTimeouts.add(reqTimeout);
       sessionsReadTimeouts.add(reqTimeout);
-      try {
-        const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
-        const isCurrentRead = () =>
-          authState === "ready" && !reqTimeout.isAborted() && reqSeq === sessionsRequestSeq;
-        const res = await reqTimeout.race(
-          authenticatedFetch("/api/launcher/sessions", fetchOpts, false, isCurrentRead),
-        );
-        if (!res || authState !== "ready" || reqTimeout.isAborted() || reqSeq !== sessionsRequestSeq) return false;
-        if (!res.ok) {
-          showBanner("セッション一覧の取得に失敗しました (" + res.status + ")", "error");
+      const entry = { seq: reqSeq, promise: null };
+      activeSessionsFetch = entry;
+      const run = (async () => {
+        let ok = false;
+        try {
+          const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
+          const isCurrentRead = () =>
+            authState === "ready" && !reqTimeout.isAborted() && reqSeq === sessionsRequestSeq;
+          const res = await reqTimeout.race(
+            authenticatedFetch("/api/launcher/sessions", fetchOpts, false, isCurrentRead),
+          );
+          if (!res || authState !== "ready" || reqTimeout.isAborted() || reqSeq !== sessionsRequestSeq) return false;
+          if (!res.ok) {
+            showBanner("セッション一覧の取得に失敗しました (" + res.status + ")", "error");
+            return false;
+          }
+          const data = await reqTimeout.race(res.json());
+          if (authState !== "ready" || reqTimeout.isAborted() || reqSeq !== sessionsRequestSeq) return false;
+          reconcilePinnedSelection(data);
+          renderAll();
+          ok = true;
+          return true;
+        } catch {
+          if (authState === "ready" && reqSeq === sessionsRequestSeq && (!reqTimeout.isAborted() || reqTimeout.isTimedOut())) {
+            showBanner("ローカルサーバーに接続できませんでした", "error");
+          }
           return false;
+        } finally {
+          sessionsReadTimeouts.delete(reqTimeout);
+          activeReadTimeouts.delete(reqTimeout);
+          reqTimeout.cleanup();
+          if (reqSeq >= lastCompletedSessionsSeq && (ok || reqSeq === sessionsRequestSeq)) {
+            lastCompletedSessionsSeq = reqSeq;
+            lastCompletedSessionsOk = ok;
+          }
+          if (activeSessionsFetch === entry) {
+            activeSessionsFetch = null;
+          }
         }
-        const data = await reqTimeout.race(res.json());
-        if (authState !== "ready" || reqTimeout.isAborted() || reqSeq !== sessionsRequestSeq) return false;
-        reconcilePinnedSelection(data);
-        renderAll();
-        return true;
-      } catch {
-        if (authState === "ready" && reqSeq === sessionsRequestSeq && (!reqTimeout.isAborted() || reqTimeout.isTimedOut())) {
-          showBanner("ローカルサーバーに接続できませんでした", "error");
+      })();
+      entry.promise = run;
+      return run;
+    }
+
+    async function refreshSessionsForBind(expectedBindGen) {
+      if (authState !== "ready" || bindGeneration !== expectedBindGen) return false;
+      const minSeq = sessionsRequestSeq + 1;
+      let ok = await fetchSessions();
+      while (authState === "ready" && bindGeneration === expectedBindGen) {
+        if (ok) return true;
+        const current = activeSessionsFetch;
+        if (current && current.seq >= minSeq && current.promise) {
+          ok = await current.promise;
+          continue;
+        }
+        if (lastCompletedSessionsSeq >= minSeq && lastCompletedSessionsSeq === sessionsRequestSeq) {
+          return lastCompletedSessionsOk;
         }
         return false;
-      } finally {
-        sessionsReadTimeouts.delete(reqTimeout);
-        activeReadTimeouts.delete(reqTimeout);
-        reqTimeout.cleanup();
       }
+      return false;
     }
 
     async function fetchConsents() {
@@ -3071,7 +3109,7 @@ const PICKER_SCRIPT = `
             const staleGen = bindGeneration;
             nonceStatusText = "セッション一覧の有効期限が切れました。最新の一覧を取得しています...";
             renderAll();
-            const refreshed = await fetchSessions();
+            const refreshed = await refreshSessionsForBind(staleGen);
             if (authState !== "ready" || bindGeneration !== staleGen) return;
             nonceStatusText = refreshed
               ? "セッション一覧を更新しました。一覧から選択するか、再度コマンドを発行してください。"
@@ -3135,7 +3173,7 @@ const PICKER_SCRIPT = `
               ? findSessionByExactPin(matchedPin, matchedIdentityHash)
               : null;
           if (!matchedSession) {
-            const refreshed = await fetchSessions();
+            const refreshed = await refreshSessionsForBind(matchGen);
             if (authState !== "ready" || bindGeneration !== matchGen) return;
             if (refreshed) {
               matchedSession = findSessionByPinOrIdentity(matchedPin, matchedIdentityHash);

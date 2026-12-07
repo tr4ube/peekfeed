@@ -18,6 +18,7 @@ import {
   type RawAgentEvent,
   type ProjectedAttachment,
   type RedactionCategory,
+  type RedactionReport,
   type SharedStream,
   type StreamFreshness,
   type StreamLifecycleState,
@@ -315,6 +316,60 @@ export function sanitizeProjectedEventForDisclosure(
     return applyPiiRedactionToProjectedEvent(result);
   }
   return result;
+}
+
+function cloneProjectedStreamEvent(event: ProjectedStreamEvent): ProjectedStreamEvent {
+  const redactions: RedactionReport = {
+    count: event.redactions.count,
+    categories: [...event.redactions.categories],
+  };
+  switch (event.kind) {
+    case "goal_update":
+      return {
+        ...event,
+        payload: { ...event.payload },
+        redactions,
+      };
+    case "activity":
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          suppressedFields: [...event.payload.suppressedFields],
+        },
+        redactions,
+      };
+    case "file_change":
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          suppressedFields: [...event.payload.suppressedFields],
+        },
+        redactions,
+      };
+    case "chat":
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          speaker: { ...event.payload.speaker },
+          ...(event.payload.attachments !== undefined
+            ? { attachments: event.payload.attachments.map((att) => ({ ...att })) }
+            : {}),
+        },
+        redactions,
+      };
+    case "subagent_summary":
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          touchedFiles: [...event.payload.touchedFiles],
+        },
+        redactions,
+      };
+  }
 }
 
 export interface StoredAttachment {
@@ -1070,9 +1125,9 @@ export class SharedStreamSession {
       if (!isProjectedEventVisibleForDisclosure(event, level)) {
         continue;
       }
-      const sanitized = this.sanitizeRetainedEvent(event);
-      if (JSON.stringify(sanitized.payload).toLowerCase().includes(needle)) {
-        matches.push(sanitized);
+      const cached = this.getCachedSanitizedRetainedEvent(event);
+      if (JSON.stringify(cached.payload).toLowerCase().includes(needle)) {
+        matches.push(cloneProjectedStreamEvent(cached));
       }
     }
     return matches;
@@ -1080,7 +1135,7 @@ export class SharedStreamSession {
 
   // --- Internal helpers ---
 
-  private sanitizeRetainedEvent(event: ProjectedStreamEvent): ProjectedStreamEvent {
+  private getCachedSanitizedRetainedEvent(event: ProjectedStreamEvent): ProjectedStreamEvent {
     if (this.sanitizedEventCacheRevision !== this.disclosureRevision) {
       this.sanitizedEventCache = new WeakMap();
       this.sanitizedEventCacheRevision = this.disclosureRevision;
@@ -1097,6 +1152,10 @@ export class SharedStreamSession {
     );
     this.sanitizedEventCache.set(event, sanitized);
     return sanitized;
+  }
+
+  private sanitizeRetainedEvent(event: ProjectedStreamEvent): ProjectedStreamEvent {
+    return cloneProjectedStreamEvent(this.getCachedSanitizedRetainedEvent(event));
   }
 
   private findRetainedEventBySeq(seq: number): ProjectedStreamEvent | undefined {

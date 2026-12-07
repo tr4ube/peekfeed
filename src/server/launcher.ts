@@ -103,6 +103,8 @@ export interface LauncherServerOptions {
   bindTtlMs?: number;
   /** Optional filesystem ops override for bind tail scans in deterministic synthetic tests. */
   bindScanFsOps?: BindScanFsOps;
+  /** Optional clock override for deterministic synthetic tests (default Date.now). */
+  now?: () => number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
   onShareStarted?: (info: ActiveShareSummary) => void;
@@ -569,6 +571,7 @@ export class PeekfeedLauncherServer {
   private readonly bindTtlMs: number;
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
+  private readonly now: () => number;
 
   private server?: Server;
   private boundPort = 0;
@@ -627,6 +630,7 @@ export class PeekfeedLauncherServer {
     this.bindTtlMs = options.bindTtlMs ?? BIND_TTL_MS;
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
+    this.now = options.now ?? Date.now;
     this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
 
@@ -640,7 +644,7 @@ export class PeekfeedLauncherServer {
 
   private mintBootstrapToken(): { token: string; expiresAt: number } {
     const token = randomBytes(32).toString("hex");
-    const expiresAt = Date.now() + this.bootstrapTtlMs;
+    const expiresAt = this.now() + this.bootstrapTtlMs;
     this.activeBootstrapHash = sha256Buf(token);
     this.activeBootstrapExpiresAt = expiresAt;
     this.activeBootstrapUsed = false;
@@ -650,7 +654,7 @@ export class PeekfeedLauncherServer {
 
   private mintSessionBearer(): { sessionBearer: string; expiresAt: number } {
     const sessionBearer = randomBytes(32).toString("hex");
-    const expiresAt = Date.now() + SESSION_BEARER_TTL_MS;
+    const expiresAt = this.now() + SESSION_BEARER_TTL_MS;
     this.activeSessionBearerHash = sha256Buf(sessionBearer);
     this.activeSessionBearerExpiresAt = expiresAt;
     return { sessionBearer, expiresAt };
@@ -658,7 +662,7 @@ export class PeekfeedLauncherServer {
 
   private isValidSessionBearer(token: string | undefined): boolean {
     if (!token || !this.activeSessionBearerHash) return false;
-    if (Date.now() > this.activeSessionBearerExpiresAt) {
+    if (this.now() > this.activeSessionBearerExpiresAt) {
       this.activeSessionBearerHash = undefined;
       this.activeSessionBearerExpiresAt = 0;
       return false;
@@ -685,7 +689,7 @@ export class PeekfeedLauncherServer {
           return;
         }
         this.boundPort = address.port;
-        this.activeBootstrapExpiresAt = Date.now() + this.bootstrapTtlMs;
+        this.activeBootstrapExpiresAt = this.now() + this.bootstrapTtlMs;
 
         if (!this.options.disableControlFile) {
           try {
@@ -696,7 +700,7 @@ export class PeekfeedLauncherServer {
               localUrl: this.localUrl,
               controlSecret: this.controlSecret,
               workspaceDir: this.canonicalWorkspaceDir,
-              startedAt: Date.now(),
+              startedAt: this.now(),
             });
             this.controlFilePath = path;
           } catch (err) {
@@ -793,7 +797,7 @@ export class PeekfeedLauncherServer {
     return createHmac("sha256", this.pinSecret).update(payload).digest("hex").slice(0, 32);
   }
 
-  private pruneExpiredState(now = Date.now()): void {
+  private pruneExpiredState(now = this.now()): void {
     this.snapshotGenerations = this.snapshotGenerations
       .filter((gen) => now - gen.createdAt <= this.pinTtlMs)
       .slice(-MAX_PIN_GENERATIONS);
@@ -848,7 +852,7 @@ export class PeekfeedLauncherServer {
       consentStore: this.consentStore,
     });
     const analyzed = analyzeDiscoveredSessions(rawSessions);
-    const now = Date.now();
+    const now = this.now();
 
     const identities = analyzed.sessions.map((s) => this.computeIdentityHash(s));
     const signature = JSON.stringify({
@@ -906,9 +910,19 @@ export class PeekfeedLauncherServer {
     };
   }
 
+  private isSnapshotPinActive(pin: string, now = this.now()): boolean {
+    this.pruneExpiredState(now);
+    for (let i = this.snapshotGenerations.length - 1; i >= 0; i -= 1) {
+      if (this.snapshotGenerations[i]!.entries.has(pin)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private findActiveBindCandidate(
     target: PinnedCandidate,
-    now = Date.now(),
+    now = this.now(),
   ): { candidate: PinnedCandidate; pinRefreshed: boolean } | undefined {
     this.pruneExpiredState(now);
     for (let i = this.snapshotGenerations.length - 1; i >= 0; i -= 1) {
@@ -942,7 +956,6 @@ export class PeekfeedLauncherServer {
     nonce: string,
     record: ActiveBindRecord,
     target: PinnedCandidate,
-    now: number,
   ): Promise<
     | { status: "ok"; candidate: PinnedCandidate; pinRefreshed: boolean }
     | { status: "consent_revoked" }
@@ -950,14 +963,47 @@ export class PeekfeedLauncherServer {
     | { status: "expired" }
     | { status: "stale" }
   > {
-    const existing = this.findActiveBindCandidate(target, now);
+    const checkNonceValid = (now: number): "ok" | "expired" | "stale" => {
+      if (record.expiresAt <= now) {
+        if (this.activeBinds.get(nonce) === record) {
+          this.activeBinds.delete(nonce);
+        }
+        this.pruneExpiredState(now);
+        return "expired";
+      }
+      if (this.activeBinds.get(nonce) !== record) {
+        return "stale";
+      }
+      return "ok";
+    };
+
+    // Recheck both nonce and pin expiration with a fresh timestamp AFTER the candidate scan
+    // so the fast path can never return an already-expired pin or nonce.
+    const postScanNow = this.now();
+    const preFastStatus = checkNonceValid(postScanNow);
+    if (preFastStatus !== "ok") {
+      return { status: preFastStatus };
+    }
+
+    const existing = this.findActiveBindCandidate(target, postScanNow);
     if (existing) {
-      return { status: "ok", ...existing };
+      const afterExistingNow = this.now();
+      const postFastStatus = checkNonceValid(afterExistingNow);
+      if (postFastStatus !== "ok") {
+        return { status: postFastStatus };
+      }
+      if (this.isSnapshotPinActive(existing.candidate.pin, afterExistingNow)) {
+        return { status: "ok", ...existing };
+      }
     }
 
     try {
       await this.refreshSessionsSnapshot();
     } catch {
+      const errNow = this.now();
+      if (checkNonceValid(errNow) === "expired") {
+        return { status: "expired" };
+      }
       if (this.activeBinds.get(nonce) === record) {
         this.activeBinds.delete(nonce);
       }
@@ -972,21 +1018,17 @@ export class PeekfeedLauncherServer {
         return { status: "consent_revoked" };
       }
     }
-    if (record.expiresAt <= Date.now()) {
-      if (this.activeBinds.get(nonce) === record) {
-        this.activeBinds.delete(nonce);
-      }
-      return { status: "expired" };
-    }
-    if (this.activeBinds.get(nonce) !== record) {
-      return { status: "stale" };
+    const postRefreshNow = this.now();
+    const postRefreshNonceStatus = checkNonceValid(postRefreshNow);
+    if (postRefreshNonceStatus !== "ok") {
+      return { status: postRefreshNonceStatus };
     }
     if (record.matched && record.matched !== target) {
       this.activeBinds.delete(nonce);
       return { status: "ambiguous" };
     }
 
-    const refreshed = this.findActiveBindCandidate(target);
+    const refreshed = this.findActiveBindCandidate(target, postRefreshNow);
     if (!refreshed) {
       this.activeBinds.delete(nonce);
       return { status: "stale" };
@@ -997,6 +1039,18 @@ export class PeekfeedLauncherServer {
     ) {
       this.activeBinds.delete(nonce);
       return { status: "consent_revoked" };
+    }
+
+    const finalNow = this.now();
+    const finalNonceStatus = checkNonceValid(finalNow);
+    if (finalNonceStatus !== "ok") {
+      return { status: finalNonceStatus };
+    }
+    if (!this.isSnapshotPinActive(refreshed.candidate.pin, finalNow)) {
+      if (this.activeBinds.get(nonce) === record) {
+        this.activeBinds.delete(nonce);
+      }
+      return { status: "stale" };
     }
     return { status: "ok", ...refreshed };
   }
@@ -1259,7 +1313,7 @@ export class PeekfeedLauncherServer {
         const preview = previewId ? this.previews.get(previewId) : undefined;
         if (
           !preview ||
-          preview.expiresAt <= Date.now() ||
+          preview.expiresAt <= this.now() ||
           preview.pin !== pinnedCandidate.pin ||
           preview.disclosure !== level
         ) {
@@ -1284,7 +1338,7 @@ export class PeekfeedLauncherServer {
       throw new HttpError(400, "Cloudflare tunnel is unavailable");
     }
 
-    const now = Date.now();
+    const now = this.now();
     const discovered = pinnedCandidate?.session;
     const agent =
       discovered?.agent ??
@@ -1666,7 +1720,7 @@ export class PeekfeedLauncherServer {
     const redactedSample = sampleLines.join("\n").slice(0, 1200);
 
     const previewId = `prev_${randomBytes(12).toString("hex")}`;
-    const expiresAt = Date.now() + PREVIEW_TTL_MS;
+    const expiresAt = this.now() + PREVIEW_TTL_MS;
     this.previews.set(previewId, {
       previewId,
       pin,
@@ -1827,7 +1881,7 @@ export class PeekfeedLauncherServer {
         }
         const body = await readJsonBody(req);
         const rawBootstrap = typeof body.bootstrap === "string" ? body.bootstrap.trim() : "";
-        const now = Date.now();
+        const now = this.now();
         const valid =
           !this.activeBootstrapUsed &&
           this.activeBootstrapHash !== undefined &&
@@ -1971,7 +2025,7 @@ export class PeekfeedLauncherServer {
         return;
       }
 
-      this.activeSessionBearerExpiresAt = Date.now() + SESSION_BEARER_TTL_MS;
+      this.activeSessionBearerExpiresAt = this.now() + SESSION_BEARER_TTL_MS;
 
       // --- Share-scoped host controls (/api/host/shares/:shareId/*) ---
       if (pathname.startsWith("/api/host/shares/")) {
@@ -2059,7 +2113,7 @@ export class PeekfeedLauncherServer {
           pin,
           identityHash,
           snapshotId,
-          createdAt: Date.now(),
+          createdAt: this.now(),
           session: resolved,
         });
         sendJson(res, 200, { session: this.sanitizeSessionForClient(resolved, pin, identityHash) });
@@ -2151,7 +2205,7 @@ export class PeekfeedLauncherServer {
         }
         const nonce = generateBindNonce();
         const command = formatBindCommand(nonce);
-        const expiresAt = Date.now() + this.bindTtlMs;
+        const expiresAt = this.now() + this.bindTtlMs;
         this.activeBinds.set(nonce, { nonce, command, candidates, expiresAt });
         sendJson(res, 200, { nonce, command, expiresAt, candidateCount: candidates.length });
         return;
@@ -2160,7 +2214,7 @@ export class PeekfeedLauncherServer {
       const bindGetMatch = pathname.match(/^\/api\/launcher\/bind\/([^/]+)$/);
       if (method === "GET" && bindGetMatch) {
         const nonce = decodeURIComponent(bindGetMatch[1]!);
-        const now = Date.now();
+        const now = this.now();
         const record = this.activeBinds.get(nonce);
         if (!record) {
           this.pruneExpiredState();
@@ -2202,6 +2256,15 @@ export class PeekfeedLauncherServer {
             this.options.bindScanFsOps,
           );
           const matched = scanReport.match;
+          const postScanNow = this.now();
+          if (record.expiresAt <= postScanNow) {
+            if (this.activeBinds.get(nonce) === record) {
+              this.activeBinds.delete(nonce);
+            }
+            this.pruneExpiredState(postScanNow);
+            sendJson(res, 410, { error: "Bind nonce expired" });
+            return;
+          }
           if (record.matched) {
             if (matched && matched.candidate !== record.matched) {
               this.activeBinds.delete(nonce);
@@ -2213,7 +2276,7 @@ export class PeekfeedLauncherServer {
               sendJson(res, 409, { error: "incomplete_bind_scan" });
               return;
             }
-            const resolved = await this.resolveUsableBindCandidate(nonce, record, record.matched, now);
+            const resolved = await this.resolveUsableBindCandidate(nonce, record, record.matched);
             if (resolved.status === "consent_revoked") {
               sendJson(res, 409, { error: "consent_revoked" });
               return;
@@ -2255,7 +2318,7 @@ export class PeekfeedLauncherServer {
             sendJson(res, 409, { error: "incomplete_bind_scan" });
             return;
           }
-          const resolved = await this.resolveUsableBindCandidate(nonce, record, matched.candidate, now);
+          const resolved = await this.resolveUsableBindCandidate(nonce, record, matched.candidate);
           if (resolved.status === "consent_revoked") {
             sendJson(res, 409, { error: "consent_revoked" });
             return;
@@ -2354,7 +2417,7 @@ export class PeekfeedLauncherServer {
           this.completedStarts.set(request.clientRequestId, {
             fingerprint: request.fingerprint,
             summary,
-            at: Date.now(),
+            at: this.now(),
           });
           if (this.completedStarts.size > MAX_COMPLETED_STARTS) {
             const oldestKey = this.completedStarts.keys().next().value;

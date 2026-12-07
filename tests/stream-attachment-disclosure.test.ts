@@ -1325,13 +1325,13 @@ test("Astra R8-2: paginated getEvents/getHostPreviewEvents slices before PII san
   expect(session.getRecentEventsForGuest(guestId, { limit: 0 })).toEqual([]);
   expect(scannedSeqs.size).toBe(0);
 
-  // 5. Filtered disclosure level (chat_only): skips activity rows cheaply without PII scanning them,
-  // and reuses already-scrubbed retained chat rows with zero redundant PII scans on read.
+  // 5. Filtered disclosure level (chat_only): skips activity rows cheaply without touching them,
+  // and clones ONLY the 2 returned chat rows for both forward and tail reads (with zero redundant PII scans).
   session.setDisclosure({ level: "chat_only", redactPii: true });
   scannedSeqs.clear();
   const chatForward = session.getRecentEventsForGuest(guestId, { afterSeq: 100, limit: 2 });
   expect(chatForward.map((e) => e.seq)).toEqual([101, 103]);
-  expect(Array.from(scannedSeqs)).toEqual([]);
+  expect(Array.from(scannedSeqs).sort((a, b) => a - b)).toEqual([101, 103]);
   for (const ev of chatForward) {
     expect(ev.kind).toBe("chat");
     if (ev.kind === "chat") {
@@ -1343,7 +1343,7 @@ test("Astra R8-2: paginated getEvents/getHostPreviewEvents slices before PII san
   scannedSeqs.clear();
   const chatLatest = session.getRecentEventsForGuest(guestId, { limit: 2 });
   expect(chatLatest.map((e) => e.seq)).toEqual([1997, 1999]);
-  expect(Array.from(scannedSeqs)).toEqual([]);
+  expect(Array.from(scannedSeqs).sort((a, b) => a - b)).toEqual([1997, 1999]);
   for (const ev of chatLatest) {
     expect(ev.kind).toBe("chat");
     if (ev.kind === "chat") {
@@ -1482,6 +1482,201 @@ test("Astra R21-1: repeated guest history and search reads reuse scrubbed retain
       expect(JSON.stringify(all)).not.toContain("@example.test");
       expect(found[0]!.kind === "chat" && found[0]!.payload.text).toContain("[REDACTED:EMAIL]");
     }
+    expect(scrubSpy.mock.calls.length).toBe(0);
+  } finally {
+    scrubSpy.mockRestore();
+  }
+});
+
+test("Astra R22-3: mutating returned host preview or guest events cannot corrupt cached sanitized views seen by subsequent reads without redundant scrubPii", () => {
+  const baseTs = 1_750_200_000_000;
+  const session = new SharedStreamSession({
+    publisher: { kind: "codex" },
+    admissionMode: "auto",
+    scope: { kind: "session", cutoff: { mode: "all" } },
+    disclosure: {
+      level: "activity_plus_chat",
+      redactPii: true,
+      includeRawStdout: false,
+      includeRawFileContent: false,
+      includeSubagentLogs: false,
+      attachmentPolicy: "per_item_approve",
+    },
+    clock: () => baseTs,
+  });
+
+  session.ingest({
+    id: "tool-iso",
+    ts: baseTs + 1,
+    kind: "tool_call",
+    toolName: "shell",
+    summary: "Original tool summary for synthetic-ops@example.test",
+    rawStdout: "hidden-stdout",
+  });
+  session.ingest({
+    id: "chat-iso",
+    ts: baseTs + 2,
+    kind: "message",
+    role: "assistant",
+    speaker: { name: "OriginalBot", kind: "agent", id: "bot-1" },
+    text: "Original chat text for synthetic-guest@example.test",
+    attachments: [
+      {
+        id: "att-iso-1",
+        name: "original.txt",
+        summary: "Original attachment summary",
+        mimeType: "text/plain",
+        kind: "file",
+        dataBase64: Buffer.from("synthetic-payload").toString("base64"),
+      },
+    ],
+  });
+  session.ingest({
+    id: "file-iso",
+    ts: baseTs + 3,
+    kind: "file_change",
+    filePath: "src/original.ts",
+    changeType: "modify",
+    diffSummary: "Original diff summary",
+    rawFileContent: "hidden-file-content",
+  });
+  session.ingest({
+    id: "sub-iso",
+    ts: baseTs + 4,
+    kind: "subagent_event",
+    parentEventId: "chat-iso",
+    childId: "child-iso",
+    title: "Original Worker",
+    status: "done",
+    touchedFiles: ["src/original.ts"],
+    summary: "Original subagent summary",
+    rawTranscript: "hidden-transcript",
+    rawToolLog: "hidden-tool-log",
+  });
+  session.ingest({
+    id: "goal-iso",
+    ts: baseTs + 5,
+    kind: "goal_update",
+    goal: "Original goal text",
+  });
+
+  const { guestId } = session.knock({ displayName: "Guest Isolation" });
+  const scrubSpy = spyOn(scrubber, "scrubPii");
+  try {
+    scrubSpy.mockClear();
+
+    const hostEvents = session.getHostPreviewEvents({ afterSeq: 0, limit: 20 });
+    expect(hostEvents).toHaveLength(5);
+
+    // Mutate every event and nested object/array returned to the caller.
+    const toolEv = hostEvents[0]!;
+    expect(toolEv.kind).toBe("activity");
+    if (toolEv.kind === "activity") {
+      toolEv.payload.summary = "MUTATED_TOOL_SUMMARY";
+      toolEv.payload.suppressedFields.push("rawFileContent");
+    }
+    toolEv.redactions.count = 999;
+    toolEv.redactions.categories.push("api_key");
+
+    const chatEv = hostEvents[1]!;
+    expect(chatEv.kind).toBe("chat");
+    if (chatEv.kind === "chat") {
+      chatEv.payload.text = "MUTATED_CHAT_TEXT";
+      chatEv.payload.speaker.name = "MUTATED_SPEAKER";
+      chatEv.payload.attachments![0]!.name = "mutated.txt";
+      chatEv.payload.attachments![0]!.summary = "MUTATED_ATT_SUMMARY";
+      chatEv.payload.attachments!.push({
+        id: "injected",
+        name: "injected.txt",
+        mimeType: "text/plain",
+        kind: "file",
+        shared: true,
+      });
+    }
+
+    const fileEv = hostEvents[2]!;
+    expect(fileEv.kind).toBe("file_change");
+    if (fileEv.kind === "file_change") {
+      fileEv.payload.diffSummary = "MUTATED_DIFF_SUMMARY";
+      fileEv.payload.suppressedFields.push("rawFileContent");
+    }
+
+    const subEv = hostEvents[3]!;
+    expect(subEv.kind).toBe("subagent_summary");
+    if (subEv.kind === "subagent_summary") {
+      subEv.payload.summary = "MUTATED_SUB_SUMMARY";
+      subEv.payload.touchedFiles.push("src/injected.ts");
+    }
+
+    const goalEv = hostEvents[4]!;
+    expect(goalEv.kind).toBe("goal_update");
+    if (goalEv.kind === "goal_update") {
+      goalEv.payload.goal = "MUTATED_GOAL";
+    }
+
+    // Mutate a search result too.
+    const searchHits = session.searchHostPreviewEvents("Original tool summary");
+    expect(searchHits).toHaveLength(1);
+    if (searchHits[0]!.kind === "activity") {
+      searchHits[0]!.payload.summary = "MUTATED_SEARCH_HIT";
+    }
+
+    // Subsequent guest history and search reads MUST still see the original unmodified sanitized events
+    // AND must NOT re-invoke scrubPii.
+    const guestHistory = session.getRecentEventsForGuest(guestId, { afterSeq: 0, limit: 20 });
+    expect(guestHistory).toHaveLength(5);
+
+    const gTool = guestHistory[0]!;
+    expect(gTool.kind).toBe("activity");
+    if (gTool.kind === "activity") {
+      expect(gTool.payload.summary).toContain("Original tool summary");
+      expect(gTool.payload.summary).toContain("[REDACTED:EMAIL]");
+      expect(gTool.payload.summary).not.toContain("MUTATED");
+      expect(gTool.payload.suppressedFields).toEqual(["rawStdout"]);
+    }
+    expect(gTool.redactions.count).not.toBe(999);
+    expect(gTool.redactions.categories).not.toContain("api_key");
+
+    const gChat = guestHistory[1]!;
+    expect(gChat.kind).toBe("chat");
+    if (gChat.kind === "chat") {
+      expect(gChat.payload.text).toContain("Original chat text");
+      expect(gChat.payload.text).toContain("[REDACTED:EMAIL]");
+      expect(gChat.payload.speaker.name).toBe("OriginalBot");
+      expect(gChat.payload.attachments).toHaveLength(1);
+      expect(gChat.payload.attachments![0]!.name).toBe("original.txt");
+      expect(gChat.payload.attachments![0]!.summary).toBe("Original attachment summary");
+    }
+
+    const gFile = guestHistory[2]!;
+    expect(gFile.kind).toBe("file_change");
+    if (gFile.kind === "file_change") {
+      expect(gFile.payload.diffSummary).toBe("Original diff summary");
+      expect(gFile.payload.suppressedFields).toEqual(["rawFileContent"]);
+    }
+
+    const gSub = guestHistory[3]!;
+    expect(gSub.kind).toBe("subagent_summary");
+    if (gSub.kind === "subagent_summary") {
+      expect(gSub.payload.summary).toBe("Original subagent summary");
+      expect(gSub.payload.touchedFiles).toEqual(["src/original.ts"]);
+      expect(gSub.payload.logsHidden).toBe(true);
+    }
+
+    const gGoal = guestHistory[4]!;
+    expect(gGoal.kind).toBe("goal_update");
+    if (gGoal.kind === "goal_update") {
+      expect(gGoal.payload.goal).toBe("Original goal text");
+    }
+
+    expect(session.searchEventsForGuest(guestId, "MUTATED")).toHaveLength(0);
+    expect(session.searchEventsForGuest(guestId, "Original tool summary")).toHaveLength(1);
+    expect(session.searchEventsForGuest(guestId, "Original attachment summary")).toHaveLength(1);
+    expect(session.searchEventsForGuest(guestId, "Original diff summary")).toHaveLength(1);
+    expect(session.searchEventsForGuest(guestId, "Original subagent summary")).toHaveLength(1);
+    expect(session.searchEventsForGuest(guestId, "Original goal text")).toHaveLength(1);
+
+    // Zero redundant PII rescans across all host/guest reads and searches.
     expect(scrubSpy.mock.calls.length).toBe(0);
   } finally {
     scrubSpy.mockRestore();

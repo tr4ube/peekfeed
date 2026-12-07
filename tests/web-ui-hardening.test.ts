@@ -12677,4 +12677,569 @@ describe("Web UI Hardening regressions", () => {
       expect(h.getEl("g-goal").innerHTML).not.toContain("Stale Goal seq 2");
     }
   });
+
+  test("Astra R22-1: bind poll rechecks nonce and pin expiration AFTER candidate scan so expiry during scan never returns 200 matched with an expired pin or nonce", async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-scan-expiry-"));
+    const workspaceDir = join(tmpRoot, "workspace");
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
+
+    const claudeDir = join(tmpRoot, "claude-projects");
+    const emptyClaudeDir = join(tmpRoot, "claude-projects-empty");
+    mkdirSync(emptyClaudeDir, { recursive: true });
+
+    const claudeRec = (uuid: string, text: string) => ({
+      type: "assistant",
+      uuid,
+      cwd: workspaceDir,
+      timestamp: new Date().toISOString(),
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    });
+    const writeJsonl = (filePath: string, mtimeMs: number, ...records: unknown[]) => {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      const t = new Date(mtimeMs);
+      utimesSync(filePath, t, t);
+      return filePath;
+    };
+    const appendBindExec = (filePath: string, idPrefix: string, nonce: string, command: string) => {
+      appendFileSync(
+        filePath,
+        JSON.stringify({
+          type: "assistant",
+          uuid: `${idPrefix}-call`,
+          cwd: workspaceDir,
+          timestamp: new Date().toISOString(),
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: `${idPrefix}-tu`, name: "Bash", input: { command } }],
+          },
+        }) +
+          "\n" +
+          JSON.stringify({
+            type: "user",
+            uuid: `${idPrefix}-res`,
+            cwd: workspaceDir,
+            timestamp: new Date().toISOString(),
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: `${idPrefix}-tu`, content: nonce }],
+            },
+          }) +
+          "\n",
+      );
+    };
+
+    const baseTime = Date.now();
+    const s1 = writeJsonl(join(claudeDir, "proj", "scan-1.jsonl"), baseTime, claudeRec("sc1", "Scan Session One"));
+    writeJsonl(join(claudeDir, "proj", "scan-2.jsonl"), baseTime - 4_000, claudeRec("sc2", "Scan Session Two"));
+
+    let fakeNow = baseTime;
+    let onScanRead: (() => void) | null = null;
+    const discoverOptions = {
+      claudeProjectsDir: claudeDir,
+      codexSessionsDir: join(tmpRoot, "empty-codex"),
+      antigravityBrainDir: join(tmpRoot, "empty-ag"),
+      includeDefaultAgentDirs: false,
+    };
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      renderHtml: renderLauncherPickerHtml,
+      disableControlFile: true,
+      consentConfigDir: join(tmpRoot, "consents"),
+      pinTtlMs: 200,
+      bindTtlMs: 500,
+      now: () => fakeNow,
+      bindScanFsOps: {
+        readSync: ((...args: Parameters<typeof readSync>) => {
+          const hook = onScanRead;
+          onScanRead = null;
+          hook?.();
+          return readSync(...args);
+        }) as typeof readSync,
+      },
+      discoverOptions,
+    });
+    activeLauncher = launcher;
+    const addr = await launcher.start();
+
+    const bootRes = await fetch(`${addr.localUrl}/api/launcher/bootstrap`, {
+      method: "POST",
+      headers: {
+        Origin: addr.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ bootstrap: addr.bootstrapToken }),
+    });
+    const boot = (await bootRes.json()) as { sessionBearer: string };
+    const getHeaders = {
+      Origin: addr.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+      Authorization: `Bearer ${boot.sessionBearer}`,
+    };
+    const postHeaders = { ...getHeaders, "Content-Type": "application/json" };
+
+    // Case A: Nonce expires DURING candidate scan (while pin is still valid) -> MUST return 410, NOT 200 matched
+    {
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s1, "nonce-exp", bind.nonce, bind.command);
+
+      // Advance clock past bindTtlMs (500ms) while inside scanCandidatesForBindNonceReport
+      onScanRead = () => {
+        fakeNow += 600;
+      };
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(pollRes.status).toBe(410);
+      expect(await pollRes.json()).toMatchObject({ error: "Bind nonce expired" });
+
+      // Evicted on follow-up
+      const followUp = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(followUp.status).toBe(404);
+    }
+
+    // Case B: Pin expires DURING candidate scan (while nonce is still valid) and rediscovery fails ->
+    // MUST return 409 stale_selection, NOT 200 matched with the expired pin
+    {
+      discoverOptions.claudeProjectsDir = claudeDir;
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const snap = (await sessRes.json()) as { sessions: Array<{ pin: string; title: string }> };
+      const oldPin = (snap.sessions.find((s) => s.title.includes("Scan Session One")) ?? snap.sessions[0]!).pin;
+
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s1, "pin-exp-stale", bind.nonce, bind.command);
+
+      // Advance past pinTtlMs (200ms) but stay within bindTtlMs (500ms), and break rediscovery
+      onScanRead = () => {
+        fakeNow += 250;
+        discoverOptions.claudeProjectsDir = emptyClaudeDir;
+      };
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(pollRes.status).toBe(409);
+      expect(await pollRes.json()).toMatchObject({ error: "stale_selection", code: "stale_selection" });
+
+      // Confirm /api/launcher/start indeed rejects the expired pin
+      const startOldRes = await fetch(`${addr.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "00000000-0000-4000-8000-000000000221",
+          target: { kind: "discovered", pin: oldPin },
+          online: false,
+          level: "activity_plus_chat",
+          admissionMode: "manual",
+          ttl: "1h",
+          shareAll: false,
+        }),
+      });
+      expect(startOldRes.status).toBe(409);
+      expect(await startOldRes.json()).toMatchObject({ error: "stale_selection" });
+    }
+
+    // Case C: Pin expires DURING candidate scan (while nonce is still valid) and rediscovery succeeds ->
+    // MUST NOT return the expired pin; must refresh and return a fresh pin accepted by /api/launcher/start
+    {
+      discoverOptions.claudeProjectsDir = claudeDir;
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const snap = (await sessRes.json()) as {
+        snapshotId: string;
+        sessions: Array<{ pin: string; identityHash: string; title: string }>;
+      };
+      const first = snap.sessions.find((s) => s.title.includes("Scan Session One")) ?? snap.sessions[0]!;
+      const oldPin = first.pin;
+
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s1, "pin-exp-refresh", bind.nonce, bind.command);
+
+      // Advance past pinTtlMs (200ms) during scan while staying within bindTtlMs (500ms)
+      onScanRead = () => {
+        fakeNow += 250;
+      };
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(pollRes.status).toBe(200);
+      const pollBody = (await pollRes.json()) as {
+        status: string;
+        matched: boolean;
+        pin: string;
+        snapshotId: string;
+        identityHash: string;
+        pinRefreshed?: boolean;
+      };
+      expect(pollBody.status).toBe("matched");
+      expect(pollBody.matched).toBe(true);
+      expect(pollBody.pinRefreshed).toBe(true);
+      expect(pollBody.pin).not.toBe(oldPin);
+      expect(pollBody.snapshotId).not.toBe(snap.snapshotId);
+      expect(pollBody.identityHash).toBe(first.identityHash);
+
+      // Confirm /api/launcher/start rejects the expired oldPin and accepts the refreshed pin
+      const startOldRes = await fetch(`${addr.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "00000000-0000-4000-8000-000000000222",
+          target: { kind: "discovered", pin: oldPin },
+          online: false,
+          level: "activity_plus_chat",
+          admissionMode: "manual",
+          ttl: "1h",
+          shareAll: false,
+        }),
+      });
+      expect(startOldRes.status).toBe(409);
+
+      const startFreshRes = await fetch(`${addr.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "00000000-0000-4000-8000-000000000223",
+          target: { kind: "discovered", pin: pollBody.pin },
+          online: false,
+          level: "activity_plus_chat",
+          admissionMode: "manual",
+          ttl: "1h",
+          shareAll: false,
+        }),
+      });
+      expect(startFreshRes.status).toBe(200);
+    }
+
+    // Case D: Cached match retry (record.matched already set) where nonce expires DURING retry scan ->
+    // MUST return 410, NOT 200 matched
+    {
+      discoverOptions.claudeProjectsDir = claudeDir;
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s1, "cached-retry-exp", bind.nonce, bind.command);
+
+      // First poll succeeds and caches record.matched
+      const firstPoll = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(firstPoll.status).toBe(200);
+      expect(await firstPoll.json()).toMatchObject({ status: "matched", matched: true });
+
+      // Retry poll: nonce expires DURING candidate scan -> MUST return 410, NOT 200 matched
+      onScanRead = () => {
+        fakeNow += 600;
+      };
+      const retryPollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(retryPollRes.status).toBe(410);
+      expect(await retryPollRes.json()).toMatchObject({ error: "Bind nonce expired" });
+    }
+  });
+
+  test("Astra R22-2: overlapping periodic refreshAll() superseding bind fetchSessions() still resolves matched session, and bindGeneration change still cancels it", async () => {
+    const html = renderLauncherPickerHtml({
+      workspaceName: "synthetic-ws",
+      tunnelAvailable: true,
+    });
+
+    // Part A: Overlapping refreshAll() supersedes bind-triggered fetchSessions() during rotated-pin resolution
+    {
+      let sessionsCalls = 0;
+      let bindFetchStarted = false;
+      let releaseSupersedingFetch = () => {};
+      let supersedingFetchStarted = false;
+
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_overlap_ok",
+        useFakeTimeouts: true,
+        fetchImpl: async (url, init) => {
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ sessionBearer: "bearer_overlap_ok", expiresAt: Date.now() + 600_000 }),
+            };
+          }
+          if (url === "/api/launcher/active") {
+            return { ok: true, status: 200, json: async () => ({ active: false, share: null, pendingKnocks: [] }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [], suggestions: [] }) };
+          }
+          if (url === "/api/launcher/sessions") {
+            sessionsCalls += 1;
+            const callNum = sessionsCalls;
+            if (callNum === 1) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  snapshotId: "snap-old",
+                  ambiguous: true,
+                  ambiguousPins: ["pin_1_old", "pin_2_old"],
+                  sessions: [
+                    { id: "s1", pin: "pin_1_old", identityHash: "ident_1", agent: "claude", title: "S1", matchesWorkspace: true },
+                    { id: "s2", pin: "pin_2_old", identityHash: "ident_2", agent: "claude", title: "S2", matchesWorkspace: true },
+                  ],
+                }),
+              };
+            }
+            if (callNum === 2) {
+              // Bind-triggered fetchSessions(): hold in flight until aborted by overlapping refreshAll()
+              bindFetchStarted = true;
+              await new Promise<void>((_, reject) => {
+                const sig = init?.signal;
+                if (sig?.aborted) {
+                  reject(sig.reason ?? new Error("aborted"));
+                  return;
+                }
+                sig?.addEventListener("abort", () => reject(sig.reason ?? new Error("aborted")));
+              });
+            }
+            // Call 3: periodic refreshAll() fetchSessions()
+            supersedingFetchStarted = true;
+            await new Promise<void>((resolve) => {
+              releaseSupersedingFetch = resolve;
+            });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                snapshotId: "snap-fresh",
+                ambiguous: true,
+                ambiguousPins: ["pin_1_fresh", "pin_2_fresh"],
+                sessions: [
+                  { id: "s1", pin: "pin_1_fresh", identityHash: "ident_1", agent: "claude", title: "S1", matchesWorkspace: true },
+                  { id: "s2", pin: "pin_2_fresh", identityHash: "ident_2", agent: "claude", title: "S2", matchesWorkspace: true },
+                ],
+              }),
+            };
+          }
+          if (url === "/api/launcher/bind" && init?.method === "POST") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ nonce: "pf-bind-overlap", command: "echo pf-bind-overlap", expiresAt: Date.now() + 60_000 }),
+            };
+          }
+          if (url === "/api/launcher/bind/pf-bind-overlap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                status: "matched",
+                matched: true,
+                pin: "pin_1_fresh",
+                id: "s1",
+                identityHash: "ident_1",
+                snapshotId: "snap-fresh",
+                pinRefreshed: true,
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      h.getEl("btn-nonce-bind").click();
+      await new Promise((r) => setTimeout(r, 20));
+      for (const [id, entry] of Array.from(h.timeoutCallbacks.entries())) {
+        if (entry.ms === 1500) h.timeoutCallbacks.delete(id);
+      }
+
+      // Start bind poll -> matches rotated pin -> triggers fetchSessions() #2
+      const pollPromise = h.api.pollNonceBind();
+      for (let i = 0; i < 20 && !bindFetchStarted; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(bindFetchStarted).toBe(true);
+      expect(sessionsCalls).toBe(2);
+
+      // Periodic refreshAll() fires concurrently and supersedes fetchSessions() #2 with #3
+      const refreshPromise = h.api.refreshAll();
+      for (let i = 0; i < 20 && !supersedingFetchStarted; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(supersedingFetchStarted).toBe(true);
+      expect(sessionsCalls).toBe(3);
+
+      // Let refreshAll()'s fetchSessions() #3 finish
+      releaseSupersedingFetch();
+      await Promise.all([pollPromise, refreshPromise]);
+
+      const state = h.api.getState();
+      expect(state.pinnedSessionKey).toBe("pin_1_fresh");
+      expect(state.explicitlySelectedKey).toBe("pin_1_fresh");
+      expect(state.nonceStatusText).toBe("対象セッションを特定しました。");
+      expect(h.getEl("btn-ambiguous-start").disabled).toBe(false);
+    }
+
+    // Part B: bindGeneration change while awaiting the superseding fetchSessions() still cancels cleanly
+    {
+      let sessionsCalls = 0;
+      let bindFetchStarted = false;
+      let supersedingFetchStarted = false;
+      let releaseSupersedingFetch = () => {};
+
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_overlap_cancel",
+        useFakeTimeouts: true,
+        fetchImpl: async (url, init) => {
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ sessionBearer: "bearer_overlap_cancel", expiresAt: Date.now() + 600_000 }),
+            };
+          }
+          if (url === "/api/launcher/active") {
+            return { ok: true, status: 200, json: async () => ({ active: false, share: null, pendingKnocks: [] }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [], suggestions: [] }) };
+          }
+          if (url === "/api/launcher/sessions") {
+            sessionsCalls += 1;
+            const callNum = sessionsCalls;
+            if (callNum === 1) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  snapshotId: "snap-old",
+                  ambiguous: true,
+                  ambiguousPins: ["pin_1_old", "pin_2_old"],
+                  sessions: [
+                    { id: "s1", pin: "pin_1_old", identityHash: "ident_1", agent: "claude", title: "S1", matchesWorkspace: true },
+                    { id: "s2", pin: "pin_2_old", identityHash: "ident_2", agent: "claude", title: "S2", matchesWorkspace: true },
+                  ],
+                }),
+              };
+            }
+            if (callNum === 2) {
+              bindFetchStarted = true;
+              await new Promise<void>((_, reject) => {
+                const sig = init?.signal;
+                if (sig?.aborted) {
+                  reject(sig.reason ?? new Error("aborted"));
+                  return;
+                }
+                sig?.addEventListener("abort", () => reject(sig.reason ?? new Error("aborted")));
+              });
+            }
+            supersedingFetchStarted = true;
+            await new Promise<void>((resolve) => {
+              releaseSupersedingFetch = resolve;
+            });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                snapshotId: "snap-fresh",
+                ambiguous: true,
+                ambiguousPins: ["pin_1_fresh", "pin_2_fresh"],
+                sessions: [
+                  { id: "s1", pin: "pin_1_fresh", identityHash: "ident_1", agent: "claude", title: "S1", matchesWorkspace: true },
+                  { id: "s2", pin: "pin_2_fresh", identityHash: "ident_2", agent: "claude", title: "S2", matchesWorkspace: true },
+                ],
+              }),
+            };
+          }
+          if (url === "/api/launcher/bind" && init?.method === "POST") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ nonce: "pf-bind-cancel", command: "echo pf-bind-cancel", expiresAt: Date.now() + 60_000 }),
+            };
+          }
+          if (url === "/api/launcher/bind/pf-bind-cancel") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                status: "matched",
+                matched: true,
+                pin: "pin_1_fresh",
+                id: "s1",
+                identityHash: "ident_1",
+                snapshotId: "snap-fresh",
+                pinRefreshed: true,
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      h.getEl("btn-nonce-bind").click();
+      await new Promise((r) => setTimeout(r, 20));
+      for (const [id, entry] of Array.from(h.timeoutCallbacks.entries())) {
+        if (entry.ms === 1500) h.timeoutCallbacks.delete(id);
+      }
+
+      const pollPromise = h.api.pollNonceBind();
+      for (let i = 0; i < 20 && !bindFetchStarted; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(bindFetchStarted).toBe(true);
+
+      const refreshPromise = h.api.refreshAll();
+      for (let i = 0; i < 20 && !supersedingFetchStarted; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(supersedingFetchStarted).toBe(true);
+
+      // User cancels bind / explicitly selects session 2 before the superseding fetch settles -> advances bindGeneration
+      h.api.selectCandidateExplicitly("pin_2_old");
+      const genAfterManual = h.api.getState().bindGeneration;
+
+      releaseSupersedingFetch();
+      await Promise.all([pollPromise, refreshPromise]);
+
+      // Old bind handler MUST NOT override user's selection (reconciled to pin_2_fresh by identityHash)
+      // or claim it selected s1.
+      const state = h.api.getState();
+      expect(state.bindGeneration).toBe(genAfterManual);
+      expect(state.pinnedSessionKey).toBe("pin_2_fresh");
+      expect(state.explicitlySelectedKey).toBe("pin_2_fresh");
+      expect(state.nonceStatusText).not.toBe("対象セッションを特定しました。");
+    }
+  });
 });
