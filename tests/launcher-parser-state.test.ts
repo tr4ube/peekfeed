@@ -7416,4 +7416,371 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(received[0]?.kind).toBe("message");
     expect(received[0]?.kind === "message" ? received[0].text : "").toBe("First live block");
   });
+
+  test("Codex shareAll=false (from_now) sanitizes mirrored live starts that omit call_id and collide with pending pre-cutoff codex-<seq> calls", async () => {
+    const now = Date.now();
+    const privateTool1 = "mcp__synthetic_private_deploy__push";
+    const privateTool2 = "mcp__synthetic_private_exec__run";
+    const secretCmd1 = "SYNTHETIC_OMITTED_CALL_ID_SECRET_1";
+    const secretCmd2 = "SYNTHETIC_OMITTED_EXEC_SECRET_2";
+    const secretCmd3 = "SYNTHETIC_OMITTED_LOCAL_SHELL_SECRET_3";
+
+    const rolloutPath = writeJsonl(
+      join(codexDir, "2026", "12", "07", "rollout-omitted-call-id-mirror.jsonl"),
+      now,
+      // seq 1: session_meta
+      {
+        timestamp: now - 30_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+      // seq 2: pending pre-cutoff custom_tool_call whose explicit call_id matches live seq 5
+      {
+        timestamp: now - 20_000,
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          call_id: "codex-5",
+          name: privateTool1,
+          input: JSON.stringify({ command: `echo ${secretCmd1}` }),
+        },
+      },
+      // seq 3: pending pre-cutoff function_call whose explicit call_id matches live seq 6
+      {
+        timestamp: now - 19_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "codex-6",
+          name: privateTool2,
+          arguments: JSON.stringify({ command: `echo ${secretCmd2}` }),
+        },
+      },
+      // seq 4: pending pre-cutoff function_call whose explicit call_id matches live seq 7
+      {
+        timestamp: now - 18_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "codex-7",
+          name: "shell",
+          arguments: JSON.stringify({ command: `echo ${secretCmd3}` }),
+        },
+      },
+    );
+
+    const started = await createLauncher({
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "claude-empty-omitted-call-id"),
+        codexSessionsDir: codexDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    }).start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Append live starts that omit call_id (and id) while supplying a new in-workspace directory,
+    // so CodexSessionParser falls back to codex-5 / codex-6 / codex-7 and emits mirrored starts.
+    appendFileSync(
+      rolloutPath,
+      [
+        // seq 5 -> fallback callId "codex-5" (matches pre-cutoff custom_tool_call)
+        {
+          timestamp: Date.now() + 100,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            arguments: JSON.stringify({ workdir: join(workspaceDir, "sub") }),
+          },
+        },
+        // seq 6 -> fallback callId "codex-6" (matches pre-cutoff function_call via exec_command_begin)
+        {
+          timestamp: Date.now() + 150,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            workdir: join(workspaceDir, "sub"),
+          },
+        },
+        // seq 7 -> fallback callId "codex-7" (matches pre-cutoff shell via local_shell_call)
+        {
+          timestamp: Date.now() + 200,
+          type: "response_item",
+          payload: {
+            type: "local_shell_call",
+            action: { working_directory: join(workspaceDir, "sub") },
+          },
+        },
+        // seq 8 -> live sentinel tool call
+        {
+          timestamp: Date.now() + 250,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "codex-live-sentinel",
+            name: "read_file",
+            arguments: JSON.stringify({ file_path: "sub/visible.ts" }),
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "activity" && e.id === "codex-8:call");
+    });
+
+    const mirroredCustom = events.find((e) => e.kind === "activity" && e.id === "codex-5:call");
+    const mirroredExec = events.find((e) => e.kind === "activity" && e.id === "codex-6:call");
+    const mirroredLocal = events.find((e) => e.kind === "activity" && e.id === "codex-7:call");
+    expect(mirroredCustom).toBeDefined();
+    expect(mirroredExec).toBeDefined();
+    expect(mirroredLocal).toBeDefined();
+
+    if (mirroredCustom?.kind === "activity") {
+      expect(mirroredCustom.payload.toolName).toBe("tool");
+      expect(mirroredCustom.payload.summary).toBe("tool call");
+      expect(mirroredCustom.payload.command).toBeUndefined();
+    }
+    if (mirroredExec?.kind === "activity") {
+      expect(mirroredExec.payload.toolName).toBe("tool");
+      expect(mirroredExec.payload.summary).toBe("tool call");
+      expect(mirroredExec.payload.command).toBeUndefined();
+    }
+    if (mirroredLocal?.kind === "activity") {
+      expect(mirroredLocal.payload.toolName).toBe("shell");
+      expect(mirroredLocal.payload.summary).toBe("shell call");
+      expect(mirroredLocal.payload.command).toBeUndefined();
+    }
+
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(privateTool1);
+    expect(serialized).not.toContain(privateTool2);
+    expect(serialized).not.toContain(secretCmd1);
+    expect(serialized).not.toContain(secretCmd2);
+    expect(serialized).not.toContain(secretCmd3);
+  });
+
+  test("Claude shareAll=false (from_now) replaces historical assistant uuid in live subagent parentEventId and sidechain parentUuid with opaque share-local IDs", async () => {
+    const now = Date.now();
+    const privateHistUuidAlpha = "SYNTHETIC_PRIVATE_HIST_UUID_ALPHA_9012";
+    const privateHistUuidBeta = "SYNTHETIC_PRIVATE_HIST_UUID_BETA_9013";
+
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj-alpha", "claude-pre-cutoff-parent-id.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: privateHistUuidAlpha,
+        cwd: workspaceDir,
+        timestamp: now - 20_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-pre-sub-a1",
+              name: "Task",
+              input: { description: "Pre-cutoff hidden alpha 1" },
+            },
+            {
+              type: "tool_use",
+              id: "tu-pre-sub-a2",
+              name: "Task",
+              input: { description: "Pre-cutoff hidden alpha 2" },
+            },
+          ],
+        },
+      },
+      {
+        type: "assistant",
+        uuid: privateHistUuidBeta,
+        cwd: workspaceDir,
+        timestamp: now - 15_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-pre-sub-b1",
+              name: "Task",
+              input: { description: "Pre-cutoff hidden beta 1" },
+            },
+          ],
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const claudeSess = sessions.find((s) => s.agent === "claude");
+    expect(claudeSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: claudeSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      sessPath,
+      [
+        // Live completion of all three pre-cutoff subagents
+        {
+          type: "user",
+          uuid: "live-pre-sub-results",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 100,
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "tu-pre-sub-a1", content: "alpha 1 finished" },
+              { type: "tool_result", tool_use_id: "tu-pre-sub-a2", content: "alpha 2 finished" },
+              { type: "tool_result", tool_use_id: "tu-pre-sub-b1", content: "beta 1 finished" },
+            ],
+          },
+        },
+        // Live sidechain record referencing pre-cutoff ALPHA uuid with NO agentId (childId falls back to parentUuid)
+        {
+          type: "assistant",
+          uuid: "live-sidechain-alpha",
+          parentUuid: privateHistUuidAlpha,
+          isSidechain: true,
+          cwd: workspaceDir,
+          timestamp: Date.now() + 150,
+          message: { role: "assistant", content: "Sidechain progress alpha" },
+        },
+        // Live sidechain record referencing pre-cutoff BETA uuid with an explicit agentId
+        {
+          type: "assistant",
+          uuid: "live-sidechain-beta",
+          parentUuid: privateHistUuidBeta,
+          isSidechain: true,
+          agentId: "live-side-agent-beta",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 180,
+          message: { role: "assistant", content: "Sidechain progress beta" },
+        },
+        // Post-cutoff live subagent start + completion (must retain its live parentEventId)
+        {
+          type: "assistant",
+          uuid: "live-post-parent-uuid",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "tu-live-sub-1",
+                name: "Task",
+                input: { description: "Visible live subagent" },
+              },
+            ],
+          },
+        },
+        {
+          type: "user",
+          uuid: "live-post-sub-result",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 250,
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-live-sub-1", content: "live sub done" }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.id === "live-post-sub-result:subdone:1");
+    });
+
+    const status = await fetchGuestStatus(share.localUrl, guestToken);
+    const serializedEvents = JSON.stringify(events);
+    const serializedStatus = JSON.stringify(status);
+    expect(serializedEvents).not.toContain(privateHistUuidAlpha);
+    expect(serializedEvents).not.toContain(privateHistUuidBeta);
+    expect(serializedStatus).not.toContain(privateHistUuidAlpha);
+    expect(serializedStatus).not.toContain(privateHistUuidBeta);
+
+    const preA1 = events.find((e) => e.kind === "subagent_summary" && e.id === "live-pre-sub-results:subdone:1");
+    const preA2 = events.find((e) => e.kind === "subagent_summary" && e.id === "live-pre-sub-results:subdone:2");
+    const preB1 = events.find((e) => e.kind === "subagent_summary" && e.id === "live-pre-sub-results:subdone:3");
+    const sideAlpha = events.find((e) => e.kind === "subagent_summary" && e.id === "live-sidechain-alpha:sidechain");
+    const sideBeta = events.find((e) => e.kind === "subagent_summary" && e.id === "live-sidechain-beta:sidechain");
+    const liveSubDone = events.find((e) => e.kind === "subagent_summary" && e.id === "live-post-sub-result:subdone:1");
+
+    expect(preA1?.kind).toBe("subagent_summary");
+    expect(preA2?.kind).toBe("subagent_summary");
+    expect(preB1?.kind).toBe("subagent_summary");
+    expect(sideAlpha?.kind).toBe("subagent_summary");
+    expect(sideBeta?.kind).toBe("subagent_summary");
+    expect(liveSubDone?.kind).toBe("subagent_summary");
+
+    if (
+      preA1?.kind === "subagent_summary" &&
+      preA2?.kind === "subagent_summary" &&
+      preB1?.kind === "subagent_summary" &&
+      sideAlpha?.kind === "subagent_summary" &&
+      sideBeta?.kind === "subagent_summary" &&
+      liveSubDone?.kind === "subagent_summary"
+    ) {
+      // Deterministic opaque share-local ID per historical parent ID
+      expect(preA1.payload.parentEventId).toMatch(/^pre-cutoff-parent-\d+$/);
+      expect(preA2.payload.parentEventId).toBe(preA1.payload.parentEventId);
+      expect(sideAlpha.payload.parentEventId).toBe(preA1.payload.parentEventId);
+      expect(sideAlpha.payload.childId).toBe(preA1.payload.parentEventId);
+      expect(sideAlpha.payload.title).toBe(`Subagent ${preA1.payload.parentEventId}`);
+
+      expect(preB1.payload.parentEventId).toMatch(/^pre-cutoff-parent-\d+$/);
+      expect(preB1.payload.parentEventId).not.toBe(preA1.payload.parentEventId);
+      expect(sideBeta.payload.parentEventId).toBe(preB1.payload.parentEventId);
+      expect(sideBeta.payload.childId).toBe("live-side-agent-beta");
+
+      // Post-cutoff live subagent preserves its real live parentEventId
+      expect(liveSubDone.payload.parentEventId).toBe("live-post-parent-uuid");
+    }
+  });
 });

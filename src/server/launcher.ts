@@ -525,14 +525,19 @@ const SAFE_PRE_CUTOFF_CODEX_TOOL_NAMES = new Set([
  * Tracks tool calls and subagents that were started BEFORE a `from_now` cutoff so that when they
  * complete live after sharing starts:
  * 1. Drift containment runs first on the raw parser output (preserving all pre-cutoff paths), and
- * 2. Historical pre-cutoff command arguments, summaries, file paths, custom tool names, and
- *    subagent titles are stripped before guest ingestion (while preserving path/command blocklist
- *    enforcement).
+ * 2. Historical pre-cutoff command arguments, summaries, file paths, custom tool names, subagent
+ *    titles, and historical parent identifiers are stripped or replaced with opaque share-local
+ *    IDs before guest ingestion (while preserving path/command blocklist enforcement).
  */
 class PreCutoffPendingTracker {
   private readonly agent: DiscoveredAgentKind;
   private readonly pendingToolIds = new Set<string>();
   private readonly pendingSubagentIds = new Set<string>();
+  private readonly preCutoffClaudeRecordIds = new Set<string>();
+  private readonly preCutoffParentIdAliases = new Map<string, string>();
+  private readonly preCutoffParentChildIdAliases = new Map<string, string>();
+  private nextPreCutoffParentSeq = 0;
+  private nextPreCutoffParentChildSeq = 0;
   private hasMalformedPreCutoffClaudeId = false;
   private readonly blocklist = new PathSourceBlocklist();
 
@@ -612,6 +617,12 @@ class PreCutoffPendingTracker {
     }
 
     // Claude
+    if (typeof record.uuid === "string" && record.uuid.length > 0) {
+      this.preCutoffClaudeRecordIds.add(record.uuid);
+    }
+    if (typeof record.parentUuid === "string" && record.parentUuid.length > 0) {
+      this.preCutoffClaudeRecordIds.add(record.parentUuid);
+    }
     if (record.isSidechain) return;
     const message = asRecord(record.message);
     if (!Array.isArray(message?.content)) return;
@@ -705,6 +716,28 @@ class PreCutoffPendingTracker {
     };
   }
 
+  private anonymizePreCutoffParentId(rawId: string): string {
+    const existing = this.preCutoffParentIdAliases.get(rawId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    this.nextPreCutoffParentSeq += 1;
+    const alias = `pre-cutoff-parent-${this.nextPreCutoffParentSeq}`;
+    this.preCutoffParentIdAliases.set(rawId, alias);
+    return alias;
+  }
+
+  private anonymizePreCutoffParentChildId(rawId: string): string {
+    const existing = this.preCutoffParentChildIdAliases.get(rawId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    this.nextPreCutoffParentChildSeq += 1;
+    const alias = `pre-cutoff-child-${this.nextPreCutoffParentChildSeq}`;
+    this.preCutoffParentChildIdAliases.set(rawId, alias);
+    return alias;
+  }
+
   private sanitizePreCutoffSubagentEvent(ev: RawSubagentEvent): RawSubagentEvent {
     const nextContext = ev.context
       ? {
@@ -714,6 +747,10 @@ class PreCutoffPendingTracker {
       : undefined;
     return {
       ...ev,
+      parentEventId: this.anonymizePreCutoffParentId(ev.parentEventId),
+      ...(ev.parentChildId !== undefined
+        ? { parentChildId: this.anonymizePreCutoffParentChildId(ev.parentChildId) }
+        : {}),
       title: "Subagent",
       ...(nextContext ? { context: nextContext } : {}),
     };
@@ -724,6 +761,7 @@ class PreCutoffPendingTracker {
       events.length === 0 ||
       (this.pendingToolIds.size === 0 &&
         this.pendingSubagentIds.size === 0 &&
+        this.preCutoffClaudeRecordIds.size === 0 &&
         !this.hasMalformedPreCutoffClaudeId)
     ) {
       return [...events];
@@ -819,16 +857,19 @@ class PreCutoffPendingTracker {
       }
 
       // Mirrored start for an already-pending pre-cutoff call_id must not republish pre-cutoff command text.
+      const fallbackCallId = events
+        .find((ev): ev is RawToolCallEvent => ev.kind === "tool_call" && ev.id.endsWith(":call"))
+        ?.id.slice(0, -":call".length);
       let mirroredCallId: string | undefined;
       if (
         record.type === "response_item" &&
         (payloadType === "function_call" || payloadType === "custom_tool_call")
       ) {
-        mirroredCallId = typeof payload.call_id === "string" ? payload.call_id : undefined;
+        mirroredCallId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
       } else if (record.type === "response_item" && payloadType === "local_shell_call") {
-        mirroredCallId = pickNonEmptyString(payload.call_id, payload.id);
+        mirroredCallId = pickNonEmptyString(payload.call_id, payload.id) ?? fallbackCallId;
       } else if (record.type === "event_msg" && payloadType === "exec_command_begin") {
-        mirroredCallId = typeof payload.call_id === "string" ? payload.call_id : undefined;
+        mirroredCallId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
       }
       if (mirroredCallId !== undefined && this.pendingToolIds.has(mirroredCallId)) {
         const out: RawAgentEvent[] = [];
@@ -844,6 +885,43 @@ class PreCutoffPendingTracker {
       }
 
       return [...events];
+    }
+
+    if (this.agent === "claude" && record.isSidechain) {
+      const rawParentUuid =
+        typeof record.parentUuid === "string" && record.parentUuid.length > 0
+          ? record.parentUuid
+          : undefined;
+      if (rawParentUuid === undefined || !this.preCutoffClaudeRecordIds.has(rawParentUuid)) {
+        return [...events];
+      }
+      const safeParentId = this.anonymizePreCutoffParentId(rawParentUuid);
+      const childDerivedFromParent = record.agentId == null;
+      return events.map((ev) => {
+        if (ev.kind !== "subagent_event") return ev;
+        const nextContext = ev.context
+          ? {
+              ...ev.context,
+              ...(ev.context.extraPaths ? { extraPaths: [...ev.context.extraPaths] } : {}),
+            }
+          : undefined;
+        const nextChildId =
+          childDerivedFromParent && ev.childId === rawParentUuid ? safeParentId : ev.childId;
+        const nextTitle =
+          childDerivedFromParent && ev.childId === rawParentUuid
+            ? `Subagent ${safeParentId}`
+            : ev.title;
+        return {
+          ...ev,
+          parentEventId: ev.parentEventId === rawParentUuid ? safeParentId : ev.parentEventId,
+          childId: nextChildId,
+          title: nextTitle,
+          ...(ev.parentChildId !== undefined && this.preCutoffClaudeRecordIds.has(ev.parentChildId)
+            ? { parentChildId: this.anonymizePreCutoffParentChildId(ev.parentChildId) }
+            : {}),
+          ...(nextContext ? { context: nextContext } : {}),
+        };
+      });
     }
 
     if (this.agent === "claude" && !record.isSidechain) {
