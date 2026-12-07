@@ -4,21 +4,31 @@ import { sanitizeTerminalText } from "../tui/host-tui.ts";
 const DEFAULT_MAX_DIAGNOSTIC_CHARS = 2000;
 const DEFAULT_MAX_LINE_CHARS = 512;
 const DEFAULT_MAX_PENDING_LINE_CHARS = 16_384;
-const OMITTED_OVERSIZED_LINE = "[omitted oversized diagnostic line]";
+const TRUNCATED_OVERSIZED_STREAM = "[diagnostic output truncated: oversized line omitted]";
 
-const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/i;
-const PEM_END_RE = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/i;
+const ALREADY_REDACTED_EXACT_RE = /^\[REDACTED:[A-Z0-9_]+\]$/;
+const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/i;
+const PEM_END_RE = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/i;
+const PEM_SINGLE_LINE_RE =
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/gi;
 const GENERIC_URI_CREDS_RE =
   /\b([a-z][a-z0-9+.-]{1,15}):\/\/([^:\s/@"'`]*):([^@\s"'`/]+)@([^\s"'`<>@,;]*)/gi;
-const AUTH_HEADER_RE =
-  /\b((?:Proxy-)?Authorization[ \t]*:[ \t]*(?:Basic|Bearer|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256)[ \t]+)([^\s,;]+)/gi;
+const AUTH_HEADER_RE = /\b((?:Proxy-)?Authorization["']?[ \t]*:[ \t]*)([^\r\n]+)/gi;
+const AUTH_SCHEME_PREFIX_RE =
+  /^(Basic|Bearer|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM|HOBA|Mutual|SCRAM-SHA-256|SCRAM-SHA-1|VAPID|DPoP)[ \t]+/i;
+const ALREADY_REDACTED_AUTH_VALUE_RE =
+  /^(?:Bearer[ \t]+\[REDACTED:BEARER\]|(?:(?:Basic|Bearer|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM|HOBA|Mutual|SCRAM-SHA-256|SCRAM-SHA-1|VAPID|DPoP)[ \t]+)?\[REDACTED:AUTH\])$/i;
 const BASIC_TOKEN_RE = /\b(Basic[ \t]+)([A-Za-z0-9+/]{8,}={0,2})(?=$|[\s,;'"`<>()\[\]{}])/gi;
-const COOKIE_HEADER_RE = /\b((?:Set-)?Cookie[ \t]*:[ \t]*)([^\r\n]+)/gi;
+const COOKIE_HEADER_RE = /\b((?:Set-)?Cookie["']?[ \t]*:[ \t]*)([^\r\n]+)/gi;
+const SECRET_HEADER_RE =
+  /\b((?:X-(?:Api|Auth|Access|Session|Refresh|Secret|Csrf|Xsrf|Amz-Security|Amz-Credential|Amz-Signature|Goog-Api|Functions|Client|Private|Internal)[A-Za-z0-9-]*|Api-Key|Private-Token|Ocp-Apim-Subscription-Key|Proxy-Authenticate|WWW-Authenticate)["']?[ \t]*:[ \t]*)([^\r\n]+)/gi;
 const CLI_SECRET_FLAG_RE =
   /((?:^|[\s"'`(])--(?:[a-z0-9]+-)*(?:token|authtoken|password|passwd|secret|apikey|key|auth)(?:[ \t]*=[ \t]*|[ \t]+))(?:"[^"]*"|'[^']*'|["'][^\r\n]*|[^\s"'`<>()\[\]{},;]+)/gi;
 const URL_QUERY_OR_HASH_RE = /([a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'`<>?#]+)([?#][^\s"'`<>]*)/gi;
 const TRAILING_SECRET_KEY_RE =
-  /(?:^|[\s,{])["']?(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)["']?[ \t]*[:=][ \t]*(?:[|>][+-]?)?[ \t]*$/i;
+  /(?:^|[\s,{])["']?(?:(?:proxy-)?authorization|(?:set-)?cookie|(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token))["']?[ \t]*[:=][ \t]*(?:[|>][+-]?)?[ \t]*$/i;
+const SENSITIVE_HEADER_LINE_RE =
+  /\b(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie|X-(?:Api|Auth|Access|Session|Refresh|Secret|Csrf|Xsrf|Amz-Security|Amz-Credential|Amz-Signature|Goog-Api|Functions|Client|Private|Internal)[A-Za-z0-9-]*|Api-Key|Private-Token|Ocp-Apim-Subscription-Key|Proxy-Authenticate|WWW-Authenticate)["']?[ \t]*:/i;
 
 export interface TunnelDiagnosticLogOptions {
   maxTotalChars?: number;
@@ -32,8 +42,8 @@ export interface TunnelStreamDiagnosticCollector {
 }
 
 function isAlreadyRedactedToken(value: string): boolean {
-  const unquoted = value.replace(/^["']|["']$/g, "");
-  return unquoted.startsWith("[REDACTED:");
+  const unquoted = value.trim().replace(/^["']|["']$/g, "");
+  return ALREADY_REDACTED_EXACT_RE.test(unquoted);
 }
 
 function scrubDiagnosticLine(cleanLine: string, workspaceRoot?: string): string {
@@ -64,9 +74,16 @@ function scrubDiagnosticLine(cleanLine: string, workspaceRoot?: string): string 
     workspaceRoot,
   }).text;
 
+  // Redact entire Authorization / Proxy-Authorization header field values through end-of-line
+  // so multi-parameter schemes (Digest, AWS4-HMAC-SHA256, OAuth, Negotiate, etc.) never leak.
   text = text.replace(AUTH_HEADER_RE, (full, prefix: string, value: string) => {
-    if (isAlreadyRedactedToken(value)) {
+    const trimmed = value.trim();
+    if (ALREADY_REDACTED_AUTH_VALUE_RE.test(trimmed)) {
       return full;
+    }
+    const schemeMatch = AUTH_SCHEME_PREFIX_RE.exec(trimmed);
+    if (schemeMatch) {
+      return `${prefix}${schemeMatch[1]} [REDACTED:AUTH]`;
     }
     return `${prefix}[REDACTED:AUTH]`;
   });
@@ -79,10 +96,17 @@ function scrubDiagnosticLine(cleanLine: string, workspaceRoot?: string): string 
   });
 
   text = text.replace(COOKIE_HEADER_RE, (full, prefix: string, value: string) => {
-    if (isAlreadyRedactedToken(value.trim())) {
+    if (isAlreadyRedactedToken(value)) {
       return full;
     }
     return `${prefix}[REDACTED:COOKIE]`;
+  });
+
+  text = text.replace(SECRET_HEADER_RE, (full, prefix: string, value: string) => {
+    if (isAlreadyRedactedToken(value)) {
+      return full;
+    }
+    return `${prefix}[REDACTED:SECRET]`;
   });
 
   text = text.replace(CLI_SECRET_FLAG_RE, (full, prefix: string) => {
@@ -140,23 +164,38 @@ export class TunnelDiagnosticLog {
 
   createStreamCollector(): TunnelStreamDiagnosticCollector {
     let pendingLine = "";
-    let discardCurrentLine = false;
+    let streamSuppressed = false;
     let inPrivateKeyBlock = false;
     let pendingSecretContinuation = false;
+
+    const suppressOversizedStream = () => {
+      pendingLine = "";
+      streamSuppressed = true;
+      inPrivateKeyBlock = false;
+      pendingSecretContinuation = false;
+      this.appendRedactedLine(TRUNCATED_OVERSIZED_STREAM);
+    };
 
     const commitCompleteLine = (rawLine: string) => {
       const cleanLine = sanitizeTerminalText(rawLine);
 
       if (inPrivateKeyBlock) {
-        if (PEM_END_RE.test(cleanLine)) {
-          inPrivateKeyBlock = false;
+        const endMatch = PEM_END_RE.exec(cleanLine);
+        if (endMatch) {
+          const afterEnd = cleanLine
+            .slice(endMatch.index + endMatch[0].length)
+            .replace(PEM_SINGLE_LINE_RE, "[REDACTED:PRIVATE_KEY]");
+          if (!PEM_BEGIN_RE.test(afterEnd)) {
+            inPrivateKeyBlock = false;
+          }
         }
         return;
       }
 
-      if (PEM_BEGIN_RE.test(cleanLine)) {
-        const afterSingleLineScrub = cleanLine.replace(
-          /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/gi,
+      let workingLine = cleanLine;
+      if (PEM_BEGIN_RE.test(workingLine)) {
+        const afterSingleLineScrub = workingLine.replace(
+          PEM_SINGLE_LINE_RE,
           "[REDACTED:PRIVATE_KEY]",
         );
         const remainingBegin = PEM_BEGIN_RE.exec(afterSingleLineScrub);
@@ -170,21 +209,22 @@ export class TunnelDiagnosticLog {
           this.appendRedactedLine(`${scrubbedPrefix}[REDACTED:PRIVATE_KEY]`);
           return;
         }
+        workingLine = afterSingleLineScrub;
       }
 
       if (pendingSecretContinuation) {
-        if (/^[ ]+\S/.test(cleanLine)) {
+        if (/^[ \t]+\S/.test(workingLine)) {
           this.appendRedactedLine("[REDACTED:SECRET]");
           return;
         }
         pendingSecretContinuation = false;
       }
 
-      if (TRAILING_SECRET_KEY_RE.test(cleanLine)) {
+      if (TRAILING_SECRET_KEY_RE.test(workingLine) || SENSITIVE_HEADER_LINE_RE.test(workingLine)) {
         pendingSecretContinuation = true;
       }
 
-      const scrubbed = scrubDiagnosticLine(cleanLine, this.workspaceRoot).trimEnd();
+      const scrubbed = scrubDiagnosticLine(workingLine, this.workspaceRoot).trimEnd();
       if (scrubbed.length === 0) {
         return;
       }
@@ -193,41 +233,28 @@ export class TunnelDiagnosticLog {
 
     return {
       push: (text: string) => {
-        if (!text) return;
+        if (!text || streamSuppressed) return;
         let pos = 0;
         while (pos < text.length) {
           const nlIdx = text.indexOf("\n", pos);
-          if (discardCurrentLine) {
-            if (nlIdx === -1) {
-              return;
-            }
-            discardCurrentLine = false;
-            pendingLine = "";
-            this.appendRedactedLine(OMITTED_OVERSIZED_LINE);
-            pos = nlIdx + 1;
-            continue;
-          }
-
           if (nlIdx === -1) {
             const remainder = text.slice(pos);
             if (pendingLine.length + remainder.length > this.maxPendingLineChars) {
-              pendingLine = "";
-              discardCurrentLine = true;
-            } else {
-              pendingLine += remainder;
+              suppressOversizedStream();
+              return;
             }
+            pendingLine += remainder;
             return;
           }
 
           const segment = text.slice(pos, nlIdx);
           if (pendingLine.length + segment.length > this.maxPendingLineChars) {
-            pendingLine = "";
-            this.appendRedactedLine(OMITTED_OVERSIZED_LINE);
-          } else {
-            const rawLine = (pendingLine + segment).replace(/\r$/, "");
-            pendingLine = "";
-            commitCompleteLine(rawLine);
+            suppressOversizedStream();
+            return;
           }
+          const rawLine = (pendingLine + segment).replace(/\r$/, "");
+          pendingLine = "";
+          commitCompleteLine(rawLine);
           pos = nlIdx + 1;
         }
       },

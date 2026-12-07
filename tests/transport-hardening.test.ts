@@ -6373,29 +6373,236 @@ describe("Tunnel startup error diagnostic redaction (synthetic)", () => {
     assertNoSecretsLeaked(message);
   });
 
-  test("TunnelDiagnosticLog bounds size AFTER redaction and drops oversized lines without splitting secrets", () => {
-    const log = new TunnelDiagnosticLog({ maxTotalChars: 200, maxLineChars: 120, maxPendingLineChars: 512 });
-    const stream = log.createStreamCollector();
-
-    // Oversized line carrying a synthetic credential must be dropped entirely, never sliced mid-secret.
-    stream.push(`${"A".repeat(480)} Bearer syn_oversized_secret_1234567890${"B".repeat(100)}\n`);
+  test("TunnelDiagnosticLog bounds size AFTER redaction and suppresses oversized streams fail-closed", () => {
+    const boundedLog = new TunnelDiagnosticLog({ maxTotalChars: 200, maxLineChars: 120, maxPendingLineChars: 512 });
+    const normalStream = boundedLog.createStreamCollector();
 
     // Multiple complete lines pushing past maxTotalChars must evict oldest complete lines after redaction.
     for (let i = 0; i < 10; i += 1) {
-      stream.push(`line-${i}: token=syn_loop_secret_${i}_abcdef123456\n`);
+      normalStream.push(`line-${i}: token=syn_loop_secret_${i}_abcdef123456\n`);
     }
 
     // Unfinished trailing line with secret is never emitted.
-    stream.push("unfinished Bearer syn_trailing_unflushed_9999");
+    normalStream.push("unfinished Bearer syn_trailing_unflushed_9999");
 
-    const formatted = log.format();
+    const formatted = boundedLog.format();
     expect(formatted.length).toBeLessThanOrEqual(200);
-    expect(formatted).not.toContain("syn_oversized_secret_1234567890");
     expect(formatted).not.toContain("syn_trailing_unflushed_9999");
     for (let i = 0; i < 10; i += 1) {
       expect(formatted).not.toContain(`syn_loop_secret_${i}_abcdef123456`);
     }
     expect(formatted).toContain("line-9: token=[REDACTED:SECRET]");
+
+    // Oversized line carrying a synthetic credential must suppress that line and all subsequent output on the stream.
+    const oversizedLog = new TunnelDiagnosticLog({ maxTotalChars: 500, maxLineChars: 120, maxPendingLineChars: 512 });
+    const oversizedStream = oversizedLog.createStreamCollector();
+    oversizedStream.push("before oversized line\n");
+    oversizedStream.push(`${"A".repeat(480)} Bearer syn_oversized_secret_1234567890${"B".repeat(100)}\n`);
+    oversizedStream.push("subsequent_after_oversized_should_not_emit\n");
+
+    const oversizedFormatted = oversizedLog.format();
+    expect(oversizedFormatted).toContain("before oversized line");
+    expect(oversizedFormatted).toContain("[diagnostic output truncated: oversized line omitted]");
+    expect(oversizedFormatted).not.toContain("syn_oversized_secret_1234567890");
+    expect(oversizedFormatted).not.toContain("subsequent_after_oversized_should_not_emit");
+  });
+
+  test("redacts full Authorization/Proxy-Authorization Digest and multi-parameter auth headers in diagnostics and tunnel start() errors", async () => {
+    const digestUser = "syn_digest_user_01";
+    const digestRealm = "syn-realm-example";
+    const digestNonce = "synthetic-nonce-12345";
+    const digestCnonce = "synthetic-cnonce-67890";
+    const digestOpaque = "synthetic-opaque-abcde";
+    const digestResponse = "synthetic-digest-response-45678";
+    const proxyNonce = "synthetic-proxy-nonce-98765";
+    const proxyResponse = "synthetic-proxy-response-54321";
+    const awsCred = "AKIAIOSFODNN7EXAMPLE";
+    const awsSig = "synthetic-aws4-signature-hex9999";
+    const oauthSig = "synthetic-oauth-sig-7777";
+    const negBlob = "YIIFsyntheticNegotiateToken8888";
+    const secondCookieVal = "synthetic-session-cookie-after-apikey";
+    const extraApiKeyParam = "synthetic-extra-apikey-tail";
+    const foldedDigestResp = "synthetic-folded-digest-resp-2468";
+
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+    collector.push(
+      `Authorization: Digest username="${digestUser}", realm="${digestRealm}", nonce="${digestNonce}", uri="/tunnel", cnonce="${digestCnonce}", nc=00000001, qop=auth, opaque="${digestOpaque}", response="${digestResponse}"\n`,
+    );
+    collector.push(
+      `Proxy-Authorization: Digest username="${digestUser}", realm="${digestRealm}", nonce="${proxyNonce}", response="${proxyResponse}"\n`,
+    );
+    collector.push(
+      `Authorization: Digest username="${digestUser}",\n  response="${foldedDigestResp}"\n`,
+    );
+    collector.push(
+      `Authorization: AWS4-HMAC-SHA256 Credential=${awsCred}/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=${awsSig}\n`,
+    );
+    collector.push(
+      `Authorization: OAuth oauth_consumer_key="syn_ck", oauth_token="syn_ot", oauth_signature="${oauthSig}"\n`,
+    );
+    collector.push(`Authorization: Negotiate ${negBlob}\n`);
+    collector.push(`Cookie: sk-proj-1234567890abcdef1234567890; sid=${secondCookieVal}\n`);
+    collector.push(`X-Api-Key: syn_key_primary extra=${extraApiKeyParam}\n`);
+
+    const formatted = log.format();
+    const forbidden = [
+      digestUser,
+      digestRealm,
+      digestNonce,
+      digestCnonce,
+      digestOpaque,
+      digestResponse,
+      proxyNonce,
+      proxyResponse,
+      awsCred,
+      awsSig,
+      oauthSig,
+      negBlob,
+      secondCookieVal,
+      extraApiKeyParam,
+      foldedDigestResp,
+    ];
+    for (const secret of forbidden) {
+      expect(formatted).not.toContain(secret);
+    }
+    expect(formatted).toContain("Authorization: Digest [REDACTED:AUTH]");
+    expect(formatted).toContain("Proxy-Authorization: Digest [REDACTED:AUTH]");
+    expect(formatted).toContain("Authorization: AWS4-HMAC-SHA256 [REDACTED:AUTH]");
+    expect(formatted).toContain("Authorization: OAuth [REDACTED:AUTH]");
+    expect(formatted).toContain("Authorization: Negotiate [REDACTED:AUTH]");
+    expect(formatted).toContain("Cookie: [REDACTED:COOKIE]");
+    expect(formatted).toContain("X-Api-Key: [REDACTED:SECRET]");
+
+    // Verify end-to-end through CommandTunnelAdapter.start() early exit error.
+    const fakeCmd = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const cmdAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeCmd.stderr.write(
+            `HTTP 407 Proxy-Authorization: Digest username="${digestUser}", realm="${digestRealm}", nonce="${proxyNonce}", cnonce="${digestCnonce}", opaque="${digestOpaque}", response="${proxyResponse}"\n`,
+          );
+          fakeCmd.stderr.write(
+            `HTTP 401 Authorization: Digest username="${digestUser}", realm="${digestRealm}", nonce="${digestNonce}", response="${digestResponse}"\n`,
+          );
+          fakeCmd.emitExit(1, null);
+        }, 10);
+        return fakeCmd.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let cmdErr: unknown;
+    try {
+      await cmdAdapter.start({ localPort: 4173, streamId: "s-cmd-digest-redact" });
+    } catch (caught) {
+      cmdErr = caught;
+    }
+    expect(cmdErr).toBeInstanceOf(Error);
+    const cmdMessage = (cmdErr as Error).message;
+    for (const secret of [digestUser, digestRealm, digestNonce, digestCnonce, digestOpaque, digestResponse, proxyNonce, proxyResponse]) {
+      expect(cmdMessage).not.toContain(secret);
+    }
+    expect(cmdMessage).toContain("Proxy-Authorization: Digest [REDACTED:AUTH]");
+    expect(cmdMessage).toContain("Authorization: Digest [REDACTED:AUTH]");
+
+    // Verify end-to-end through CloudflareTunnelAdapter.start() early exit error.
+    const fakeCf = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const cfAdapter = new CloudflareTunnelAdapter({
+      binaryPath: process.execPath,
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeCf.stderr.write(
+            `Authorization: Digest username="${digestUser}", realm="${digestRealm}", nonce="${digestNonce}", cnonce="${digestCnonce}", opaque="${digestOpaque}", response="${digestResponse}"\n`,
+          );
+          fakeCf.emitExit(1, null);
+        }, 10);
+        return fakeCf.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let cfErr: unknown;
+    try {
+      await cfAdapter.start({ localPort: 4173, streamId: "s-cf-digest-redact" });
+    } catch (caught) {
+      cfErr = caught;
+    }
+    expect(cfErr).toBeInstanceOf(Error);
+    const cfMessage = (cfErr as Error).message;
+    for (const secret of [digestUser, digestRealm, digestNonce, digestCnonce, digestOpaque, digestResponse]) {
+      expect(cfMessage).not.toContain(secret);
+    }
+    expect(cfMessage).toContain("Authorization: Digest [REDACTED:AUTH]");
+  });
+
+  test("oversized PEM opening line suppresses all subsequent key material fail-closed across single and chunked pushes", async () => {
+    const keyBodyLine1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjSYNTHETICKEYBODYLINEONE";
+    const keyBodyLine2 = "AgEAAoIBAQC9SYNTHETICKEYBODYLINE2NOTAREALKEYMATERIAL0123456789";
+
+    // Case 1: Single push containing oversized PEM opening line followed by key body and END marker.
+    const singleLog = new TunnelDiagnosticLog({ maxTotalChars: 2000, maxLineChars: 256, maxPendingLineChars: 512 });
+    const singleStream = singleLog.createStreamCollector();
+    singleStream.push("tunnel init failed\n");
+    singleStream.push(
+      `${"P".repeat(520)} -----BEGIN PRIVATE KEY-----\n${keyBodyLine1}\n${keyBodyLine2}\n-----END PRIVATE KEY-----\nafter_pem_line_on_tainted_stream\n`,
+    );
+    singleStream.push("later_chunk_key_material_SYNTHETIC_CHUNK_SECRET\n");
+
+    const singleFormatted = singleLog.format();
+    expect(singleFormatted).toContain("tunnel init failed");
+    expect(singleFormatted).toContain("[diagnostic output truncated: oversized line omitted]");
+    expect(singleFormatted).not.toContain(keyBodyLine1);
+    expect(singleFormatted).not.toContain(keyBodyLine2);
+    expect(singleFormatted).not.toContain("PRIVATE KEY");
+    expect(singleFormatted).not.toContain("after_pem_line_on_tainted_stream");
+    expect(singleFormatted).not.toContain("SYNTHETIC_CHUNK_SECRET");
+
+    // Case 2: Chunked oversized PEM opening line (first chunk has no newline, exceeds maxPendingLineChars).
+    const chunkedLog = new TunnelDiagnosticLog({ maxTotalChars: 2000, maxLineChars: 256, maxPendingLineChars: 512 });
+    const chunkedStream = chunkedLog.createStreamCollector();
+    chunkedStream.push("Q".repeat(600));
+    chunkedStream.push(" -----BEGIN PRIVATE KEY-----\n");
+    chunkedStream.push(`${keyBodyLine1}\n`);
+    chunkedStream.push(`${keyBodyLine2}\n`);
+    chunkedStream.push("-----END PRIVATE KEY-----\n");
+
+    const chunkedFormatted = chunkedLog.format();
+    expect(chunkedFormatted).toBe("[diagnostic output truncated: oversized line omitted]");
+    expect(chunkedFormatted).not.toContain(keyBodyLine1);
+    expect(chunkedFormatted).not.toContain(keyBodyLine2);
+    expect(chunkedFormatted).not.toContain("PRIVATE KEY");
+
+    // Case 3: End-to-end via CommandTunnelAdapter with default 16 KiB pending line cap.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write(`${"X".repeat(17_000)} -----BEGIN PRIVATE KEY-----\n`);
+          fake.stderr.write(`${keyBodyLine1}\n`);
+          fake.stderr.write(`${keyBodyLine2}\n`);
+          fake.stderr.write("-----END PRIVATE KEY-----\n");
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let err: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-cmd-oversized-pem" });
+    } catch (caught) {
+      err = caught;
+    }
+    expect(err).toBeInstanceOf(Error);
+    const message = (err as Error).message;
+    expect(message).toContain("[diagnostic output truncated: oversized line omitted]");
+    expect(message).not.toContain(keyBodyLine1);
+    expect(message).not.toContain(keyBodyLine2);
+    expect(message).not.toContain("PRIVATE KEY");
   });
 });
 

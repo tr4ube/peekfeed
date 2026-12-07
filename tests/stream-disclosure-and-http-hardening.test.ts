@@ -1255,7 +1255,12 @@ function createGuestUiHarness(
     fakeDoc,
     { origin: "https://guest.example.test" },
     { clipboard: { writeText: async () => {} } },
-    fetchHandler,
+    (url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }) => {
+      const normalizedUrl = url.startsWith("https://guest.example.test/")
+        ? url.slice("https://guest.example.test".length)
+        : url;
+      return fetchHandler(normalizedUrl, init);
+    },
     FakeEventSource,
     Date,
     fakeSetTimeout,
