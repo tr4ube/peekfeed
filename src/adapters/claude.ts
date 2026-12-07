@@ -937,11 +937,34 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     if (handoff) {
       this.historyStates.delete(session);
     }
-    const stop = tailer.start((line) => {
-      for (const ev of parser.parseLine(line)) {
-        onEvent(ev);
+    let stopped = false;
+    const stop = tailer.start(
+      (line) => {
+        if (stopped) {
+          return;
+        }
+        for (const ev of parser.parseLine(line)) {
+          if (stopped) {
+            break;
+          }
+          onEvent(ev);
+        }
+      },
+      onError
+        ? (error) => {
+            if (stopped) {
+              return;
+            }
+            onError(error);
+          }
+        : undefined,
+    );
+    return () => {
+      if (stopped) {
+        return;
       }
-    }, onError);
-    return stop;
+      stopped = true;
+      stop();
+    };
   }
 }

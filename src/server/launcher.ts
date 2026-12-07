@@ -480,12 +480,54 @@ function indexClaudeResultBlocks(events: readonly RawAgentEvent[]): {
   return { subdoneBlocks, toolResBlocks };
 }
 
+const SAFE_PRE_CUTOFF_CLAUDE_TOOL_NAMES = new Set([
+  "Bash",
+  "Read",
+  "Write",
+  "Edit",
+  "MultiEdit",
+  "NotebookEdit",
+  "Glob",
+  "Grep",
+  "LS",
+  "WebFetch",
+  "WebSearch",
+  "TodoWrite",
+  "TodoRead",
+  "AskUserQuestion",
+  "EnterPlanMode",
+  "ExitPlanMode",
+  "BashOutput",
+  "KillShell",
+  "bash",
+  "read",
+  "write",
+  "edit",
+]);
+
+const SAFE_PRE_CUTOFF_CODEX_TOOL_NAMES = new Set([
+  "shell",
+  "shell_command",
+  "exec_command",
+  "write_stdin",
+  "local_shell",
+  "read_file",
+  "write_file",
+  "apply_patch",
+  "list_dir",
+  "grep_files",
+  "search_files",
+  "view_image",
+  "update_plan",
+]);
+
 /**
  * Tracks tool calls and subagents that were started BEFORE a `from_now` cutoff so that when they
  * complete live after sharing starts:
  * 1. Drift containment runs first on the raw parser output (preserving all pre-cutoff paths), and
- * 2. Historical pre-cutoff command arguments, summaries, file paths, and subagent titles are
- *    stripped before guest ingestion (while preserving path/command blocklist enforcement).
+ * 2. Historical pre-cutoff command arguments, summaries, file paths, custom tool names, and
+ *    subagent titles are stripped before guest ingestion (while preserving path/command blocklist
+ *    enforcement).
  */
 class PreCutoffPendingTracker {
   private readonly agent: DiscoveredAgentKind;
@@ -619,6 +661,16 @@ class PreCutoffPendingTracker {
     }
   }
 
+  private sanitizePreCutoffToolName(toolName: string): string {
+    if (this.agent === "claude" && SAFE_PRE_CUTOFF_CLAUDE_TOOL_NAMES.has(toolName)) {
+      return toolName;
+    }
+    if (this.agent === "codex" && SAFE_PRE_CUTOFF_CODEX_TOOL_NAMES.has(toolName)) {
+      return toolName;
+    }
+    return "tool";
+  }
+
   private sanitizePreCutoffToolEvent(
     ev: RawToolCallEvent,
     kind: "completed" | "error" | "call",
@@ -629,7 +681,7 @@ class PreCutoffPendingTracker {
     }
     // Preserve all internal-only extraPaths (e.g. start workspace cwd) and keep pre-cutoff
     // filePath in extraPaths so drift/blocklist/scope checks still see them without exposing
-    // pre-cutoff path/command/summary text to guests.
+    // pre-cutoff path/command/summary/custom-tool-name text to guests.
     const nextContext = ev.context
       ? {
           ...ev.context,
@@ -643,10 +695,12 @@ class PreCutoffPendingTracker {
       }
       nextContext.extraPaths = extraPaths;
     }
+    const safeToolName = this.sanitizePreCutoffToolName(ev.toolName);
     const { command: _omitCommand, filePath: _omitFilePath, ...rest } = ev;
     return {
       ...rest,
-      summary: kind === "call" ? `${ev.toolName} call` : `${ev.toolName} (${kind})`,
+      toolName: safeToolName,
+      summary: kind === "call" ? `${safeToolName} call` : `${safeToolName} (${kind})`,
       context: nextContext,
     };
   }

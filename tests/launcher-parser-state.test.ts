@@ -7101,4 +7101,319 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(serialized).not.toContain("codex-same-id-pre-tool-secret.txt");
     expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_MIRRORED_TOOL_CMD");
   });
+
+  test("from_now neutralizes pre-cutoff custom tool names in both projected toolName and summary for Claude and Codex", async () => {
+    const now = Date.now();
+    const syntheticRedactionLiteral = "SYNTHETIC_TOOL_LITERAL_918273";
+    const claudePrivateTool = `mcp__acme_private_proj_42__${syntheticRedactionLiteral}`;
+    const claudePrivateErrTool = "custom_private_ops_runner";
+    const codexPrivateTool = `mcp__codex_private_proj_88__${syntheticRedactionLiteral}`;
+
+    // Write a synthetic .env literal inside the isolated test workspace to verify configured
+    // redaction literals embedded in pre-cutoff custom tool names also never leak via toolName.
+    writeFileSync(join(workspaceDir, ".env"), `SYNTHETIC_SECRET_TOKEN=${syntheticRedactionLiteral}\n`, "utf8");
+
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj-alpha", "claude-pre-cutoff-custom-tool.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "pre-custom-tools",
+        cwd: workspaceDir,
+        timestamp: now - 10_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-pre-custom-ok",
+              name: claudePrivateTool,
+              input: { query: "SYNTHETIC_PRE_CUSTOM_INPUT_OK" },
+            },
+            {
+              type: "tool_use",
+              id: "tu-pre-custom-err",
+              name: claudePrivateErrTool,
+              input: { target: "SYNTHETIC_PRE_CUSTOM_INPUT_ERR" },
+            },
+            {
+              type: "tool_use",
+              id: "tu-pre-builtin-bash",
+              name: "Bash",
+              input: { command: "echo SYNTHETIC_PRE_BUILTIN_CMD" },
+            },
+          ],
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const claudeSess = sessions.find((s) => s.agent === "claude");
+    expect(claudeSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: claudeSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      claudePath,
+      [
+        {
+          type: "user",
+          uuid: "live-custom-results",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "tu-pre-custom-ok", content: "ok" },
+              { type: "tool_result", tool_use_id: "tu-pre-custom-err", is_error: true, content: "failed" },
+              { type: "tool_result", tool_use_id: "tu-pre-builtin-bash", content: "done" },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "live-post-cutoff-custom",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 300,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "tu-live-custom",
+                name: "mcp__live_visible__ping",
+                input: { ok: true },
+              },
+            ],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let claudeEvents: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      claudeEvents = await fetchGuestEvents(share.localUrl, guestToken);
+      return claudeEvents.some(
+        (e) => e.kind === "activity" && e.payload.toolName === "mcp__live_visible__ping",
+      );
+    });
+
+    const preCustomOk = claudeEvents.find(
+      (e) => e.kind === "activity" && e.id === "live-custom-results:res:1",
+    );
+    const preCustomErr = claudeEvents.find(
+      (e) => e.kind === "activity" && e.id === "live-custom-results:res:2",
+    );
+    const preBuiltinBash = claudeEvents.find(
+      (e) => e.kind === "activity" && e.id === "live-custom-results:res:3",
+    );
+    expect(preCustomOk?.kind === "activity" && preCustomOk.payload.toolName).toBe("tool");
+    expect(preCustomOk?.kind === "activity" && preCustomOk.payload.summary).toBe("tool (completed)");
+    expect(preCustomErr?.kind === "activity" && preCustomErr.payload.toolName).toBe("tool");
+    expect(preCustomErr?.kind === "activity" && preCustomErr.payload.summary).toBe("tool (error)");
+    expect(preBuiltinBash?.kind === "activity" && preBuiltinBash.payload.toolName).toBe("Bash");
+    expect(preBuiltinBash?.kind === "activity" && preBuiltinBash.payload.summary).toBe("Bash (completed)");
+
+    const claudeSerialized = JSON.stringify(claudeEvents);
+    expect(claudeSerialized).not.toContain("acme_private_proj_42");
+    expect(claudeSerialized).not.toContain(syntheticRedactionLiteral);
+    expect(claudeSerialized).not.toContain(claudePrivateErrTool);
+    expect(claudeSerialized).not.toContain("SYNTHETIC_PRE_CUSTOM_INPUT_OK");
+    expect(claudeSerialized).not.toContain("SYNTHETIC_PRE_CUSTOM_INPUT_ERR");
+    expect(claudeSerialized).not.toContain("SYNTHETIC_PRE_BUILTIN_CMD");
+
+    await launcher!.close();
+    launcher = undefined;
+
+    // Codex pre-cutoff custom_tool_call: both mirrored live start and live completion must neutralize toolName & summary
+    const codexPath = writeJsonl(
+      join(codexDir, "2026", "12", "06", "rollout-pre-cutoff-custom-tool.jsonl"),
+      Date.now(),
+      {
+        timestamp: Date.now() - 20_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+      {
+        timestamp: Date.now() - 10_000,
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          call_id: "codex-pre-custom-1",
+          name: codexPrivateTool,
+          input: JSON.stringify({ command: "echo SYNTHETIC_CODEX_PRE_CUSTOM_CMD" }),
+        },
+      },
+    );
+
+    const codexStarted = await createLauncher({
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "claude-empty-custom"),
+        codexSessionsDir: codexDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    }).start();
+    const codexAuth = await bootstrapLauncher(codexStarted);
+    const codexSessions = (await (
+      await fetch(`${codexStarted.localUrl}/api/launcher/sessions`, { headers: codexAuth.getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = codexSessions.sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    const codexStartRes = await fetch(`${codexStarted.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: codexAuth.postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(codexStartRes.status).toBe(200);
+    const codexShare = (await codexStartRes.json()) as ActiveShareSummary;
+    const codexGuest = await knockGuest(codexShare.localUrl);
+
+    appendFileSync(
+      codexPath,
+      [
+        {
+          timestamp: Date.now() + 200,
+          type: "response_item",
+          payload: {
+            type: "custom_tool_call",
+            call_id: "codex-pre-custom-1",
+            name: codexPrivateTool,
+            input: JSON.stringify({ workdir: join(workspaceDir, "sub") }),
+          },
+        },
+        {
+          timestamp: Date.now() + 300,
+          type: "response_item",
+          payload: {
+            type: "custom_tool_call_output",
+            call_id: "codex-pre-custom-1",
+            output: "custom done",
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let codexEvents: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      codexEvents = await fetchGuestEvents(codexShare.localUrl, codexGuest);
+      return codexEvents.some(
+        (e) => e.kind === "activity" && e.payload.summary === "tool (completed)",
+      );
+    });
+
+    const codexMirrored = codexEvents.find(
+      (e) => e.kind === "activity" && e.payload.summary === "tool call",
+    );
+    const codexCompleted = codexEvents.find(
+      (e) => e.kind === "activity" && e.payload.summary === "tool (completed)",
+    );
+    expect(codexMirrored?.kind === "activity" && codexMirrored.payload.toolName).toBe("tool");
+    expect(codexCompleted?.kind === "activity" && codexCompleted.payload.toolName).toBe("tool");
+
+    const codexSerialized = JSON.stringify(codexEvents);
+    expect(codexSerialized).not.toContain("codex_private_proj_88");
+    expect(codexSerialized).not.toContain(syntheticRedactionLiteral);
+    expect(codexSerialized).not.toContain("SYNTHETIC_CODEX_PRE_CUSTOM_CMD");
+  });
+
+  test("ClaudeCodeAdapter.watch stops delivering remaining events from the same multi-block JSONL line when stop() is called inside onEvent", async () => {
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj-alpha", "claude-stop-mid-batch.jsonl"),
+      Date.now(),
+      {
+        type: "assistant",
+        uuid: "hist-seed",
+        cwd: workspaceDir,
+        timestamp: Date.now() - 2000,
+        message: { role: "assistant", content: "Initial seed message" },
+      },
+    );
+
+    const adapter = new ClaudeCodeAdapter({ pollIntervalMs: 25 });
+    const desc = ClaudeCodeAdapter.descriptorForFile(sessPath);
+    const history = await adapter.readHistory(desc);
+    expect(history).toHaveLength(1);
+
+    const received: RawAgentEvent[] = [];
+    let stopWatch: (() => void) | undefined;
+    stopWatch = await adapter.watch(desc, (ev) => {
+      received.push(ev);
+      stopWatch?.();
+    });
+
+    // Append a single JSONL record containing 3 content blocks that parse into 3 events,
+    // followed by a second JSONL line. Calling stop() on block 1 must suppress blocks 2, 3, and line 2.
+    appendFileSync(
+      sessPath,
+      [
+        {
+          type: "assistant",
+          uuid: "live-multi-block",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 100,
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: "First live block" },
+              { type: "text", text: "Second live block that must not be delivered" },
+              {
+                type: "tool_use",
+                id: "tu-suppressed",
+                name: "Bash",
+                input: { command: "echo suppressed" },
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "live-after-stop",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: { role: "assistant", content: "Subsequent line that must not be delivered" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    await waitFor(() => received.length >= 1);
+    // Allow several poll intervals to confirm no extra events leak after stop().
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(received).toHaveLength(1);
+    expect(received[0]?.kind).toBe("message");
+    expect(received[0]?.kind === "message" ? received[0].text : "").toBe("First live block");
+  });
 });
