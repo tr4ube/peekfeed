@@ -968,4 +968,247 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
       expect(projectedBenign.event.payload.rawStdout).toBe("hello");
     }
   });
+
+  test("verified shell wrappers match unwrapped commands and retain both forms for security checks without false-positive overflow", () => {
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/ws" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/ws" });
+    const t1 = "2026-12-07T10:15:01.000Z";
+    const t2 = "2026-12-07T10:15:02.000Z";
+
+    const verifiedWrappers: Array<readonly string[]> = [
+      ["bash", "-lc", "pwd"],
+      ["/bin/bash", "-lc", "pwd"],
+      ["sh", "-c", "pwd"],
+      ["/bin/zsh", "-lc", "pwd"],
+      ["bash", "-l", "-c", "pwd"],
+      ["cmd.exe", "/c", "pwd"],
+      ["pwsh", "-NoProfile", "-Command", "pwd"],
+    ];
+
+    for (const wrapper of verifiedWrappers) {
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "exec_command",
+            call_id: "wrap-ok",
+            arguments: JSON.stringify({ cmd: "pwd", workdir: "/ws" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t1,
+          payload: { type: "exec_command_begin", call_id: "wrap-ok", command: wrapper, cwd: "/ws" },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: { type: "exec_command_end", call_id: "wrap-ok", stdout: "/ws" },
+        },
+      );
+
+      const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+      const completion = completionsOf(events)[0]!;
+      expect(starts).toHaveLength(1);
+      expect(starts[0]!.context?.observedPathsOverflowed).toBeUndefined();
+      expect(completion.context?.observedPathsOverflowed).toBeUndefined();
+      expect(completion.kind === "tool_call" && completion.command).toBe("pwd");
+      expect(completion.context?.extraCommands).toEqual([wrapper.join(" ")]);
+      expect(blocklist.checkEvent(completion)).toEqual({ blocked: false });
+      expect(evaluateScope(completion, { cutoff: { mode: "all" } })).toEqual({ allowed: true });
+      expect(pipeline.project(completion, 1, rawDisclosure).status).toBe("emitted");
+    }
+
+    // Reverse order (wrapper first, unwrapped string second) also matches and retains both forms.
+    const reverseEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "event_msg",
+        timestamp: t1,
+        payload: { type: "exec_command_begin", call_id: "wrap-rev", command: ["bash", "-lc", "pwd"], cwd: "/ws" },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "wrap-rev",
+          arguments: JSON.stringify({ cmd: "pwd", workdir: "/ws" }),
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: { type: "exec_command_end", call_id: "wrap-rev", stdout: "/ws" },
+      },
+    );
+    const revCompletion = completionsOf(reverseEvents)[0]!;
+    expect(revCompletion.context?.observedPathsOverflowed).toBeUndefined();
+    expect(revCompletion.kind === "tool_call" && revCompletion.command).toBe("bash -lc pwd");
+    expect(revCompletion.context?.extraCommands).toEqual(["pwd"]);
+
+    // Blocked command wrapped in a verified shell still fails blocklist on both start and completion.
+    const blockedWrap = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "wrap-blocked",
+          arguments: JSON.stringify({ cmd: "cat .env", workdir: "/ws" }),
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: t1,
+        payload: { type: "exec_command_begin", call_id: "wrap-blocked", command: ["bash", "-lc", "cat .env"], cwd: "/ws" },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: { type: "exec_command_end", call_id: "wrap-blocked", stdout: "SYNTHETIC_WRAP_ENV_SECRET" },
+      },
+    );
+    const blockedComp = completionsOf(blockedWrap)[0]!;
+    expect(blockedComp.context?.observedPathsOverflowed).toBeUndefined();
+    expect(blockedComp.context?.extraCommands).toEqual(["bash -lc cat .env"]);
+    expect(blocklist.checkEvent(blockedComp)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(blockedComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // Unverified wrappers, extra flags, extra args, different inner commands, or flattened strings still conflict.
+    const conflictingMirrors: unknown[] = [
+      ["bash", "-lc", "cat .env"],
+      ["bash", "-lc", "pwd", "extra-arg"],
+      ["bash", "--rcfile", "/etc/passwd", "-lc", "pwd"],
+      ["/tmp/evil-bash", "-lc", "pwd"],
+      "bash -lc pwd",
+    ];
+    for (const badMirror of conflictingMirrors) {
+      const badEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "exec_command",
+            call_id: "wrap-conflict",
+            arguments: JSON.stringify({ cmd: "pwd", workdir: "/ws" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t1,
+          payload: { type: "exec_command_begin", call_id: "wrap-conflict", command: badMirror, cwd: "/ws" },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: { type: "exec_command_end", call_id: "wrap-conflict", stdout: "SYNTHETIC_BAD_WRAP_STDOUT" },
+        },
+      );
+      const badStarts = badEvents.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+      const badComp = completionsOf(badEvents)[0]!;
+      expect(badStarts).toHaveLength(2);
+      expect(badStarts[1]!.context?.observedPathsOverflowed).toBe(true);
+      expect(badComp.context?.observedPathsOverflowed).toBe(true);
+      expect(blocklist.checkEvent(badComp)).toEqual({ blocked: true, reason: "blocked_path" });
+    }
+  });
+
+  test("normalizes padded and mixed-case system/developer roles and drops unrecognized explicit roles from guest projection", () => {
+    const t1 = "2026-12-07T10:20:01.000Z";
+    const events = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: " Developer ", content: [{ type: "input_text", text: "SYNTHETIC_PADDED_DEV_PROMPT" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: "\tDEVELOPER\n", content: [{ type: "input_text", text: "SYNTHETIC_UPPER_DEV_PROMPT" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: " System ", content: [{ type: "input_text", text: "SYNTHETIC_PADDED_SYS_PROMPT" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: "SYSTEM", content: [{ type: "input_text", text: "SYNTHETIC_UPPER_SYS_PROMPT" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: "tool", content: [{ type: "input_text", text: "SYNTHETIC_UNKNOWN_ROLE_TOOL" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: "   ", content: [{ type: "input_text", text: "SYNTHETIC_BLANK_ROLE" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: null, content: [{ type: "input_text", text: "SYNTHETIC_NULL_ROLE" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: " User ", content: [{ type: "input_text", text: "Visible padded user chat" }] },
+      },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "message", role: " Assistant ", content: [{ type: "output_text", text: "Visible padded assistant chat" }] },
+      },
+    );
+
+    const parsedMsgs = messages(events);
+    expect(parsedMsgs.filter((m) => m.role === "developer")).toHaveLength(2);
+    expect(parsedMsgs.filter((m) => m.role === "system")).toHaveLength(2);
+    expect(parsedMsgs.filter((m) => m.role === "user")).toEqual([{ role: "user", text: "Visible padded user chat" }]);
+    expect(parsedMsgs.filter((m) => m.role === "assistant")).toEqual([
+      { role: "assistant", text: "Visible padded assistant chat" },
+    ]);
+
+    for (const level of ["activity_plus_chat", "chat_only"] as const) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: `role-norm-${level}` },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { ...DEFAULT_DISCLOSURE_CONFIG, level },
+        workspaceRoot: "/ws",
+      });
+      session.ingestBatch(events);
+      const guestVisible = session.getHostPreviewEvents();
+      const serialized = JSON.stringify(guestVisible);
+      expect(serialized).not.toContain("SYNTHETIC_PADDED_DEV_PROMPT");
+      expect(serialized).not.toContain("SYNTHETIC_UPPER_DEV_PROMPT");
+      expect(serialized).not.toContain("SYNTHETIC_PADDED_SYS_PROMPT");
+      expect(serialized).not.toContain("SYNTHETIC_UPPER_SYS_PROMPT");
+      expect(serialized).not.toContain("SYNTHETIC_UNKNOWN_ROLE_TOOL");
+      expect(serialized).not.toContain("SYNTHETIC_BLANK_ROLE");
+      expect(serialized).not.toContain("SYNTHETIC_NULL_ROLE");
+      expect(serialized).toContain("Visible padded user chat");
+      expect(serialized).toContain("Visible padded assistant chat");
+    }
+  });
 });

@@ -330,6 +330,86 @@ describe("T3 page reduction", () => {
     expect(tA.updates[0]?.id).toBe("thread:A::shared-id");
     expect(tB.updates[0]?.id).toBe("thread:B::shared-id");
   });
+
+  test("reconsiders an item when it transitions from missing or invalid timestamp to a valid timestamp while deduplicating identical retries", () => {
+    const ingest = new T3IngestState();
+    const thread = { threadId: "thread:ts-upgrade" };
+
+    // 1. Undated item arrives first -> emitted with ts: NaN (tsOmitted: true); identical undated retry is skipped.
+    const undatedPage = {
+      thread,
+      items: [threadItem(1, { itemId: "m-undated", updatedAt: undefined, text: "Acquires timestamp later" })],
+      hasMore: false,
+      nextPosition: 1,
+    };
+    const first = ingest.ingestPage(undatedPage);
+    expect(first.updates).toHaveLength(1);
+    expect(Number.isNaN(first.updates[0]!.ts)).toBe(true);
+    expect(first.updates[0]!.tsOmitted).toBe(true);
+
+    const undatedRetry = ingest.ingestPage(undatedPage);
+    expect(undatedRetry.updates).toHaveLength(0);
+    expect(undatedRetry.skipped).toBe(1);
+
+    // 2. Same item acquires a valid updatedAt -> reconsidered and emitted with concrete timestamp.
+    const datedPage = {
+      thread,
+      items: [
+        threadItem(1, {
+          itemId: "m-undated",
+          updatedAt: "2026-12-08T00:05:00.000Z",
+          text: "Acquires timestamp later",
+        }),
+      ],
+      hasMore: false,
+      nextPosition: 1,
+    };
+    const upgraded = ingest.ingestPage(datedPage);
+    expect(upgraded.updates).toHaveLength(1);
+    expect(upgraded.updates[0]!.ts).toBe(Date.parse("2026-12-08T00:05:00.000Z"));
+    expect(upgraded.updates[0]!.tsOmitted).toBeUndefined();
+
+    // 3. Subsequent identical retry and status-only valid timestamp bump are deduplicated.
+    expect(ingest.ingestPage(datedPage)).toMatchObject({ updates: [], skipped: 1 });
+    expect(
+      ingest.ingestPage({
+        thread,
+        items: [
+          threadItem(1, {
+            itemId: "m-undated",
+            updatedAt: "2026-12-08T00:06:00.000Z",
+            text: "Acquires timestamp later",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      }),
+    ).toMatchObject({ updates: [], skipped: 1 });
+
+    // 4. Malformed timestamp -> valid timestamp transition is also reconsidered once.
+    const malformedPage = {
+      thread,
+      items: [threadItem(2, { itemId: "m-malformed", updatedAt: "not-a-timestamp", text: "Fixed timestamp" })],
+      hasMore: false,
+      nextPosition: 2,
+    };
+    expect(ingest.ingestPage(malformedPage).updates).toHaveLength(1);
+    expect(ingest.ingestPage(malformedPage)).toMatchObject({ updates: [], skipped: 1 });
+    const fixed = ingest.ingestPage({
+      thread,
+      items: [
+        threadItem(2, {
+          itemId: "m-malformed",
+          updatedAt: "2026-12-08T00:07:00.000Z",
+          text: "Fixed timestamp",
+        }),
+      ],
+      hasMore: false,
+      nextPosition: 2,
+    });
+    expect(fixed.updates).toHaveLength(1);
+    expect(fixed.updates[0]!.ts).toBe(Date.parse("2026-12-08T00:07:00.000Z"));
+  });
 });
 
 describe("T3ThreadAdapter", () => {

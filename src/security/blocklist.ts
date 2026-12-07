@@ -2458,6 +2458,18 @@ export class PathSourceBlocklist {
         }
       }
     }
+    if (event.context && event.context.extraCommands !== undefined) {
+      const extraCommands = event.context.extraCommands as unknown;
+      if (!Array.isArray(extraCommands)) {
+        return { blocked: true, reason: "blocked_path" };
+      }
+      for (let i = 0; i < extraCommands.length; i += 1) {
+        const extraCmd = extraCommands[i];
+        if (typeof extraCmd !== "string" || this.containsBlockedPathReference(extraCmd, eventBasePath)) {
+          return { blocked: true, reason: "blocked_path" };
+        }
+      }
+    }
 
     if (event.kind === "message") {
       if (event.role === "system" || event.role === "developer" || event.isMemory) {

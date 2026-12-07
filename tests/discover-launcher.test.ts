@@ -1621,22 +1621,33 @@ describe("launcher HTTP server", () => {
     };
     expect(activeAfterCancel.active).toBe(false);
 
-    // Part 3: Bounded scan withholds context-dependent events when cwd cannot be established in the tail window.
+    // Part 3a: Cross-boundary pending-call provenance is preserved when the two starts sit on
+    // opposite sides of the maxCodexPrimeBytes tail window boundary.
     await launcher!.close();
     launcher = undefined;
 
-    const boundedRolloutPath = join(
+    const crossBoundaryPath = join(
       data.discoverOptions.codexSessionsDir,
       "2026",
       "12",
       "07",
-      "rollout-bounded-unknown-cwd.jsonl",
+      "rollout-cross-boundary-provenance.jsonl",
     );
-    const boundedLines: string[] = [
+    const crossLines: string[] = [
       JSON.stringify({ type: "session_meta", timestamp: nowTs - 10_000, payload: { cwd: data.workspaceDir } }),
+      JSON.stringify({
+        type: "response_item",
+        timestamp: nowTs - 9_500,
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "cross-boundary-call",
+          arguments: JSON.stringify({ cmd: "pwd", workdir: data.foreignWorkspace }),
+        },
+      }),
     ];
     for (let i = 0; i < 40; i += 1) {
-      boundedLines.push(
+      crossLines.push(
         JSON.stringify({
           type: "event_msg",
           timestamp: nowTs - 9_000 + i,
@@ -1644,33 +1655,143 @@ describe("launcher HTTP server", () => {
         }),
       );
     }
-    writeFileSync(boundedRolloutPath, `${boundedLines.join("\n")}\n`, "utf8");
-    utimesSync(boundedRolloutPath, (nowTs + 3000) / 1000, (nowTs + 3000) / 1000);
+    // Mirrored start sits in the retained tail (well past the 4096-byte scan boundary) with an
+    // explicit in-workspace cwd; prefix provenance must still retain the earlier foreign workdir.
+    crossLines.push(
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: nowTs - 500,
+        payload: {
+          type: "exec_command_begin",
+          call_id: "cross-boundary-call",
+          command: ["bash", "-lc", "pwd"],
+          cwd: data.workspaceDir,
+        },
+      }),
+    );
+    writeFileSync(crossBoundaryPath, `${crossLines.join("\n")}\n`, "utf8");
+    utimesSync(crossBoundaryPath, (nowTs + 3000) / 1000, (nowTs + 3000) / 1000);
 
-    const boundedStarted = await startLauncher({ maxCodexPrimeBytes: 4096, codexPrimeChunkBytes: 1024 });
-    const boundedClient = await bootstrapClient(boundedStarted);
-    const rawBounded = await discoverSessions(data.discoverOptions);
-    const boundedList = (await (
-      await get(`${boundedStarted.localUrl}${api}/sessions`, boundedClient.getHeaders)
+    const crossStarted = await startLauncher({ maxCodexPrimeBytes: 4096, codexPrimeChunkBytes: 1024 });
+    const crossClient = await bootstrapClient(crossStarted);
+    const rawCross = await discoverSessions(data.discoverOptions);
+    const crossList = (await (
+      await get(`${crossStarted.localUrl}${api}/sessions`, crossClient.getHeaders)
     ).json()) as { sessions: Array<{ id: string; pin: string }> };
-    const boundedId = rawBounded.find((s) => s.sourceLocation === boundedRolloutPath)!.id;
-    const boundedPin = boundedList.sessions.find((s) => s.id === boundedId)!.pin;
+    const crossId = rawCross.find((s) => s.sourceLocation === crossBoundaryPath)!.id;
+    const crossPin = crossList.sessions.find((s) => s.id === crossId)!.pin;
 
-    const boundedShare = await launch(
-      boundedStarted.localUrl,
+    const crossShare = await launch(
+      crossStarted.localUrl,
       {
-        target: { kind: "discovered", pin: boundedPin },
+        target: { kind: "discovered", pin: crossPin },
         admissionMode: "auto",
         level: "activity_plus_chat",
         shareAll: false,
       },
-      boundedClient.postHeaders,
+      crossClient.postHeaders,
     );
-    const boundedGuest = await knock(boundedShare);
+    const crossGuest = await knock(crossShare);
 
-    // Append a context-dependent message (no cwd) — must be withheld because bounded tail had no turn_context.
+    // Append live completion for the cross-boundary call: foreign workdir from before the scan
+    // boundary must trigger workspace_drift and never leak stdout.
     appendFileSync(
-      boundedRolloutPath,
+      crossBoundaryPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 1000,
+        payload: {
+          type: "exec_command_end",
+          call_id: "cross-boundary-call",
+          stdout: "SYNTHETIC_CROSS_BOUNDARY_FOREIGN_SECRET",
+        },
+      })}\n`,
+      "utf8",
+    );
+    let crossState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const crossDeadline = Date.now() + 3_000;
+    while (Date.now() < crossDeadline) {
+      crossState = (await (await get(`${crossStarted.localUrl}${api}/active`, crossClient.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (crossState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(crossState.active).toBe(true);
+    expect(crossState.share?.paused).toBe(true);
+    expect(crossState.share?.pauseReason).toBe("workspace_drift");
+    const crossEvents = await getEvents(crossShare, crossGuest);
+    expect(JSON.stringify(crossEvents)).not.toContain("SYNTHETIC_CROSS_BOUNDARY_FOREIGN_SECRET");
+
+    // Part 3b: When priming must skip an oversized line (> maxCodexPrimeLineBytes), context-dependent
+    // events are withheld until a fresh turn_context AND tool calls with truncated provenance fail closed.
+    await launcher!.close();
+    launcher = undefined;
+
+    const oversizedRolloutPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-oversized-truncated.jsonl",
+    );
+    const oversizedLines: string[] = [
+      JSON.stringify({ type: "session_meta", timestamp: nowTs - 10_000, payload: { cwd: data.workspaceDir } }),
+      // Oversized line (> 512 bytes) containing a foreign start that gets skipped by maxCodexPrimeLineBytes.
+      JSON.stringify({
+        type: "response_item",
+        timestamp: nowTs - 9_000,
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "oversized-call",
+          arguments: JSON.stringify({ cmd: "pwd", workdir: data.foreignWorkspace, padding: "z".repeat(1024) }),
+        },
+      }),
+      // Mirror after the oversized line with explicit in-workspace cwd must inherit fail-closed truncation.
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: nowTs - 8_000,
+        payload: {
+          type: "exec_command_begin",
+          call_id: "oversized-call",
+          command: ["bash", "-lc", "pwd"],
+          cwd: data.workspaceDir,
+        },
+      }),
+    ];
+    writeFileSync(oversizedRolloutPath, `${oversizedLines.join("\n")}\n`, "utf8");
+    utimesSync(oversizedRolloutPath, (nowTs + 4000) / 1000, (nowTs + 4000) / 1000);
+
+    const truncStarted = await startLauncher({
+      maxCodexPrimeBytes: 4096,
+      maxCodexPrimeLineBytes: 512,
+      codexPrimeChunkBytes: 256,
+    });
+    const truncClient = await bootstrapClient(truncStarted);
+    const rawTrunc = await discoverSessions(data.discoverOptions);
+    const truncList = (await (
+      await get(`${truncStarted.localUrl}${api}/sessions`, truncClient.getHeaders)
+    ).json()) as { sessions: Array<{ id: string; pin: string }> };
+    const truncId = rawTrunc.find((s) => s.sourceLocation === oversizedRolloutPath)!.id;
+    const truncPin = truncList.sessions.find((s) => s.id === truncId)!.pin;
+
+    const truncShare = await launch(
+      truncStarted.localUrl,
+      {
+        target: { kind: "discovered", pin: truncPin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      truncClient.postHeaders,
+    );
+    const truncGuest = await knock(truncShare);
+
+    // Context-dependent message (no cwd) is withheld because the oversized line cleared cwd.
+    appendFileSync(
+      oversizedRolloutPath,
       `${JSON.stringify({
         type: "event_msg",
         timestamp: Date.now() + 1000,
@@ -1679,12 +1800,12 @@ describe("launcher HTTP server", () => {
       "utf8",
     );
     await Bun.sleep(250);
-    const withheldEvents = await getEvents(boundedShare, boundedGuest);
+    const withheldEvents = await getEvents(truncShare, truncGuest);
     expect(JSON.stringify(withheldEvents)).not.toContain("SYNTHETIC_WITHHELD_UNTIL_TURN_CONTEXT");
 
     // Once a live in-scope turn_context establishes the cwd, subsequent in-scope messages flow normally.
     appendFileSync(
-      boundedRolloutPath,
+      oversizedRolloutPath,
       [
         JSON.stringify({ type: "turn_context", timestamp: Date.now() + 1500, payload: { cwd: data.workspaceDir } }),
         JSON.stringify({
@@ -1698,7 +1819,7 @@ describe("launcher HTTP server", () => {
     let resumedEvents: Array<{ kind: string; payload: Record<string, unknown> }> = [];
     const resumedDeadline = Date.now() + 3_000;
     while (Date.now() < resumedDeadline) {
-      resumedEvents = (await getEvents(boundedShare, boundedGuest)) as Array<{
+      resumedEvents = (await getEvents(truncShare, truncGuest)) as Array<{
         kind: string;
         payload: Record<string, unknown>;
       }>;
@@ -1707,5 +1828,224 @@ describe("launcher HTTP server", () => {
     }
     expect(JSON.stringify(resumedEvents)).toContain("Safe live message after fresh turn_context");
     expect(JSON.stringify(resumedEvents)).not.toContain("SYNTHETIC_WITHHELD_UNTIL_TURN_CONTEXT");
+
+    // Live completion for the call whose mirror followed the skipped oversized line MUST still fail closed.
+    appendFileSync(
+      oversizedRolloutPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 2500,
+        payload: {
+          type: "exec_command_end",
+          call_id: "oversized-call",
+          stdout: "SYNTHETIC_OVERSIZED_TRUNCATED_SECRET",
+        },
+      })}\n`,
+      "utf8",
+    );
+    let truncState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const truncDeadline = Date.now() + 3_000;
+    while (Date.now() < truncDeadline) {
+      truncState = (await (await get(`${truncStarted.localUrl}${api}/active`, truncClient.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (truncState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(truncState.share?.paused).toBe(true);
+    expect(truncState.share?.pauseReason).toBe("workspace_drift");
+    const afterTruncEvents = await getEvents(truncShare, truncGuest);
+    expect(JSON.stringify(afterTruncEvents)).not.toContain("SYNTHETIC_OVERSIZED_TRUNCATED_SECRET");
+  });
+
+  test("ordinary shell-wrapped Codex command completes cleanly and subsequent live events continue flowing", async () => {
+    const rolloutPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-shell-wrapped-live.jsonl",
+    );
+    mkdirSync(dirname(rolloutPath), { recursive: true });
+    const nowTs = Date.now();
+    writeFileSync(
+      rolloutPath,
+      `${JSON.stringify({ type: "session_meta", timestamp: nowTs - 2000, payload: { cwd: data.workspaceDir } })}\n`,
+      "utf8",
+    );
+    utimesSync(rolloutPath, nowTs / 1000, nowTs / 1000);
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const sid = rawSessions.find((s) => s.sourceLocation === rolloutPath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === sid)!.pin;
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    const guest = await knock(share);
+
+    // Append an ordinary Codex shell-wrapped command (cmd: "pwd" + exec_command_begin ["bash", "-lc", "pwd"])
+    // followed by its completion AND a subsequent live assistant message.
+    const liveBase = Date.now() + 1000;
+    appendFileSync(
+      rolloutPath,
+      [
+        JSON.stringify({
+          type: "response_item",
+          timestamp: liveBase,
+          payload: {
+            type: "function_call",
+            name: "exec_command",
+            call_id: "live-shell-wrap-1",
+            arguments: JSON.stringify({ cmd: "pwd" }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: liveBase + 10,
+          payload: {
+            type: "exec_command_begin",
+            call_id: "live-shell-wrap-1",
+            command: ["bash", "-lc", "pwd"],
+            cwd: data.workspaceDir,
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: liveBase + 20,
+          payload: {
+            type: "exec_command_end",
+            call_id: "live-shell-wrap-1",
+            stdout: data.workspaceDir,
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: liveBase + 30,
+          payload: {
+            type: "agent_message",
+            message: "Next live event after shell-wrapped pwd",
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let events: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      events = (await getEvents(share, guest)) as Array<{ kind: string; payload: Record<string, unknown> }>;
+      if (events.some((e) => e.kind === "chat" && e.payload.text === "Next live event after shell-wrapped pwd")) {
+        break;
+      }
+      await Bun.sleep(40);
+    }
+
+    const activeState = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+      active: boolean;
+      share?: ActiveShareSummary;
+    };
+    expect(activeState.active).toBe(true);
+    expect(activeState.share?.paused).toBe(false);
+    expect(
+      events.some(
+        (e) =>
+          e.kind === "activity" &&
+          typeof e.payload.summary === "string" &&
+          e.payload.summary.includes("(completed)"),
+      ),
+    ).toBe(true);
+    expect(events.some((e) => e.kind === "chat" && e.payload.text === "Next live event after shell-wrapped pwd")).toBe(
+      true,
+    );
+  });
+
+  test("T3 ingest under from_now admits an item once it acquires a valid post-cutoff timestamp after an undated rejection", async () => {
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "t3_ingest", title: "T3 Timestamp Recovery" },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    const hostHeaders = readHostMetaHeaders(data.workspaceDir);
+    const guest = await knock(share);
+
+    // Push 1: undated item -> rejected under from_now; guest receives nothing.
+    const undatedPage = {
+      thread: { threadId: "thread:ts-recovery" },
+      items: [
+        {
+          itemId: "item-delayed-ts",
+          position: 1,
+          type: "assistant_message",
+          status: "completed",
+          text: "Recovered once timestamp arrives",
+        },
+      ],
+      hasMore: false,
+      nextPosition: 1,
+    };
+    const push1 = await post(share.t3IngestUrl, undatedPage, hostHeaders);
+    expect(push1.status).toBe(200);
+    expect(await push1.json()).toMatchObject({ accepted: 0, dropped: 1, skipped: 0 });
+    expect(await getEvents(share, guest)).toHaveLength(0);
+
+    // Identical undated retry remains deduplicated.
+    const push1Retry = await post(share.t3IngestUrl, undatedPage, hostHeaders);
+    expect(push1Retry.status).toBe(200);
+    expect(await push1Retry.json()).toMatchObject({ accepted: 0, dropped: 0, skipped: 1 });
+
+    // Push 2: same item acquires a valid post-cutoff updatedAt -> admitted once to guest.
+    const datedPage = {
+      thread: { threadId: "thread:ts-recovery" },
+      items: [
+        {
+          itemId: "item-delayed-ts",
+          position: 1,
+          type: "assistant_message",
+          status: "completed",
+          updatedAt: new Date(Date.now() + 5_000).toISOString(),
+          text: "Recovered once timestamp arrives",
+        },
+      ],
+      hasMore: false,
+      nextPosition: 1,
+    };
+    const push2 = await post(share.t3IngestUrl, datedPage, hostHeaders);
+    expect(push2.status).toBe(200);
+    expect(await push2.json()).toMatchObject({ accepted: 1, dropped: 0, skipped: 0 });
+
+    // Identical dated retry stays deduplicated.
+    const push2Retry = await post(share.t3IngestUrl, datedPage, hostHeaders);
+    expect(push2Retry.status).toBe(200);
+    expect(await push2Retry.json()).toMatchObject({ accepted: 0, dropped: 0, skipped: 1 });
+
+    const events = (await getEvents(share, guest)) as Array<{ kind: string; payload: { text?: string } }>;
+    expect(events).toHaveLength(1);
+    expect(events[0]?.kind).toBe("chat");
+    expect(events[0]?.payload.text).toBe("Recovered once timestamp arrives");
   });
 });

@@ -361,6 +361,7 @@ function collectPageDelta(
   afterPosition: number,
   threadId: string | undefined,
   fallbackOrOptions?: number | ParseLineOptions,
+  trackTimestampState = false,
 ) {
   const updates: T3Update[] = [];
   const pageRevisions = new Map<string, string>();
@@ -382,9 +383,26 @@ function collectPageDelta(
     if (!event) continue;
 
     if (threadId) event.context ??= { threadId };
-    // Ignore timestamps so a status-only transition with identical content is a duplicate.
+    // Ignore concrete timestamp values so a status-only transition between valid timestamps with
+    // identical content stays deduplicated. When tracking timestamp eligibility, classify the
+    // source item's `updatedAt` (valid/omitted/invalid) so an item rejected for a missing or
+    // malformed timestamp is reconsidered once it acquires a valid `updatedAt`, while still
+    // skipping status-only retries whose timestamp remains unchanged (e.g. still omitted).
     const { ts: _ts, tsOmitted: _tsOmitted, ...content } = event;
-    const revision = createHash("sha256").update(JSON.stringify(content)).digest("hex");
+    const revisionInput = trackTimestampState
+      ? (() => {
+          const sourceTs = parseRecordTimestamp(item.updatedAt, { timestampPolicy: "history" });
+          const timestampState = isValidDateTimestamp(sourceTs.ts)
+            ? "valid"
+            : sourceTs.tsOmitted
+              ? "omitted"
+              : "invalid";
+          return { content, timestampState };
+        })()
+      : content;
+    const revision = createHash("sha256")
+      .update(JSON.stringify(revisionInput))
+      .digest("hex");
     if ((pageRevisions.get(event.id) ?? baseline?.get(event.id)) === revision) {
       skipped += 1;
     } else {
@@ -483,9 +501,14 @@ export class T3IngestState {
       staleSkipped > 0 ? { ...page, items: filteredItems } : page;
     // Snapshot pages can carry historical items; never synthesize Date.now() for missing or
     // malformed updatedAt fields or they would bypass time-based cutoffs such as `from_now`.
-    const delta = collectPageDelta(filteredPage, state.baseline, state.highWaterMark, threadId, {
-      timestampPolicy: "history",
-    });
+    const delta = collectPageDelta(
+      filteredPage,
+      state.baseline,
+      state.highWaterMark,
+      threadId,
+      { timestampPolicy: "history" },
+      true,
+    );
     state.highWaterMark = Math.max(state.highWaterMark, delta.highWaterMark);
 
     for (const item of filteredItems) {
@@ -645,6 +668,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
         afterPosition,
         threadId,
         timestampOptions ?? Date.now(),
+        true,
       );
       highWaterMark = Math.max(highWaterMark, delta.highWaterMark);
       firstMutablePosition = Math.min(firstMutablePosition, delta.firstMutablePosition);

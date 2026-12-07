@@ -116,7 +116,7 @@ function stripTaggedBlocks(text: string, allowedNames: (name: string) => boolean
  */
 export function scrubCodexMessageText(text: string, role: string): string {
   if (typeof text !== "string" || text === "") return "";
-  const harnessRole = role !== "assistant";
+  const harnessRole = role.trim().toLowerCase() !== "assistant";
   let out = text;
   if (harnessRole) {
     // An AGENTS.md header whose body is not wrapped in <INSTRUCTIONS> is dropped to end of text.
@@ -149,10 +149,107 @@ function pickString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
-function commandToString(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(String).join(" ");
+type StructuredCommand =
+  | { kind: "string"; raw: string; text: string }
+  | { kind: "argv"; argv: string[]; text: string };
+
+const VERIFIED_POSIX_SHELL_RE =
+  /^(?:(?:\/usr(?:\/local)?|\/opt\/homebrew)?\/bin\/)?(?:ba|z|da|k|a)?sh$/;
+const VERIFIED_WIN_CMD_RE =
+  /^(?:[a-zA-Z]:[\\/]Windows[\\/]System32[\\/])?cmd(?:\.exe)?$/i;
+const VERIFIED_WIN_POWERSHELL_RE =
+  /^(?:(?:[a-zA-Z]:[\\/]Windows[\\/]System32[\\/]WindowsPowerShell[\\/]v1\.0[\\/]|[a-zA-Z]:[\\/]Program Files[\\/]PowerShell[\\/]\d+[\\/])|(?:(?:\/usr(?:\/local)?|\/opt\/homebrew)?\/bin\/))?(?:powershell|pwsh)(?:\.exe)?$/i;
+const VERIFIED_POWERSHELL_PRE_FLAGS = new Set([
+  "-noprofile",
+  "-nologo",
+  "-noninteractive",
+]);
+
+function parseStructuredCommand(value: unknown): StructuredCommand | undefined {
+  if (typeof value === "string") {
+    return value.trim() !== "" ? { kind: "string", raw: value, text: value } : undefined;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    if (value.every((part) => typeof part === "string")) {
+      const argv = value as string[];
+      const text = argv.join(" ");
+      return text.trim() !== "" ? { kind: "argv", argv: [...argv], text } : undefined;
+    }
+    const text = value.map(String).join(" ");
+    return text.trim() !== "" ? { kind: "string", raw: text, text } : undefined;
+  }
   return undefined;
+}
+
+/**
+ * Unwraps a verified shell wrapper argv (e.g. `["bash", "-lc", "<cmd>"]`, `["sh", "-c", "<cmd>"]`,
+ * `["/bin/zsh", "-lc", "<cmd>"]`, `["cmd.exe", "/c", "<cmd>"]`, `["pwsh", "-NoProfile", "-Command", "<cmd>"]`)
+ * into its exact inner command string. Returns undefined for unverified executables, extra flags,
+ * or trailing positional arguments so non-trivial wrappers still fail closed.
+ */
+function unwrapVerifiedShellWrapper(argv: readonly string[]): string | undefined {
+  if (argv.length < 3) return undefined;
+  const bin = argv[0]!;
+  if (VERIFIED_POSIX_SHELL_RE.test(bin)) {
+    if (
+      argv.length === 3 &&
+      (argv[1] === "-c" || argv[1] === "-lc" || argv[1] === "-cl") &&
+      argv[2]!.trim() !== ""
+    ) {
+      return argv[2]!;
+    }
+    if (argv.length === 4 && argv[1] === "-l" && argv[2] === "-c" && argv[3]!.trim() !== "") {
+      return argv[3]!;
+    }
+    return undefined;
+  }
+  if (VERIFIED_WIN_CMD_RE.test(bin)) {
+    if (argv.length === 3 && argv[1]!.toLowerCase() === "/c" && argv[2]!.trim() !== "") {
+      return argv[2]!;
+    }
+    return undefined;
+  }
+  if (VERIFIED_WIN_POWERSHELL_RE.test(bin)) {
+    let idx = 1;
+    const seenFlags = new Set<string>();
+    while (idx < argv.length - 2) {
+      const flag = argv[idx]!.toLowerCase();
+      if (!VERIFIED_POWERSHELL_PRE_FLAGS.has(flag) || seenFlags.has(flag)) {
+        return undefined;
+      }
+      seenFlags.add(flag);
+      idx += 1;
+    }
+    if (idx !== argv.length - 2) return undefined;
+    const cmdFlag = argv[idx]!.toLowerCase();
+    const inner = argv[idx + 1]!;
+    if ((cmdFlag === "-command" || cmdFlag === "-c") && inner.trim() !== "") {
+      return inner;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function commandsMatch(a: StructuredCommand, b: StructuredCommand): boolean {
+  if (a.kind === "string" && b.kind === "string") {
+    return a.raw === b.raw;
+  }
+  if (a.kind === "argv" && b.kind === "argv") {
+    if (a.argv.length === b.argv.length && a.argv.every((part, i) => part === b.argv[i])) {
+      return true;
+    }
+    const ua = unwrapVerifiedShellWrapper(a.argv);
+    const ub = unwrapVerifiedShellWrapper(b.argv);
+    return ua !== undefined && ub !== undefined && ua === ub;
+  }
+  if (a.kind === "string" && b.kind === "argv") {
+    return unwrapVerifiedShellWrapper(b.argv) === a.raw;
+  }
+  if (a.kind === "argv" && b.kind === "string") {
+    return unwrapVerifiedShellWrapper(a.argv) === b.raw;
+  }
+  return false;
 }
 
 /**
@@ -165,8 +262,10 @@ interface CallTrack {
   primaryDir?: string;
   /** The first file path any start named, anchored to that start's own directory. */
   primaryFile?: string;
-  /** The first non-empty command any start named. */
-  primaryCommand?: string;
+  /** The first non-empty structured command any start named. */
+  primaryCommand?: StructuredCommand;
+  /** Distinct stringified command forms observed across matching starts (e.g. unwrapped + shell wrapper). */
+  observedCommands: string[];
   /** Distinct non-empty commands were observed across starts for this call_id; fail closed. */
   commandConflict: boolean;
   /** The first EXPLICIT directory any start named; preferred for attributing the completion. */
@@ -175,7 +274,7 @@ interface CallTrack {
   observedDirs: string[];
   /** Distinct file paths any start named, each resolved against its own start's directory. */
   observedFiles: string[];
-  /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named; the lists are incomplete. */
+  /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named, or provenance was truncated. */
   overflowed: boolean;
   /** Whether at least one eligible-timestamp start (dated or `tsOmitted`) has been emitted. */
   emittedEligibleStart: boolean;
@@ -186,13 +285,13 @@ interface CallTrack {
   /** Subset of `observedFiles` already emitted on an eligible start (bounded by `observedFiles`). */
   emittedEligibleFiles: Set<string>;
   /** Command already emitted on an eligible start (when non-conflicting). */
-  emittedEligibleCommand?: string;
+  emittedEligibleCommand?: StructuredCommand;
   /** Subset of `observedDirs` already emitted on a concrete dated start (bounded by `observedDirs`). */
   emittedDatedDirs: Set<string>;
   /** Subset of `observedFiles` already emitted on a concrete dated start (bounded by `observedFiles`). */
   emittedDatedFiles: Set<string>;
   /** Command already emitted on a concrete dated start (when non-conflicting). */
-  emittedDatedCommand?: string;
+  emittedDatedCommand?: StructuredCommand;
 }
 
 function buildCodexToolSummary(name: string, command: string | undefined, filePath: string | undefined): string {
@@ -216,6 +315,8 @@ type MessageSource = "event_msg" | "response_item";
 const MAX_TRACKED_CALL_IDS = 4096;
 /** Cap on distinct observed directories + files retained per call; beyond it the call fails closed. */
 const MAX_OBSERVED_PATHS_PER_CALL = 64;
+/** Cap on distinct observed command forms retained per call; beyond it the call fails closed. */
+const MAX_OBSERVED_COMMANDS_PER_CALL = 16;
 
 /** Add a path to one of a track's lists, flagging overflow instead of growing past the cap. */
 function recordObserved(track: CallTrack, list: string[], path: string): void {
@@ -227,10 +328,21 @@ function recordObserved(track: CallTrack, list: string[], path: string): void {
   list.push(path);
 }
 
-/** Copy a context so later mutation of one emitted event can never alias another (incl. `extraPaths`). */
+/** Add a command form to a track's observed command list, flagging overflow past the cap. */
+function recordObservedCommand(track: CallTrack, commandText: string): void {
+  if (track.observedCommands.includes(commandText)) return;
+  if (track.observedCommands.length >= MAX_OBSERVED_COMMANDS_PER_CALL) {
+    track.overflowed = true;
+    return;
+  }
+  track.observedCommands.push(commandText);
+}
+
+/** Copy a context so later mutation of one emitted event can never alias another (incl. `extraPaths` / `extraCommands`). */
 function cloneContext(context: EventContext): EventContext {
   const copy: EventContext = { ...context };
   if (context.extraPaths) copy.extraPaths = [...context.extraPaths];
+  if (context.extraCommands) copy.extraCommands = [...context.extraCommands];
   return copy;
 }
 
@@ -369,6 +481,8 @@ export class CodexSessionParser {
   private seq = 0;
   private defaultTimestampPolicy: RecordTimestampPolicy;
   private readonly requireKnownCwd: boolean;
+  /** Set when historical records were skipped (e.g. oversized line or priming disabled) so call provenance fails closed. */
+  private provenanceTruncated = false;
 
   constructor(options?: CodexSessionParserOptions) {
     this.defaultTimestampPolicy = options?.timestampPolicy ?? "live";
@@ -385,12 +499,19 @@ export class CodexSessionParser {
     return this.context.repoPath;
   }
 
-  /** Clears the tracked working directory when prior context could not be established reliably. */
+  /** Clears the tracked working directory and taints call provenance when prior records were skipped. */
   markContextUnknown(): void {
     this.context = {
       ...this.context,
       repoPath: undefined,
     };
+    this.provenanceTruncated = true;
+    for (const call of this.pendingCalls.values()) {
+      call.track.overflowed = true;
+    }
+    for (const track of this.startedCalls.values()) {
+      track.overflowed = true;
+    }
   }
 
   private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
@@ -517,7 +638,7 @@ export class CodexSessionParser {
     parsedTs: ParsedRecordTimestamp,
     callId: string,
     name: string,
-    command: string | undefined,
+    structuredCommand: StructuredCommand | undefined,
     filePath: string | undefined,
     call: { context: EventContext; explicitDir: boolean },
   ): RawAgentEvent[] {
@@ -535,10 +656,11 @@ export class CodexSessionParser {
     const track: CallTrack = prior ?? {
       primaryDir: dir,
       primaryFile: absFile,
+      observedCommands: [],
       commandConflict: false,
       observedDirs: [],
       observedFiles: [],
-      overflowed: false,
+      overflowed: this.provenanceTruncated,
       emittedEligibleStart: false,
       emittedDatedStart: false,
       emittedEligibleDirs: new Set(),
@@ -547,17 +669,18 @@ export class CodexSessionParser {
       emittedDatedFiles: new Set(),
     };
 
-    const normalizedCommand = command !== undefined && command.trim() !== "" ? command : undefined;
+    const normalizedCommand = structuredCommand?.text;
     // Always record observed directories, files, and command provenance BEFORE deduplication
     // (even when this start has an ineligible timestamp) so the call's completion and fail-closed
     // guards inspect every path and command across all mirrored starts.
     if (dir !== undefined) recordObserved(track, track.observedDirs, dir);
     if (explicitDir && track.firstExplicitDir === undefined) track.firstExplicitDir = dir;
     if (absFile !== undefined) recordObserved(track, track.observedFiles, absFile);
-    if (normalizedCommand !== undefined) {
+    if (structuredCommand !== undefined) {
+      recordObservedCommand(track, structuredCommand.text);
       if (track.primaryCommand === undefined) {
-        track.primaryCommand = normalizedCommand;
-      } else if (track.primaryCommand !== normalizedCommand) {
+        track.primaryCommand = structuredCommand;
+      } else if (!commandsMatch(track.primaryCommand, structuredCommand)) {
         track.commandConflict = true;
       }
     }
@@ -566,8 +689,8 @@ export class CodexSessionParser {
       if (track.commandConflict) {
         pending.command = undefined;
       } else if (track.primaryCommand !== undefined && !pending.command) {
-        pending.command = track.primaryCommand;
-        pending.summary = buildCodexToolSummary(pending.name, track.primaryCommand, pending.filePath);
+        pending.command = track.primaryCommand.text;
+        pending.summary = buildCodexToolSummary(pending.name, track.primaryCommand.text, pending.filePath);
       }
       if (absFile !== undefined && track.primaryFile === undefined) {
         track.primaryFile = absFile;
@@ -583,7 +706,7 @@ export class CodexSessionParser {
     // - Omitted-timestamp starts (`tsOmitted`) suppress duplicate undated starts, but never suppress
     //   a subsequent dated start that time-based cutoffs (`from_now`, `time_window`) require.
     // - Concrete dated starts suppress both subsequent dated and undated duplicates of the same
-    //   directory, file, and command.
+    //   directory, file, and command (including verified shell wrappers around the exact command).
     const dirEmitted =
       dir === undefined ||
       (hasConcreteTs ? track.emittedDatedDirs.has(dir) : track.emittedEligibleDirs.has(dir));
@@ -591,11 +714,11 @@ export class CodexSessionParser {
       absFile === undefined ||
       (hasConcreteTs ? track.emittedDatedFiles.has(absFile) : track.emittedEligibleFiles.has(absFile));
     const commandEmitted =
-      normalizedCommand === undefined ||
+      structuredCommand === undefined ||
       (!track.commandConflict &&
         (hasConcreteTs
-          ? track.emittedDatedCommand === normalizedCommand
-          : track.emittedEligibleCommand === normalizedCommand));
+          ? track.emittedDatedCommand !== undefined && commandsMatch(track.emittedDatedCommand, structuredCommand)
+          : track.emittedEligibleCommand !== undefined && commandsMatch(track.emittedEligibleCommand, structuredCommand)));
     const priorEmitted = hasConcreteTs ? track.emittedDatedStart : track.emittedEligibleStart;
     if (eligibleTs && priorEmitted && dirEmitted && fileEmitted && commandEmitted && !track.commandConflict) {
       return [];
@@ -603,11 +726,23 @@ export class CodexSessionParser {
 
     name = pending?.name ?? name;
     const effectiveCommand = track.commandConflict
-      ? normalizedCommand ?? track.primaryCommand
-      : normalizedCommand ?? pending?.command ?? track.primaryCommand;
+      ? normalizedCommand ?? track.primaryCommand?.text
+      : normalizedCommand ?? pending?.command ?? track.primaryCommand?.text;
+    const effectiveStructuredCommand = track.commandConflict
+      ? structuredCommand ?? track.primaryCommand
+      : structuredCommand ?? track.primaryCommand;
     const summary = buildCodexToolSummary(name, effectiveCommand, filePath);
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
+      if (this.pendingCalls.size >= MAX_TRACKED_CALL_IDS) {
+        this.provenanceTruncated = true;
+        const oldest = this.pendingCalls.keys().next().value;
+        if (oldest !== undefined) this.pendingCalls.delete(oldest);
+        for (const existing of this.pendingCalls.values()) {
+          existing.track.overflowed = true;
+        }
+        track.overflowed = true;
+      }
       this.pendingCalls.set(callId, {
         name,
         command: track.commandConflict ? undefined : effectiveCommand,
@@ -625,8 +760,8 @@ export class CodexSessionParser {
       if (absFile !== undefined && track.observedFiles.includes(absFile)) {
         track.emittedEligibleFiles.add(absFile);
       }
-      if (!track.commandConflict && effectiveCommand !== undefined) {
-        track.emittedEligibleCommand = effectiveCommand;
+      if (!track.commandConflict && effectiveStructuredCommand !== undefined) {
+        track.emittedEligibleCommand = effectiveStructuredCommand;
       }
       if (hasConcreteTs) {
         track.emittedDatedStart = true;
@@ -636,15 +771,17 @@ export class CodexSessionParser {
         if (absFile !== undefined && track.observedFiles.includes(absFile)) {
           track.emittedDatedFiles.add(absFile);
         }
-        if (!track.commandConflict && effectiveCommand !== undefined) {
-          track.emittedDatedCommand = effectiveCommand;
+        if (!track.commandConflict && effectiveStructuredCommand !== undefined) {
+          track.emittedDatedCommand = effectiveStructuredCommand;
         }
       }
     }
     this.markCallStarted(callId, track);
-    // The emitted start carries only its own directory and file (O(1)); the completion carries the
-    // call's full observed set, built once from the track.
+    // The emitted start carries its own directory/file plus any additional observed command forms
+    // (O(1) bounded); the completion carries the call's full observed path and command sets.
     const eventContext = cloneContext(context);
+    const startExtraCommands = track.observedCommands.filter((observed) => observed !== effectiveCommand);
+    if (startExtraCommands.length > 0) eventContext.extraCommands = startExtraCommands;
     if (track.overflowed || track.commandConflict) eventContext.observedPathsOverflowed = true;
     return [
       {
@@ -681,6 +818,9 @@ export class CodexSessionParser {
       ...track.observedFiles.filter((observed) => observed !== track.primaryFile),
     ];
     if (extraPaths.length > 0) context.extraPaths = extraPaths;
+    const command = track.commandConflict ? undefined : call.command ?? track.primaryCommand?.text;
+    const extraCommands = track.observedCommands.filter((observed) => observed !== command);
+    if (extraCommands.length > 0) context.extraCommands = extraCommands;
     if (track.overflowed || track.commandConflict) context.observedPathsOverflowed = true;
     return [
       {
@@ -690,7 +830,7 @@ export class CodexSessionParser {
         toolName: call.name,
         summary: `${call.summary} (completed)`,
         filePath,
-        command: track.commandConflict ? undefined : call.command ?? track.primaryCommand,
+        command,
         rawStdout: output || undefined,
         context,
       },
@@ -775,7 +915,7 @@ export class CodexSessionParser {
       }
       if (msgType === "exec_command_begin") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : id;
-        const command = commandToString(payload.command);
+        const command = parseStructuredCommand(payload.command);
         return this.startToolCall(
           id, parsedTs, callId, "exec_command", command, undefined,
           this.callContext(payload.workdir, payload.cwd),
@@ -792,11 +932,30 @@ export class CodexSessionParser {
       const itemType = typeof payload.type === "string" ? payload.type : "";
 
       if (itemType === "message") {
-        const roleRaw = typeof payload.role === "string" ? payload.role : "assistant";
-        const role =
-          roleRaw === "user" || roleRaw === "assistant" || roleRaw === "system" || roleRaw === "developer"
-            ? roleRaw
-            : "assistant";
+        let role: "user" | "assistant" | "system" | "developer";
+        if (payload.role === undefined) {
+          role = "assistant";
+        } else if (typeof payload.role === "string") {
+          const normalizedRole = payload.role.trim().toLowerCase();
+          if (
+            normalizedRole === "user" ||
+            normalizedRole === "assistant" ||
+            normalizedRole === "system" ||
+            normalizedRole === "developer"
+          ) {
+            role = normalizedRole;
+          } else {
+            if (isEligibleParsedTimestamp(parsedTs)) {
+              this.pendingMirror = undefined;
+            }
+            return [];
+          }
+        } else {
+          if (isEligibleParsedTimestamp(parsedTs)) {
+            this.pendingMirror = undefined;
+          }
+          return [];
+        }
         return this.messageEvent("response_item", `${id}:msg`, parsedTs, role, extractCodexContentText(payload.content));
       }
 
@@ -807,7 +966,7 @@ export class CodexSessionParser {
             : {};
         const callId = pickString(payload.call_id, payload.id) ?? id;
         return this.startToolCall(
-          id, parsedTs, callId, "local_shell", commandToString(action.command), undefined,
+          id, parsedTs, callId, "local_shell", parseStructuredCommand(action.command), undefined,
           this.callContext(action.working_directory, action.workdir, payload.workdir, payload.cwd),
         );
       }
@@ -824,6 +983,10 @@ export class CodexSessionParser {
             (typeof args?.role === "string" && args.role) ||
             (typeof args?.title === "string" && args.title) ||
             "Codex subagent";
+          if (this.pendingSubagents.size >= MAX_TRACKED_CALL_IDS) {
+            const oldest = this.pendingSubagents.keys().next().value;
+            if (oldest !== undefined) this.pendingSubagents.delete(oldest);
+          }
           this.pendingSubagents.set(callId, { title, parentEventId: id, context });
           return [
             {
@@ -865,7 +1028,7 @@ export class CodexSessionParser {
           ];
         }
 
-        const command = typeof args?.cmd === "string" ? args.cmd : commandToString(args?.command);
+        const command = parseStructuredCommand(args?.cmd) ?? parseStructuredCommand(args?.command);
         const filePath =
           typeof args?.path === "string"
             ? args.path

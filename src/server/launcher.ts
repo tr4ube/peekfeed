@@ -103,8 +103,10 @@ export interface LauncherServerOptions {
   bootstrapTtlMs?: number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
-  /** Optional override for max bytes scanned when priming Codex `from_now` context (default 32 MiB). */
+  /** Optional override for max tail bytes parsed in full when priming Codex `from_now` context (default 32 MiB; earlier prefix is stream-scanned for cwd & tool provenance). */
   maxCodexPrimeBytes?: number;
+  /** Optional override for max single-line byte length during Codex priming (default 16 MiB). */
+  maxCodexPrimeLineBytes?: number;
   /** Optional override for Codex priming chunk size in bytes (default 64 KiB). */
   codexPrimeChunkBytes?: number;
   onShareStarted?: (info: ActiveShareSummary) => void;
@@ -429,9 +431,29 @@ const DEFAULT_MAX_CODEX_PRIME_SCAN_BYTES = 32 * 1024 * 1024;
 const CODEX_PRIME_CHUNK_BYTES = 64 * 1024;
 const CODEX_PRIME_LINES_PER_YIELD = 256;
 
+const CODEX_PROVENANCE_MARKERS = [
+  Buffer.from("session_meta"),
+  Buffer.from("turn_context"),
+  Buffer.from("exec_command_"),
+  Buffer.from("local_shell_call"),
+  Buffer.from("function_call"),
+  Buffer.from("custom_tool_call"),
+  Buffer.from("\\u"),
+] as const;
+
+function lineMayAffectCodexProvenance(lineBuf: Buffer): boolean {
+  for (let i = 0; i < CODEX_PROVENANCE_MARKERS.length; i += 1) {
+    if (lineBuf.includes(CODEX_PROVENANCE_MARKERS[i]!)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface PrimeCodexOptions {
   signal?: AbortSignal;
   maxScanBytes?: number;
+  maxLineBytes?: number;
   chunkSize?: number;
   onChunkProcessed?: (bytesScanned: number) => void;
 }
@@ -530,11 +552,16 @@ function createRecordParser(
 /**
  * Asynchronously streams an already-opened, identity-verified Codex rollout fd up to `maxBytes`
  * to prime `parser`'s session/turn working directory and pending call state before `from_now`
- * live tailing begins. Yields between chunks/line batches and checks `signal` so concurrent
- * launcher requests (such as stopping the active share) are never starved. When the file exceeds
- * `maxScanBytes`, scans only the bounded tail after clearing prior context (`markContextUnknown`)
- * so context-dependent events fail closed until a fresh `turn_context` establishes the cwd.
- * Never emits historical events; returns the safe byte offset for live tailing.
+ * live tailing begins. Uses a bounded chunk buffer (never loading the file into memory), yields
+ * between chunks/line batches, and checks `signal` so concurrent launcher requests (such as
+ * stopping the active share) are never starved.
+ *
+ * When the file exceeds `maxScanBytes`, the prefix before the last `maxScanBytes` tail window is
+ * still stream-scanned asynchronously for cwd and tool-call provenance records so pending calls
+ * whose starts straddle the scan boundary never lose their security provenance. When priming is
+ * explicitly disabled (`maxScanBytes === 0`) or an oversized line (> `maxLineBytes`) must be
+ * skipped, calls `markContextUnknown` so both context-dependent events and unverifiable tool
+ * calls fail closed. Never emits historical events; returns the safe byte offset for live tailing.
  */
 export async function primeCodexParserFromOpenFd(
   fd: number,
@@ -553,30 +580,26 @@ export async function primeCodexParserFromOpenFd(
     parser.markContextUnknown?.();
     return maxBytes;
   }
+  const maxLineBytes =
+    options.maxLineBytes !== undefined && Number.isFinite(options.maxLineBytes) && options.maxLineBytes > 0
+      ? Math.floor(options.maxLineBytes)
+      : MAX_CODEX_PRIME_LINE_BYTES;
 
-  const bounded = maxBytes > maxScanBytes;
-  const startOffset = bounded ? maxBytes - maxScanBytes : 0;
-  let skipFirstPartialLine = bounded;
-  if (bounded) {
-    // Earlier session_meta / turn_context / pending calls before the bounded tail window are unknown.
-    parser.markContextUnknown?.();
-  }
-
-  const remainingTotal = maxBytes - startOffset;
+  const tailStartOffset = maxBytes > maxScanBytes ? maxBytes - maxScanBytes : 0;
   const requestedChunkSize =
     options.chunkSize !== undefined && Number.isFinite(options.chunkSize) && options.chunkSize > 0
       ? Math.floor(options.chunkSize)
       : CODEX_PRIME_CHUNK_BYTES;
-  const chunkSize = Math.max(1, Math.min(requestedChunkSize, remainingTotal));
+  const chunkSize = Math.max(1, Math.min(requestedChunkSize, maxBytes));
   const readBuf = Buffer.allocUnsafe(chunkSize);
-  let total = startOffset;
-  let lineStartOffset = startOffset;
+  let total = 0;
+  let lineStartOffset = 0;
   let pendingChunks: Buffer[] = [];
   let pendingBytes = 0;
   let lineOversized = false;
   let linesSinceYield = 0;
 
-  const flushCompleteLine = (segment: Buffer) => {
+  const flushCompleteLine = (segment: Buffer, currentLineStartOffset: number) => {
     if (lineOversized) {
       parser.markContextUnknown?.();
       pendingChunks = [];
@@ -586,7 +609,7 @@ export async function primeCodexParserFromOpenFd(
     }
     let lineBuf: Buffer;
     if (pendingChunks.length > 0) {
-      if (pendingBytes + segment.length > MAX_CODEX_PRIME_LINE_BYTES) {
+      if (pendingBytes + segment.length > maxLineBytes) {
         parser.markContextUnknown?.();
         pendingChunks = [];
         pendingBytes = 0;
@@ -603,7 +626,16 @@ export async function primeCodexParserFromOpenFd(
       pendingChunks = [];
       pendingBytes = 0;
     } else {
+      if (segment.length > maxLineBytes) {
+        parser.markContextUnknown?.();
+        return;
+      }
       lineBuf = segment;
+    }
+
+    // Before the full-parse tail window, only parse lines that can affect cwd or tool/subagent provenance.
+    if (currentLineStartOffset < tailStartOffset && !lineMayAffectCodexProvenance(lineBuf)) {
+      return;
     }
 
     let lineEnd = lineBuf.length;
@@ -633,24 +665,9 @@ export async function primeCodexParserFromOpenFd(
     const incoming = readBuf.subarray(0, n);
     let cursor = 0;
 
-    if (skipFirstPartialLine) {
-      const firstNl = incoming.indexOf(0x0a, 0);
-      if (firstNl === -1) {
-        lineStartOffset = total;
-        options.onChunkProcessed?.(total - startOffset);
-        if (total < maxBytes) {
-          await yieldToEventLoop();
-        }
-        continue;
-      }
-      cursor = firstNl + 1;
-      lineStartOffset = chunkStart + cursor;
-      skipFirstPartialLine = false;
-    }
-
     let nlIdx = incoming.indexOf(0x0a, cursor);
     while (nlIdx !== -1) {
-      flushCompleteLine(incoming.subarray(cursor, nlIdx));
+      flushCompleteLine(incoming.subarray(cursor, nlIdx), lineStartOffset);
       cursor = nlIdx + 1;
       lineStartOffset = chunkStart + cursor;
       linesSinceYield += 1;
@@ -665,7 +682,7 @@ export async function primeCodexParserFromOpenFd(
     }
     if (cursor < incoming.length) {
       const tail = incoming.subarray(cursor);
-      if (lineOversized || pendingBytes + tail.length > MAX_CODEX_PRIME_LINE_BYTES) {
+      if (lineOversized || pendingBytes + tail.length > maxLineBytes) {
         lineOversized = true;
         pendingChunks = [];
         pendingBytes = 0;
@@ -674,7 +691,7 @@ export async function primeCodexParserFromOpenFd(
         pendingBytes += tail.length;
       }
     }
-    options.onChunkProcessed?.(total - startOffset);
+    options.onChunkProcessed?.(total);
     if (total < maxBytes) {
       await yieldToEventLoop();
     }
@@ -683,7 +700,7 @@ export async function primeCodexParserFromOpenFd(
   if (options.signal?.aborted) {
     throw new CodexPrimeAbortedError();
   }
-  if (skipFirstPartialLine || lineOversized) {
+  if (lineOversized) {
     parser.markContextUnknown?.();
     return total;
   }
@@ -882,6 +899,7 @@ export class PeekfeedLauncherServer {
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
   private readonly maxCodexPrimeBytes: number;
+  private readonly maxCodexPrimeLineBytes?: number;
   private readonly codexPrimeChunkBytes?: number;
 
   private server?: Server;
@@ -944,6 +962,7 @@ export class PeekfeedLauncherServer {
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
     this.maxCodexPrimeBytes = options.maxCodexPrimeBytes ?? DEFAULT_MAX_CODEX_PRIME_SCAN_BYTES;
+    this.maxCodexPrimeLineBytes = options.maxCodexPrimeLineBytes;
     this.codexPrimeChunkBytes = options.codexPrimeChunkBytes;
     this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
@@ -1652,6 +1671,7 @@ export class PeekfeedLauncherServer {
               initialOffset = await primeCodexParserFromOpenFd(openFd, initialOffset, recordParser, {
                 signal: inFlightMeta.abortController.signal,
                 maxScanBytes: this.maxCodexPrimeBytes,
+                maxLineBytes: this.maxCodexPrimeLineBytes,
                 chunkSize: this.codexPrimeChunkBytes,
               });
             } catch (err) {
