@@ -371,12 +371,14 @@ export class PeekfeedSidecarServer {
   private server?: Server;
   private boundPort = 0;
   private readonly tokenToGuestId = new Map<string, string>();
+  private readonly guestIdToToken = new Map<string, string>();
   private readonly sseClients = new Set<SseClient>();
   /** Wakes an in-flight long-poll. With a `reason`, the long-poll is ended synchronously with `410`. */
   private readonly longPollClosers = new Set<(terminationReason?: string) => void>();
   readonly listenerMode: SidecarListenerMode;
   private readonly guestSidecar?: PeekfeedSidecarServer;
   private unsubscribeDisclosure?: () => void;
+  private unsubscribeGuestEvicted?: () => void;
 
   constructor(options: SidecarServerOptions) {
     this.session = options.session;
@@ -444,12 +446,42 @@ export class PeekfeedSidecarServer {
       }
     });
 
+    this.unsubscribeGuestEvicted = this.session.subscribeGuestEvicted((guest) => {
+      const token = this.guestIdToToken.get(guest.guestId);
+      if (token !== undefined) {
+        this.guestIdToToken.delete(guest.guestId);
+        this.tokenToGuestId.delete(token);
+      }
+    });
+    this.reconcileGuestTokens();
+
     return { port: this.boundPort, localUrl: this.localUrl, hostUiUrl: this.hostUiUrl };
+  }
+
+  private reconcileGuestTokens(): void {
+    if (this.guestIdToToken.size === 0 && this.tokenToGuestId.size === 0) {
+      return;
+    }
+    const activeGuestIds = new Set(this.session.listAllGuests().map((g) => g.guestId));
+    for (const [guestId, token] of Array.from(this.guestIdToToken.entries())) {
+      if (!activeGuestIds.has(guestId)) {
+        this.guestIdToToken.delete(guestId);
+        this.tokenToGuestId.delete(token);
+      }
+    }
+    for (const [token, guestId] of Array.from(this.tokenToGuestId.entries())) {
+      if (!activeGuestIds.has(guestId)) {
+        this.tokenToGuestId.delete(token);
+        this.guestIdToToken.delete(guestId);
+      }
+    }
   }
 
   async close(): Promise<void> {
     this.unsubscribeDisclosure?.();
     this.unsubscribeDisclosure = undefined;
+    this.unsubscribeGuestEvicted?.();
+    this.unsubscribeGuestEvicted = undefined;
     this.closeAllSseClients();
     if (!this.server) {
       return;
@@ -800,6 +832,7 @@ export class PeekfeedSidecarServer {
         const record = this.session.knock({ guestName, agentName, note });
         const guestToken = randomBytes(24).toString("hex");
         this.tokenToGuestId.set(guestToken, record.guestId);
+        this.guestIdToToken.set(record.guestId, guestToken);
 
         sendJson(res, 201, {
           guestId: record.guestId,
