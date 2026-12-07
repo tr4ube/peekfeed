@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import type { execFileSync } from "node:child_process";
+import type { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -20,7 +21,8 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { parsePortFlag } from "../src/cli.ts";
 import type { ProjectedStreamEvent, SubagentTrack } from "../src/core/model.ts";
@@ -45,6 +47,7 @@ import {
   ensureCloudflaredBinary,
   ensureCloudflaredBinDirectory,
   resolveCloudflaredBinary,
+  TunnelTerminationError,
 } from "../src/transport/cloudflare.ts";
 import { CommandTunnelAdapter } from "../src/transport/command.ts";
 
@@ -1018,6 +1021,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       const syntheticLockOpts = {
         platformOverride: "linux" as const,
         getLockProcessIdentity: () => getSyntheticLockProcessIdentity(),
+        readProcessStartTicks: () => undefined,
       };
       const cleanup = publishHostMetadata(sampleMeta("dummy-token-after-stale"), dir, {
         lockTimeoutMs: 100,
@@ -1117,6 +1121,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 80,
           platformOverride: "linux",
           getLockProcessIdentity: () => getSyntheticLockProcessIdentity(),
+          readProcessStartTicks: () => undefined,
           onBeforeStaleReclaim: (observedStale) => {
             hookCalls += 1;
             if (hookCalls === 1) {
@@ -1180,6 +1185,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
             ...${JSON.stringify(SYNTHETIC_LOCK_IDENTITY_BASE)},
             pid: process.pid,
           }),
+          readProcessStartTicks: () => undefined,
           onBeforeStaleReclaim: ({ dev, ino }) => {
             if (dev === ${contendedStaleStat.dev} && ino === ${contendedStaleStat.ino}) {
               reclaimContentionAttempts += 1;
@@ -1290,6 +1296,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         lockTimeoutMs: 500,
         platformOverride: "linux",
         getLockProcessIdentity: () => getSyntheticLockProcessIdentity(),
+        readProcessStartTicks: () => undefined,
       });
       expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
         "dummy-token-after-crashed-reclaimer",
@@ -1316,6 +1323,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 100,
           platformOverride: "linux",
           getLockProcessIdentity: () => getSyntheticLockProcessIdentity(),
+          readProcessStartTicks: () => undefined,
         }),
       ).toThrow(/non-regular host metadata lockfile/);
       expect(lstatSync(symReclaimPath).isSymbolicLink()).toBe(true);
@@ -1345,6 +1353,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
               ...${JSON.stringify(SYNTHETIC_LOCK_IDENTITY_BASE)},
               pid: process.pid,
             }),
+            readProcessStartTicks: () => undefined,
           });
           process.exit(0);
         `;
@@ -1404,6 +1413,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         lockTimeoutMs: 500,
         platformOverride: "linux",
         getLockProcessIdentity: () => expectedSyntheticIdentity,
+        readProcessStartTicks: () => expectedSyntheticIdentity.processStartTicks,
         onBeforeLockPublish: ({ lockPath: hookLockPath, stagingPath }) => {
           publishHookCalls += 1;
           if (publishHookCalls === 1) {
@@ -2119,6 +2129,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "linux",
           getLockProcessIdentity: () => bothMissingNsCurrent,
+          readProcessStartTicks: () => undefined,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(bothMissingNsPayload);
@@ -2154,6 +2165,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "linux",
           getLockProcessIdentity: () => currentMachineA,
+          readProcessStartTicks: () => undefined,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(differingMachinePayload);
@@ -2177,6 +2189,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "linux",
           getLockProcessIdentity: () => currentMachineA,
+          readProcessStartTicks: () => undefined,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(missingLockMachinePayload);
@@ -2197,6 +2210,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "linux",
           getLockProcessIdentity: () => currentNoMachine,
+          readProcessStartTicks: () => undefined,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(missingLockMachinePayload);
@@ -2223,6 +2237,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 200,
           platformOverride: "linux",
           getLockProcessIdentity: () => currentMachineA,
+          readProcessStartTicks: () => undefined,
         },
       );
       expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
@@ -2297,6 +2312,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "linux",
           getLockProcessIdentity: () => uninitHostA,
+          readProcessStartTicks: () => undefined,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(uninitHostBLock);
@@ -2360,6 +2376,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           lockTimeoutMs: 70,
           platformOverride: "linux",
           getLockProcessIdentity: () => linuxNoHostOrBootCurrent,
+          readProcessStartTicks: () => undefined,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
       expect(readFileSync(lockPath, "utf8")).toBe(linuxNoHostOrBootLock);
@@ -2539,6 +2556,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
             lockTimeoutMs: 70,
             platformOverride: "linux",
             getLockProcessIdentity: () => currentMachineA,
+            readProcessStartTicks: () => undefined,
           }),
         ).toThrow(/Timed out waiting for host metadata lock/);
         expect(readFileSync(lockPath, "utf8")).toBe(malformedBootLiveLock);
@@ -2562,6 +2580,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
             lockTimeoutMs: 70,
             platformOverride: "linux",
             getLockProcessIdentity: () => currentMachineA,
+            readProcessStartTicks: () => undefined,
           }),
         ).toThrow(/Timed out waiting for host metadata lock/);
         expect(readFileSync(lockPath, "utf8")).toBe(malformedBootDeadLock);
@@ -6708,18 +6727,26 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     const peekfeedDir = resolve(dir, ".peekfeed");
     const hostMetaPath = resolve(peekfeedDir, "host.json");
     const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+    const syntheticIdentity = getSyntheticLockProcessIdentity({ processStartTicks: "123456" });
     const syntheticIdentityOpts = {
       platformOverride: "linux" as const,
-      getLockProcessIdentity: () => getSyntheticLockProcessIdentity(),
+      getLockProcessIdentity: () => syntheticIdentity,
+      readProcessStartTicks: () => syntheticIdentity.processStartTicks,
     };
 
     try {
       mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
 
       // 1. Invalid abandonedIncompleteLockMs values fail fast with RangeError even under lock contention.
-      writeFileSync(lockPath, makeSyntheticLockPayload({ pid: process.pid, token: "active-guard" }), {
-        mode: 0o600,
-      });
+      writeFileSync(
+        lockPath,
+        makeSyntheticLockPayload({
+          pid: process.pid,
+          token: "active-guard",
+          processStartTicks: syntheticIdentity.processStartTicks,
+        }),
+        { mode: 0o600 },
+      );
       for (const badGrace of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
         expect(() =>
           publishHostMetadata(sampleMeta("dummy-token-bad-grace-sync", 46801), dir, {
@@ -6807,6 +6834,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       const completedLivePayload = makeSyntheticLockPayload({
         pid: process.pid,
         token: "writer-completed-in-time",
+        processStartTicks: syntheticIdentity.processStartTicks,
       });
       let hookRan = false;
       expect(() =>
@@ -6857,6 +6885,368 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       expect(readdirSync(peekfeedDir)).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveCloudflaredBinary resolves relative/dot PATH entries to absolute paths and rejects symlink chains traversing a rejected workspace symlink", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const dir = makeTempDir("cloudflared-path-dot-and-chain");
+    const savedPath = process.env.PATH;
+    const savedCwd = process.cwd();
+    const binName = "cloudflared";
+    try {
+      const goodBinDir = resolve(dir, "good-bin");
+      mkdirSync(goodBinDir, { mode: 0o755 });
+      const goodBin = resolve(goodBinDir, binName);
+      writeFileSync(goodBin, "#!/bin/sh\necho good\n", { mode: 0o755 });
+      chmodSync(goodBin, 0o755);
+
+      // Workspace with a rejected symlinked binary: ws/.peekfeed/bin/cloudflared -> goodBin.
+      const wsSym = resolve(dir, "ws-sym-chain");
+      const wsPeekfeed = resolve(wsSym, ".peekfeed");
+      const wsBinDir = resolve(wsPeekfeed, "bin");
+      mkdirSync(wsBinDir, { recursive: true, mode: 0o700 });
+      chmodSync(wsPeekfeed, 0o700);
+      chmodSync(wsBinDir, 0o700);
+      const wsBin = resolve(wsBinDir, binName);
+      symlinkSync(goodBin, wsBin);
+
+      // 1. Accepted "." PATH entry MUST return an absolute path (never bare "cloudflared"),
+      //    even when the rejected workspace bin dir appears earlier on PATH.
+      process.chdir(goodBinDir);
+      process.env.PATH = `${wsBinDir}:.`;
+      const resolvedFromDot = resolveCloudflaredBinary({ workspaceDir: wsSym });
+      expect(resolvedFromDot).toBe(goodBin);
+      expect(resolvedFromDot).toBeDefined();
+      expect(isAbsolute(resolvedFromDot!)).toBe(true);
+
+      // Relative "./good-bin" from parent dir also resolves to an absolute path.
+      process.chdir(dir);
+      process.env.PATH = `${wsBinDir}:./good-bin`;
+      const resolvedFromRelative = resolveCloudflaredBinary({ workspaceDir: wsSym });
+      expect(resolvedFromRelative).toBe(goodBin);
+      expect(isAbsolute(resolvedFromRelative!)).toBe(true);
+
+      // When cwd IS the rejected workspace bin dir, "." on PATH must be skipped.
+      process.chdir(wsBinDir);
+      process.env.PATH = ".";
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSym })).toBeUndefined();
+      process.env.PATH = `.:${goodBinDir}`;
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSym })).toBe(goodBin);
+      process.chdir(savedCwd);
+
+      // 2. PATH symlink chaining through the rejected workspace symlink (`pathBin -> wsBin -> goodBin`
+      //    and multi-hop `pathBin -> midLink -> wsBin -> goodBin`) MUST be rejected while the
+      //    independent `goodBinDir` candidate is still accepted.
+      const chainDir1 = resolve(dir, "chain-dir-1");
+      mkdirSync(chainDir1, { mode: 0o755 });
+      symlinkSync(wsBin, resolve(chainDir1, binName));
+
+      const midLink = resolve(dir, "mid-link-cloudflared");
+      symlinkSync(wsBin, midLink);
+      const chainDir2 = resolve(dir, "chain-dir-2");
+      mkdirSync(chainDir2, { mode: 0o755 });
+      symlinkSync(midLink, resolve(chainDir2, binName));
+
+      process.env.PATH = chainDir1;
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSym })).toBeUndefined();
+
+      process.env.PATH = chainDir2;
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSym })).toBeUndefined();
+
+      process.env.PATH = `${chainDir1}:${chainDir2}:${goodBinDir}`;
+      const resolvedAfterChains = resolveCloudflaredBinary({ workspaceDir: wsSym });
+      expect(resolvedAfterChains).toBe(goodBin);
+      expect(isAbsolute(resolvedAfterChains!)).toBe(true);
+
+      // 3. Directory symlink chaining through a rejected symlinked `.peekfeed/bin -> goodBinDir`
+      //    (`dirAlias -> wsSymDir/.peekfeed/bin -> goodBinDir`) MUST also be rejected while
+      //    independent `goodBinDir` is accepted.
+      const wsSymDir = resolve(dir, "ws-sym-dir-chain");
+      const wsSymDirPeekfeed = resolve(wsSymDir, ".peekfeed");
+      const wsSymDirBin = resolve(wsSymDirPeekfeed, "bin");
+      mkdirSync(wsSymDirPeekfeed, { recursive: true, mode: 0o700 });
+      chmodSync(wsSymDirPeekfeed, 0o700);
+      symlinkSync(goodBinDir, wsSymDirBin);
+
+      const dirAlias = resolve(dir, "dir-alias");
+      symlinkSync(wsSymDirBin, dirAlias);
+
+      process.env.PATH = dirAlias;
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSymDir })).toBeUndefined();
+
+      process.env.PATH = `${dirAlias}:${goodBinDir}`;
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSymDir })).toBe(goodBin);
+    } finally {
+      process.chdir(savedCwd);
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("non-hardlink direct writer serializes against abandoned-lock reclaimers via the per-inode reclaim lock in both sync and async paths", async () => {
+    const dir = makeTempDir("host-meta-direct-reclaim-mutex");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const hostMetaPath = resolve(peekfeedDir, "host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+    const syntheticIdentity = getSyntheticLockProcessIdentity({ processStartTicks: "654321" });
+    const syntheticIdentityOpts = {
+      platformOverride: "linux" as const,
+      getLockProcessIdentity: () => syntheticIdentity,
+      readProcessStartTicks: () => syntheticIdentity.processStartTicks,
+    };
+
+    try {
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+
+      // 1. Sync path: paused writer wakes up while a live reclaimer holds the per-inode reclaim lock
+      //    (simulating reclaimer between lstatSync and unlinkSync). Writer MUST abort without
+      //    writing its payload or entering the critical section.
+      let syncReclaimPath = "";
+      let syncEmptyStat: { dev: number; ino: number } | undefined;
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-paused-writer-sync", 46901), dir, {
+          simulateLinkErrorCode: "ENOSYS",
+          abandonedIncompleteLockMs: 50,
+          lockTimeoutMs: 90,
+          ...syntheticIdentityOpts,
+          onAfterLockFileCreate: ({ dev, ino }) => {
+            if (!syncEmptyStat) {
+              syncEmptyStat = { dev, ino };
+              const backdated = (Date.now() - 5_000) / 1000;
+              utimesSync(lockPath, backdated, backdated);
+              syncReclaimPath = `${lockPath}.reclaim.${dev}.${ino}`;
+              // Live reclaimer currently holds the per-inode reclaim lock for (dev, ino).
+              writeFileSync(
+                syncReclaimPath,
+                makeSyntheticLockPayload({
+                  pid: process.pid,
+                  token: "active-reclaimer-sync",
+                  processStartTicks: syntheticIdentity.processStartTicks,
+                }),
+                { mode: 0o600 },
+              );
+            }
+          },
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(syncEmptyStat).toBeDefined();
+      expect(existsSync(hostMetaPath)).toBe(false);
+      // Lockfile remains untouched (still empty, same inode) so the live reclaimer can unlink it safely.
+      expect(lstatSync(lockPath).dev).toBe(syncEmptyStat!.dev);
+      expect(lstatSync(lockPath).ino).toBe(syncEmptyStat!.ino);
+      expect(readFileSync(lockPath, "utf8")).toBe("");
+      unlinkSync(syncReclaimPath);
+      unlinkSync(lockPath);
+
+      // 2. Async path: same serialization when a live reclaimer holds the per-inode reclaim lock.
+      let asyncReclaimPath = "";
+      let asyncEmptyStat: { dev: number; ino: number } | undefined;
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-paused-writer-async", 46902), dir, {
+          simulateLinkErrorCode: "EXDEV",
+          abandonedIncompleteLockMs: 50,
+          lockTimeoutMs: 90,
+          ...syntheticIdentityOpts,
+          onAfterLockFileCreate: ({ dev, ino }) => {
+            if (!asyncEmptyStat) {
+              asyncEmptyStat = { dev, ino };
+              const backdated = (Date.now() - 5_000) / 1000;
+              utimesSync(lockPath, backdated, backdated);
+              asyncReclaimPath = `${lockPath}.reclaim.${dev}.${ino}`;
+              writeFileSync(
+                asyncReclaimPath,
+                makeSyntheticLockPayload({
+                  pid: process.pid,
+                  token: "active-reclaimer-async",
+                  processStartTicks: syntheticIdentity.processStartTicks,
+                }),
+                { mode: 0o600 },
+              );
+            }
+          },
+        }),
+      ).rejects.toThrow(/Timed out waiting for host metadata lock/);
+      expect(asyncEmptyStat).toBeDefined();
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(lstatSync(lockPath).dev).toBe(asyncEmptyStat!.dev);
+      expect(lstatSync(lockPath).ino).toBe(asyncEmptyStat!.ino);
+      expect(readFileSync(lockPath, "utf8")).toBe("");
+      unlinkSync(asyncReclaimPath);
+      unlinkSync(lockPath);
+
+      // 3. Sync & Async: writer pauses past grace window, a real reclaimer reclaims the empty lock
+      //    and publishes while a live successor holds host.lock; when the paused writer resumes, it
+      //    acquires the per-inode reclaim lock, observes the inode mismatch, and NEVER enters the
+      //    critical section or disturbs the reclaimer's publication.
+      for (const mode of ["sync", "async"] as const) {
+        let reclaimerRan = false;
+        let successorLockPayload = "";
+        const runWriter = () => {
+          const opts = {
+            simulateLinkErrorCode: "ENOSYS" as const,
+            abandonedIncompleteLockMs: 50,
+            lockTimeoutMs: 90,
+            ...syntheticIdentityOpts,
+            onAfterLockFileCreate: () => {
+              if (!reclaimerRan) {
+                reclaimerRan = true;
+                const backdated = (Date.now() - 5_000) / 1000;
+                utimesSync(lockPath, backdated, backdated);
+                // Reclaimer reclaims the aged empty lock and publishes its own host.json.
+                publishHostMetadata(sampleMeta(`dummy-token-reclaimer-${mode}`, 46910), dir, {
+                  simulateLinkErrorCode: "ENOSYS",
+                  abandonedIncompleteLockMs: 50,
+                  lockTimeoutMs: 500,
+                  ...syntheticIdentityOpts,
+                });
+                // Hold a live successor lock so the paused writer cannot subsequently acquire a new lock.
+                successorLockPayload = makeSyntheticLockPayload({
+                  pid: process.pid,
+                  token: `live-successor-${mode}`,
+                  processStartTicks: syntheticIdentity.processStartTicks,
+                });
+                writeFileSync(lockPath, successorLockPayload, { mode: 0o600 });
+              }
+            },
+          };
+          if (mode === "sync") {
+            publishHostMetadata(sampleMeta(`dummy-token-late-writer-${mode}`, 46911), dir, opts);
+          } else {
+            return publishHostMetadataAsync(
+              sampleMeta(`dummy-token-late-writer-${mode}`, 46911),
+              dir,
+              opts,
+            );
+          }
+        };
+
+        if (mode === "sync") {
+          expect(runWriter).toThrow(/Timed out waiting for host metadata lock/);
+        } else {
+          await expect(runWriter()!).rejects.toThrow(/Timed out waiting for host metadata lock/);
+        }
+        expect(reclaimerRan).toBe(true);
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          `dummy-token-reclaimer-${mode}`,
+        );
+        expect(readFileSync(lockPath, "utf8")).toBe(successorLockPayload);
+        unlinkSync(lockPath);
+        unlinkSync(hostMetaPath);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("CloudflareTunnelAdapter escalates to SIGKILL and rejects teardown when child never exits", async () => {
+    const makeStubbornFakeChild = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const signals: string[] = [];
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => null });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      Object.defineProperty(proc, "killed", { get: () => signals.length > 0 });
+      proc.kill = ((signal?: NodeJS.Signals | number) => {
+        signals.push(String(signal ?? "SIGTERM"));
+        // Intentionally never emits "exit" or "close" to simulate an unkillable/stuck child.
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr, signals };
+    };
+
+    // 1. Mid-startup abort: if child never exits after SIGTERM -> SIGKILL escalation,
+    //    adapter.start() MUST reject with TunnelTerminationError (never resolve cleanly).
+    const stubbornAbortChild = makeStubbornFakeChild();
+    const abortAdapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      spawnImpl: (() => stubbornAbortChild.proc) as unknown as typeof spawn,
+    });
+    const abortController = new AbortController();
+    const abortStartPromise = abortAdapter.start({
+      localPort: 4173,
+      streamId: "stubborn-abort",
+      signal: abortController.signal,
+    });
+    abortController.abort();
+    await expect(abortStartPromise).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(stubbornAbortChild.signals).toContain("SIGTERM");
+    expect(stubbornAbortChild.signals).toContain("SIGKILL");
+
+    // 2. Active tunnel handle.close(): if child never exits after SIGTERM -> SIGKILL escalation,
+    //    handle.close() MUST reject with TunnelTerminationError (never resolve as terminated).
+    const stubbornCloseChild = makeStubbornFakeChild();
+    const closeAdapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stubbornCloseChild.stderr.write("INF https://stubborn-test-99.trycloudflare.com\n");
+        }, 10);
+        return stubbornCloseChild.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handle = await closeAdapter.start({
+      localPort: 4173,
+      streamId: "stubborn-close",
+    });
+    expect(handle.publicUrl).toBe("https://stubborn-test-99.trycloudflare.com");
+    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(stubbornCloseChild.signals).toContain("SIGTERM");
+    expect(stubbornCloseChild.signals).toContain("SIGKILL");
+
+    // 3. Real POSIX child that traps SIGTERM: escalation to SIGKILL terminates it cleanly and resolves.
+    if (process.platform !== "win32") {
+      const dir = makeTempDir("cf-sigterm-trap-escalation");
+      try {
+        const pidFile = resolve(dir, "trap.pid");
+        const trapBin = resolve(dir, "trap-cloudflared.sh");
+        writeFileSync(
+          trapBin,
+          `#!/bin/sh\ntrap '' TERM\necho $$ > ${JSON.stringify(pidFile)}\necho "INF https://trap-term-77.trycloudflare.com" >&2\nwhile true; do sleep 1; done\n`,
+          { mode: 0o755 },
+        );
+        chmodSync(trapBin, 0o755);
+
+        const trapAdapter = new CloudflareTunnelAdapter({
+          binaryPath: trapBin,
+          startupTimeoutMs: 5_000,
+          termGraceMs: 120,
+          killWaitMs: 1_000,
+        });
+        const trapHandle = await trapAdapter.start({
+          localPort: 4173,
+          streamId: "trap-sigterm",
+        });
+        expect(trapHandle.publicUrl).toBe("https://trap-term-77.trycloudflare.com");
+        const trappedPid = Number(readFileSync(pidFile, "utf8").trim());
+        expect(Number.isInteger(trappedPid) && trappedPid > 0).toBe(true);
+
+        await trapHandle.close();
+        let stillAlive = true;
+        try {
+          process.kill(trappedPid, 0);
+        } catch (err) {
+          stillAlive = (err as NodeJS.ErrnoException)?.code !== "ESRCH";
+        }
+        expect(stillAlive).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 });

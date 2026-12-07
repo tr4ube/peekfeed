@@ -47,6 +47,7 @@ import {
   CommandTunnelAdapter,
   ensureCloudflaredBinary,
   resolveCloudflaredBinary,
+  TunnelTerminationError,
   type TransportHandle,
 } from "./transport/index.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
@@ -576,16 +577,27 @@ export async function runShare(
   let inFlightPublish: Promise<unknown> | undefined;
   const shutdownAbortController = new AbortController();
 
-  const cleanupResources = async () => {
+  const cleanupResources = async (): Promise<boolean> => {
     guestSidecar.stopAndTerminate("stream_stopped");
     hostServer.stopAndTerminate("stream_stopped");
-    await Promise.allSettled([
+    const transportCloseIndex = 1 + adapterStops.length;
+    const results = await Promise.allSettled([
       Promise.resolve().then(() => removeHostMetadata?.()),
       ...adapterStops.map((stop) => Promise.resolve().then(() => stop())),
       Promise.resolve().then(() => transportHandle?.close()),
       guestSidecar.close(),
       hostServer.close(),
     ]);
+    const transportCloseResult = results[transportCloseIndex];
+    if (transportCloseResult?.status === "rejected") {
+      const msg =
+        transportCloseResult.reason instanceof Error
+          ? transportCloseResult.reason.message
+          : String(transportCloseResult.reason);
+      console.error(`[peekfeed] tunnel teardown failed: ${sanitizeTerminalText(msg)}`);
+      return true;
+    }
+    return false;
   };
 
   const exitFn = internalDeps?.exit ?? ((code: number) => process.exit(code));
@@ -594,6 +606,7 @@ export async function runShare(
     shuttingDown = true;
     shutdownAbortController.abort();
     shutdownPromise = (async () => {
+      let shutdownExitCode = 0;
       if (expiryWatcher) {
         clearInterval(expiryWatcher);
         expiryWatcher = undefined;
@@ -601,17 +614,26 @@ export async function runShare(
       stopTui?.();
       // Wait for any in-flight tunnel startup to cancel and terminate its child process
       // (or capture a handle that just finished starting so cleanupResources closes it).
-      const settledTunnel = await inFlightTunnelStart?.catch(() => undefined);
+      const settledTunnel = await inFlightTunnelStart?.catch((err) => {
+        if (err instanceof TunnelTerminationError) {
+          shutdownExitCode = 1;
+          console.error(`[peekfeed] tunnel teardown failed: ${sanitizeTerminalText(err.message)}`);
+        }
+        return undefined;
+      });
       if (settledTunnel && !transportHandle) {
         transportHandle = settledTunnel;
       }
       // Wait for any in-flight host.json publication to either abort before rename
       // or finish post-rename lock release & staging cleanup before removing host.json.
       await inFlightPublish?.catch(() => undefined);
-      await cleanupResources();
+      const transportTeardownFailed = await cleanupResources();
+      if (transportTeardownFailed) {
+        shutdownExitCode = 1;
+      }
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
-      exitFn(0);
+      exitFn(shutdownExitCode);
     })();
     return shutdownPromise;
   };

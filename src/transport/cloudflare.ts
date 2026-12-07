@@ -9,6 +9,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   statSync,
@@ -16,12 +17,24 @@ import {
   writeSync,
   type Stats,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { normalizeNewlyCreatedPrivateDirectory } from "../server/host-meta.ts";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 const ALLOWED_LEGACY_INSTALL_DIR_MODES = new Set([0o755, 0o750]);
+const MAX_SYMLINK_HOPS = 40;
+const DEFAULT_TERM_GRACE_MS = 1000;
+const DEFAULT_KILL_WAIT_MS = 1000;
+const TERMINATE_POLL_MS = 25;
+
+export class TunnelTerminationError extends Error {
+  readonly code = "TUNNEL_TERMINATION_FAILED" as const;
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "TunnelTerminationError";
+  }
+}
 
 export interface CloudflareTunnelOptions {
   /** Explicit path to cloudflared binary. Falls back to `.peekfeed/bin/cloudflared` and `PATH`. */
@@ -34,6 +47,10 @@ export interface CloudflareTunnelOptions {
   protocol?: "http2" | "quic";
   /** Optional custom spawn implementation (for deterministic unit tests). */
   spawnImpl?: typeof spawn;
+  /** Optional SIGTERM grace window (ms) before escalating to SIGKILL during teardown. */
+  termGraceMs?: number;
+  /** Optional post-SIGKILL wait window (ms) before failing teardown. */
+  killWaitMs?: number;
   /**
    * When set, `start()` refuses any `localPort` other than this one. Pin it to the guest-only
    * (L2) listener port so the never-tunneled host-control listener (L1) can't be exposed.
@@ -78,12 +95,66 @@ function tryStat(filePath: string): Stats | undefined {
   }
 }
 
+function tryReadlink(filePath: string): string | undefined {
+  try {
+    return readlinkSync(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
 function sameFileId(a: Stats, b: Stats): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
+function matchesRejectedDirChain(
+  startDir: string,
+  expectedPaths: Set<string>,
+  expectedLstat: Stats | undefined,
+  expectedRealKey: string | undefined,
+): boolean {
+  let curDir = resolve(startDir);
+  const visited = new Set<string>();
+  let hops = 0;
+
+  while (true) {
+    if (expectedPaths.has(normalizePathKey(curDir))) {
+      return true;
+    }
+
+    const curLstat = tryLstat(curDir);
+    if (curLstat && expectedLstat && sameFileId(curLstat, expectedLstat)) {
+      return true;
+    }
+
+    if (expectedRealKey) {
+      const curReal = tryRealpath(curDir);
+      if (curReal && normalizePathKey(curReal) === expectedRealKey) {
+        return true;
+      }
+    }
+
+    if (!curLstat?.isSymbolicLink()) {
+      return false;
+    }
+
+    const visitKey = `${curLstat.dev}:${curLstat.ino}`;
+    if (visited.has(visitKey) || hops >= MAX_SYMLINK_HOPS) {
+      return true;
+    }
+    visited.add(visitKey);
+    hops += 1;
+
+    const linkTarget = tryReadlink(curDir);
+    if (linkTarget === undefined) {
+      return false;
+    }
+    curDir = resolve(dirname(curDir), linkTarget);
+  }
+}
+
 /**
- * Builds a matcher identifying any `PATH` candidate that refers to (or resolves into)
+ * Builds a matcher identifying any `PATH` candidate that refers to (or traverses/resolves into)
  * a workspace `.peekfeed/bin/cloudflared` location that failed safety validation, while
  * still allowing independent legitimate `cloudflared` installations elsewhere on `PATH`.
  */
@@ -98,16 +169,22 @@ function buildRejectedWorkspaceBinMatcher(
   const binName = basename(resolvedLocalBin);
 
   const rejectedPaths = new Set<string>([normalizePathKey(resolvedLocalBin)]);
+  const rejectedBinDirPaths = new Set<string>([normalizePathKey(binDir)]);
+  const rejectedPeekfeedDirPaths = new Set<string>([normalizePathKey(peekfeedDir)]);
   const canonicalWsDir = tryRealpath(wsDir);
   if (canonicalWsDir) {
-    rejectedPaths.add(normalizePathKey(resolve(canonicalWsDir, ".peekfeed", "bin", binName)));
+    const canonicalPeekfeedDir = resolve(canonicalWsDir, ".peekfeed");
+    const canonicalBinDir = resolve(canonicalPeekfeedDir, "bin");
+    rejectedPeekfeedDirPaths.add(normalizePathKey(canonicalPeekfeedDir));
+    rejectedBinDirPaths.add(normalizePathKey(canonicalBinDir));
+    rejectedPaths.add(normalizePathKey(resolve(canonicalBinDir, binName)));
   }
 
   const peekfeedLstat = tryLstat(peekfeedDir);
-  const binDirLstat = tryLstat(binDir);
-  const localBinLstat = tryLstat(resolvedLocalBin);
   const peekfeedIsSymlink = peekfeedLstat?.isSymbolicLink() === true;
+  const binDirLstat = !peekfeedIsSymlink ? tryLstat(binDir) : undefined;
   const binDirIsSymlink = binDirLstat?.isSymbolicLink() === true;
+  const localBinLstat = !peekfeedIsSymlink && !binDirIsSymlink ? tryLstat(resolvedLocalBin) : undefined;
   const localBinIsSymlink = localBinLstat?.isSymbolicLink() === true;
 
   // Only match by canonical realpath when `.peekfeed` and `.peekfeed/bin` are real directories
@@ -123,62 +200,71 @@ function buildRejectedWorkspaceBinMatcher(
     ? normalizePathKey(rejectedLocalBinReal)
     : undefined;
   const rejectedLocalBinFile =
-    !peekfeedIsSymlink && !binDirIsSymlink && localBinLstat !== undefined
+    localBinLstat !== undefined
       ? { stat: localBinLstat, isSymlink: localBinIsSymlink }
       : undefined;
 
   return {
     matches(candidatePath: string): boolean {
-      const resolvedCandidate = resolve(candidatePath);
-      if (rejectedPaths.has(normalizePathKey(resolvedCandidate))) {
-        return true;
-      }
+      let curPath = resolve(candidatePath);
+      const visited = new Set<string>();
+      let hops = 0;
 
-      const candDir = dirname(resolvedCandidate);
-      const candParentDir = dirname(candDir);
-
-      if (binDirLstat) {
-        const candDirLstat = tryLstat(candDir);
-        if (candDirLstat && sameFileId(candDirLstat, binDirLstat)) {
+      while (true) {
+        if (rejectedPaths.has(normalizePathKey(curPath))) {
           return true;
         }
-      }
 
-      if (peekfeedLstat) {
-        const candParentLstat = tryLstat(candParentDir);
-        if (candParentLstat && sameFileId(candParentLstat, peekfeedLstat)) {
+        const curDir = dirname(curPath);
+        if (
+          matchesRejectedDirChain(curDir, rejectedBinDirPaths, binDirLstat, rejectedBinDirRealKey)
+        ) {
           return true;
         }
-      }
 
-      if (rejectedBinDirRealKey) {
-        const candDirReal = tryRealpath(candDir);
-        if (candDirReal && normalizePathKey(candDirReal) === rejectedBinDirRealKey) {
+        const curParentDir = dirname(curDir);
+        if (
+          matchesRejectedDirChain(curParentDir, rejectedPeekfeedDirPaths, peekfeedLstat, undefined)
+        ) {
           return true;
         }
-      }
 
-      if (rejectedLocalBinRealKey) {
-        const candReal = tryRealpath(resolvedCandidate);
-        if (candReal && normalizePathKey(candReal) === rejectedLocalBinRealKey) {
+        const curLstat = tryLstat(curPath);
+        if (rejectedLocalBinFile && curLstat && sameFileId(curLstat, rejectedLocalBinFile.stat)) {
           return true;
         }
-      }
 
-      if (rejectedLocalBinFile) {
-        const candLstat = tryLstat(resolvedCandidate);
-        if (candLstat && sameFileId(candLstat, rejectedLocalBinFile.stat)) {
-          return true;
-        }
-        if (!rejectedLocalBinFile.isSymlink) {
-          const candStat = tryStat(resolvedCandidate);
-          if (candStat && sameFileId(candStat, rejectedLocalBinFile.stat)) {
+        if (rejectedLocalBinRealKey) {
+          const curReal = tryRealpath(curPath);
+          if (curReal && normalizePathKey(curReal) === rejectedLocalBinRealKey) {
             return true;
           }
         }
-      }
 
-      return false;
+        if (rejectedLocalBinFile && !rejectedLocalBinFile.isSymlink) {
+          const curStat = tryStat(curPath);
+          if (curStat && sameFileId(curStat, rejectedLocalBinFile.stat)) {
+            return true;
+          }
+        }
+
+        if (!curLstat?.isSymbolicLink()) {
+          return false;
+        }
+
+        const visitKey = `${curLstat.dev}:${curLstat.ino}`;
+        if (visited.has(visitKey) || hops >= MAX_SYMLINK_HOPS) {
+          return true;
+        }
+        visited.add(visitKey);
+        hops += 1;
+
+        const linkTarget = tryReadlink(curPath);
+        if (linkTarget === undefined) {
+          return false;
+        }
+        curPath = resolve(curDir, linkTarget);
+      }
     },
   };
 }
@@ -191,7 +277,7 @@ function resolveCloudflaredBinaryOnPath(
   const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
   for (const dir of pathEnv.split(sep)) {
     if (!dir) continue;
-    const candidate = join(dir, binName);
+    const candidate = resolve(dir, binName);
     if (!existsSync(candidate)) {
       continue;
     }
@@ -887,45 +973,132 @@ function destroyChildStdio(child: ChildProcess): void {
   }
 }
 
-function terminateChild(child: ChildProcess): Promise<void> {
-  return new Promise((resolveDone) => {
-    let settled = false;
-    let forceTimer: ReturnType<typeof setTimeout> | undefined;
-    let killWaitTimer: ReturnType<typeof setTimeout> | undefined;
+function isPidGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+  }
+}
 
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      if (forceTimer !== undefined) clearTimeout(forceTimer);
-      if (killWaitTimer !== undefined) clearTimeout(killWaitTimer);
-      destroyChildStdio(child);
-      resolveDone();
-    };
+function isProcessGroupGone(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+  }
+}
 
-    if (child.exitCode !== null || Boolean(child.signalCode)) {
-      done();
+async function terminateChild(
+  child: ChildProcess,
+  options: {
+    detached: boolean;
+    termGraceMs?: number;
+    killWaitMs?: number;
+  },
+): Promise<void> {
+  const termGraceMs = options.termGraceMs ?? DEFAULT_TERM_GRACE_MS;
+  const killWaitMs = options.killWaitMs ?? DEFAULT_KILL_WAIT_MS;
+  const pid = child.pid;
+  const canSignalPid = pid !== undefined && Number.isInteger(pid) && pid > 0 && pid !== process.pid;
+  let sawExitOrClose = child.exitCode !== null || Boolean(child.signalCode);
+
+  const onExitOrClose = () => {
+    sawExitOrClose = true;
+  };
+  child.on("exit", onExitOrClose);
+  child.on("close", onExitOrClose);
+
+  const isTerminated = (): boolean => {
+    const exited = sawExitOrClose || child.exitCode !== null || Boolean(child.signalCode);
+    if (canSignalPid) {
+      if (options.detached) {
+        return isProcessGroupGone(pid) && (exited || isPidGone(pid));
+      }
+      return exited || isPidGone(pid);
+    }
+    return exited;
+  };
+
+  const sendSignal = (signal: NodeJS.Signals): void => {
+    let groupSignalled = false;
+    if (options.detached && canSignalPid) {
+      try {
+        process.kill(-pid, signal);
+        groupSignalled = true;
+      } catch {
+        // Process group may already be gone or running under a test stub; fall through to child.kill.
+      }
+    }
+    if (!groupSignalled || signal === "SIGKILL") {
+      try {
+        child.kill(signal);
+      } catch {
+        // Ignore ESRCH/already-exited errors; termination is explicitly verified below.
+      }
+    }
+  };
+
+  const waitUntilTerminated = (timeoutMs: number): Promise<boolean> => {
+    if (isTerminated()) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolveWait) => {
+      let settled = false;
+      const deadline = Date.now() + timeoutMs;
+      let pollTimer: ReturnType<typeof setInterval> | undefined;
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (pollTimer !== undefined) clearInterval(pollTimer);
+        if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+        child.off("exit", check);
+        child.off("close", check);
+        resolveWait(ok);
+      };
+
+      const check = () => {
+        if (isTerminated()) {
+          finish(true);
+        } else if (Date.now() >= deadline) {
+          finish(false);
+        }
+      };
+
+      child.on("exit", check);
+      child.on("close", check);
+      pollTimer = setInterval(check, TERMINATE_POLL_MS);
+      timeoutTimer = setTimeout(() => finish(isTerminated()), timeoutMs);
+    });
+  };
+
+  try {
+    if (isTerminated()) {
       return;
     }
 
-    child.once("exit", done);
-    child.once("close", done);
-
-    forceTimer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        done();
-        return;
-      }
-      killWaitTimer = setTimeout(done, 1000);
-    }, 2500);
-
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      done();
+    sendSignal("SIGTERM");
+    if (await waitUntilTerminated(termGraceMs)) {
+      return;
     }
-  });
+
+    sendSignal("SIGKILL");
+    if (await waitUntilTerminated(killWaitMs)) {
+      return;
+    }
+
+    throw new TunnelTerminationError(
+      `Failed to terminate cloudflared process${canSignalPid ? ` (pid=${pid})` : ""}: process did not exit after SIGKILL`,
+    );
+  } finally {
+    child.off("exit", onExitOrClose);
+    child.off("close", onExitOrClose);
+    destroyChildStdio(child);
+  }
 }
 
 /**
@@ -975,13 +1148,20 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       args.push("--protocol", this.options.protocol);
     }
 
+    const detached = process.platform !== "win32";
     const spawnFn = this.options.spawnImpl ?? spawn;
     const child = spawnFn(bin, args, {
       stdio: ["ignore", "pipe", "pipe"],
+      detached,
     });
 
     let stopPromise: Promise<void> | undefined;
-    const stopChild = () => (stopPromise ??= terminateChild(child));
+    const stopChild = () =>
+      (stopPromise ??= terminateChild(child, {
+        detached,
+        termGraceMs: this.options.termGraceMs,
+        killWaitMs: this.options.killWaitMs,
+      }));
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
@@ -1004,13 +1184,25 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           // never exit while the spawned tunnel process is still running.
           void stopChild().then(
             () => rejectUrl(err),
-            () => rejectUrl(err),
+            (teardownErr) =>
+              rejectUrl(
+                new TunnelTerminationError(
+                  `${err.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
+                  { cause: teardownErr },
+                ),
+              ),
           );
         } else if (params.signal?.aborted) {
           const abortErr = new Error("Cloudflare tunnel startup aborted");
           void stopChild().then(
             () => rejectUrl(abortErr),
-            () => rejectUrl(abortErr),
+            (teardownErr) =>
+              rejectUrl(
+                new TunnelTerminationError(
+                  `${abortErr.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
+                  { cause: teardownErr },
+                ),
+              ),
           );
         } else {
           resolveUrl(url!);

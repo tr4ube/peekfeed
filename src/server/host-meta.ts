@@ -201,6 +201,9 @@ type LockCreationHooks = Pick<
   | "simulateLinkErrorCode"
   | "getLockProcessIdentity"
   | "platformOverride"
+  | "readProcessStartTicks"
+  | "abandonedIncompleteLockMs"
+  | "now"
 >;
 
 interface LockFilePayload {
@@ -2802,11 +2805,104 @@ async function verifyOwnedLockFileLiveAsync(
   }
 }
 
+function acquireDirectWriteReclaimGuard(
+  validatedDir: DirectoryIdentity,
+  baseLockPath: string,
+  dev: number,
+  ino: number,
+  hooks?: LockCreationHooks,
+  aclPass?: DirectoryAclCheckPass,
+): OwnedLockHandle | null {
+  const reclaimLockPath = `${baseLockPath}.reclaim.${dev}.${ino}`;
+  const reclaimHooks = extractReclaimHooks(hooks);
+  let handle = tryCreateOwnedLockFile(validatedDir, reclaimLockPath, reclaimHooks, aclPass);
+  if (handle) {
+    return handle;
+  }
+  const existingReclaim = inspectLockFile(
+    validatedDir,
+    reclaimLockPath,
+    undefined,
+    reclaimHooks,
+    aclPass,
+  );
+  if (existingReclaim?.isStale) {
+    const recovered = tryReclaimStaleLockFile(
+      validatedDir,
+      baseLockPath,
+      reclaimLockPath,
+      existingReclaim,
+      reclaimHooks,
+      1,
+      aclPass,
+    );
+    if (recovered) {
+      handle = tryCreateOwnedLockFile(validatedDir, reclaimLockPath, reclaimHooks, aclPass);
+      if (handle) {
+        return handle;
+      }
+    }
+  }
+  return null;
+}
+
+async function acquireDirectWriteReclaimGuardAsync(
+  validatedDir: DirectoryIdentity,
+  baseLockPath: string,
+  dev: number,
+  ino: number,
+  hooks?: LockCreationHooks,
+  aclPass?: DirectoryAclCheckPass,
+): Promise<OwnedLockHandleAsync | null> {
+  const reclaimLockPath = `${baseLockPath}.reclaim.${dev}.${ino}`;
+  const reclaimHooks = extractReclaimHooks(hooks);
+  let handle = await tryCreateOwnedLockFileAsync(
+    validatedDir,
+    reclaimLockPath,
+    reclaimHooks,
+    aclPass,
+  );
+  if (handle) {
+    return handle;
+  }
+  const existingReclaim = await inspectLockFileAsync(
+    validatedDir,
+    reclaimLockPath,
+    undefined,
+    reclaimHooks,
+    aclPass,
+  );
+  if (existingReclaim?.isStale) {
+    const recovered = await tryReclaimStaleLockFileAsync(
+      validatedDir,
+      baseLockPath,
+      reclaimLockPath,
+      existingReclaim,
+      reclaimHooks,
+      1,
+      aclPass,
+    );
+    if (recovered) {
+      handle = await tryCreateOwnedLockFileAsync(
+        validatedDir,
+        reclaimLockPath,
+        reclaimHooks,
+        aclPass,
+      );
+      if (handle) {
+        return handle;
+      }
+    }
+  }
+  return null;
+}
+
 function tryCreateOwnedLockFileDirect(
   validatedDir: DirectoryIdentity,
   lockPath: string,
   hooks?: LockCreationHooks,
   aclPass?: DirectoryAclCheckPass,
+  reclaimGuardBaseLockPath?: string,
 ): OwnedLockHandle | null {
   assertValidatedDirectory(validatedDir, aclPass);
   const lockToken = randomBytes(16).toString("hex");
@@ -2833,7 +2929,9 @@ function tryCreateOwnedLockFileDirect(
   let lockDev: number | undefined;
   let lockIno: number | undefined;
   let written = false;
+  let skipUnlinkOnAbort = false;
   let verifiedWhileOpen = false;
+  let reclaimGuard: OwnedLockHandle | null = null;
   try {
     const st = fstatSync(fd);
     const currentUid = getCurrentUid();
@@ -2846,10 +2944,36 @@ function tryCreateOwnedLockFileDirect(
       hooks.onAfterLockFileCreate({ lockPath, dev: lockDev, ino: lockIno });
       aclPass?.invalidate();
     }
+    if (reclaimGuardBaseLockPath !== undefined) {
+      // Serialize payload write + inode verification against any abandoned-incomplete-lock
+      // reclaimer using the exact same per-inode reclaim lock `${baseLockPath}.reclaim.${dev}.${ino}`.
+      reclaimGuard = acquireDirectWriteReclaimGuard(
+        validatedDir,
+        reclaimGuardBaseLockPath,
+        lockDev,
+        lockIno,
+        hooks,
+        aclPass,
+      );
+      if (!reclaimGuard) {
+        // A live reclaimer currently holds the per-inode reclaim lock; abort without writing
+        // or entering the critical section so the reclaimer can finish unlinking safely.
+        skipUnlinkOnAbort = true;
+        return null;
+      }
+      if (
+        !verifyOwnedLockPathMatchesInode(validatedDir, lockPath, lockDev, lockIno, aclPass)
+      ) {
+        // Reclaimer already unlinked this inode before we acquired the per-inode reclaim lock.
+        skipUnlinkOnAbort = true;
+        return null;
+      }
+    }
     writeAllSync(fd, payload, "host metadata lockfile");
     fchmodSync(fd, 0o600);
     written = true;
-    // Verify while fd is still open so an unlinked inode cannot be recycled before we notice.
+    // Verify while fd is still open (and while holding the per-inode reclaim lock) so an
+    // unlinked inode cannot be recycled or concurrently reclaimed before we notice.
     verifiedWhileOpen = verifyOwnedLockPathMatchesInode(
       validatedDir,
       lockPath,
@@ -2863,8 +2987,11 @@ function tryCreateOwnedLockFileDirect(
     } catch {
       // Ignore close errors.
     }
-    if (!written && lockDev !== undefined && lockIno !== undefined) {
+    if (!written && !skipUnlinkOnAbort && lockDev !== undefined && lockIno !== undefined) {
       unlinkRegularFileIfMatching(validatedDir, lockPath, { dev: lockDev, ino: lockIno }, aclPass);
+    }
+    if (reclaimGuard) {
+      reclaimGuard.release();
     }
   }
 
@@ -2914,6 +3041,7 @@ async function tryCreateOwnedLockFileDirectAsync(
   lockPath: string,
   hooks?: LockCreationHooks,
   aclPass?: DirectoryAclCheckPass,
+  reclaimGuardBaseLockPath?: string,
 ): Promise<OwnedLockHandleAsync | null> {
   await assertValidatedDirectoryAsync(validatedDir, aclPass);
   const lockToken = randomBytes(16).toString("hex");
@@ -2941,7 +3069,9 @@ async function tryCreateOwnedLockFileDirectAsync(
   let lockDev: number | undefined;
   let lockIno: number | undefined;
   let written = false;
+  let skipUnlinkOnAbort = false;
   let verifiedWhileOpen = false;
+  let reclaimGuard: OwnedLockHandleAsync | null = null;
   try {
     const st = fstatSync(fd);
     const currentUid = getCurrentUid();
@@ -2954,10 +3084,42 @@ async function tryCreateOwnedLockFileDirectAsync(
       hooks.onAfterLockFileCreate({ lockPath, dev: lockDev, ino: lockIno });
       aclPass?.invalidate();
     }
+    if (reclaimGuardBaseLockPath !== undefined) {
+      // Serialize payload write + inode verification against any abandoned-incomplete-lock
+      // reclaimer using the exact same per-inode reclaim lock `${baseLockPath}.reclaim.${dev}.${ino}`.
+      reclaimGuard = await acquireDirectWriteReclaimGuardAsync(
+        validatedDir,
+        reclaimGuardBaseLockPath,
+        lockDev,
+        lockIno,
+        hooks,
+        aclPass,
+      );
+      if (!reclaimGuard) {
+        // A live reclaimer currently holds the per-inode reclaim lock; abort without writing
+        // or entering the critical section so the reclaimer can finish unlinking safely.
+        skipUnlinkOnAbort = true;
+        return null;
+      }
+      if (
+        !(await verifyOwnedLockPathMatchesInodeAsync(
+          validatedDir,
+          lockPath,
+          lockDev,
+          lockIno,
+          aclPass,
+        ))
+      ) {
+        // Reclaimer already unlinked this inode before we acquired the per-inode reclaim lock.
+        skipUnlinkOnAbort = true;
+        return null;
+      }
+    }
     writeAllSync(fd, payload, "host metadata lockfile");
     fchmodSync(fd, 0o600);
     written = true;
-    // Verify while fd is still open so an unlinked inode cannot be recycled before we notice.
+    // Verify while fd is still open (and while holding the per-inode reclaim lock) so an
+    // unlinked inode cannot be recycled or concurrently reclaimed before we notice.
     verifiedWhileOpen = await verifyOwnedLockPathMatchesInodeAsync(
       validatedDir,
       lockPath,
@@ -2971,13 +3133,16 @@ async function tryCreateOwnedLockFileDirectAsync(
     } catch {
       // Ignore close errors.
     }
-    if (!written && lockDev !== undefined && lockIno !== undefined) {
+    if (!written && !skipUnlinkOnAbort && lockDev !== undefined && lockIno !== undefined) {
       await unlinkRegularFileIfMatchingAsync(
         validatedDir,
         lockPath,
         { dev: lockDev, ino: lockIno },
         aclPass,
       );
+    }
+    if (reclaimGuard) {
+      await reclaimGuard.release();
     }
   }
 
@@ -3027,6 +3192,7 @@ function tryCreateOwnedLockFile(
   lockPath: string,
   hooks?: LockCreationHooks,
   aclPass?: DirectoryAclCheckPass,
+  reclaimGuardBaseLockPath?: string,
 ): OwnedLockHandle | null {
   assertValidatedDirectory(validatedDir, aclPass);
   const lockToken = randomBytes(16).toString("hex");
@@ -3188,7 +3354,13 @@ function tryCreateOwnedLockFile(
     }
   }
 
-  return tryCreateOwnedLockFileDirect(validatedDir, lockPath, hooks, aclPass);
+  return tryCreateOwnedLockFileDirect(
+    validatedDir,
+    lockPath,
+    hooks,
+    aclPass,
+    reclaimGuardBaseLockPath,
+  );
 }
 
 async function tryCreateOwnedLockFileAsync(
@@ -3196,6 +3368,7 @@ async function tryCreateOwnedLockFileAsync(
   lockPath: string,
   hooks?: LockCreationHooks,
   aclPass?: DirectoryAclCheckPass,
+  reclaimGuardBaseLockPath?: string,
 ): Promise<OwnedLockHandleAsync | null> {
   await assertValidatedDirectoryAsync(validatedDir, aclPass);
   const lockToken = randomBytes(16).toString("hex");
@@ -3364,7 +3537,13 @@ async function tryCreateOwnedLockFileAsync(
     }
   }
 
-  return await tryCreateOwnedLockFileDirectAsync(validatedDir, lockPath, hooks, aclPass);
+  return await tryCreateOwnedLockFileDirectAsync(
+    validatedDir,
+    lockPath,
+    hooks,
+    aclPass,
+    reclaimGuardBaseLockPath,
+  );
 }
 
 type ReclaimLockHooks = Pick<
@@ -3377,7 +3556,7 @@ type ReclaimLockHooks = Pick<
   | "now"
 >;
 
-function extractReclaimHooks(options?: PublishHostMetadataOptions): ReclaimLockHooks | undefined {
+function extractReclaimHooks(options?: ReclaimLockHooks): ReclaimLockHooks | undefined {
   if (
     !options?.simulateLinkErrorCode &&
     !options?.getLockProcessIdentity &&
@@ -3617,7 +3796,7 @@ function tryAcquireHostMetadataLockStep(
   options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): { release: () => void } | { recoveredStale: boolean } {
-  const ownedLock = tryCreateOwnedLockFile(validatedDir, lockPath, options, aclPass);
+  const ownedLock = tryCreateOwnedLockFile(validatedDir, lockPath, options, aclPass, lockPath);
   if (ownedLock) {
     return { release: ownedLock.release };
   }
@@ -3649,7 +3828,13 @@ async function tryAcquireHostMetadataLockStepAsync(
   options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): Promise<{ release: () => Promise<void> } | { recoveredStale: boolean }> {
-  const ownedLock = await tryCreateOwnedLockFileAsync(validatedDir, lockPath, options, aclPass);
+  const ownedLock = await tryCreateOwnedLockFileAsync(
+    validatedDir,
+    lockPath,
+    options,
+    aclPass,
+    lockPath,
+  );
   if (ownedLock) {
     return { release: ownedLock.release };
   }
