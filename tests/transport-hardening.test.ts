@@ -4684,9 +4684,13 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         };
         expect(finalMeta.hostToken).toBe("synthetic-token-process-B");
         expect(finalMeta.localUrl).toBe("http://127.0.0.1:43003");
-        // Lockfile must be cleanly released with no leftover lock files.
+        // Lockfile must be cleanly released with no leftover lock or reclaim files.
         expect(existsSync(join(tempRoot, ".peekfeed", "host.json.lock"))).toBe(false);
-        expect(existsSync(join(tempRoot, ".peekfeed", "host.json.lock.reclaim"))).toBe(false);
+        expect(
+          readdirSync(join(tempRoot, ".peekfeed")).filter((f) =>
+            f.startsWith("host.json.lock.reclaim"),
+          ),
+        ).toEqual([]);
 
         // Stale lockfile left by a dead PID must be safely reclaimed automatically.
         const staleLockPath = join(tempRoot, ".peekfeed", "host.json.lock");
@@ -4953,7 +4957,6 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       const peekfeedDir = join(tempRoot, ".peekfeed");
       mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
       const lockPath = join(peekfeedDir, "host.json.lock");
-      const reclaimLockPath = join(peekfeedDir, "host.json.lock.reclaim");
 
       // Spawn a real synthetic live child process whose PID is alive (kill(pid, 0) succeeds).
       const liveHolder = realSpawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
@@ -5007,8 +5010,8 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         expect(statSync(lockPath).ino).toBe(originalLockIno);
         expect(readFileSync(lockPath, "utf8")).toBe(liveLockPayload);
 
-        // 2. Aged (>10s) reclaim lock owned by a LIVE PID must ALSO not be stolen based on age alone,
-        // even when the main lock is owned by a dead PID.
+        // 2. Aged (>10s) target-keyed reclaim lock owned by a LIVE PID must ALSO not be stolen
+        // based on age alone, even when the main lock is owned by a dead PID.
         writeFileSync(
           lockPath,
           `${JSON.stringify({
@@ -5018,6 +5021,11 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
             createdAt: agedMs,
           })}\n`,
           { mode: 0o600 },
+        );
+        const deadMainStat = statSync(lockPath);
+        const reclaimLockPath = join(
+          peekfeedDir,
+          `host.json.lock.reclaim.${deadMainStat.dev}-${deadMainStat.ino}.g0`,
         );
         const liveReclaimPayload = `${JSON.stringify({
           pid: livePid,
@@ -5044,10 +5052,13 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
           ),
         ).toThrow(/Timed out waiting for host metadata lock/);
 
-        // Live reclaim lock must remain untouched!
+        // Live reclaim lock must remain untouched and no higher generation may be created!
         expect(existsSync(reclaimLockPath)).toBe(true);
         expect(statSync(reclaimLockPath).ino).toBe(originalReclaimIno);
         expect(readFileSync(reclaimLockPath, "utf8")).toBe(liveReclaimPayload);
+        expect(
+          readdirSync(peekfeedDir).filter((f) => f.startsWith("host.json.lock.reclaim.")),
+        ).toEqual([`host.json.lock.reclaim.${deadMainStat.dev}-${deadMainStat.ino}.g0`]);
 
         // 3. Once the owner process actually dies (ESRCH), both locks are cleanly reclaimed.
         liveHolder.kill("SIGKILL");
@@ -5074,6 +5085,9 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         expect(existsSync(cleanup.hostMetaPath)).toBe(false);
         expect(existsSync(lockPath)).toBe(false);
         expect(existsSync(reclaimLockPath)).toBe(false);
+        expect(
+          readdirSync(peekfeedDir).filter((f) => f.startsWith("host.json.lock.reclaim")),
+        ).toEqual([]);
         // No leaked temporary hardlink files left in .peekfeed.
         expect(readdirSync(peekfeedDir).filter((f) => f.startsWith(".host-lock-tmp-"))).toEqual([]);
       } finally {
@@ -5086,6 +5100,656 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
           await waitChildExit(liveHolder);
         }
         rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  posixTest(
+    "publishHostMetadata prevents two-contender crashed-reclaimer unlink races via target-inode-keyed generation-stamped reclaim locks",
+    async () => {
+      const repoRoot = resolve(import.meta.dir, "..");
+      const hostMetaModulePath = resolve(repoRoot, "src", "server", "host-meta.ts");
+      const waitForFile = async (filePath: string, timeoutMs: number, label: string) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!existsSync(filePath)) {
+          if (Date.now() >= deadline) {
+            throw new Error(`Timed out waiting for ${label} (${filePath})`);
+          }
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      };
+      const waitChildExit = (proc: ReturnType<typeof realSpawn>, label: string, getStderr: () => string) =>
+        new Promise<number | null>((resolveExit, rejectExit) => {
+          if (proc.exitCode !== null || proc.signalCode !== null) {
+            resolveExit(proc.exitCode);
+            return;
+          }
+          const timer = setTimeout(() => {
+            rejectExit(new Error(`${label} did not exit in time. stderr=${getStderr()}`));
+          }, 8000);
+          proc.once("exit", (code) => {
+            clearTimeout(timer);
+            resolveExit(code);
+          });
+        });
+
+      // --- Part A: Contender A pauses literally between lstatSync and unlinkSync of crashed g0
+      // while Contender B completes acquisition and holds live primary lock host.json.lock ---
+      {
+        const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-reclaim-race-a-"));
+        const peekfeedDir = join(tempRoot, ".peekfeed");
+        mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+        const lockPath = join(peekfeedDir, "host.json.lock");
+        const agedMs = Date.now() - 60_000;
+        const agedDate = new Date(agedMs);
+
+        writeFileSync(
+          lockPath,
+          `${JSON.stringify({
+            pid: 99999999,
+            owner: "99999999:dead-primary-a",
+            token: "dead-primary-a",
+            createdAt: agedMs,
+          })}\n`,
+          { mode: 0o600 },
+        );
+        utimesSync(lockPath, agedDate, agedDate);
+        const deadStat = statSync(lockPath);
+        const crashedG0Path = join(
+          peekfeedDir,
+          `host.json.lock.reclaim.${deadStat.dev}-${deadStat.ino}.g0`,
+        );
+        const g1Path = join(
+          peekfeedDir,
+          `host.json.lock.reclaim.${deadStat.dev}-${deadStat.ino}.g1`,
+        );
+        writeFileSync(
+          crashedG0Path,
+          `${JSON.stringify({
+            pid: 99999998,
+            owner: "99999998:crashed-reclaimer-g0",
+            token: "crashed-reclaimer-g0",
+            createdAt: agedMs,
+          })}\n`,
+          { mode: 0o600 },
+        );
+        utimesSync(crashedG0Path, agedDate, agedDate);
+
+        const aPausedMarker = join(tempRoot, "a-paused-before-unlink-g0");
+        const aResumeMarker = join(tempRoot, "a-resume");
+        const aContendedMarker = join(tempRoot, "a-contended-on-b");
+        const aDoneMarker = join(tempRoot, "a-done");
+        const bHoldingMarker = join(tempRoot, "b-holding-live-lock");
+        const bResumeMarker = join(tempRoot, "b-resume");
+
+        let procA: ReturnType<typeof realSpawn> | undefined;
+        let procB: ReturnType<typeof realSpawn> | undefined;
+        let stderrA = "";
+        let stderrB = "";
+
+        try {
+          const scriptA = `
+            import { existsSync, writeFileSync } from "node:fs";
+            import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
+            const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+            let pausedOnce = false;
+            const cleanup = publishHostMetadata({
+              localUrl: "http://127.0.0.1:43201",
+              hostToken: "synthetic-token-race-A",
+              ingestUrl: "http://127.0.0.1:43201/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43201/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43202",
+              startedAt: Date.now(),
+            }, ${JSON.stringify(tempRoot)}, {
+              lockTimeoutMs: 6000,
+              staleLockMs: 5000,
+              onReclaimPhase: (ev) => {
+                if (!pausedOnce && ev.phase === "before-unlink-predecessor" && ev.generation === 1) {
+                  pausedOnce = true;
+                  writeFileSync(${JSON.stringify(aPausedMarker)}, JSON.stringify(ev));
+                  const deadline = Date.now() + 6000;
+                  while (!existsSync(${JSON.stringify(aResumeMarker)}) && Date.now() < deadline) {
+                    Atomics.wait(sleepBuf, 0, 0, 10);
+                  }
+                }
+              },
+              onLockContended: () => {
+                if (!existsSync(${JSON.stringify(aContendedMarker)})) {
+                  writeFileSync(${JSON.stringify(aContendedMarker)}, "contended\\n");
+                }
+              },
+            });
+            writeFileSync(${JSON.stringify(aDoneMarker)}, cleanup.hostMetaPath);
+            cleanup();
+          `;
+
+          procA = realSpawn(process.execPath, ["-e", scriptA], {
+            cwd: repoRoot,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          procA.stderr?.on("data", (d: Buffer) => {
+            stderrA += d.toString("utf8");
+          });
+
+          // Wait until A has won g1, unlinked stale host.json.lock, passed lstatSync(g0),
+          // and is paused right before unlinkSync(g0).
+          await waitForFile(aPausedMarker, 5000, "A paused before unlinkSync(g0)");
+          expect(existsSync(crashedG0Path)).toBe(true);
+          expect(existsSync(g1Path)).toBe(true);
+          expect(existsSync(lockPath)).toBe(false);
+
+          // Now spawn contender B: B acquires fresh live host.json.lock, publishes B's host.json,
+          // and holds live host.json.lock inside cleanupB's onBeforeCleanupUnlink hook.
+          const scriptB = `
+            import { existsSync, statSync, writeFileSync } from "node:fs";
+            import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
+            const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+            const cleanupB = publishHostMetadata({
+              localUrl: "http://127.0.0.1:43203",
+              hostToken: "synthetic-token-race-B",
+              ingestUrl: "http://127.0.0.1:43203/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43203/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43204",
+              startedAt: Date.now(),
+            }, ${JSON.stringify(tempRoot)}, {
+              lockTimeoutMs: 6000,
+              staleLockMs: 5000,
+              onBeforeCleanupUnlink: () => {
+                const st = statSync(${JSON.stringify(lockPath)});
+                writeFileSync(${JSON.stringify(bHoldingMarker)}, JSON.stringify({ dev: st.dev, ino: st.ino }));
+                const deadline = Date.now() + 6000;
+                while (!existsSync(${JSON.stringify(bResumeMarker)}) && Date.now() < deadline) {
+                  Atomics.wait(sleepBuf, 0, 0, 10);
+                }
+              },
+            });
+            cleanupB();
+          `;
+
+          procB = realSpawn(process.execPath, ["-e", scriptB], {
+            cwd: repoRoot,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          procB.stderr?.on("data", (d: Buffer) => {
+            stderrB += d.toString("utf8");
+          });
+
+          await waitForFile(bHoldingMarker, 5000, "B holding live primary lock");
+          const bLockIdentity = JSON.parse(readFileSync(bHoldingMarker, "utf8")) as {
+            dev: number;
+            ino: number;
+          };
+
+          // Resume A so A executes its delayed unlinkSync(g0) and unlinkSync(g1)!
+          writeFileSync(aResumeMarker, "go\n");
+
+          // Wait until A completes g0/g1 cleanup and observes B's live host.json.lock.
+          await waitForFile(aContendedMarker, 5000, "A contending on B's live primary lock");
+
+          // B's live primary lock MUST be untouched (same dev/ino) and A MUST NOT have entered publish!
+          expect(existsSync(aDoneMarker)).toBe(false);
+          expect(existsSync(lockPath)).toBe(true);
+          const currentBLockStat = statSync(lockPath);
+          expect(currentBLockStat.dev).toBe(bLockIdentity.dev);
+          expect(currentBLockStat.ino).toBe(bLockIdentity.ino);
+          expect(
+            (JSON.parse(readFileSync(join(peekfeedDir, "host.json"), "utf8")) as { hostToken: string })
+              .hostToken,
+          ).toBe("synthetic-token-race-B");
+          expect(existsSync(crashedG0Path)).toBe(false);
+          expect(existsSync(g1Path)).toBe(false);
+
+          // Now release B so both finish cleanly.
+          writeFileSync(bResumeMarker, "go\n");
+          expect(await waitChildExit(procB, "procB", () => stderrB)).toBe(0);
+          expect(await waitChildExit(procA, "procA", () => stderrA)).toBe(0);
+          expect(existsSync(aDoneMarker)).toBe(true);
+          expect(existsSync(lockPath)).toBe(false);
+          expect(
+            readdirSync(peekfeedDir).filter(
+              (f) => f.startsWith("host.json.lock.reclaim") || f.startsWith(".host-lock-tmp-"),
+            ),
+          ).toEqual([]);
+        } finally {
+          for (const proc of [procA, procB]) {
+            if (proc && proc.exitCode === null && proc.signalCode === null) {
+              try {
+                proc.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+            }
+          }
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }
+
+      // --- Part B: Both A and B inspect crashed g0; A pauses right before acquiring g1 while
+      // B recovers via g1 and acquires live host.json.lock; when A resumes, A cannot disturb B ---
+      {
+        const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-reclaim-race-b-"));
+        const peekfeedDir = join(tempRoot, ".peekfeed");
+        mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+        const lockPath = join(peekfeedDir, "host.json.lock");
+        const agedMs = Date.now() - 60_000;
+        const agedDate = new Date(agedMs);
+
+        writeFileSync(
+          lockPath,
+          `${JSON.stringify({
+            pid: 99999999,
+            owner: "99999999:dead-primary-b",
+            token: "dead-primary-b",
+            createdAt: agedMs,
+          })}\n`,
+          { mode: 0o600 },
+        );
+        utimesSync(lockPath, agedDate, agedDate);
+        const deadStat = statSync(lockPath);
+        const crashedG0Path = join(
+          peekfeedDir,
+          `host.json.lock.reclaim.${deadStat.dev}-${deadStat.ino}.g0`,
+        );
+        writeFileSync(
+          crashedG0Path,
+          `${JSON.stringify({
+            pid: 99999998,
+            owner: "99999998:crashed-reclaimer-g0-b",
+            token: "crashed-reclaimer-g0-b",
+            createdAt: agedMs,
+          })}\n`,
+          { mode: 0o600 },
+        );
+        utimesSync(crashedG0Path, agedDate, agedDate);
+
+        const aPausedMarker = join(tempRoot, "a-paused-before-acquire-g1");
+        const aResumeMarker = join(tempRoot, "a-resume");
+        const aContendedMarker = join(tempRoot, "a-contended");
+        const aDoneMarker = join(tempRoot, "a-done");
+        const bHoldingMarker = join(tempRoot, "b-holding");
+        const bResumeMarker = join(tempRoot, "b-resume");
+
+        let procA: ReturnType<typeof realSpawn> | undefined;
+        let procB: ReturnType<typeof realSpawn> | undefined;
+        let stderrA = "";
+        let stderrB = "";
+
+        try {
+          const scriptA = `
+            import { existsSync, writeFileSync } from "node:fs";
+            import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
+            const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+            let pausedOnce = false;
+            const cleanup = publishHostMetadata({
+              localUrl: "http://127.0.0.1:43211",
+              hostToken: "synthetic-token-race-B-A",
+              ingestUrl: "http://127.0.0.1:43211/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43211/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43212",
+              startedAt: Date.now(),
+            }, ${JSON.stringify(tempRoot)}, {
+              lockTimeoutMs: 6000,
+              staleLockMs: 5000,
+              onReclaimPhase: (ev) => {
+                if (!pausedOnce && ev.phase === "before-acquire" && ev.generation === 1) {
+                  pausedOnce = true;
+                  writeFileSync(${JSON.stringify(aPausedMarker)}, JSON.stringify(ev));
+                  const deadline = Date.now() + 6000;
+                  while (!existsSync(${JSON.stringify(aResumeMarker)}) && Date.now() < deadline) {
+                    Atomics.wait(sleepBuf, 0, 0, 10);
+                  }
+                }
+              },
+              onLockContended: () => {
+                if (!existsSync(${JSON.stringify(aContendedMarker)})) {
+                  writeFileSync(${JSON.stringify(aContendedMarker)}, "contended\\n");
+                }
+              },
+            });
+            writeFileSync(${JSON.stringify(aDoneMarker)}, cleanup.hostMetaPath);
+            cleanup();
+          `;
+
+          procA = realSpawn(process.execPath, ["-e", scriptA], {
+            cwd: repoRoot,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          procA.stderr?.on("data", (d: Buffer) => {
+            stderrA += d.toString("utf8");
+          });
+          await waitForFile(aPausedMarker, 5000, "A paused before acquire g1");
+
+          const scriptB = `
+            import { existsSync, statSync, writeFileSync } from "node:fs";
+            import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
+            const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+            const cleanupB = publishHostMetadata({
+              localUrl: "http://127.0.0.1:43213",
+              hostToken: "synthetic-token-race-B-B",
+              ingestUrl: "http://127.0.0.1:43213/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43213/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43214",
+              startedAt: Date.now(),
+            }, ${JSON.stringify(tempRoot)}, {
+              lockTimeoutMs: 6000,
+              staleLockMs: 5000,
+              onBeforeCleanupUnlink: () => {
+                const st = statSync(${JSON.stringify(lockPath)});
+                writeFileSync(${JSON.stringify(bHoldingMarker)}, JSON.stringify({ dev: st.dev, ino: st.ino }));
+                const deadline = Date.now() + 6000;
+                while (!existsSync(${JSON.stringify(bResumeMarker)}) && Date.now() < deadline) {
+                  Atomics.wait(sleepBuf, 0, 0, 10);
+                }
+              },
+            });
+            cleanupB();
+          `;
+
+          procB = realSpawn(process.execPath, ["-e", scriptB], {
+            cwd: repoRoot,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          procB.stderr?.on("data", (d: Buffer) => {
+            stderrB += d.toString("utf8");
+          });
+          await waitForFile(bHoldingMarker, 5000, "B recovered and holding live lock");
+          const bLockIdentity = JSON.parse(readFileSync(bHoldingMarker, "utf8")) as {
+            dev: number;
+            ino: number;
+          };
+
+          // Resume A: A's stale g1 attempt must observe B's live lock, abort without unlinking it,
+          // clean up only A's g1, and wait for B.
+          writeFileSync(aResumeMarker, "go\n");
+          await waitForFile(aContendedMarker, 5000, "A waiting on B's live lock");
+
+          expect(existsSync(aDoneMarker)).toBe(false);
+          expect(existsSync(lockPath)).toBe(true);
+          const currentBLockStat = statSync(lockPath);
+          expect(currentBLockStat.dev).toBe(bLockIdentity.dev);
+          expect(currentBLockStat.ino).toBe(bLockIdentity.ino);
+
+          writeFileSync(bResumeMarker, "go\n");
+          expect(await waitChildExit(procB, "procB", () => stderrB)).toBe(0);
+          expect(await waitChildExit(procA, "procA", () => stderrA)).toBe(0);
+          expect(existsSync(aDoneMarker)).toBe(true);
+          expect(existsSync(lockPath)).toBe(false);
+          expect(
+            readdirSync(peekfeedDir).filter(
+              (f) => f.startsWith("host.json.lock.reclaim") || f.startsWith(".host-lock-tmp-"),
+            ),
+          ).toEqual([]);
+        } finally {
+          for (const proc of [procA, procB]) {
+            if (proc && proc.exitCode === null && proc.signalCode === null) {
+              try {
+                proc.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+            }
+          }
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }
+
+      // --- Part C: Contender A wins g1 over crashed g0 and pauses before unlinking host.json.lock;
+      // concurrent Contender B cannot unlink g0, g1, or host.json.lock and cannot create g2 ---
+      {
+        const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-reclaim-race-c-"));
+        const peekfeedDir = join(tempRoot, ".peekfeed");
+        mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+        const lockPath = join(peekfeedDir, "host.json.lock");
+        const agedMs = Date.now() - 60_000;
+        const agedDate = new Date(agedMs);
+
+        writeFileSync(
+          lockPath,
+          `${JSON.stringify({
+            pid: 99999999,
+            owner: "99999999:dead-primary-c",
+            token: "dead-primary-c",
+            createdAt: agedMs,
+          })}\n`,
+          { mode: 0o600 },
+        );
+        utimesSync(lockPath, agedDate, agedDate);
+        const deadStat = statSync(lockPath);
+        const crashedG0Path = join(
+          peekfeedDir,
+          `host.json.lock.reclaim.${deadStat.dev}-${deadStat.ino}.g0`,
+        );
+        const g1Path = join(
+          peekfeedDir,
+          `host.json.lock.reclaim.${deadStat.dev}-${deadStat.ino}.g1`,
+        );
+        writeFileSync(
+          crashedG0Path,
+          `${JSON.stringify({
+            pid: 99999998,
+            owner: "99999998:crashed-reclaimer-g0-c",
+            token: "crashed-reclaimer-g0-c",
+            createdAt: agedMs,
+          })}\n`,
+          { mode: 0o600 },
+        );
+        utimesSync(crashedG0Path, agedDate, agedDate);
+
+        const aPausedMarker = join(tempRoot, "a-paused-before-primary-unlink");
+        const aResumeMarker = join(tempRoot, "a-resume");
+        let procA: ReturnType<typeof realSpawn> | undefined;
+        let stderrA = "";
+
+        try {
+          const scriptA = `
+            import { existsSync, writeFileSync } from "node:fs";
+            import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
+            const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+            let pausedOnce = false;
+            const cleanup = publishHostMetadata({
+              localUrl: "http://127.0.0.1:43221",
+              hostToken: "synthetic-token-race-C-A",
+              ingestUrl: "http://127.0.0.1:43221/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43221/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43222",
+              startedAt: Date.now(),
+            }, ${JSON.stringify(tempRoot)}, {
+              lockTimeoutMs: 6000,
+              staleLockMs: 5000,
+              onReclaimPhase: (ev) => {
+                if (!pausedOnce && ev.phase === "before-unlink-primary" && ev.generation === 1) {
+                  pausedOnce = true;
+                  writeFileSync(${JSON.stringify(aPausedMarker)}, JSON.stringify(ev));
+                  const deadline = Date.now() + 6000;
+                  while (!existsSync(${JSON.stringify(aResumeMarker)}) && Date.now() < deadline) {
+                    Atomics.wait(sleepBuf, 0, 0, 10);
+                  }
+                }
+              },
+            });
+            cleanup();
+          `;
+
+          procA = realSpawn(process.execPath, ["-e", scriptA], {
+            cwd: repoRoot,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          procA.stderr?.on("data", (d: Buffer) => {
+            stderrA += d.toString("utf8");
+          });
+          await waitForFile(aPausedMarker, 5000, "A paused before unlinking primary lock");
+          const g1Ino = statSync(g1Path).ino;
+
+          // Contender B tries to publish while A holds live g1 -> must time out without touching g0, g1, or host.json.lock.
+          expect(() =>
+            publishHostMetadata(
+              {
+                localUrl: "http://127.0.0.1:43223",
+                hostToken: "synthetic-token-race-C-B",
+                ingestUrl: "http://127.0.0.1:43223/api/host/ingest",
+                t3IngestUrl: "http://127.0.0.1:43223/api/host/ingest/t3",
+                shareUrl: "http://127.0.0.1:43224",
+                startedAt: Date.now(),
+              },
+              tempRoot,
+              { lockTimeoutMs: 180, staleLockMs: 50 },
+            ),
+          ).toThrow(/Timed out waiting for host metadata lock/);
+
+          expect(existsSync(crashedG0Path)).toBe(true);
+          expect(existsSync(g1Path)).toBe(true);
+          expect(statSync(g1Path).ino).toBe(g1Ino);
+          expect(existsSync(lockPath)).toBe(true);
+          expect(statSync(lockPath).ino).toBe(deadStat.ino);
+          expect(
+            readdirSync(peekfeedDir)
+              .filter((f) => f.startsWith("host.json.lock.reclaim."))
+              .sort(),
+          ).toEqual([
+            `host.json.lock.reclaim.${deadStat.dev}-${deadStat.ino}.g0`,
+            `host.json.lock.reclaim.${deadStat.dev}-${deadStat.ino}.g1`,
+          ]);
+
+          writeFileSync(aResumeMarker, "go\n");
+          expect(await waitChildExit(procA, "procA", () => stderrA)).toBe(0);
+          expect(existsSync(lockPath)).toBe(false);
+          expect(
+            readdirSync(peekfeedDir).filter(
+              (f) => f.startsWith("host.json.lock.reclaim") || f.startsWith(".host-lock-tmp-"),
+            ),
+          ).toEqual([]);
+        } finally {
+          if (procA && procA.exitCode === null && procA.signalCode === null) {
+            try {
+              procA.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }
+
+      // --- Part D: Multi-crash generation chain (g0 + g1 both crashed) recovers via g2,
+      // cleans up g0/g1/g2, sweeps orphaned dead reclaim locks, and preserves unrelated live reclaim locks ---
+      {
+        const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-reclaim-race-d-"));
+        const peekfeedDir = join(tempRoot, ".peekfeed");
+        mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+        const lockPath = join(peekfeedDir, "host.json.lock");
+        const agedMs = Date.now() - 60_000;
+        const agedDate = new Date(agedMs);
+
+        const liveOther = realSpawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+          stdio: "ignore",
+        });
+        const liveOtherPid = liveOther.pid!;
+
+        try {
+          writeFileSync(
+            lockPath,
+            `${JSON.stringify({
+              pid: 99999999,
+              owner: "99999999:dead-primary-d",
+              token: "dead-primary-d",
+              createdAt: agedMs,
+            })}\n`,
+            { mode: 0o600 },
+          );
+          utimesSync(lockPath, agedDate, agedDate);
+          const deadStat = statSync(lockPath);
+          const deadG0 = join(
+            peekfeedDir,
+            `host.json.lock.reclaim.${deadStat.dev}-${deadStat.ino}.g0`,
+          );
+          const deadG1 = join(
+            peekfeedDir,
+            `host.json.lock.reclaim.${deadStat.dev}-${deadStat.ino}.g1`,
+          );
+          const orphanDead = join(peekfeedDir, "host.json.lock.reclaim.1-1.g0");
+          const unrelatedLive = join(peekfeedDir, "host.json.lock.reclaim.2-2.g0");
+
+          for (const [p, pid, tag] of [
+            [deadG0, 99999998, "dead-g0"],
+            [deadG1, 99999997, "dead-g1"],
+            [orphanDead, 99999996, "orphan-dead"],
+            [unrelatedLive, liveOtherPid, "unrelated-live"],
+          ] as const) {
+            writeFileSync(
+              p,
+              `${JSON.stringify({
+                pid,
+                owner: `${pid}:${tag}`,
+                token: tag,
+                createdAt: agedMs,
+              })}\n`,
+              { mode: 0o600 },
+            );
+            utimesSync(p, agedDate, agedDate);
+          }
+
+          const observedGenerations: number[] = [];
+          const cleanup = publishHostMetadata(
+            {
+              localUrl: "http://127.0.0.1:43231",
+              hostToken: "synthetic-token-race-D",
+              ingestUrl: "http://127.0.0.1:43231/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43231/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43232",
+              startedAt: Date.now(),
+            },
+            tempRoot,
+            {
+              lockTimeoutMs: 2000,
+              staleLockMs: 5000,
+              onReclaimPhase: (ev) => {
+                if (ev.phase === "before-unlink-primary") {
+                  observedGenerations.push(ev.generation);
+                }
+              },
+            },
+          );
+          expect(observedGenerations).toEqual([2]);
+          expect(existsSync(deadG0)).toBe(false);
+          expect(existsSync(deadG1)).toBe(false);
+          expect(existsSync(orphanDead)).toBe(false);
+          // Unrelated live reclaim lock MUST remain untouched!
+          expect(existsSync(unrelatedLive)).toBe(true);
+          cleanup();
+
+          // Once the unrelated live PID dies, the next publish cleanly sweeps it.
+          liveOther.kill("SIGKILL");
+          await waitChildExit(liveOther, "liveOther", () => "");
+          const cleanup2 = publishHostMetadata(
+            {
+              localUrl: "http://127.0.0.1:43233",
+              hostToken: "synthetic-token-race-D2",
+              ingestUrl: "http://127.0.0.1:43233/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43233/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43234",
+              startedAt: Date.now(),
+            },
+            tempRoot,
+            { lockTimeoutMs: 2000, staleLockMs: 5000 },
+          );
+          cleanup2();
+          expect(existsSync(unrelatedLive)).toBe(false);
+          expect(
+            readdirSync(peekfeedDir).filter(
+              (f) => f.startsWith("host.json.lock.reclaim") || f.startsWith(".host-lock-tmp-"),
+            ),
+          ).toEqual([]);
+        } finally {
+          if (pidAlive(liveOtherPid)) {
+            try {
+              process.kill(liveOtherPid, "SIGKILL");
+            } catch {
+              // ignore
+            }
+            await waitChildExit(liveOther, "liveOther", () => "");
+          }
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
       }
     },
   );

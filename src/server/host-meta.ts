@@ -11,6 +11,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -23,7 +24,10 @@ import { resolve } from "node:path";
 export const DEFAULT_HOST_FILE = ".peekfeed/host.json";
 
 const HOST_META_LOCK_NAME = "host.json.lock";
-const HOST_META_RECLAIM_LOCK_NAME = "host.json.lock.reclaim";
+const HOST_META_RECLAIM_LOCK_PREFIX = "host.json.lock.reclaim";
+const RECLAIM_LOCK_NAME_PATTERN =
+  /^host\.json\.lock\.reclaim\.(0|[1-9]\d*)-(0|[1-9]\d*)\.g(0|[1-9]\d*)$/;
+const MAX_RECLAIM_GENERATION = 1024;
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 const DEFAULT_STALE_LOCK_MS = 10_000;
 const LOCK_RETRY_MS = 10;
@@ -108,6 +112,9 @@ function tryAcquireLockFile(
     }
     fsyncSync(fd);
     const stat = fstatSync(fd);
+    if (stat.size !== payload.byteLength) {
+      throw new Error(`Incomplete write while creating host metadata lock: ${lockPath}`);
+    }
     closeSync(fd);
     fd = undefined;
 
@@ -118,6 +125,28 @@ function tryAcquireLockFile(
         return undefined;
       }
       throw err;
+    }
+
+    // Verify that `lockPath` points to our exact published (dev, ino) regular file
+    // before entering any critical section.
+    let publishedStat;
+    try {
+      publishedStat = lstatSync(lockPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return undefined;
+      }
+      throw err;
+    }
+    if (
+      publishedStat.isSymbolicLink() ||
+      !publishedStat.isFile() ||
+      publishedStat.dev !== stat.dev ||
+      publishedStat.ino !== stat.ino ||
+      publishedStat.size !== payload.byteLength
+    ) {
+      return undefined;
     }
 
     return { dev: stat.dev, ino: stat.ino };
@@ -150,9 +179,9 @@ interface LockInspection {
 }
 
 function inspectLockFile(lockPath: string, staleLockMs: number): LockInspection {
-  let stat;
+  let lstat;
   try {
-    stat = lstatSync(lockPath);
+    lstat = lstatSync(lockPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -160,19 +189,37 @@ function inspectLockFile(lockPath: string, staleLockMs: number): LockInspection 
     }
     throw err;
   }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
     throw new Error(`Refusing to use symlinked or non-file host metadata lock: ${lockPath}`);
   }
 
+  let fd: number | undefined;
+  let stat;
   let raw = "";
   try {
-    raw = readFileSync(lockPath, "utf8");
+    fd = openSync(lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Refusing to use symlinked or non-file host metadata lock: ${lockPath}`);
+    }
+    raw = readFileSync(fd, "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
       return { exists: false, stale: false };
     }
+    if (code === "ELOOP") {
+      throw new Error(`Refusing to use symlinked or non-file host metadata lock: ${lockPath}`);
+    }
     throw err;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
   }
 
   let parsed: unknown = null;
@@ -219,6 +266,7 @@ function safeUnlinkOwnedLock(
   lockPath: string,
   expectedDev: number,
   expectedIno: number,
+  onBeforeUnlink?: () => void,
 ): void {
   let stat;
   try {
@@ -236,6 +284,7 @@ function safeUnlinkOwnedLock(
   if (stat.dev !== expectedDev || stat.ino !== expectedIno) {
     return;
   }
+  onBeforeUnlink?.();
   try {
     unlinkSync(lockPath);
   } catch {
@@ -243,39 +292,217 @@ function safeUnlinkOwnedLock(
   }
 }
 
+interface ParsedReclaimLockName {
+  dev: number;
+  ino: number;
+  gen: number;
+}
+
+function formatReclaimLockName(targetDev: number, targetIno: number, generation: number): string {
+  return `${HOST_META_RECLAIM_LOCK_PREFIX}.${targetDev}-${targetIno}.g${generation}`;
+}
+
+function parseReclaimLockName(name: string): ParsedReclaimLockName | undefined {
+  const match = RECLAIM_LOCK_NAME_PATTERN.exec(name);
+  if (!match) {
+    return undefined;
+  }
+  const dev = Number(match[1]);
+  const ino = Number(match[2]);
+  const gen = Number(match[3]);
+  if (!Number.isSafeInteger(dev) || !Number.isSafeInteger(ino) || !Number.isSafeInteger(gen)) {
+    return undefined;
+  }
+  return { dev, ino, gen };
+}
+
+function listTargetReclaimLocks(
+  directory: string,
+  targetDev: number,
+  targetIno: number,
+): Array<{ gen: number; path: string }> {
+  let entries: string[];
+  try {
+    entries = readdirSync(directory);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return [];
+    }
+    throw err;
+  }
+
+  const matches: Array<{ gen: number; path: string }> = [];
+  for (const name of entries) {
+    const parsed = parseReclaimLockName(name);
+    if (!parsed || parsed.dev !== targetDev || parsed.ino !== targetIno) {
+      continue;
+    }
+    matches.push({ gen: parsed.gen, path: resolve(directory, name) });
+  }
+  matches.sort((a, b) => a.gen - b.gen);
+  return matches;
+}
+
+function sweepOrphanedReclaimLocks(directory: string, reclaimStaleMs: number): void {
+  let entries: string[];
+  try {
+    entries = readdirSync(directory);
+  } catch {
+    return;
+  }
+
+  const groups = new Map<string, Array<{ gen: number; path: string }>>();
+  for (const name of entries) {
+    const parsed = parseReclaimLockName(name);
+    if (!parsed) {
+      continue;
+    }
+    const key = `${parsed.dev}-${parsed.ino}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = [];
+      groups.set(key, group);
+    }
+    group.push({ gen: parsed.gen, path: resolve(directory, name) });
+  }
+
+  for (const group of groups.values()) {
+    group.sort((a, b) => a.gen - b.gen);
+    const verifiedStale: Array<{ path: string; dev: number; ino: number }> = [];
+    let allStale = true;
+    for (const entry of group) {
+      let info: LockInspection;
+      try {
+        info = inspectLockFile(entry.path, reclaimStaleMs);
+      } catch {
+        // Refuse to unlink symlinks, non-files, or unreadable entries during orphan sweep.
+        allStale = false;
+        break;
+      }
+      if (!info.exists || !info.stale || info.dev === undefined || info.ino === undefined) {
+        allStale = false;
+        break;
+      }
+      verifiedStale.push({ path: entry.path, dev: info.dev, ino: info.ino });
+    }
+    if (!allStale) {
+      continue;
+    }
+    for (const staleEntry of verifiedStale) {
+      safeUnlinkOwnedLock(staleEntry.path, staleEntry.dev, staleEntry.ino);
+    }
+  }
+}
+
+export interface ReclaimPhaseEvent {
+  phase:
+    | "before-acquire"
+    | "before-unlink-primary"
+    | "before-unlink-predecessor"
+    | "before-unlink-self";
+  targetPath: string;
+  reclaimPath: string;
+  generation: number;
+}
+
+/**
+ * Serializes stale primary-lock reclamation via target-inode-keyed, monotonically
+ * generation-stamped reclaim locks (`host.json.lock.reclaim.<dev>-<ino>.g<N>`).
+ *
+ * Contenders NEVER unlink a stale reclaim lock before holding a strictly higher
+ * generation lock:
+ * - If a reclaimer crashes leaving `g<K>` stale, contenders compete atomically via
+ *   `linkSync` for `g<K+1>` (never mutating `g<K>`'s pathname).
+ * - Only the sole winner of `g<K+1>` — after verifying no higher generation exists
+ *   and every lower generation is still stale — may unlink `host.json.lock`, and only
+ *   after `host.json.lock` is removed (while still holding `g<K+1>`) may it unlink the
+ *   stale lower generations and finally its own `g<K+1>`.
+ */
 function tryReclaimStaleLock(
   directory: string,
   lockPath: string,
-  reclaimLockPath: string,
   target: LockInspection,
   staleLockMs: number,
+  onReclaimPhase?: (event: ReclaimPhaseEvent) => void,
 ): boolean {
+  if (target.dev === undefined || target.ino === undefined) {
+    return false;
+  }
+  const targetDev = target.dev;
+  const targetIno = target.ino;
+  const reclaimStaleMs = Math.min(staleLockMs, RECLAIM_STALE_MS);
+
+  // 1. Inspect existing reclaim generations for this exact stale primary inode.
+  const existing = listTargetReclaimLocks(directory, targetDev, targetIno);
+  let nextGen = 0;
+  for (const entry of existing) {
+    const reclaimInfo = inspectLockFile(entry.path, reclaimStaleMs);
+    if (!reclaimInfo.exists) {
+      // Another reclaimer cleaned up concurrently; re-check primary lock on next iteration.
+      return false;
+    }
+    if (!reclaimInfo.stale) {
+      // A live reclaimer owns this generation; never unlink or preempt it.
+      return false;
+    }
+    nextGen = Math.max(nextGen, entry.gen + 1);
+  }
+  if (nextGen > MAX_RECLAIM_GENERATION) {
+    throw new Error(
+      `Exceeded maximum host metadata reclaim generations (${MAX_RECLAIM_GENERATION}) for ${lockPath}`,
+    );
+  }
+
+  // 2. Atomically acquire the next monotonic generation lock (never unlinking older ones first).
+  const reclaimPath = resolve(directory, formatReclaimLockName(targetDev, targetIno, nextGen));
+  onReclaimPhase?.({
+    phase: "before-acquire",
+    targetPath: lockPath,
+    reclaimPath,
+    generation: nextGen,
+  });
   const reclaimToken = randomBytes(16).toString("hex");
-  const acquiredReclaim = tryAcquireLockFile(directory, reclaimLockPath, {
+  const acquiredReclaim = tryAcquireLockFile(directory, reclaimPath, {
     pid: process.pid,
     owner: `${process.pid}:${reclaimToken}`,
     token: reclaimToken,
     createdAt: Date.now(),
   });
-
   if (!acquiredReclaim) {
-    // Apply the exact same proven-dead-owner rule to the reclaim lock: never steal a
-    // live reclaimer's lock based on age alone.
-    const reclaimInfo = inspectLockFile(reclaimLockPath, Math.min(staleLockMs, RECLAIM_STALE_MS));
-    if (
-      reclaimInfo.exists &&
-      reclaimInfo.stale &&
-      reclaimInfo.dev !== undefined &&
-      reclaimInfo.ino !== undefined
-    ) {
-      safeUnlinkOwnedLock(reclaimLockPath, reclaimInfo.dev, reclaimInfo.ino);
-    }
+    // Another contender won `nextGen` atomically. Never unlink `reclaimPath` here.
     return false;
   }
 
+  let reclaimedOrTargetGone = false;
+  const stalePredecessors: Array<{ path: string; dev: number; ino: number }> = [];
   try {
+    // 3. Post-acquire fencing: ensure no higher generation appeared and all lower
+    //    generations are still present and stale.
+    const afterAcquire = listTargetReclaimLocks(directory, targetDev, targetIno);
+    if (afterAcquire.some((entry) => entry.gen > nextGen)) {
+      return false;
+    }
+    for (const entry of afterAcquire) {
+      if (entry.gen >= nextGen) {
+        continue;
+      }
+      const predInfo = inspectLockFile(entry.path, reclaimStaleMs);
+      if (
+        !predInfo.exists ||
+        !predInfo.stale ||
+        predInfo.dev === undefined ||
+        predInfo.ino === undefined
+      ) {
+        return false;
+      }
+      stalePredecessors.push({ path: entry.path, dev: predInfo.dev, ino: predInfo.ino });
+    }
+
+    // 4. Re-verify `host.json.lock` still holds the exact stale target identity.
     const current = inspectLockFile(lockPath, staleLockMs);
     if (!current.exists) {
+      reclaimedOrTargetGone = true;
       return true;
     }
     if (
@@ -286,11 +513,19 @@ function tryReclaimStaleLock(
       current.owner === target.owner &&
       current.token === target.token
     ) {
+      onReclaimPhase?.({
+        phase: "before-unlink-primary",
+        targetPath: lockPath,
+        reclaimPath,
+        generation: nextGen,
+      });
       try {
         unlinkSync(lockPath);
+        reclaimedOrTargetGone = true;
         return true;
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          reclaimedOrTargetGone = true;
           return true;
         }
         throw err;
@@ -298,17 +533,42 @@ function tryReclaimStaleLock(
     }
     return false;
   } finally {
-    safeUnlinkOwnedLock(reclaimLockPath, acquiredReclaim.dev, acquiredReclaim.ino);
+    // 5. Only after `host.json.lock` is removed (and while still holding `nextGen`),
+    //    remove verified-stale predecessor generations, then release our own generation.
+    if (reclaimedOrTargetGone) {
+      for (const pred of stalePredecessors) {
+        safeUnlinkOwnedLock(pred.path, pred.dev, pred.ino, () => {
+          onReclaimPhase?.({
+            phase: "before-unlink-predecessor",
+            targetPath: pred.path,
+            reclaimPath,
+            generation: nextGen,
+          });
+        });
+      }
+    }
+    safeUnlinkOwnedLock(reclaimPath, acquiredReclaim.dev, acquiredReclaim.ino, () => {
+      onReclaimPhase?.({
+        phase: "before-unlink-self",
+        targetPath: reclaimPath,
+        reclaimPath,
+        generation: nextGen,
+      });
+    });
   }
 }
 
 function withHostMetadataLock<T>(
   directory: string,
   fn: () => T,
-  options?: { lockTimeoutMs?: number; staleLockMs?: number; onLockContended?: () => void },
+  options?: {
+    lockTimeoutMs?: number;
+    staleLockMs?: number;
+    onLockContended?: () => void;
+    onReclaimPhase?: (event: ReclaimPhaseEvent) => void;
+  },
 ): T {
   const lockPath = resolve(directory, HOST_META_LOCK_NAME);
-  const reclaimLockPath = resolve(directory, HOST_META_RECLAIM_LOCK_NAME);
   const lockTimeoutMs = options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
   const staleLockMs = options?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
   const lockToken = randomBytes(16).toString("hex");
@@ -324,6 +584,7 @@ function withHostMetadataLock<T>(
     });
     if (acquired) {
       try {
+        sweepOrphanedReclaimLocks(directory, Math.min(staleLockMs, RECLAIM_STALE_MS));
         return fn();
       } finally {
         safeUnlinkOwnedLock(lockPath, acquired.dev, acquired.ino);
@@ -335,7 +596,7 @@ function withHostMetadataLock<T>(
       continue;
     }
     if (info.stale) {
-      if (tryReclaimStaleLock(directory, lockPath, reclaimLockPath, info, staleLockMs)) {
+      if (tryReclaimStaleLock(directory, lockPath, info, staleLockMs, options?.onReclaimPhase)) {
         continue;
       }
     } else {
@@ -374,6 +635,8 @@ export interface PublishHostMetadataOptions {
   onBeforeCleanupUnlink?: () => void;
   /** Optional test hook invoked when acquiring `.peekfeed/host.json.lock` observes an active held lock. */
   onLockContended?: () => void;
+  /** Optional test hook invoked at deterministic stages during stale-lock reclamation. */
+  onReclaimPhase?: (event: ReclaimPhaseEvent) => void;
 }
 
 /**
