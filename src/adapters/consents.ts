@@ -1,9 +1,11 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
+  existsSync,
   fchmodSync,
   fstatSync,
+  fsyncSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -37,14 +39,32 @@ export interface DirectoryConsent {
   grantedAt: number;
 }
 
+export interface LockIncarnationReader {
+  getBootId(): string | undefined;
+  /**
+   * Returns:
+   * - `string`: decimal process start time ticks for `pid`
+   * - `null`: incarnation lookup is supported on this host, and `pid` does not exist or belongs to another user
+   * - `undefined`: incarnation lookup is unavailable on this platform
+   */
+  getProcessStartTicks(pid: number): string | null | undefined;
+  isProcessAlive?(pid: number): boolean;
+  now?(): number;
+}
+
 export interface ConsentStoreOptions {
   configDir?: string;
   lockTimeoutMs?: number;
   staleLockMs?: number;
+  maxLockAgeMs?: number;
+  incarnationReader?: LockIncarnationReader;
+  /** Optional seam for testing atomic hardlink failures (EPERM/EXDEV/ENOTSUP/ENOSYS). */
+  linkLockFile?: (existingPath: string, newPath: string) => void;
 }
 
 const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_STALE_LOCK_MS = 30_000;
+const DEFAULT_MAX_LOCK_AGE_MS = 60_000;
 const MAX_LOCK_BYTES = 4096;
 const MAX_RECLAIM_GENERATIONS = 16;
 const LOCK_RETRY_MIN_MS = 5;
@@ -53,19 +73,93 @@ const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
 
 interface ConsentLockMetadata {
   pid: number;
-  owner: string;
-  createdAt: number;
+  bootId?: string;
+  processStartTicks?: string;
+  acquiredAtMs: number;
+  token: string;
 }
 
 interface VerifiedLockHandle {
   dev: bigint;
   ino: bigint;
+  token: string;
+  rawDigest: string;
 }
+
+type StaleLockReason =
+  | "dead_pid"
+  | "boot_mismatch"
+  | "pid_reused"
+  | "lease_expired"
+  | "corrupt_expired";
 
 type InspectedLock =
   | { status: "missing" }
-  | { status: "alive"; dev: bigint; ino: bigint; owner?: string }
-  | { status: "stale"; dev: bigint; ino: bigint; owner?: string; reason: "dead_pid" | "corrupt_expired" };
+  | { status: "alive"; dev: bigint; ino: bigint; token?: string; rawDigest: string }
+  | {
+      status: "stale";
+      dev: bigint;
+      ino: bigint;
+      token?: string;
+      rawDigest: string;
+      reason: StaleLockReason;
+    };
+
+let cachedLinuxBootId: string | null | undefined;
+
+function sha256Text(raw: string): string {
+  return createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+function readLinuxBootId(): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  if (cachedLinuxBootId !== undefined) {
+    return cachedLinuxBootId ?? undefined;
+  }
+  try {
+    const value = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    cachedLinuxBootId = value.length > 0 ? value : null;
+  } catch {
+    cachedLinuxBootId = null;
+  }
+  return cachedLinuxBootId ?? undefined;
+}
+
+export function parseLinuxProcStatStartTicks(raw: string): string | undefined {
+  const rparen = raw.lastIndexOf(")");
+  if (rparen === -1) return undefined;
+  const fields = raw.slice(rparen + 1).trim().split(/\s+/);
+  // Field 1 is pid, field 2 is (comm), field 3 is state (fields[0]), so field 22 (starttime) is fields[19].
+  const startTicks = fields[19];
+  return startTicks && /^\d+$/.test(startTicks) ? startTicks : undefined;
+}
+
+function readLinuxProcessStartTicks(pid: number): string | null | undefined {
+  if (process.platform !== "linux") return undefined;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return parseLinuxProcStatStartTicks(raw);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ESRCH") {
+      // Distinguish "process exited" from "procfs not mounted".
+      return existsSync("/proc/self/stat") ? null : undefined;
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      // Lock files are 0600 owned by current UID; EACCES on /proc/<pid>/stat means another user owns this PID.
+      return null;
+    }
+    return undefined;
+  }
+}
+
+const DEFAULT_INCARNATION_READER: LockIncarnationReader = {
+  getBootId: readLinuxBootId,
+  getProcessStartTicks: readLinuxProcessStartTicks,
+  isProcessAlive,
+  now: () => Date.now(),
+};
 
 function missing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -100,19 +194,57 @@ function parseConsentLockMetadata(raw: string): ConsentLockMetadata | undefined 
     return undefined;
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  const obj = parsed as Partial<ConsentLockMetadata>;
+  const obj = parsed as Record<string, unknown>;
+  const pid = obj.pid;
+  const token =
+    typeof obj.token === "string" && obj.token.length > 0
+      ? obj.token
+      : typeof obj.owner === "string" && obj.owner.length > 0
+        ? obj.owner
+        : undefined;
+  const acquiredAtMs =
+    typeof obj.acquiredAtMs === "number" && Number.isFinite(obj.acquiredAtMs)
+      ? obj.acquiredAtMs
+      : typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt)
+        ? obj.createdAt
+        : undefined;
   if (
-    typeof obj.pid !== "number" ||
-    !Number.isSafeInteger(obj.pid) ||
-    obj.pid <= 0 ||
-    typeof obj.owner !== "string" ||
-    obj.owner.length === 0 ||
-    typeof obj.createdAt !== "number" ||
-    !Number.isFinite(obj.createdAt)
+    typeof pid !== "number" ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    token === undefined ||
+    acquiredAtMs === undefined
   ) {
     return undefined;
   }
-  return { pid: obj.pid, owner: obj.owner, createdAt: obj.createdAt };
+  let bootId: string | undefined;
+  if (obj.bootId !== undefined) {
+    if (typeof obj.bootId !== "string" || obj.bootId.trim().length === 0) {
+      return undefined;
+    }
+    bootId = obj.bootId.trim();
+  }
+  let processStartTicks: string | undefined;
+  if (obj.processStartTicks !== undefined) {
+    if (typeof obj.processStartTicks === "string" && /^\d+$/.test(obj.processStartTicks)) {
+      processStartTicks = obj.processStartTicks;
+    } else if (
+      typeof obj.processStartTicks === "number" &&
+      Number.isSafeInteger(obj.processStartTicks) &&
+      obj.processStartTicks >= 0
+    ) {
+      processStartTicks = String(obj.processStartTicks);
+    } else {
+      return undefined;
+    }
+  }
+  return {
+    pid,
+    ...(bootId !== undefined ? { bootId } : {}),
+    ...(processStartTicks !== undefined ? { processStartTicks } : {}),
+    acquiredAtMs,
+    token,
+  };
 }
 
 function assertConfigDirUnchanged(configDir: string, expected: BigIntStats, message: string): BigIntStats {
@@ -154,21 +286,114 @@ function safeUnlinkVerifiedFile(
   }
 }
 
+function readVerifiedLockFile(
+  configDir: string,
+  config: BigIntStats,
+  targetPath: string,
+  expectedDev: bigint,
+  expectedIno: bigint,
+): { rawDigest: string; meta: ConsentLockMetadata | undefined } | "missing" | "mismatch" {
+  assertConfigDirUnchanged(configDir, config, "Consent config directory changed during lock verification");
+  let fd: number;
+  try {
+    fd = openSync(targetPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (missing(error)) return "missing";
+    if ((error as NodeJS.ErrnoException)?.code === "ELOOP") return "mismatch";
+    throw error;
+  }
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    assertConfigDirUnchanged(configDir, config, "Consent config directory changed during lock verification");
+    if (
+      !opened.isFile() ||
+      statDevBigInt(opened) !== expectedDev ||
+      statInoBigInt(opened) !== expectedIno ||
+      opened.size > BigInt(MAX_LOCK_BYTES)
+    ) {
+      return "mismatch";
+    }
+    const uid = currentUidBigInt();
+    if (uid !== undefined && opened.uid !== uid) {
+      return "mismatch";
+    }
+    if ((opened.mode & 0o777n) !== 0o600n) {
+      return "mismatch";
+    }
+    const raw = readFileSync(fd, "utf8");
+    return { rawDigest: sha256Text(raw), meta: parseConsentLockMetadata(raw) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function safeUnlinkVerifiedLock(
+  configDir: string,
+  config: BigIntStats,
+  targetPath: string,
+  expected: { dev: bigint; ino: bigint; expectedRawDigest: string; expectedToken?: string },
+): boolean {
+  const verified = readVerifiedLockFile(configDir, config, targetPath, expected.dev, expected.ino);
+  if (verified === "missing") return true;
+  if (verified === "mismatch") return false;
+  if (verified.rawDigest !== expected.expectedRawDigest) {
+    return false;
+  }
+  if (expected.expectedToken !== undefined) {
+    if (verified.meta?.token !== expected.expectedToken) {
+      return false;
+    }
+  } else if (verified.meta !== undefined) {
+    // Expected corrupt/unparseable content, but valid owner metadata is now present: refuse to unlink.
+    return false;
+  }
+  assertConfigDirUnchanged(configDir, config, "Consent config directory changed during lock cleanup");
+  const stat = lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+  if (
+    !stat ||
+    !stat.isFile() ||
+    statDevBigInt(stat) !== expected.dev ||
+    statInoBigInt(stat) !== expected.ino
+  ) {
+    return false;
+  }
+  try {
+    unlinkSync(targetPath);
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+  return true;
+}
+
 function tryCreateLockFile(
   configDir: string,
   config: BigIntStats,
   lockPath: string,
-  owner: string,
-): { acquired: true; dev: bigint; ino: bigint } | { acquired: false } {
-  const stagePath = join(configDir, `.consents-lock-stage-${process.pid}-${owner}.tmp`);
-  const payload = JSON.stringify({ pid: process.pid, owner, createdAt: Date.now() }) + "\n";
+  token: string,
+  incarnation: LockIncarnationReader,
+  linkLockFile: (existingPath: string, newPath: string) => void,
+): { acquired: true; dev: bigint; ino: bigint; token: string; rawDigest: string } | { acquired: false } {
+  const stagePath = join(configDir, `.consents-lock-stage-${process.pid}-${token}.tmp`);
+  const nowMs = incarnation.now ? incarnation.now() : Date.now();
+  const bootId = incarnation.getBootId();
+  const startTicks = incarnation.getProcessStartTicks(process.pid);
+  const metadata: ConsentLockMetadata = {
+    pid: process.pid,
+    ...(bootId !== undefined ? { bootId } : {}),
+    ...(typeof startTicks === "string" ? { processStartTicks: startTicks } : {}),
+    acquiredAtMs: nowMs,
+    token,
+  };
+  const payload = JSON.stringify(metadata) + "\n";
+  const rawDigest = sha256Text(payload);
   const createFlags =
     constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
 
   assertConfigDirUnchanged(configDir, config, "Consent config directory changed before locking");
 
-  // Stage a fully written 0600 file first and publish via atomic no-replace linkSync so
-  // contenders never observe an empty or partially-permissioned lock file.
+  // Stage a fully written, fsynced 0600 file first and publish via atomic no-replace linkSync so
+  // contenders never observe an empty or partially-written lock file. Fail closed when atomic
+  // hardlink publication is unavailable rather than falling back to non-atomic empty-file creation.
   const fd = openSync(stagePath, createFlags, 0o600);
   let stageDev: bigint | undefined;
   let stageIno: bigint | undefined;
@@ -182,6 +407,7 @@ function tryCreateLockFile(
     stageIno = statInoBigInt(initial);
     writeFileSync(fd, payload, "utf8");
     fchmodSync(fd, 0o600);
+    fsyncSync(fd);
     const verified = fstatSync(fd, { bigint: true });
     if (!verified.isFile() || (verified.mode & 0o777n) !== 0o600n) {
       throw new Error("Consent store lock requires file mode 0600");
@@ -201,16 +427,19 @@ function tryCreateLockFile(
       throw new Error("Consent store lock staging file changed before publish");
     }
     try {
-      linkSync(stagePath, lockPath);
-      return { acquired: true, dev: stageDev, ino: stageIno };
+      linkLockFile(stagePath, lockPath);
+      return { acquired: true, dev: stageDev, ino: stageIno, token, rawDigest };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code === "EEXIST") {
         return { acquired: false };
       }
-      if (code !== "EPERM" && code !== "EXDEV" && code !== "ENOSYS" && code !== "ENOTSUP") {
-        throw error;
+      if (code === "EPERM" || code === "EXDEV" || code === "ENOSYS" || code === "ENOTSUP") {
+        throw new Error(
+          `Consent store lock requires atomic hardlink support (${code}); refusing non-atomic fallback`,
+        );
       }
+      throw error;
     }
   } finally {
     if (!closed) {
@@ -221,63 +450,25 @@ function tryCreateLockFile(
       }
     }
     if (stageDev !== undefined && stageIno !== undefined) {
+      let unlinked = false;
       try {
-        safeUnlinkVerifiedFile(configDir, config, stagePath, stageDev, stageIno);
+        unlinked = safeUnlinkVerifiedLock(configDir, config, stagePath, {
+          dev: stageDev,
+          ino: stageIno,
+          expectedRawDigest: rawDigest,
+          expectedToken: token,
+        });
       } catch {
         // ignore
       }
-    }
-  }
-
-  // Fallback for filesystems without hardlink support: direct O_CREAT | O_EXCL | O_NOFOLLOW.
-  assertConfigDirUnchanged(configDir, config, "Consent config directory changed before locking");
-  let directFd: number;
-  try {
-    directFd = openSync(lockPath, createFlags, 0o600);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === "EEXIST" || code === "ELOOP") {
-      return { acquired: false };
-    }
-    throw error;
-  }
-  let directDev: bigint | undefined;
-  let directIno: bigint | undefined;
-  let directClosed = false;
-  try {
-    const initial = fstatSync(directFd, { bigint: true });
-    if (!initial.isFile()) {
-      throw new Error("Consent store lock must be a regular file without a symlink");
-    }
-    directDev = statDevBigInt(initial);
-    directIno = statInoBigInt(initial);
-    writeFileSync(directFd, payload, "utf8");
-    fchmodSync(directFd, 0o600);
-    const verified = fstatSync(directFd, { bigint: true });
-    if (!verified.isFile() || (verified.mode & 0o777n) !== 0o600n) {
-      throw new Error("Consent store lock requires file mode 0600");
-    }
-    directDev = statDevBigInt(verified);
-    directIno = statInoBigInt(verified);
-    closeSync(directFd);
-    directClosed = true;
-    return { acquired: true, dev: directDev, ino: directIno };
-  } catch (error) {
-    if (!directClosed) {
-      try {
-        closeSync(directFd);
-      } catch {
-        // ignore
+      if (!unlinked) {
+        try {
+          safeUnlinkVerifiedFile(configDir, config, stagePath, stageDev, stageIno);
+        } catch {
+          // ignore
+        }
       }
     }
-    if (directDev !== undefined && directIno !== undefined) {
-      try {
-        safeUnlinkVerifiedFile(configDir, config, lockPath, directDev, directIno);
-      } catch {
-        // ignore
-      }
-    }
-    throw error;
   }
 }
 
@@ -286,6 +477,8 @@ function inspectLockFile(
   config: BigIntStats,
   lockPath: string,
   staleLockMs: number,
+  maxLockAgeMs: number,
+  incarnation: LockIncarnationReader,
 ): InspectedLock {
   assertConfigDirUnchanged(configDir, config, "Consent config directory changed during lock inspection");
   let stat: BigIntStats;
@@ -343,19 +536,46 @@ function inspectLockFile(
 
   const dev = statDevBigInt(opened);
   const ino = statInoBigInt(opened);
+  const rawDigest = sha256Text(raw);
   const meta = parseConsentLockMetadata(raw);
+  const nowMs = incarnation.now ? incarnation.now() : Date.now();
+  const checkAlive = incarnation.isProcessAlive ?? isProcessAlive;
+
   if (meta) {
-    if (isProcessAlive(meta.pid)) {
-      return { status: "alive", dev, ino, owner: meta.owner };
+    if (meta.bootId !== undefined) {
+      const currentBootId = incarnation.getBootId();
+      if (currentBootId !== undefined && meta.bootId !== currentBootId) {
+        return { status: "stale", dev, ino, token: meta.token, rawDigest, reason: "boot_mismatch" };
+      }
     }
-    return { status: "stale", dev, ino, owner: meta.owner, reason: "dead_pid" };
+    if (!checkAlive(meta.pid)) {
+      return { status: "stale", dev, ino, token: meta.token, rawDigest, reason: "dead_pid" };
+    }
+    if (meta.processStartTicks !== undefined) {
+      const currentStartTicks = incarnation.getProcessStartTicks(meta.pid);
+      if (currentStartTicks === null) {
+        return { status: "stale", dev, ino, token: meta.token, rawDigest, reason: "pid_reused" };
+      }
+      if (currentStartTicks !== undefined) {
+        if (currentStartTicks !== meta.processStartTicks) {
+          return { status: "stale", dev, ino, token: meta.token, rawDigest, reason: "pid_reused" };
+        }
+        return { status: "alive", dev, ino, token: meta.token, rawDigest };
+      }
+    }
+    // Incarnation lookup unavailable (e.g. non-Linux without /proc or legacy lock without start ticks):
+    // apply conservative max-lease safety bound so PID reuse cannot block revocation indefinitely.
+    const leaseAgeMs = nowMs - meta.acquiredAtMs;
+    if (Number.isFinite(leaseAgeMs) && leaseAgeMs >= maxLockAgeMs) {
+      return { status: "stale", dev, ino, token: meta.token, rawDigest, reason: "lease_expired" };
+    }
+    return { status: "alive", dev, ino, token: meta.token, rawDigest };
   }
-  // Give a fallback non-hardlink writer a grace period before treating an empty/corrupt lock as stale.
-  const ageMs = Date.now() - Number(opened.mtimeMs);
+  const ageMs = nowMs - Number(opened.mtimeMs);
   if (Number.isFinite(ageMs) && ageMs >= staleLockMs) {
-    return { status: "stale", dev, ino, reason: "corrupt_expired" };
+    return { status: "stale", dev, ino, rawDigest, reason: "corrupt_expired" };
   }
-  return { status: "alive", dev, ino };
+  return { status: "alive", dev, ino, rawDigest };
 }
 
 function tryReclaimStaleLock(
@@ -364,34 +584,47 @@ function tryReclaimStaleLock(
   lockPath: string,
   stale: Extract<InspectedLock, { status: "stale" }>,
   staleLockMs: number,
+  maxLockAgeMs: number,
+  incarnation: LockIncarnationReader,
+  linkLockFile: (existingPath: string, newPath: string) => void,
 ): boolean {
-  const superseded: Array<{ path: string; dev: bigint; ino: bigint }> = [];
+  const superseded: Array<{ path: string; dev: bigint; ino: bigint; rawDigest: string; token?: string }> = [];
   for (let gen = 0; gen < MAX_RECLAIM_GENERATIONS; gen += 1) {
     const reclaimPath =
       gen === 0
         ? join(configDir, `.consents.reclaim-${stale.dev}-${stale.ino}.lock`)
         : join(configDir, `.consents.reclaim-${stale.dev}-${stale.ino}.${gen}.lock`);
-    const owner = randomBytes(8).toString("hex");
-    const attempt = tryCreateLockFile(configDir, config, reclaimPath, owner);
+    const token = randomBytes(16).toString("hex");
+    const attempt = tryCreateLockFile(configDir, config, reclaimPath, token, incarnation, linkLockFile);
     if (attempt.acquired) {
       try {
-        // Re-verify the target lock still has the exact same stale identity before unlinking.
-        const rechecked = inspectLockFile(configDir, config, lockPath, staleLockMs);
+        // Re-verify the target lock still has the exact same stale identity, contents, and owner before unlinking.
+        const rechecked = inspectLockFile(configDir, config, lockPath, staleLockMs, maxLockAgeMs, incarnation);
         let reclaimed = rechecked.status === "missing";
         if (
           rechecked.status === "stale" &&
           rechecked.dev === stale.dev &&
           rechecked.ino === stale.ino &&
-          rechecked.owner === stale.owner &&
+          rechecked.token === stale.token &&
+          rechecked.rawDigest === stale.rawDigest &&
           rechecked.reason === stale.reason
         ) {
-          safeUnlinkVerifiedFile(configDir, config, lockPath, stale.dev, stale.ino);
-          reclaimed = true;
+          reclaimed = safeUnlinkVerifiedLock(configDir, config, lockPath, {
+            dev: stale.dev,
+            ino: stale.ino,
+            expectedRawDigest: stale.rawDigest,
+            expectedToken: stale.token,
+          });
         }
         for (let i = superseded.length - 1; i >= 0; i -= 1) {
           const dead = superseded[i]!;
           try {
-            safeUnlinkVerifiedFile(configDir, config, dead.path, dead.dev, dead.ino);
+            safeUnlinkVerifiedLock(configDir, config, dead.path, {
+              dev: dead.dev,
+              ino: dead.ino,
+              expectedRawDigest: dead.rawDigest,
+              expectedToken: dead.token,
+            });
           } catch {
             // ignore
           }
@@ -399,17 +632,28 @@ function tryReclaimStaleLock(
         return reclaimed;
       } finally {
         try {
-          safeUnlinkVerifiedFile(configDir, config, reclaimPath, attempt.dev, attempt.ino);
+          safeUnlinkVerifiedLock(configDir, config, reclaimPath, {
+            dev: attempt.dev,
+            ino: attempt.ino,
+            expectedRawDigest: attempt.rawDigest,
+            expectedToken: attempt.token,
+          });
         } catch {
           // ignore
         }
       }
     }
-    const inspectedReclaim = inspectLockFile(configDir, config, reclaimPath, staleLockMs);
+    const inspectedReclaim = inspectLockFile(configDir, config, reclaimPath, staleLockMs, maxLockAgeMs, incarnation);
     if (inspectedReclaim.status === "missing" || inspectedReclaim.status === "alive") {
       return false;
     }
-    superseded.push({ path: reclaimPath, dev: inspectedReclaim.dev, ino: inspectedReclaim.ino });
+    superseded.push({
+      path: reclaimPath,
+      dev: inspectedReclaim.dev,
+      ino: inspectedReclaim.ino,
+      rawDigest: inspectedReclaim.rawDigest,
+      token: inspectedReclaim.token,
+    });
   }
   return false;
 }
@@ -471,6 +715,9 @@ export class DirectoryConsentStore {
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
+  private readonly maxLockAgeMs: number;
+  private readonly incarnationReader: LockIncarnationReader;
+  private readonly linkLockFile: (existingPath: string, newPath: string) => void;
 
   constructor(options: ConsentStoreOptions = {}) {
     const xdg = process.env.XDG_CONFIG_HOME;
@@ -491,6 +738,12 @@ export class DirectoryConsentStore {
       typeof options.staleLockMs === "number" && Number.isFinite(options.staleLockMs) && options.staleLockMs >= 0
         ? options.staleLockMs
         : DEFAULT_STALE_LOCK_MS;
+    this.maxLockAgeMs =
+      typeof options.maxLockAgeMs === "number" && Number.isFinite(options.maxLockAgeMs) && options.maxLockAgeMs >= 0
+        ? options.maxLockAgeMs
+        : DEFAULT_MAX_LOCK_AGE_MS;
+    this.incarnationReader = options.incarnationReader ?? DEFAULT_INCARNATION_READER;
+    this.linkLockFile = options.linkLockFile ?? linkSync;
   }
 
   list(): DirectoryConsent[] {
@@ -568,20 +821,44 @@ export class DirectoryConsentStore {
       if ((config.mode & 0o777n) !== 0o700n) {
         throw new Error("Consent config directory requires mode 0700");
       }
-      const owner = randomBytes(8).toString("hex");
-      const attempt = tryCreateLockFile(this.configDir, config, this.lockPath, owner);
+      const token = randomBytes(16).toString("hex");
+      const attempt = tryCreateLockFile(
+        this.configDir,
+        config,
+        this.lockPath,
+        token,
+        this.incarnationReader,
+        this.linkLockFile,
+      );
       if (attempt.acquired) {
         try {
-          return fn(config, { dev: attempt.dev, ino: attempt.ino });
+          return fn(config, {
+            dev: attempt.dev,
+            ino: attempt.ino,
+            token: attempt.token,
+            rawDigest: attempt.rawDigest,
+          });
         } finally {
           try {
-            safeUnlinkVerifiedFile(this.configDir, config, this.lockPath, attempt.dev, attempt.ino);
+            safeUnlinkVerifiedLock(this.configDir, config, this.lockPath, {
+              dev: attempt.dev,
+              ino: attempt.ino,
+              expectedRawDigest: attempt.rawDigest,
+              expectedToken: attempt.token,
+            });
           } catch {
             // Preserve the caller's result or error without masking it during lock cleanup.
           }
         }
       }
-      const inspected = inspectLockFile(this.configDir, config, this.lockPath, this.staleLockMs);
+      const inspected = inspectLockFile(
+        this.configDir,
+        config,
+        this.lockPath,
+        this.staleLockMs,
+        this.maxLockAgeMs,
+        this.incarnationReader,
+      );
       if (inspected.status === "missing") {
         if (Date.now() >= deadline) {
           throw new Error("Timed out waiting for consent store lock");
@@ -595,6 +872,9 @@ export class DirectoryConsentStore {
           this.lockPath,
           inspected,
           this.staleLockMs,
+          this.maxLockAgeMs,
+          this.incarnationReader,
+          this.linkLockFile,
         );
         if (reclaimed) {
           if (Date.now() >= deadline) {
@@ -674,12 +954,12 @@ export class DirectoryConsentStore {
         closeSync(fd);
       }
       assertConfigDirUnchanged(this.configDir, config, "Consent config directory changed before write");
-      const currentLock = lstatSync(this.lockPath, { bigint: true, throwIfNoEntry: false });
+      const currentLock = readVerifiedLockFile(this.configDir, config, this.lockPath, lock.dev, lock.ino);
       if (
-        !currentLock ||
-        !currentLock.isFile() ||
-        statDevBigInt(currentLock) !== lock.dev ||
-        statInoBigInt(currentLock) !== lock.ino
+        currentLock === "missing" ||
+        currentLock === "mismatch" ||
+        currentLock.rawDigest !== lock.rawDigest ||
+        currentLock.meta?.token !== lock.token
       ) {
         throw new Error("Consent store lock lost before write");
       }

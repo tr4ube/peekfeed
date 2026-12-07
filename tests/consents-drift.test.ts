@@ -1,11 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync,
-  symlinkSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { DirectoryConsentStore } from "../src/adapters/consents.ts";
+import {
+  DirectoryConsentStore,
+  parseLinuxProcStatStartTicks,
+  type LockIncarnationReader,
+} from "../src/adapters/consents.ts";
 import {
   analyzeDiscoveredSessions, discoverSessions, resolveExplicitSourcePath, type DiscoveredSession,
 } from "../src/adapters/discover.ts";
@@ -246,6 +250,256 @@ describe("directory consents", () => {
     expect(() => store.grant("antigravity", targetA)).toThrow(/symlink/);
     expect(() => store.revoke(grantA.id)).toThrow(/symlink/);
     expect(lstatSync(lockPath).isSymbolicLink()).toBe(true);
+  });
+
+  test("fails closed without empty-file fallback when hardlink publication is unavailable", () => {
+    const root = fixture();
+    const configDir = join(root, "config");
+    const targetA = join(root, "target-a");
+    const targetB = join(root, "target-b");
+    mkdirSync(configDir, { mode: 0o700 });
+    mkdirSync(targetA);
+    mkdirSync(targetB);
+
+    const healthyStore = new DirectoryConsentStore({ configDir });
+    const grantA = healthyStore.grant("antigravity", targetA);
+
+    for (const code of ["EPERM", "EXDEV", "ENOTSUP", "ENOSYS"] as const) {
+      const noHardlinkStore = new DirectoryConsentStore({
+        configDir,
+        linkLockFile: () => {
+          const err = Object.assign(new Error(`Simulated ${code}`), { code });
+          throw err;
+        },
+      });
+      expect(() => noHardlinkStore.grant("antigravity", targetB)).toThrow(
+        new RegExp(`atomic hardlink support \\(${code}\\)`),
+      );
+      expect(() => noHardlinkStore.revoke(grantA.id)).toThrow(
+        new RegExp(`atomic hardlink support \\(${code}\\)`),
+      );
+      // Must leave neither an empty .consents.lock nor any staging temp file behind.
+      expect(existsSync(join(configDir, ".consents.lock"))).toBe(false);
+      expect(readdirSync(configDir).filter((name) => name.includes("stage") || name.includes(".lock"))).toEqual([]);
+    }
+
+    // Original consent remains completely intact.
+    expect(healthyStore.list().map((entry) => entry.id)).toEqual([grantA.id]);
+  });
+
+  test("reclamation re-verifies lock contents and owner before unlinking the same inode", () => {
+    const root = fixture();
+    const configDir = join(root, "config");
+    const targetA = join(root, "target-a");
+    mkdirSync(configDir, { mode: 0o700 });
+    mkdirSync(targetA);
+
+    const lockPath = join(configDir, ".consents.lock");
+    const baseStore = new DirectoryConsentStore({ configDir });
+    const grantA = baseStore.grant("antigravity", targetA);
+
+    // Plant an expired empty lock file; simulate an external writer populating valid live owner
+    // metadata into that exact same inode right as reclaim acquires its coordinator lock.
+    writeFileSync(lockPath, "");
+    chmodSync(lockPath, 0o600);
+    const expired = new Date(Date.now() - 10_000);
+    utimesSync(lockPath, expired, expired);
+
+    const incarnation: LockIncarnationReader = {
+      getBootId: () => "boot-same-1",
+      getProcessStartTicks: () => "123456",
+      isProcessAlive: () => true,
+      now: () => Date.now(),
+    };
+    let mutatedInPlace = false;
+    const racingStore = new DirectoryConsentStore({
+      configDir,
+      lockTimeoutMs: 40,
+      staleLockMs: 50,
+      incarnationReader: incarnation,
+      linkLockFile: (src, dst) => {
+        linkSync(src, dst);
+        if (!mutatedInPlace && dst.includes(".consents.reclaim-")) {
+          mutatedInPlace = true;
+          // Mutate the exact same inode in-place with live owner metadata before reclaim re-checks.
+          writeFileSync(
+            lockPath,
+            JSON.stringify({
+              pid: process.pid,
+              bootId: "boot-same-1",
+              processStartTicks: "123456",
+              acquiredAtMs: Date.now(),
+              token: "resumed-live-writer",
+            }) + "\n",
+          );
+          chmodSync(lockPath, 0o600);
+        }
+      },
+    });
+
+    expect(() => racingStore.revoke(grantA.id)).toThrow(/Timed out waiting for consent store lock/);
+    expect(mutatedInPlace).toBe(true);
+    // The live writer's lock file MUST NOT have been unlinked!
+    expect(existsSync(lockPath)).toBe(true);
+    expect(JSON.parse(readFileSync(lockPath, "utf8"))).toMatchObject({
+      token: "resumed-live-writer",
+    });
+    expect(baseStore.hasValidConsent("antigravity", targetA)).toBe(true);
+  });
+
+  test("binds lock ownership to process incarnation (bootId + processStartTicks) and reclaims reused PIDs while blocking on live owners", () => {
+    const root = fixture();
+    const configDir = join(root, "config");
+    const targetA = join(root, "target-a");
+    const targetB = join(root, "target-b");
+    mkdirSync(configDir, { mode: 0o700 });
+    mkdirSync(targetA);
+    mkdirSync(targetB);
+
+    // Verify /proc/<pid>/stat parser handles comm names containing spaces and closing parentheses.
+    const syntheticStat =
+      "4242 (agent (worker) v2) S 1 4242 4242 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0 987654321 12345678 500 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
+    expect(parseLinuxProcStatStartTicks(syntheticStat)).toBe("987654321");
+    expect(parseLinuxProcStatStartTicks("invalid stat without parens")).toBeUndefined();
+
+    // Verify actual published lock metadata contains { pid, bootId, processStartTicks, acquiredAtMs, token }.
+    let capturedPublishedLock: Record<string, unknown> | undefined;
+    const captureStore = new DirectoryConsentStore({
+      configDir,
+      linkLockFile: (src, dst) => {
+        linkSync(src, dst);
+        if (dst.endsWith(".consents.lock")) {
+          capturedPublishedLock = JSON.parse(readFileSync(dst, "utf8")) as Record<string, unknown>;
+        }
+      },
+    });
+    const grantA = captureStore.grant("antigravity", targetA);
+    expect(capturedPublishedLock).toBeDefined();
+    expect(capturedPublishedLock?.pid).toBe(process.pid);
+    expect(typeof capturedPublishedLock?.token).toBe("string");
+    expect((capturedPublishedLock?.token as string).length).toBeGreaterThanOrEqual(16);
+    expect(typeof capturedPublishedLock?.acquiredAtMs).toBe("number");
+    if (process.platform === "linux") {
+      expect(typeof capturedPublishedLock?.bootId).toBe("string");
+      expect((capturedPublishedLock?.bootId as string).length).toBeGreaterThan(0);
+      expect(typeof capturedPublishedLock?.processStartTicks).toBe("string");
+      expect(capturedPublishedLock?.processStartTicks).toMatch(/^\d+$/);
+    }
+
+    const lockPath = join(configDir, ".consents.lock");
+
+    // 1. Reused PID (same live PID, same bootId, DIFFERENT processStartTicks) -> immediately stale; revoke succeeds!
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        bootId: "boot-host-1",
+        processStartTicks: "111111",
+        acquiredAtMs: Date.now(),
+        token: "crashed-old-owner",
+      }) + "\n",
+    );
+    chmodSync(lockPath, 0o600);
+    const reusedPidStore = new DirectoryConsentStore({
+      configDir,
+      lockTimeoutMs: 500,
+      incarnationReader: {
+        getBootId: () => "boot-host-1",
+        getProcessStartTicks: () => "222222", // different start ticks -> reused PID!
+        isProcessAlive: () => true,
+      },
+    });
+    expect(reusedPidStore.revoke(grantA.id)?.id).toBe(grantA.id);
+    expect(reusedPidStore.hasValidConsent("antigravity", targetA)).toBe(false);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // 2. Post-reboot PID reuse (same live PID, same processStartTicks, DIFFERENT bootId) -> immediately stale; revoke succeeds!
+    const grantB = captureStore.grant("antigravity", targetB);
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        bootId: "boot-before-reboot",
+        processStartTicks: "333333",
+        acquiredAtMs: Date.now(),
+        token: "pre-reboot-owner",
+      }) + "\n",
+    );
+    chmodSync(lockPath, 0o600);
+    const postRebootStore = new DirectoryConsentStore({
+      configDir,
+      lockTimeoutMs: 500,
+      incarnationReader: {
+        getBootId: () => "boot-after-reboot",
+        getProcessStartTicks: () => "333333",
+        isProcessAlive: () => true,
+      },
+    });
+    expect(postRebootStore.revoke(grantB.id)?.id).toBe(grantB.id);
+    expect(postRebootStore.hasValidConsent("antigravity", targetB)).toBe(false);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // 3. Genuinely live owner (matching pid + bootId + processStartTicks) -> blocks and times out without stealing!
+    const grantLive = captureStore.grant("antigravity", targetA);
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        bootId: "boot-live-1",
+        processStartTicks: "444444",
+        acquiredAtMs: Date.now() - 600_000, // even old lease stays protected when exact incarnation is alive!
+        token: "genuinely-live-owner",
+      }) + "\n",
+    );
+    chmodSync(lockPath, 0o600);
+    const liveOwnerStore = new DirectoryConsentStore({
+      configDir,
+      lockTimeoutMs: 40,
+      maxLockAgeMs: 100,
+      incarnationReader: {
+        getBootId: () => "boot-live-1",
+        getProcessStartTicks: () => "444444",
+        isProcessAlive: () => true,
+      },
+    });
+    expect(() => liveOwnerStore.revoke(grantLive.id)).toThrow(/Timed out waiting for consent store lock/);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(captureStore.hasValidConsent("antigravity", targetA)).toBe(true);
+    rmSync(lockPath);
+
+    // 4. Non-Linux fallback (no bootId / no processStartTicks): live PID blocks within maxLockAgeMs,
+    //    and reclaims safely once acquiredAtMs exceeds maxLockAgeMs.
+    let virtualNow = 1_700_000_000_000;
+    const nonLinuxReader: LockIncarnationReader = {
+      getBootId: () => undefined,
+      getProcessStartTicks: () => undefined,
+      isProcessAlive: () => true,
+      now: () => virtualNow,
+    };
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        acquiredAtMs: virtualNow,
+        token: "non-linux-holder",
+      }) + "\n",
+    );
+    chmodSync(lockPath, 0o600);
+
+    const nonLinuxStore = new DirectoryConsentStore({
+      configDir,
+      lockTimeoutMs: 40,
+      maxLockAgeMs: 5_000,
+      incarnationReader: nonLinuxReader,
+    });
+    expect(() => nonLinuxStore.revoke(grantLive.id)).toThrow(/Timed out waiting for consent store lock/);
+    expect(existsSync(lockPath)).toBe(true);
+
+    // Advance virtual clock past maxLockAgeMs -> lease expires and revocation succeeds!
+    virtualNow += 5_001;
+    expect(nonLinuxStore.revoke(grantLive.id)?.id).toBe(grantLive.id);
+    expect(captureStore.hasValidConsent("antigravity", targetA)).toBe(false);
+    expect(existsSync(lockPath)).toBe(false);
   });
 });
 

@@ -64,6 +64,15 @@ export const MAX_HYDRATION_REVISION_RETRIES = 3;
 export const MAX_HYDRATION_TOTAL_BYTES = 2 * 1024 * 1024;
 export const HYDRATION_TRUNCATION_MARKER = "[omitted: exceeded 2 MiB hydration limit]";
 export const TRUNCATED_TEXT_OMISSION_MARKER = "[omitted: truncated text unavailable]";
+const RESOLVED_TRUNCATED_OMISSION = Symbol("resolvedTruncatedOmission");
+
+function markResolvedTruncatedOmission(item: T3ThreadItem): T3ThreadItem {
+  return Object.assign({}, item, { [RESOLVED_TRUNCATED_OMISSION]: true });
+}
+
+function isResolvedTruncatedOmission(item: T3ThreadItem): boolean {
+  return (item as Record<symbol, unknown>)[RESOLVED_TRUNCATED_OMISSION] === true;
+}
 export const MAX_ACTIVE_HYDRATIONS = 64;
 const MAX_DIFF_HEADER_LENGTH = 4096;
 const MAX_DIFF_GIT_SPLIT_CANDIDATES = 16;
@@ -887,6 +896,13 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
   switch (item.type) {
     case "user_message":
     case "assistant_message": {
+      // Fail closed on truncated/incomplete chat messages: never publish raw partial text before
+      // hydration completes, because an env literal or secret split at the truncation boundary
+      // would miss exact-value masking and expose its prefix. Only adapter-constructed omission
+      // markers carrying the private RESOLVED_TRUNCATED_OMISSION symbol are emitted while truncated.
+      if (item.textTruncated === true && !isResolvedTruncatedOmission(item)) {
+        return;
+      }
       const text = item.text;
       if (!text?.trim() || (item.type === "assistant_message" && /^workspace ready\.?$/i.test(text.trim()))) {
         return;
@@ -993,12 +1009,19 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
     }
     case "subagent": {
       const title = nonEmptyString(item.title) ?? "Subagent";
-      const text = typeof item.text === "string" ? item.text.trim() : "";
-      if (referencesBlockedArtifact([title])) {
+      const explicitSummary = nonEmptyString(item.summary);
+      if (referencesBlockedArtifact([title, explicitSummary])) {
         return;
       }
+      // Never derive guest-visible summary or transcript from truncated subagent text: a secret
+      // split across the source truncation boundary would miss exact-value masking. When truncated,
+      // emit only independently supplied metadata and omit all text-derived fields.
+      const isTruncated = item.textTruncated === true;
+      const text = !isTruncated && typeof item.text === "string" ? item.text.trim() : "";
       const firstLine = text.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim();
-      const summary = firstLine ? (firstLine.length > 220 ? `${firstLine.slice(0, 217)}...` : firstLine) : title;
+      const summary = isTruncated
+        ? (explicitSummary ?? title)
+        : (firstLine ? (firstLine.length > 220 ? `${firstLine.slice(0, 217)}...` : firstLine) : (explicitSummary ?? title));
       const status =
         item.status === "completed" ? "done" : item.status === "failed" ? "failed" : "running";
       const parentChildId = nonEmptyString(item.parentChildId ?? item.parentSubagentId);
@@ -3219,12 +3242,12 @@ export class T3ThreadAdapter implements PublisherAdapter {
             };
           }
           return {
-            item: {
+            item: markResolvedTruncatedOmission({
               ...currentItem,
               text: TRUNCATED_TEXT_OMISSION_MARKER,
               textTruncated: true,
               nextTextOffset: null,
-            },
+            }),
             baseItem: currentItem,
             baseFingerprint: currentBaseFingerprint,
             terminallyTruncated: true,
@@ -3294,12 +3317,12 @@ export class T3ThreadAdapter implements PublisherAdapter {
         cappedHydrationFingerprints.delete(trackingKey);
         cappedHydrationFingerprints.set(trackingKey, currentBaseFingerprint);
         return {
-          item: {
+          item: markResolvedTruncatedOmission({
             ...withAdoptedMetadata(currentItem),
             text: HYDRATION_TRUNCATION_MARKER,
             textTruncated: true,
             nextTextOffset: null,
-          },
+          }),
           baseItem: currentItem,
           baseFingerprint: currentBaseFingerprint,
         };
@@ -4061,7 +4084,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           }
           const terminallyTruncated = isTextOnlyItemType(item.type) && item.textTruncated === true;
           const emittedItem = terminallyTruncated
-            ? { ...item, text: TRUNCATED_TEXT_OMISSION_MARKER, nextTextOffset: null }
+            ? markResolvedTruncatedOmission({ ...item, text: TRUNCATED_TEXT_OMISSION_MARKER, nextTextOffset: null })
             : item;
           validRawItems.push(item);
           evictedItems.delete(key);

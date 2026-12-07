@@ -3087,20 +3087,20 @@ describe("T3 thread adapter hardening", () => {
       }),
     ];
 
-    // Direct parseT3ThreadItems check: drops conflicting and blank identities, preserves item.threadId.
+    // Direct parseT3ThreadItems check: drops conflicting, blank, and truncated chat items; preserves item.threadId.
     const parsedDirect = parseT3ThreadItems(mixedItems);
     expect(parsedDirect.map((e) => e.id)).toEqual([
       "msg-outer-A",
       "msg-only-threadid-B",
       "msg-matching-A",
-      "msg-trunc-B",
     ]);
     expect(parsedDirect.find((e) => e.id === "msg-only-threadid-B")?.context).toEqual({
       threadId: "thread-B",
     });
 
     // reduceT3ThreadPage check: outer thread-A does NOT overwrite item.threadId === "thread-B",
-    // and foreign thread-B items are disambiguated by effective source thread ID.
+    // foreign thread-B items are disambiguated by effective source thread ID, and truncated chat
+    // items are withheld from updates while still reported in truncatedItemIds and pinning cursor.
     const reduced = reduceT3ThreadPage(
       { threadId: "thread-A", items: mixedItems, hasMore: false, nextPosition: 6 },
       undefined,
@@ -3110,8 +3110,9 @@ describe("T3 thread adapter hardening", () => {
       "msg-outer-A",
       "8:thread-B:msg-only-threadid-B",
       "msg-matching-A",
-      "8:thread-B:msg-trunc-B",
     ]);
+    expect(reduced.truncatedItemIds).toEqual(["msg-trunc-B"]);
+    expect(reduced.nextCursor.afterPosition).toBe(5);
     const reducedB = reduced.updates.find((u) => u.event.id === "8:thread-B:msg-only-threadid-B")!.event;
     expect(reducedB.context?.threadId).toBe("thread-B");
     expect(evaluateScope(reducedB, scopePinnedToA)).toEqual({
@@ -3129,8 +3130,9 @@ describe("T3 thread adapter hardening", () => {
       "msg-outer-A",
       "8:thread-B:msg-only-threadid-B",
       "msg-matching-A",
-      "8:thread-B:msg-trunc-B",
     ]);
+    expect(ingested.truncatedItemIds).toEqual(["msg-trunc-B"]);
+    expect(ingested.nextAfterPosition).toBe(5);
     expect(ingested.updates.find((e) => e.id === "8:thread-B:msg-only-threadid-B")?.context?.threadId).toBe(
       "thread-B",
     );
@@ -9718,8 +9720,9 @@ describe("Antigravity transcript adapter hardening", () => {
     expect(sameTsTruncatedPrefix.nextAfterPosition).toBe(6);
 
     // Page 2 (Astra exact scenario): same item X at position 5 arrives with later updatedAt,
-    // changed text, status="completed", and textTruncated=true. Must be accepted, reported in
-    // truncatedItemIds, and pin nextAfterPosition before position 5!
+    // changed text, status="completed", and textTruncated=true. Must be accepted for tracking,
+    // reported in truncatedItemIds, pin nextAfterPosition before position 5, and WITHHOLD partial
+    // chat text until the complete revision arrives!
     const page2 = ingest.ingestPage(
       {
         thread,
@@ -9739,9 +9742,7 @@ describe("Antigravity transcript adapter hardening", () => {
       },
       { threadId: thread.threadId },
     );
-    expect(page2.updates).toMatchObject([
-      { id: "item-x", kind: "message", text: "v2 edited answer prefix" },
-    ]);
+    expect(page2.updates).toEqual([]);
     expect(page2.truncatedItemIds).toEqual(["item-x"]);
     expect(page2.skipped).toBe(0);
     expect(page2.nextAfterPosition).toBe(4);
@@ -11375,7 +11376,8 @@ describe("Antigravity transcript adapter hardening", () => {
     expect(exactPrefix256.nextAfterPosition).toBe(6);
 
     // Regression: timestamp-free truncated revision (>256 chars, shorter than completed) differing
-    // at character 257 must NOT be falsely discarded as a stale replay; it must emit and pin cursor.
+    // at character 257 must NOT be falsely discarded as a stale replay; it must stay pending,
+    // report truncatedItemIds, pin cursor, and withhold partial text until the full revision arrives.
     const page2 = ingest.ingestPage(
       {
         thread,
@@ -11395,9 +11397,7 @@ describe("Antigravity transcript adapter hardening", () => {
       },
       { threadId: thread.threadId },
     );
-    expect(page2.updates).toMatchObject([
-      { id: "item-long", kind: "message", text: editedTruncatedText },
-    ]);
+    expect(page2.updates).toEqual([]);
     expect(page2.truncatedItemIds).toEqual(["item-long"]);
     expect(page2.skipped).toBe(0);
     expect(page2.nextAfterPosition).toBe(4);
@@ -11495,12 +11495,35 @@ describe("Antigravity transcript adapter hardening", () => {
       },
       { threadId: sameTsThread.threadId },
     );
-    expect(sameTsPage2.updates).toMatchObject([
-      { id: "item-same-ts", kind: "message", text: editedTruncatedText },
-    ]);
+    expect(sameTsPage2.updates).toEqual([]);
     expect(sameTsPage2.truncatedItemIds).toEqual(["item-same-ts"]);
     expect(sameTsPage2.skipped).toBe(0);
     expect(sameTsPage2.nextAfterPosition).toBe(9);
+
+    const sameTsPage3 = ingest.ingestPage(
+      {
+        thread: sameTsThread,
+        items: [
+          threadItem(10, {
+            itemId: "item-same-ts",
+            type: "assistant_message",
+            status: "completed",
+            text: editedFullText,
+            textTruncated: false,
+            nextTextOffset: null,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 10,
+      },
+      { threadId: sameTsThread.threadId },
+    );
+    expect(sameTsPage3.updates).toMatchObject([
+      { id: "item-same-ts", kind: "message", text: editedFullText },
+    ]);
+    expect(sameTsPage3.truncatedItemIds).toEqual([]);
+    expect(sameTsPage3.nextAfterPosition).toBe(10);
   });
 
   test("T3IngestState ignores older running revision after a completed item in the same page and commits staged state atomically", () => {
@@ -13781,7 +13804,8 @@ describe("Antigravity transcript adapter hardening", () => {
     expect(p2Short.skipped).toBe(1);
     expect(p2Short.nextAfterPosition).toBe(1);
 
-    // Genuine edit at char 300 (same timestamp, 400-char truncated) MUST still update cleanly and pin cursor to 0.
+    // Genuine edit at char 300 (same timestamp, 400-char truncated) MUST stay pending, pin cursor
+    // to 0, report truncatedItemIds, and withhold partial text until the full revision arrives.
     const p3Edit = ingest.ingestPage(
       {
         thread,
@@ -13801,9 +13825,7 @@ describe("Antigravity transcript adapter hardening", () => {
       },
       { threadId: thread.threadId },
     );
-    expect(p3Edit.updates).toMatchObject([
-      { id: "msg-800", kind: "message", text: editedAt300Truncated },
-    ]);
+    expect(p3Edit.updates).toEqual([]);
     expect(p3Edit.truncatedItemIds).toEqual(["msg-800"]);
     expect(p3Edit.skipped).toBe(0);
     expect(p3Edit.nextAfterPosition).toBe(0);
@@ -13896,10 +13918,33 @@ describe("Antigravity transcript adapter hardening", () => {
       r2Replay.nextCursor,
       { threadId: "synthetic-reduce-800" },
     );
-    expect(r3Edit.updates).toMatchObject([
-      { event: { id: "msg-800", kind: "message", text: editedAt300Truncated } },
-    ]);
+    expect(r3Edit.updates).toEqual([]);
+    expect(r3Edit.truncatedItemIds).toEqual(["msg-800"]);
+    expect(r3Edit.skipped).toBe(0);
     expect(r3Edit.nextCursor.afterPosition).toBe(0);
+    const r4Complete = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: editedAt300Full,
+            textTruncated: false,
+            nextTextOffset: null,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      r3Edit.nextCursor,
+      { threadId: "synthetic-reduce-800" },
+    );
+    expect(r4Complete.updates).toMatchObject([
+      { event: { id: "msg-800", kind: "message", text: editedAt300Full } },
+    ]);
+    expect(r4Complete.nextCursor.afterPosition).toBe(1);
 
     // 3. T3ThreadAdapter (poll mode): 400-char truncated replay of 800-char completed answer neither
     //    triggers continuation hydration nor emits an update nor rewinds cursor; genuine edit at
@@ -14067,13 +14112,36 @@ describe("Antigravity transcript adapter hardening", () => {
       rc1.nextCursor,
       { threadId: "synthetic-reduce-compacted-800" },
     );
-    expect(rc2Edit.updates).toMatchObject([
-      { event: { id: "msg-800", kind: "message", text: editedAt300Truncated } },
-    ]);
+    expect(rc2Edit.updates).toEqual([]);
+    expect(rc2Edit.truncatedItemIds).toEqual(["msg-800"]);
     expect(rc2Edit.skipped).toBe(0);
     expect(rc2Edit.nextCursor.afterPosition).toBe(0);
+    const rc3Complete = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: editedAt300Full,
+            textTruncated: false,
+            nextTextOffset: null,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      rc2Edit.nextCursor,
+      { threadId: "synthetic-reduce-compacted-800" },
+    );
+    expect(rc3Complete.updates).toMatchObject([
+      { event: { id: "msg-800", kind: "message", text: editedAt300Full } },
+    ]);
+    expect(rc3Complete.nextCursor.afterPosition).toBe(5);
 
-    // 4b. T3IngestState: force compaction, then verify edit at char 300 is emitted cleanly.
+    // 4b. T3IngestState: force compaction, then verify edit at char 300 pins cursor while withholding
+    //     truncated text and emits cleanly once the full revision arrives.
     const compactIngest = new T3IngestState();
     const compactIngestThread = { threadId: "synthetic-ingest-compacted-800" };
     const ci1 = compactIngest.ingestPage(
@@ -14115,12 +14183,34 @@ describe("Antigravity transcript adapter hardening", () => {
       },
       { threadId: compactIngestThread.threadId },
     );
-    expect(ci2Edit.updates).toMatchObject([
-      { id: "msg-800", kind: "message", text: editedAt300Truncated },
-    ]);
+    expect(ci2Edit.updates).toEqual([]);
     expect(ci2Edit.truncatedItemIds).toEqual(["msg-800"]);
     expect(ci2Edit.skipped).toBe(0);
     expect(ci2Edit.nextAfterPosition).toBe(0);
+    const ci3Complete = compactIngest.ingestPage(
+      {
+        thread: compactIngestThread,
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: editedAt300Full,
+            textTruncated: false,
+            nextTextOffset: null,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: compactIngestThread.threadId },
+    );
+    expect(ci3Complete.updates).toMatchObject([
+      { id: "msg-800", kind: "message", text: editedAt300Full },
+    ]);
+    expect(ci3Complete.truncatedItemIds).toEqual([]);
+    expect(ci3Complete.nextAfterPosition).toBe(5);
 
     // 4c. T3ThreadAdapter (poll mode): force compaction of msg-800; an unchanged 400-char truncated
     //     replay resolves its full revision via continuation and suppresses without emitting or
@@ -19334,5 +19424,343 @@ describe("Antigravity transcript adapter hardening", () => {
     const [contSession] = await contAdapter.discoverSessions();
     await expect(contAdapter.readHistory(contSession!)).rejects.toThrow(/Invalid item in t3_thread_read/);
     expect(contCalls).toBe(1);
+  });
+
+  test("Astra PR25 Finding 1: T3 push ingest withholds truncated chat text so split workspace .env literals never reach guests", async () => {
+    const splitSecretPrefix = "SYNTH_PUSH_SPLIT_ENV_";
+    const splitSecretSuffix = "SECRET_884422";
+    const fullSecret = `${splitSecretPrefix}${splitSecretSuffix}`;
+    const thread = { threadId: "synthetic-push-split-env" };
+
+    // 1. Standalone T3IngestState + reduceT3ThreadPage + parseT3ThreadItems withhold truncated chat text.
+    const truncatedItem = threadItem(4, {
+      itemId: "msg-split-1",
+      type: "assistant_message",
+      status: "completed",
+      text: `Loaded key ${splitSecretPrefix}`,
+      textTruncated: true,
+      nextTextOffset: `Loaded key ${splitSecretPrefix}`.length,
+      updatedAt: "2026-12-08T01:00:00.000Z",
+    });
+    const completeItem = threadItem(4, {
+      itemId: "msg-split-1",
+      type: "assistant_message",
+      status: "completed",
+      text: `Loaded key ${fullSecret} successfully`,
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:00:00.000Z",
+    });
+    expect(parseT3ThreadItems([truncatedItem])).toEqual([]);
+
+    const reducedTrunc = reduceT3ThreadPage(
+      { threadId: thread.threadId, items: [truncatedItem], hasMore: false, nextPosition: 4 },
+      undefined,
+      { threadId: thread.threadId },
+    );
+    expect(reducedTrunc.updates).toEqual([]);
+    expect(reducedTrunc.truncatedItemIds).toEqual(["msg-split-1"]);
+    expect(reducedTrunc.nextCursor.afterPosition).toBe(3);
+
+    const reducedFull = reduceT3ThreadPage(
+      { threadId: thread.threadId, items: [completeItem], hasMore: false, nextPosition: 4 },
+      reducedTrunc.nextCursor,
+      { threadId: thread.threadId },
+    );
+    expect(reducedFull.updates).toHaveLength(1);
+    expect(reducedFull.truncatedItemIds).toEqual([]);
+    expect(reducedFull.nextCursor.afterPosition).toBe(4);
+
+    // 2. End-to-end through PeekfeedSidecarServer /api/host/ingest/t3 with envLiterals masking.
+    const session = new SharedStreamSession({
+      title: "T3 push split-secret guard",
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      envLiterals: [fullSecret],
+    });
+    const sidecar = new PeekfeedSidecarServer({ session, t3ThreadId: thread.threadId });
+    const { localUrl } = await sidecar.start();
+    try {
+      const headers = {
+        Authorization: `Bearer ${sidecar.hostToken}`,
+        "Content-Type": "application/json",
+      };
+      const knockRes = await fetch(`${localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "Split secret guest" }),
+      });
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+      const postTrunc = await fetch(`${localUrl}/api/host/ingest/t3`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          thread,
+          items: [truncatedItem],
+          hasMore: false,
+          nextPosition: 4,
+        }),
+      });
+      expect(postTrunc.status).toBe(200);
+      expect(await postTrunc.json()).toEqual({
+        threadId: thread.threadId,
+        accepted: 0,
+        skipped: 0,
+        dropped: 0,
+        nextAfterPosition: 3,
+        hasMore: false,
+        truncatedItemIds: ["msg-split-1"],
+        runningItemIds: [],
+      });
+
+      const midEventsRes = await fetch(`${localUrl}/api/stream/events`, {
+        headers: { Authorization: `Bearer ${guestToken}` },
+      });
+      const midPayload = await midEventsRes.text();
+      expect(midPayload).not.toContain(splitSecretPrefix);
+      expect(midPayload).not.toContain(fullSecret);
+      expect(JSON.parse(midPayload).events).toEqual([]);
+
+      // Complete revision arrives -> full secret is masked cleanly and cursor advances.
+      const postComplete = await fetch(`${localUrl}/api/host/ingest/t3`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          thread,
+          items: [completeItem],
+          hasMore: false,
+          nextPosition: 4,
+        }),
+      });
+      expect(postComplete.status).toBe(200);
+      expect(await postComplete.json()).toEqual({
+        threadId: thread.threadId,
+        accepted: 1,
+        skipped: 0,
+        dropped: 0,
+        nextAfterPosition: 4,
+        hasMore: false,
+        truncatedItemIds: [],
+        runningItemIds: [],
+      });
+
+      const finalEventsRes = await fetch(`${localUrl}/api/stream/events`, {
+        headers: { Authorization: `Bearer ${guestToken}` },
+      });
+      const finalBody = await finalEventsRes.text();
+      expect(finalBody).toContain("[REDACTED:ENV]");
+      expect(finalBody).not.toContain(splitSecretPrefix);
+      expect(finalBody).not.toContain(splitSecretSuffix);
+      expect(finalBody).not.toContain(fullSecret);
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("Astra PR25 Finding 2: truncated running and completed subagent items never derive summary or transcript from partial text", async () => {
+    const splitPrefix = "SYNTH_SUBAGENT_SPLIT_";
+    const splitSuffix = "TOKEN_551199";
+    const fullSecret = `${splitPrefix}${splitSuffix}`;
+    const thread = { threadId: "synthetic-subagent-trunc-guard" };
+
+    const runningTruncSubagent = threadItem(1, {
+      itemId: "sub-run-1",
+      type: "subagent",
+      subagentId: "node:run-1",
+      runId: "run:1",
+      title: "Codebase Researcher",
+      status: "running",
+      text: `Found value ${splitPrefix}`,
+      textTruncated: true,
+      nextTextOffset: `Found value ${splitPrefix}`.length,
+      updatedAt: "2026-12-08T01:05:00.000Z",
+    });
+    const completedTruncSubagent = threadItem(2, {
+      itemId: "sub-done-2",
+      type: "subagent",
+      subagentId: "node:done-2",
+      runId: "run:1",
+      title: "Security Reviewer",
+      summary: "Review complete",
+      status: "completed",
+      text: `Secret prefix ${splitPrefix}`,
+      textTruncated: true,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:05:01.000Z",
+    });
+    const completedTruncNoSummary = threadItem(3, {
+      itemId: "sub-done-3",
+      type: "subagent",
+      subagentId: "node:done-3",
+      runId: "run:1",
+      title: "Fallback Metadata Subagent",
+      status: "completed",
+      text: `Leaked line ${splitPrefix}`,
+      textTruncated: true,
+      nextTextOffset: `Leaked line ${splitPrefix}`.length,
+      updatedAt: "2026-12-08T01:05:02.000Z",
+    });
+    const completedFullSubagent = threadItem(1, {
+      itemId: "sub-run-1",
+      type: "subagent",
+      subagentId: "node:run-1",
+      runId: "run:1",
+      title: "Codebase Researcher",
+      status: "completed",
+      text: `Found value ${fullSecret} in synthetic test\nSecond line details`,
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:05:10.000Z",
+    });
+
+    // 1. Direct parseT3ThreadItems emits ONLY independently supplied metadata for truncated subagents.
+    const parsedTrunc = parseT3ThreadItems([
+      runningTruncSubagent,
+      completedTruncSubagent,
+      completedTruncNoSummary,
+    ]);
+    expect(parsedTrunc).toHaveLength(3);
+    expect(parsedTrunc[0]).toMatchObject({
+      kind: "subagent_event",
+      title: "Codebase Researcher",
+      status: "running",
+      summary: "Codebase Researcher",
+    });
+    expect((parsedTrunc[0] as { rawTranscript?: string }).rawTranscript).toBeUndefined();
+    expect(parsedTrunc[1]).toMatchObject({
+      kind: "subagent_event",
+      title: "Security Reviewer",
+      status: "done",
+      summary: "Review complete",
+    });
+    expect((parsedTrunc[1] as { rawTranscript?: string }).rawTranscript).toBeUndefined();
+    expect(parsedTrunc[2]).toMatchObject({
+      kind: "subagent_event",
+      title: "Fallback Metadata Subagent",
+      status: "done",
+      summary: "Fallback Metadata Subagent",
+    });
+    expect((parsedTrunc[2] as { rawTranscript?: string }).rawTranscript).toBeUndefined();
+    expect(JSON.stringify(parsedTrunc)).not.toContain(splitPrefix);
+
+    // 2. T3IngestState + SharedStreamSession projection (both collapsed AND expanded subagent logs).
+    for (const includeSubagentLogs of [false, true]) {
+      const ingest = new T3IngestState();
+      const session = new SharedStreamSession({
+        title: `Subagent truncation (${includeSubagentLogs ? "expanded" : "collapsed"})`,
+        publisher: { kind: "custom" },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { level: "activity_plus_chat", includeSubagentLogs },
+        envLiterals: [fullSecret],
+      });
+
+      const page1 = ingest.ingestPage(
+        {
+          thread,
+          items: [runningTruncSubagent, completedTruncSubagent, completedTruncNoSummary],
+          hasMore: false,
+          nextPosition: 3,
+        },
+        { threadId: thread.threadId },
+      );
+      expect(page1.nextAfterPosition).toBe(0); // pinned by running subagent at pos 1
+      for (const ev of page1.updates) {
+        session.ingest(ev);
+      }
+
+      const midEvents = session.getHostPreviewEvents();
+      expect(midEvents).toHaveLength(3);
+      const midJson = JSON.stringify({
+        events: midEvents,
+        subagents: session.getHostPreviewStatus().subagents,
+      });
+      expect(midJson).toContain("Codebase Researcher");
+      expect(midJson).toContain("Review complete");
+      expect(midJson).toContain("Fallback Metadata Subagent");
+      expect(midJson).not.toContain(splitPrefix);
+      expect(midJson).not.toContain(fullSecret);
+
+      // Running subagent completes with full untruncated text -> emitted and redacted cleanly.
+      const page2 = ingest.ingestPage(
+        {
+          thread,
+          items: [completedFullSubagent],
+          hasMore: false,
+          nextPosition: 3,
+        },
+        { threadId: thread.threadId },
+      );
+      expect(page2.updates).toHaveLength(1);
+      expect(page2.nextAfterPosition).toBe(3);
+      for (const ev of page2.updates) {
+        session.ingest(ev);
+      }
+      const finalEvents = session.getHostPreviewEvents();
+      const finalJson = JSON.stringify(finalEvents);
+      expect(finalJson).toContain("[REDACTED:ENV]");
+      expect(finalJson).not.toContain(splitPrefix);
+      expect(finalJson).not.toContain(splitSuffix);
+      expect(finalJson).not.toContain(fullSecret);
+    }
+
+    // 3. T3ThreadAdapter poll mode (watch): running + completed truncated subagents emit metadata only,
+    //    then full completion emits redacted summary/transcript.
+    let pollStep = 0;
+    const adapter = new T3ThreadAdapter({
+      threadId: thread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        pollStep += 1;
+        if (pollStep === 1) {
+          return {
+            thread,
+            items: [],
+            hasMore: false,
+            nextPosition: 0,
+          };
+        }
+        if (pollStep === 2) {
+          return {
+            thread,
+            items: [runningTruncSubagent, completedTruncSubagent],
+            hasMore: false,
+            nextPosition: 2,
+          };
+        }
+        return {
+          thread,
+          items: [completedFullSubagent, completedTruncSubagent],
+          hasMore: false,
+          nextPosition: 2,
+        };
+      },
+    });
+    const [sessionDesc] = await adapter.discoverSessions();
+    const pollStream = new SharedStreamSession({
+      title: "T3 poll subagent truncation",
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+      envLiterals: [fullSecret],
+    });
+    const emitted: RawAgentEvent[] = [];
+    const stop = await adapter.watch(sessionDesc!, (ev) => {
+      emitted.push(ev);
+      pollStream.ingest(ev);
+    });
+    try {
+      await until(() => emitted.length >= 3, 2000);
+    } finally {
+      stop();
+    }
+    const pollGuestJson = JSON.stringify(pollStream.getHostPreviewEvents());
+    expect(pollGuestJson).toContain("[REDACTED:ENV]");
+    expect(pollGuestJson).not.toContain(splitPrefix);
+    expect(pollGuestJson).not.toContain(splitSuffix);
+    expect(pollGuestJson).not.toContain(fullSecret);
+    // First two emitted events (while truncated) had zero secret prefix bytes even before redaction.
+    expect(JSON.stringify(emitted.slice(0, 2))).not.toContain(splitPrefix);
   });
 });

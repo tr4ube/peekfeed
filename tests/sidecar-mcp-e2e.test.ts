@@ -53,7 +53,12 @@ describe("Host push ingest", () => {
       const completed = {
         ...running,
         items: [
-          { ...running.items[0], status: "completed", text: "Finished", textTruncated: false },
+          {
+            ...running.items[0],
+            status: "completed",
+            text: `Finished using ${secret} in ${home}/workspace/src/index.ts`,
+            textTruncated: false,
+          },
           { ...running.items[1], status: "completed" },
         ],
       };
@@ -65,11 +70,14 @@ describe("Host push ingest", () => {
       });
       const { guestToken } = await knock.json();
       expect(typeof guestToken).toBe("string");
+      // Truncated assistant_message is withheld while textTruncated: true; only non-truncated tool emits.
       expect(await post({ payload: { result: { structuredContent: running } } }, " ".repeat(600 * 1024))).toEqual({
-        threadId: thread.threadId, accepted: 2, skipped: 0, dropped: 0, nextAfterPosition: 1,
+        threadId: thread.threadId, accepted: 1, skipped: 0, dropped: 0, nextAfterPosition: 1,
         hasMore: false, truncatedItemIds: ["reply"], runningItemIds: ["reply", "tool"],
       });
-      expect(await post(running)).toMatchObject({ accepted: 0, skipped: 2, dropped: 0, nextAfterPosition: 1 });
+      expect(await post(running)).toMatchObject({ accepted: 0, skipped: 1, dropped: 0, nextAfterPosition: 1 });
+      const midEvents = await new RemoteHttpStreamClient(localUrl, guestToken).getRecentEvents();
+      expect(midEvents.map((event) => event.id)).toEqual(["16:thread:synthetic:tool"]);
       expect(await post(completed)).toMatchObject({
         accepted: 1, skipped: 1, dropped: 0, nextAfterPosition: 3, truncatedItemIds: [], runningItemIds: [],
       });
@@ -78,7 +86,6 @@ describe("Host push ingest", () => {
       const events = await new RemoteHttpStreamClient(localUrl, guestToken).getRecentEvents();
       const guestPayload = JSON.stringify(events);
       expect(events.map((event) => event.id)).toEqual([
-        "16:thread:synthetic:reply",
         "16:thread:synthetic:tool",
         "16:thread:synthetic:reply",
       ]);
