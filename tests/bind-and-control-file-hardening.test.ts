@@ -93,26 +93,95 @@ describe("bind.ts hardening", () => {
       }
     });
 
-    test("real execution after a properly closed $'...' still binds", () => {
-      const executableCommands = [
+    test("compound, conditional, short-circuited, and multi-command shell chains are rejected", () => {
+      const rejectedCommands = [
+        // Short-circuited / conditional branches where echo never executes.
+        `false && echo ${nonce}`,
+        `true || echo ${nonce}`,
+        `if false; then echo ${nonce}; fi`,
+        `if false; then\n  echo ${nonce}\nfi`,
+        `while false; do echo ${nonce}; done`,
+        `case a in b) echo ${nonce};; esac`,
+        `f() { echo ${nonce}; }`,
+        // Compound chains, pipelines, subshells, backgrounding, redirections, extra args.
+        `true && echo ${nonce}`,
+        `cd /repo && echo ${nonce}`,
+        `true; echo ${nonce}`,
+        `exit 0; echo ${nonce}`,
+        `exit 0\necho ${nonce}`,
+        `echo ${nonce} | cat`,
+        `echo ${nonce} && true`,
+        `echo ${nonce}; true`,
+        `sleep 1 & echo ${nonce}`,
+        `(echo ${nonce})`,
+        `$(echo ${nonce})`,
+        `\`echo ${nonce}\``,
+        `echo ${nonce} > /dev/null`,
+        `echo ${nonce} extra`,
+        `echo ${nonce}#attached`,
         `printf $'foo\\\\'; echo ${nonce}`,
         `printf $'foo\\'bar' && echo ${nonce}`,
         `printf $'a\\\r\n'; echo ${nonce}`,
-        `printf $'<<'; echo ${nonce}`,
-        `printf $'"'; echo ${nonce}`,
-        `echo "$'"; echo ${nonce}`,
-        // Plain POSIX single-quoted strings keep literal backslash semantics.
-        `echo 'a\\'; echo ${nonce}`,
-        // Escaped dollar before single quote is literal `$` + plain single quote.
-        `echo \\$'a\\'; echo ${nonce}`,
+        `echo '<<'; echo ${nonce}`,
       ];
-      for (const command of executableCommands) {
-        expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(true);
+      for (const command of rejectedCommands) {
+        expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
+        expect(
+          isStructuredBindExecutionLine(
+            codexToolCall("function_call", "shell", { command: ["bash", "-lc", command] }),
+            "codex",
+            nonce,
+          ),
+        ).toBe(false);
+        expect(
+          isStructuredBindExecutionLine(
+            line({
+              type: "PLANNER_RESPONSE",
+              tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify(command) } }],
+            }),
+            "antigravity",
+            nonce,
+          ),
+        ).toBe(false);
       }
+    });
+
+    test("standalone echo and printf bind commands (with benign whitespace/comments/LF continuation) still bind", () => {
+      const standaloneCommands = [
+        `echo ${nonce}`,
+        `echo '${nonce}'`,
+        `echo "${nonce}"`,
+        `/bin/echo ${nonce}`,
+        `/usr/bin/echo '${nonce}'`,
+        `  echo ${nonce}  `,
+        `  echo "${nonce}"   # trailing bind comment`,
+        `# leading comment\necho ${nonce}\n`,
+        `echo \\\n${nonce}`,
+        `printf '%s\\n' ${nonce}`,
+        `printf "%s\\n" "${nonce}"`,
+        `printf '%s' '${nonce}'`,
+        `/usr/bin/printf '%s\\n' ${nonce}`,
+      ];
+      for (const command of standaloneCommands) {
+        expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(true);
+        expect(
+          isStructuredBindExecutionLine(
+            codexToolCall("function_call", "shell", { command: ["bash", "-lc", command] }),
+            "codex",
+            nonce,
+          ),
+        ).toBe(true);
+      }
+      // Direct argv for echo and printf.
+      expect(isStructuredBindExecutionLine(claudeToolUse(["echo", nonce]), "claude", nonce)).toBe(true);
+      expect(isStructuredBindExecutionLine(claudeToolUse(["/bin/echo", nonce]), "claude", nonce)).toBe(true);
+      expect(isStructuredBindExecutionLine(claudeToolUse(["printf", "%s\\n", nonce]), "claude", nonce)).toBe(true);
+      expect(isStructuredBindExecutionLine(claudeToolUse(["printf", "%s", nonce]), "claude", nonce)).toBe(true);
+      expect(isStructuredBindExecutionLine(claudeToolUse(["printf", "%s\\n", nonce, "extra"]), "claude", nonce)).toBe(false);
     });
   });
 
-  describe("shell tool-name allowlists for Claude and Codex", () => {
+  describe("shell tool-name allowlists and per-tool argument schemas", () => {
     test("Claude rejects non-shell and unnamed tool_use blocks even when input has command/cmd", () => {
       for (const name of ["Read", "Write", "Edit", "mcp__notes__save", "Task", "", 42, null]) {
         expect(
@@ -130,14 +199,28 @@ describe("bind.ts hardening", () => {
       ).toBe(false);
     });
 
-    test("Claude accepts Bash and shell tool_use blocks (case-insensitive)", () => {
+    test("Claude Bash/Shell accepts ONLY input.command and rejects unused sibling input.cmd", () => {
       for (const name of ["Bash", "bash", "BASH", "Shell", "shell"]) {
         expect(
           isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`, { name, key: "command" }), "claude", nonce),
         ).toBe(true);
+        // Unused `cmd` alone must be rejected.
         expect(
           isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`, { name, key: "cmd" }), "claude", nonce),
-        ).toBe(true);
+        ).toBe(false);
+        // Unrelated `command` paired with unused `cmd` containing the nonce must be rejected.
+        expect(
+          isStructuredBindExecutionLine(
+            line({
+              type: "assistant",
+              message: {
+                content: [{ type: "tool_use", id: "tu-sibling", name, input: { command: "ls", cmd: `echo ${nonce}` } }],
+              },
+            }),
+            "claude",
+            nonce,
+          ),
+        ).toBe(false);
       }
     });
 
@@ -162,18 +245,108 @@ describe("bind.ts hardening", () => {
       }
     });
 
-    test("Codex accepts shell-specific function_call / custom_tool_call names and shell record types", () => {
+    test("Codex enforces exact per-tool argument schemas and rejects unused sibling fields", () => {
+      const schemaCases: Array<{
+        name: string;
+        validArgs: Record<string, unknown>[];
+        invalidArgs: Record<string, unknown>[];
+      }> = [
+        {
+          name: "exec_command",
+          validArgs: [{ cmd: `echo ${nonce}` }],
+          invalidArgs: [
+            { command: `echo ${nonce}` },
+            { cmd: "ls", command: `echo ${nonce}` },
+            { cmd: ["echo", nonce] },
+          ],
+        },
+        {
+          name: "shell_command",
+          validArgs: [{ command: `echo ${nonce}` }],
+          invalidArgs: [
+            { cmd: `echo ${nonce}` },
+            { command: "ls", cmd: `echo ${nonce}` },
+            { command: ["echo", nonce] },
+          ],
+        },
+        {
+          name: "shell",
+          validArgs: [
+            { command: `echo ${nonce}` },
+            { command: ["bash", "-lc", `echo ${nonce}`] },
+            { command: ["echo", nonce] },
+          ],
+          invalidArgs: [
+            { cmd: `echo ${nonce}` },
+            { command: ["ls"], cmd: `echo ${nonce}` },
+          ],
+        },
+        {
+          name: "local_shell",
+          validArgs: [
+            { command: `echo ${nonce}` },
+            { command: ["bash", "-lc", `echo ${nonce}`] },
+          ],
+          invalidArgs: [
+            { cmd: `echo ${nonce}` },
+            { command: "ls", cmd: `echo ${nonce}` },
+          ],
+        },
+        {
+          name: "container.exec",
+          validArgs: [
+            { cmd: `echo ${nonce}` },
+            { cmd: ["bash", "-lc", `echo ${nonce}`] },
+          ],
+          invalidArgs: [
+            { command: `echo ${nonce}` },
+            { cmd: ["ls"], command: `echo ${nonce}` },
+          ],
+        },
+        {
+          name: "bash",
+          validArgs: [{ command: `echo ${nonce}` }],
+          invalidArgs: [
+            { cmd: `echo ${nonce}` },
+            { command: "ls", cmd: `echo ${nonce}` },
+          ],
+        },
+      ];
+
       for (const callType of ["function_call", "custom_tool_call"] as const) {
-        for (const name of ["shell", "shell_command", "exec_command", "local_shell", "container.exec", "bash", "Shell"]) {
-          expect(
-            isStructuredBindExecutionLine(
-              codexToolCall(callType, name, { command: `echo ${nonce}` }),
-              "codex",
-              nonce,
-            ),
-          ).toBe(true);
+        for (const tc of schemaCases) {
+          for (const valid of tc.validArgs) {
+            expect(isStructuredBindExecutionLine(codexToolCall(callType, tc.name, valid), "codex", nonce)).toBe(true);
+          }
+          for (const invalid of tc.invalidArgs) {
+            expect(isStructuredBindExecutionLine(codexToolCall(callType, tc.name, invalid), "codex", nonce)).toBe(false);
+          }
         }
       }
+
+      // function_call ignores `input`; custom_tool_call ignores `arguments`.
+      expect(
+        isStructuredBindExecutionLine(
+          line({
+            type: "response_item",
+            payload: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: "ls" }), input: { cmd: `echo ${nonce}` } },
+          }),
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        isStructuredBindExecutionLine(
+          line({
+            type: "response_item",
+            payload: { type: "custom_tool_call", name: "exec_command", input: { cmd: "ls" }, arguments: JSON.stringify({ cmd: `echo ${nonce}` }) },
+          }),
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // local_shell_call accepts action.command (exec only), rejects action.cmd and non-exec actions.
       expect(
         isStructuredBindExecutionLine(
           line({
@@ -187,6 +360,28 @@ describe("bind.ts hardening", () => {
       expect(
         isStructuredBindExecutionLine(
           line({
+            type: "response_item",
+            payload: { type: "local_shell_call", action: { type: "exec", command: ["ls"], cmd: `echo ${nonce}` } },
+          }),
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        isStructuredBindExecutionLine(
+          line({
+            type: "response_item",
+            payload: { type: "local_shell_call", action: { type: "noop", command: ["bash", "-lc", `echo ${nonce}`] } },
+          }),
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // exec_command_begin accepts payload.command only, rejects payload.cmd.
+      expect(
+        isStructuredBindExecutionLine(
+          line({
             type: "event_msg",
             payload: { type: "exec_command_begin", command: ["bash", "-lc", `echo ${nonce}`] },
           }),
@@ -194,6 +389,43 @@ describe("bind.ts hardening", () => {
           nonce,
         ),
       ).toBe(true);
+      expect(
+        isStructuredBindExecutionLine(
+          line({
+            type: "event_msg",
+            payload: { type: "exec_command_begin", command: ["ls"], cmd: `echo ${nonce}` },
+          }),
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+    });
+
+    test("Antigravity run_command accepts ONLY CommandLine and Generic tool_call accepts ONLY command", () => {
+      const agLine = (args: Record<string, unknown>) =>
+        line({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args }] });
+
+      expect(isStructuredBindExecutionLine(agLine({ CommandLine: JSON.stringify(`echo ${nonce}`) }), "antigravity", nonce)).toBe(true);
+      expect(isStructuredBindExecutionLine(agLine({ CommandLine: `echo ${nonce}` }), "antigravity", nonce)).toBe(true);
+      expect(
+        isStructuredBindExecutionLine(
+          agLine({ CommandLine: JSON.stringify("ls"), command: JSON.stringify(`echo ${nonce}`), cmd: `echo ${nonce}` }),
+          "antigravity",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(isStructuredBindExecutionLine(agLine({ command: `echo ${nonce}` }), "antigravity", nonce)).toBe(false);
+      expect(isStructuredBindExecutionLine(agLine({ cmd: `echo ${nonce}` }), "antigravity", nonce)).toBe(false);
+
+      expect(
+        isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", command: `echo ${nonce}` }), "generic", nonce),
+      ).toBe(true);
+      expect(
+        isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", command: "ls", cmd: `echo ${nonce}` }), "generic", nonce),
+      ).toBe(false);
+      expect(
+        isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", cmd: `echo ${nonce}` }), "generic", nonce),
+      ).toBe(false);
     });
   });
 });
@@ -523,6 +755,320 @@ describe("control-file.ts hardening", () => {
     expect(statSync(movedDir).mode & 0o777).toBe(0o700);
     expect(openedFd).toBeDefined();
     expect(closedFds).toEqual([openedFd!]);
+  });
+
+  describe("POSIX ancestor ownership/permission policy and publication-time directory swap races", () => {
+    test("POSIX rejects group/world-writable non-sticky ancestors, non-root sticky ancestors, and foreign-uid ancestors", () => {
+      if (process.platform === "win32") return;
+      const myUid = typeof process.getuid === "function" ? process.getuid() : 1000;
+
+      // 1. Group-writable (0775), world-writable (0777), and non-root sticky (1777) ancestors all fail closed.
+      for (const [label, badMode] of [
+        ["group-writable-0775", 0o775],
+        ["world-writable-0777", 0o777],
+        ...(myUid !== 0 ? ([["non-root-sticky-1777", 0o1777]] as const) : []),
+      ] as const) {
+        const badParent = join(root, `bad-ancestor-${label}`);
+        mkdirSync(badParent, { mode: 0o755 });
+        chmodSync(badParent, badMode);
+        const ctlDir = join(badParent, "peekfeed");
+        const ctlPath = join(ctlDir, "launcher.json");
+
+        expect(() => ensurePrivateDirNoSymlink(ctlDir)).toThrow(/group\/world-writable control ancestor/i);
+        expect(() => writeLauncherControlFile(ctlPath, makeRecord())).toThrow(/group\/world-writable control ancestor/i);
+        expect(existsSync(ctlDir)).toBe(false);
+        expect(existsSync(ctlPath)).toBe(false);
+        expect(readLauncherControlFile(ctlPath)).toBeUndefined();
+      }
+
+      // 2. Group/world-writable target control directory itself is refused without creating staging files.
+      const writableTarget = join(root, "writable-target-dir");
+      mkdirSync(writableTarget, { mode: 0o755 });
+      chmodSync(writableTarget, 0o775);
+      expect(() => ensurePrivateDirNoSymlink(writableTarget)).toThrow(/group\/world-writable control directory/i);
+      expect(() => writeLauncherControlFile(join(writableTarget, "launcher.json"), makeRecord())).toThrow(
+        /group\/world-writable control directory/i,
+      );
+      expect(readdirSync(writableTarget)).toEqual([]);
+
+      // 3. Mocked root-owned non-sticky world-writable ancestor (uid=0, mode=0777) fails closed,
+      // while root-owned sticky ancestor (uid=0, mode=1777, like /tmp) succeeds.
+      const simulatedParent = join(root, "sim-root-parent");
+      mkdirSync(simulatedParent, { mode: 0o755 });
+      chmodSync(simulatedParent, 0o755);
+      const makeOverriddenLstat = (target: string, overrides: { uid?: number; mode?: number }): typeof lstatSync =>
+        ((p: Parameters<typeof lstatSync>[0], opts?: Parameters<typeof lstatSync>[1]) => {
+          const st = lstatSync(p, opts as undefined);
+          if (String(p) !== target) return st;
+          return Object.assign(Object.create(Object.getPrototypeOf(st)), st, overrides);
+        }) as typeof lstatSync;
+
+      const rootNonStickyPath = join(simulatedParent, "root-non-sticky", "launcher.json");
+      expect(() =>
+        writeLauncherControlFile(rootNonStickyPath, makeRecord(), {
+          lstatSync: makeOverriddenLstat(simulatedParent, { uid: 0, mode: 0o040777 }),
+        }),
+      ).toThrow(/group\/world-writable control ancestor/i);
+      expect(existsSync(dirname(rootNonStickyPath))).toBe(false);
+
+      const foreignOwnerPath = join(simulatedParent, "foreign-owner", "launcher.json");
+      expect(() =>
+        writeLauncherControlFile(foreignOwnerPath, makeRecord(), {
+          lstatSync: makeOverriddenLstat(simulatedParent, { uid: myUid + 1, mode: 0o040755 }),
+        }),
+      ).toThrow(/untrusted uid/i);
+      expect(existsSync(dirname(foreignOwnerPath))).toBe(false);
+
+      const rootStickyPath = join(simulatedParent, "root-sticky-ok", "launcher.json");
+      const releaseSticky = writeLauncherControlFile(rootStickyPath, makeRecord(), {
+        lstatSync: makeOverriddenLstat(simulatedParent, { uid: 0, mode: 0o041777 }),
+      });
+      try {
+        expect(existsSync(rootStickyPath)).toBe(true);
+      } finally {
+        releaseSticky();
+      }
+      expect(existsSync(rootStickyPath)).toBe(false);
+
+      // 4. Downgrading a pre-existing parent to 0777 after creation makes readLauncherControlFile return undefined
+      // and makes removeLauncherControlFile refuse to unlink the file.
+      const downgradeParent = join(root, "downgrade-parent");
+      mkdirSync(downgradeParent, { mode: 0o755 });
+      chmodSync(downgradeParent, 0o755);
+      const downgradedCtlPath = join(downgradeParent, "peekfeed", "launcher.json");
+      const rec = makeRecord({ controlSecret: "d".repeat(48) });
+      const releaseDowngraded = writeLauncherControlFile(downgradedCtlPath, rec);
+      try {
+        expect(readLauncherControlFile(downgradedCtlPath)).toEqual(rec);
+        chmodSync(downgradeParent, 0o777);
+        expect(readLauncherControlFile(downgradedCtlPath)).toBeUndefined();
+        removeLauncherControlFile(downgradedCtlPath, { controlSecret: rec.controlSecret });
+        expect(existsSync(downgradedCtlPath)).toBe(true);
+      } finally {
+        chmodSync(downgradeParent, 0o755);
+        releaseDowngraded();
+      }
+      expect(existsSync(downgradedCtlPath)).toBe(false);
+    });
+
+    test("writeLauncherControlFile aborts fail-closed when directory is swapped AFTER ensurePrivateDirNoSymlink and BEFORE staging", () => {
+      if (process.platform === "win32") return;
+
+      const ctlDir = join(root, "race-stage-dir");
+      const movedDir = join(root, "race-stage-moved");
+      const replacementDir = join(root, "race-stage-replacement");
+      mkdirSync(ctlDir, { mode: 0o700 });
+      chmodSync(ctlDir, 0o700);
+      mkdirSync(replacementDir, { mode: 0o700 });
+      chmodSync(replacementDir, 0o700);
+
+      const decoyTarget = join(replacementDir, "launcher.json");
+      const decoyContent = "DO-NOT-TOUCH-REPLACEMENT\n";
+      writeFileSync(decoyTarget, decoyContent, { mode: 0o600 });
+      const decoyStatBefore = lstatSync(decoyTarget);
+
+      let swapped = false;
+      let stagingOpened = false;
+      let secretWritten = false;
+      let linked = false;
+      let unlinked = false;
+
+      expect(() =>
+        writeLauncherControlFile(join(ctlDir, "launcher.json"), makeRecord({ controlSecret: "r".repeat(48) }), {
+          onPublicationStage: (stage) => {
+            if (stage === "before-stage" && !swapped) {
+              swapped = true;
+              renameSync(ctlDir, movedDir);
+              renameSync(replacementDir, ctlDir);
+            }
+          },
+          openSync: ((p, flags, mode) => {
+            if (String(p).includes(".launcher-")) stagingOpened = true;
+            return openSync(p, flags, mode);
+          }) as typeof openSync,
+          writeFileSync: ((fd, data, opts) => {
+            secretWritten = true;
+            return writeFileSync(fd, data, opts);
+          }) as typeof writeFileSync,
+          linkSync: ((src, dst) => {
+            linked = true;
+            throw new Error(`linkSync should not be called: ${String(src)} -> ${String(dst)}`);
+          }) as typeof linkSync,
+          unlinkSync: ((p) => {
+            unlinked = true;
+            throw new Error(`unlinkSync should not be called: ${String(p)}`);
+          }) as typeof unlinkSync,
+        }),
+      ).toThrow(/control directory changed before operation/i);
+
+      expect(swapped).toBe(true);
+      expect(stagingOpened).toBe(false);
+      expect(secretWritten).toBe(false);
+      expect(linked).toBe(false);
+      expect(unlinked).toBe(false);
+
+      // Replacement tree (now at ctlDir) is completely untouched.
+      const decoyAtCtlDir = join(ctlDir, "launcher.json");
+      expect(readdirSync(ctlDir)).toEqual(["launcher.json"]);
+      expect(readFileSync(decoyAtCtlDir, "utf8")).toBe(decoyContent);
+      expect(lstatSync(decoyAtCtlDir).ino).toBe(decoyStatBefore.ino);
+      expect(readdirSync(movedDir)).toEqual([]);
+    });
+
+    test("writeLauncherControlFile aborts fail-closed when directory is swapped BEFORE linkSync and NEVER links or unlinks replacement tree", () => {
+      if (process.platform === "win32") return;
+
+      const ctlDir = join(root, "race-link-dir");
+      const movedDir = join(root, "race-link-moved");
+      const replacementDir = join(root, "race-link-replacement");
+      mkdirSync(ctlDir, { mode: 0o700 });
+      chmodSync(ctlDir, 0o700);
+      mkdirSync(replacementDir, { mode: 0o700 });
+      chmodSync(replacementDir, 0o700);
+
+      const decoyTargetContent = "REPLACEMENT-LAUNCHER-UNTOUCHED\n";
+      writeFileSync(join(replacementDir, "launcher.json"), decoyTargetContent, { mode: 0o600 });
+      const decoyTargetIno = lstatSync(join(replacementDir, "launcher.json")).ino;
+
+      let swapped = false;
+      let capturedStageName = "";
+      let decoyStageIno = 0;
+      let linkAttempted = false;
+      const unlinkCalls: string[] = [];
+
+      expect(() =>
+        writeLauncherControlFile(join(ctlDir, "launcher.json"), makeRecord({ controlSecret: "l".repeat(48) }), {
+          onPublicationStage: (stage, ctx) => {
+            if (stage === "before-link" && !swapped) {
+              swapped = true;
+              // Plant a decoy file in replacementDir with the EXACT staging basename so any unguarded
+              // staging cleanup would unlink the wrong file in the swapped directory.
+              capturedStageName = ctx.stagingPath!.slice(ctx.dir.length + 1);
+              const decoyStagePath = join(replacementDir, capturedStageName);
+              writeFileSync(decoyStagePath, "DECOY-STAGE-DO-NOT-UNLINK\n", { mode: 0o600 });
+              decoyStageIno = lstatSync(decoyStagePath).ino;
+              renameSync(ctlDir, movedDir);
+              renameSync(replacementDir, ctlDir);
+            }
+          },
+          linkSync: (() => {
+            linkAttempted = true;
+            throw new Error("linkSync must never be called after directory swap");
+          }) as typeof linkSync,
+          unlinkSync: ((p) => {
+            unlinkCalls.push(String(p));
+            throw new Error(`unlinkSync must never be called on swapped directory: ${String(p)}`);
+          }) as typeof unlinkSync,
+        }),
+      ).toThrow(/control directory changed before operation/i);
+
+      expect(swapped).toBe(true);
+      expect(linkAttempted).toBe(false);
+      expect(unlinkCalls).toEqual([]);
+
+      // Both decoy files inside the replacement tree (now at ctlDir) survive untouched with original inodes.
+      expect(readFileSync(join(ctlDir, "launcher.json"), "utf8")).toBe(decoyTargetContent);
+      expect(lstatSync(join(ctlDir, "launcher.json")).ino).toBe(decoyTargetIno);
+      expect(readFileSync(join(ctlDir, capturedStageName), "utf8")).toBe("DECOY-STAGE-DO-NOT-UNLINK\n");
+      expect(lstatSync(join(ctlDir, capturedStageName)).ino).toBe(decoyStageIno);
+    });
+
+    test("writeLauncherControlFile aborts fail-closed if an ancestor becomes group/world-writable before linkSync", () => {
+      if (process.platform === "win32") return;
+
+      const parentDir = join(root, "race-ancestor-parent");
+      mkdirSync(parentDir, { mode: 0o755 });
+      chmodSync(parentDir, 0o755);
+      const ctlDir = join(parentDir, "peekfeed");
+      const ctlPath = join(ctlDir, "launcher.json");
+
+      let linkAttempted = false;
+      try {
+        expect(() =>
+          writeLauncherControlFile(ctlPath, makeRecord({ controlSecret: "a".repeat(48) }), {
+            onPublicationStage: (stage) => {
+              if (stage === "before-link") {
+                chmodSync(parentDir, 0o777);
+              }
+            },
+            linkSync: (() => {
+              linkAttempted = true;
+              throw new Error("linkSync must never run under untrusted ancestor");
+            }) as typeof linkSync,
+          }),
+        ).toThrow(/group\/world-writable control ancestor/i);
+        expect(linkAttempted).toBe(false);
+        expect(existsSync(ctlPath)).toBe(false);
+      } finally {
+        chmodSync(parentDir, 0o755);
+      }
+    });
+
+    test("stale reclamation and release() refuse to unlink a swapped replacement directory's control file", () => {
+      if (process.platform === "win32") return;
+
+      // Part A: Swap right before stale reclamation unlink.
+      const reclaimDir = join(root, "race-reclaim-dir");
+      const reclaimMoved = join(root, "race-reclaim-moved");
+      const reclaimReplacement = join(root, "race-reclaim-replacement");
+      mkdirSync(reclaimDir, { mode: 0o700 });
+      chmodSync(reclaimDir, 0o700);
+      mkdirSync(reclaimReplacement, { mode: 0o700 });
+      chmodSync(reclaimReplacement, 0o700);
+
+      const deadRecord = makeRecord({ pid: 2_000_000_001, port: 43221, localUrl: "http://127.0.0.1:43221" });
+      writeFileSync(join(reclaimDir, "launcher.json"), `${JSON.stringify(deadRecord)}\n`, { mode: 0o600 });
+      chmodSync(join(reclaimDir, "launcher.json"), 0o600);
+
+      const victimRaw = "VICTIM-FILE-MUST-SURVIVE\n";
+      writeFileSync(join(reclaimReplacement, "launcher.json"), victimRaw, { mode: 0o600 });
+      const victimIno = lstatSync(join(reclaimReplacement, "launcher.json")).ino;
+
+      let reclaimSwapped = false;
+      expect(() =>
+        writeLauncherControlFile(join(reclaimDir, "launcher.json"), makeRecord({ controlSecret: "m".repeat(48) }), {
+          onPublicationStage: (stage) => {
+            if (stage === "before-reclaim-unlink" && !reclaimSwapped) {
+              reclaimSwapped = true;
+              renameSync(reclaimDir, reclaimMoved);
+              renameSync(reclaimReplacement, reclaimDir);
+            }
+          },
+        }),
+      ).toThrow(/control directory changed before operation/i);
+
+      expect(reclaimSwapped).toBe(true);
+      expect(readFileSync(join(reclaimDir, "launcher.json"), "utf8")).toBe(victimRaw);
+      expect(lstatSync(join(reclaimDir, "launcher.json")).ino).toBe(victimIno);
+
+      // Part B: Swap right before release() / removeLauncherControlFile().
+      const removeDir = join(root, "race-remove-dir");
+      const removeMoved = join(root, "race-remove-moved");
+      const removeReplacement = join(root, "race-remove-replacement");
+      mkdirSync(removeDir, { mode: 0o700 });
+      chmodSync(removeDir, 0o700);
+      mkdirSync(removeReplacement, { mode: 0o700 });
+      chmodSync(removeReplacement, 0o700);
+
+      const liveRecord = makeRecord({ controlSecret: "q".repeat(48) });
+      const release = writeLauncherControlFile(join(removeDir, "launcher.json"), liveRecord);
+
+      // Even if the swapped replacement dir holds a file with identical contents (including controlSecret),
+      // release() checks pinned (dirDev, dirIno) and (dev, ino) and MUST NOT unlink it.
+      const replacementTarget = join(removeReplacement, "launcher.json");
+      writeFileSync(replacementTarget, `${JSON.stringify(liveRecord)}\n`, { mode: 0o600 });
+      chmodSync(replacementTarget, 0o600);
+      const replacementTargetIno = lstatSync(replacementTarget).ino;
+
+      renameSync(removeDir, removeMoved);
+      renameSync(removeReplacement, removeDir);
+      release();
+
+      expect(existsSync(join(removeDir, "launcher.json"))).toBe(true);
+      expect(lstatSync(join(removeDir, "launcher.json")).ino).toBe(replacementTargetIno);
+      // Original file in moved dir is also still intact since path no longer resolves to it.
+      expect(existsSync(join(removeMoved, "launcher.json"))).toBe(true);
+    });
   });
 
   describe("Windows (win32) ACL enforcement", () => {

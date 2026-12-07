@@ -40,15 +40,31 @@ function currentUid(): number | undefined {
   return typeof process.getuid === "function" ? process.getuid() : undefined;
 }
 
-function assertNoSymlinkAncestors(dirPath: string, lstatFn: typeof lstatSync = lstatSync): void {
-  let current = resolve(dirPath);
+function assertTrustedAncestors(
+  dirPath: string,
+  options: {
+    lstatSync?: typeof lstatSync;
+    platform?: NodeJS.Platform;
+    allowMissing?: boolean;
+    checkTargetDir?: boolean;
+  } = {},
+): void {
+  const fsLstat = options.lstatSync ?? lstatSync;
+  const platform = options.platform ?? process.platform;
+  const allowMissing = options.allowMissing ?? true;
+  const checkTargetDir = options.checkTargetDir ?? true;
+  const uid = currentUid();
+  const targetAbs = resolve(dirPath);
+  let current = targetAbs;
+
   while (true) {
+    const isTargetDir = current === targetAbs;
     let st: Stats | undefined;
     try {
-      st = lstatFn(current);
+      st = fsLstat(current);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT") {
+      if (code === "ENOENT" && allowMissing) {
         // Non-existent intermediate directory; keep walking upward to inspect existing ancestors.
       } else if (code === "ENOTDIR") {
         throw new Error(`Refusing non-directory control ancestor: ${current}`);
@@ -56,8 +72,31 @@ function assertNoSymlinkAncestors(dirPath: string, lstatFn: typeof lstatSync = l
         throw err;
       }
     }
-    if (st && (st.isSymbolicLink() || !st.isDirectory())) {
-      throw new Error(`Refusing symlinked or non-directory control ancestor: ${current}`);
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing symlinked or non-directory control ancestor: ${current}`);
+      }
+      if (platform !== "win32") {
+        if (isTargetDir) {
+          if (checkTargetDir) {
+            if (uid !== undefined && st.uid !== uid) {
+              throw new Error(`Control directory owner mismatch: ${current}`);
+            }
+            if ((st.mode & 0o022) !== 0) {
+              throw new Error(`Refusing group/world-writable control directory: ${current}`);
+            }
+          }
+        } else {
+          if (uid !== undefined && st.uid !== uid && st.uid !== 0) {
+            throw new Error(`Refusing control ancestor owned by untrusted uid (${st.uid}): ${current}`);
+          }
+          const groupOrWorldWritable = (st.mode & 0o022) !== 0;
+          const stickyRoot = st.uid === 0 && (st.mode & 0o1000) !== 0;
+          if (groupOrWorldWritable && !stickyRoot) {
+            throw new Error(`Refusing group/world-writable control ancestor: ${current}`);
+          }
+        }
+      }
     }
     const parent = dirname(current);
     if (parent === current) break;
@@ -345,11 +384,115 @@ export interface PrivateDirFsOps {
   enforceWindowsPrivateAcl?: (targetPath: string, options: WindowsPrivateAclOptions) => void;
 }
 
+export type ControlFilePublicationStage =
+  | "before-stage"
+  | "before-link"
+  | "before-reclaim-unlink"
+  | "before-stage-cleanup"
+  | "before-remove";
+
+export interface ControlFilePublicationStageContext {
+  dir: string;
+  targetPath: string;
+  stagingPath?: string;
+}
+
 export interface ControlFileFsDeps extends PrivateDirFsOps {
   writeFileSync?: typeof writeFileSync;
   linkSync?: typeof linkSync;
   unlinkSync?: typeof unlinkSync;
   verifyWindowsPrivateAcl?: (targetPath: string, options: WindowsPrivateAclOptions) => void;
+  /** Test seam invoked right before re-verifying directory identity at each publication/cleanup stage. */
+  onPublicationStage?: (stage: ControlFilePublicationStage, context: ControlFilePublicationStageContext) => void;
+}
+
+interface VerifiedControlDir {
+  dir: string;
+  dev: number;
+  ino: number;
+}
+
+function assertVerifiedControlDir(expected: VerifiedControlDir, ops?: ControlFileFsDeps): Stats {
+  const fsLstat = ops?.lstatSync ?? lstatSync;
+  const fsOpen = ops?.openSync ?? openSync;
+  const fsFstat = ops?.fstatSync ?? fstatSync;
+  const fsClose = ops?.closeSync ?? closeSync;
+  const platform = ops?.platform ?? process.platform;
+  const uid = currentUid();
+
+  assertTrustedAncestors(expected.dir, { lstatSync: fsLstat, platform, allowMissing: false });
+
+  if (platform === "win32") {
+    const st = fsLstat(expected.dir);
+    if (
+      st.isSymbolicLink() ||
+      !st.isDirectory() ||
+      st.dev !== expected.dev ||
+      st.ino !== expected.ino
+    ) {
+      throw new Error(`Control directory changed before operation: ${expected.dir}`);
+    }
+    return st;
+  }
+
+  const openFlags =
+    constants.O_RDONLY |
+    (constants.O_NONBLOCK ?? 0) |
+    (constants.O_DIRECTORY ?? 0) |
+    (constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = fsOpen(expected.dir, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "ENOTDIR" || code === "EMLINK" || code === "ENOENT") {
+      throw new Error(`Control directory changed before operation: ${expected.dir}`);
+    }
+    throw err;
+  }
+
+  try {
+    const fdStat = fsFstat(fd);
+    if (
+      !fdStat.isDirectory() ||
+      (uid !== undefined && fdStat.uid !== uid) ||
+      (fdStat.mode & 0o777) !== 0o700 ||
+      fdStat.dev !== expected.dev ||
+      fdStat.ino !== expected.ino
+    ) {
+      throw new Error(`Control directory changed before operation: ${expected.dir}`);
+    }
+    assertTrustedAncestors(expected.dir, { lstatSync: fsLstat, platform, allowMissing: false });
+    const pathStat = fsLstat(expected.dir);
+    if (
+      pathStat.isSymbolicLink() ||
+      !pathStat.isDirectory() ||
+      pathStat.dev !== expected.dev ||
+      pathStat.ino !== expected.ino ||
+      (pathStat.mode & 0o777) !== 0o700
+    ) {
+      throw new Error(`Control directory changed before operation: ${expected.dir}`);
+    }
+    return fdStat;
+  } finally {
+    fsClose(fd);
+  }
+}
+
+function safeUnlinkVerifiedFile(
+  filePath: string,
+  expectedFile: { dev: number; ino: number },
+  verifiedDir: VerifiedControlDir,
+  ops?: ControlFileFsDeps,
+): void {
+  const fsLstat = ops?.lstatSync ?? lstatSync;
+  const fsUnlink = ops?.unlinkSync ?? unlinkSync;
+  assertVerifiedControlDir(verifiedDir, ops);
+  const st = fsLstat(filePath);
+  if (st.isSymbolicLink() || !st.isFile() || st.dev !== expectedFile.dev || st.ino !== expectedFile.ino) {
+    return;
+  }
+  fsUnlink(filePath);
 }
 
 export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps): Stats {
@@ -366,7 +509,7 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
       enforceWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync));
 
   const abs = resolve(dirPath);
-  assertNoSymlinkAncestors(abs, fsLstat);
+  assertTrustedAncestors(abs, { lstatSync: fsLstat, platform, allowMissing: true });
   const parent = dirname(abs);
   if (parent !== abs) {
     let parentStat: Stats | undefined;
@@ -403,12 +546,15 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
   if (platform !== "win32" && uid !== undefined && stat.uid !== uid) {
     throw new Error(`Control directory owner mismatch: ${abs}`);
   }
+  if (platform !== "win32" && (stat.mode & 0o022) !== 0) {
+    throw new Error(`Refusing group/world-writable control directory: ${abs}`);
+  }
 
   if (platform === "win32") {
     // Windows lacks POSIX O_DIRECTORY/O_NOFOLLOW directory fds and mode-bit 0700 enforcement.
     // Re-verify ancestors & lstat, lock down & verify a strict current-user-only ACL (fail closed),
     // and re-verify afterwards that the directory was not swapped to a symlink/reparse point.
-    assertNoSymlinkAncestors(abs, fsLstat);
+    assertTrustedAncestors(abs, { lstatSync: fsLstat, platform, allowMissing: false });
     const preAclStat = fsLstat(abs);
     if (preAclStat.isSymbolicLink() || !preAclStat.isDirectory()) {
       throw new Error(`Control directory must be a non-symlink directory: ${abs}`);
@@ -417,7 +563,7 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
       throw new Error(`Control directory changed during verification: ${abs}`);
     }
     winEnforceAcl(abs, { isDirectory: true });
-    assertNoSymlinkAncestors(abs, fsLstat);
+    assertTrustedAncestors(abs, { lstatSync: fsLstat, platform, allowMissing: false });
     const postStat = fsLstat(abs);
     if (
       postStat.isSymbolicLink() ||
@@ -454,6 +600,9 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
     if (uid !== undefined && fdStat.uid !== uid) {
       throw new Error(`Control directory owner mismatch: ${abs}`);
     }
+    if ((fdStat.mode & 0o022) !== 0) {
+      throw new Error(`Refusing group/world-writable control directory: ${abs}`);
+    }
     if (fdStat.dev !== stat.dev || fdStat.ino !== stat.ino) {
       throw new Error(`Control directory changed during verification: ${abs}`);
     }
@@ -464,7 +613,7 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
         throw new Error(`Control directory requires mode 0700: ${abs}`);
       }
     }
-    assertNoSymlinkAncestors(abs, fsLstat);
+    assertTrustedAncestors(abs, { lstatSync: fsLstat, platform, allowMissing: false });
     const postStat = fsLstat(abs);
     if (
       postStat.isSymbolicLink() ||
@@ -618,28 +767,22 @@ export function readLauncherControlFile(
 
     const absPath = resolve(filePath);
     const dir = dirname(absPath);
-    assertNoSymlinkAncestors(dir, fsLstat);
+    assertTrustedAncestors(dir, { lstatSync: fsLstat, platform, allowMissing: false });
     const dirStat = fsLstat(dir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return undefined;
     const uid = currentUid();
     if (platform !== "win32" && uid !== undefined && dirStat.uid !== uid) return undefined;
+    const verifiedDir: VerifiedControlDir = { dir, dev: dirStat.dev, ino: dirStat.ino };
     if (platform === "win32") {
       winVerifyAcl(dir, { isDirectory: true });
-      assertNoSymlinkAncestors(dir, fsLstat);
-      const postDirStat = fsLstat(dir);
-      if (
-        postDirStat.isSymbolicLink() ||
-        !postDirStat.isDirectory() ||
-        postDirStat.dev !== dirStat.dev ||
-        postDirStat.ino !== dirStat.ino
-      ) {
-        return undefined;
-      }
-    } else if ((dirStat.mode & 0o777) !== 0o700) {
-      return undefined;
+      assertVerifiedControlDir(verifiedDir, ops);
+    } else {
+      if ((dirStat.mode & 0o777) !== 0o700) return undefined;
+      assertVerifiedControlDir(verifiedDir, ops);
     }
 
     const inspected = inspectExistingFile(absPath, ops);
+    assertVerifiedControlDir(verifiedDir, ops);
     if (!inspected?.record) return undefined;
     if (!isProcessAlive(inspected.record.pid)) return undefined;
     return inspected.record;
@@ -649,7 +792,7 @@ export function readLauncherControlFile(
 }
 
 function acquirePerInodeReclaimLock(
-  dir: string,
+  verifiedDir: VerifiedControlDir,
   deadDev: number,
   deadIno: number,
   ops?: ControlFileFsDeps,
@@ -661,13 +804,13 @@ function acquirePerInodeReclaimLock(
   const fsFstat = ops?.fstatSync ?? fstatSync;
   const fsClose = ops?.closeSync ?? closeSync;
   const fsLink = ops?.linkSync ?? linkSync;
-  const fsUnlink = ops?.unlinkSync ?? unlinkSync;
   const platform = ops?.platform ?? process.platform;
   const winEnforceAcl =
     ops?.enforceWindowsPrivateAcl ??
     ((targetPath: string, aclOpts: WindowsPrivateAclOptions) =>
       enforceWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync));
 
+  const { dir } = verifiedDir;
   const lockPath = join(dir, `.reclaim-${deadDev}-${deadIno}.lock`);
   const lockStage = join(dir, `.reclaim-stage-${process.pid}-${randomBytes(8).toString("hex")}.tmp`);
   const createFlags =
@@ -676,17 +819,22 @@ function acquirePerInodeReclaimLock(
     constants.O_EXCL |
     (constants.O_NOFOLLOW ?? 0);
 
+  assertVerifiedControlDir(verifiedDir, ops);
+
   // Stage a fully written 0600 lock file first so lockPath is never observed empty.
   const fd = fsOpen(lockStage, createFlags, 0o600);
-  let lockDev = 0;
-  let lockIno = 0;
+  let lockDev: number | undefined;
+  let lockIno: number | undefined;
   let fdClosed = false;
   try {
     const initialSt = fsFstat(fd);
     if (!initialSt.isFile()) {
       throw new Error("Reclaim lock staging file is not a regular file");
     }
+    lockDev = initialSt.dev;
+    lockIno = initialSt.ino;
     if (platform === "win32") {
+      assertVerifiedControlDir(verifiedDir, ops);
       winEnforceAcl(lockStage, { isDirectory: false });
       const postAclStat = fsLstat(lockStage);
       if (
@@ -717,10 +865,12 @@ function acquirePerInodeReclaimLock(
       }
       fdClosed = true;
     }
-    try {
-      fsUnlink(lockStage);
-    } catch {
-      // ignore
+    if (lockDev !== undefined && lockIno !== undefined) {
+      try {
+        safeUnlinkVerifiedFile(lockStage, { dev: lockDev, ino: lockIno }, verifiedDir, ops);
+      } catch {
+        // ignore
+      }
     }
     throw err;
   } finally {
@@ -731,6 +881,11 @@ function acquirePerInodeReclaimLock(
   }
 
   try {
+    assertVerifiedControlDir(verifiedDir, ops);
+    const stageStat = fsLstat(lockStage);
+    if (stageStat.isSymbolicLink() || !stageStat.isFile() || stageStat.dev !== lockDev || stageStat.ino !== lockIno) {
+      throw new Error(`Reclaim lock staging file changed before link: ${lockStage}`);
+    }
     // Atomic no-replace publication keyed by the exact dead control-file inode (dev, ino):
     // at most ONE reclaimer can ever win `.reclaim-${deadDev}-${deadIno}.lock`.
     // A concurrent reclaimer gets EEXIST and fails closed without ever unlinking the winner's lock (M11).
@@ -741,20 +896,20 @@ function acquirePerInodeReclaimLock(
     }
     throw err;
   } finally {
-    try {
-      fsUnlink(lockStage);
-    } catch {
-      // ignore
+    if (lockDev !== undefined && lockIno !== undefined) {
+      try {
+        safeUnlinkVerifiedFile(lockStage, { dev: lockDev, ino: lockIno }, verifiedDir, ops);
+      } catch {
+        // ignore
+      }
     }
   }
 
+  const finalLockDev = lockDev!;
+  const finalLockIno = lockIno!;
   return () => {
     try {
-      assertNoSymlinkAncestors(dir, fsLstat);
-      const st = fsLstat(lockPath);
-      if (st.isFile() && !st.isSymbolicLink() && st.dev === lockDev && st.ino === lockIno) {
-        fsUnlink(lockPath);
-      }
+      safeUnlinkVerifiedFile(lockPath, { dev: finalLockDev, ino: finalLockIno }, verifiedDir, ops);
     } catch {
       // ignore
     }
@@ -791,7 +946,8 @@ export function writeLauncherControlFile(
 
   const absPath = resolve(filePath);
   const dir = dirname(absPath);
-  ensurePrivateDirNoSymlink(dir, ops);
+  const dirStat = ensurePrivateDirNoSymlink(dir, ops);
+  const verifiedDir: VerifiedControlDir = { dir, dev: dirStat.dev, ino: dirStat.ino };
 
   // 1. Write the COMPLETE JSON payload into a private 0600 staging file first.
   const stagingPath = join(dir, `.launcher-${process.pid}-${randomBytes(8).toString("hex")}.tmp`);
@@ -800,7 +956,13 @@ export function writeLauncherControlFile(
     constants.O_CREAT |
     constants.O_EXCL |
     (constants.O_NOFOLLOW ?? 0);
+
+  ops?.onPublicationStage?.("before-stage", { dir, targetPath: absPath, stagingPath });
+  assertVerifiedControlDir(verifiedDir, ops);
+
   const fd = fsOpen(stagingPath, createFlags, 0o600);
+  let stagedDev: number | undefined;
+  let stagedIno: number | undefined;
   let writtenDev = 0;
   let writtenIno = 0;
   let fdClosed = false;
@@ -809,9 +971,12 @@ export function writeLauncherControlFile(
     if (!st.isFile()) {
       throw new Error("Control staging file is not a regular file");
     }
+    stagedDev = st.dev;
+    stagedIno = st.ino;
     if (platform === "win32") {
       // Enforce and verify a strict current-user-only ACL on the empty staging file
       // BEFORE writing controlSecret (in addition to inheriting `(OI)(CI)F` from `dir`).
+      assertVerifiedControlDir(verifiedDir, ops);
       winEnforceAcl(stagingPath, { isDirectory: false });
       const postAclStat = fsLstat(stagingPath);
       if (
@@ -849,10 +1014,13 @@ export function writeLauncherControlFile(
       }
       fdClosed = true;
     }
-    try {
-      fsUnlink(stagingPath);
-    } catch {
-      // ignore
+    if (stagedDev !== undefined && stagedIno !== undefined) {
+      try {
+        ops?.onPublicationStage?.("before-stage-cleanup", { dir, targetPath: absPath, stagingPath });
+        safeUnlinkVerifiedFile(stagingPath, { dev: stagedDev, ino: stagedIno }, verifiedDir, ops);
+      } catch {
+        // ignore
+      }
     }
     throw err;
   } finally {
@@ -862,25 +1030,43 @@ export function writeLauncherControlFile(
     }
   }
 
+  const assertReadyToLink = () => {
+    ops?.onPublicationStage?.("before-link", { dir, targetPath: absPath, stagingPath });
+    assertVerifiedControlDir(verifiedDir, ops);
+    const stageStat = fsLstat(stagingPath);
+    if (
+      stageStat.isSymbolicLink() ||
+      !stageStat.isFile() ||
+      stageStat.dev !== writtenDev ||
+      stageStat.ino !== writtenIno
+    ) {
+      throw new Error(`Control staging file changed before publication: ${stagingPath}`);
+    }
+  };
+
   // 2. Atomically publish with no-replace `linkSync`; serialize stale-record reclamation per dead inode.
   try {
     try {
+      assertReadyToLink();
       fsLink(stagingPath, absPath);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
         throw err;
       }
+      assertVerifiedControlDir(verifiedDir, ops);
       const existing = inspectExistingFile(absPath, ops);
       if (!existing) {
         // Vanished between EEXIST and inspect; attempt one clean atomic link.
+        assertReadyToLink();
         fsLink(stagingPath, absPath);
       } else {
         if (existing.record && isProcessAlive(existing.record.pid) && existing.record.pid !== process.pid) {
           throw new Error(`Another peekfeed launcher (pid ${existing.record.pid}) already owns ${absPath}`);
         }
-        const releaseLock = acquirePerInodeReclaimLock(dir, existing.stat.dev, existing.stat.ino, ops);
+        const releaseLock = acquirePerInodeReclaimLock(verifiedDir, existing.stat.dev, existing.stat.ino, ops);
         try {
-          // Re-verify absPath still points to the exact dead inode we locked before unlinking.
+          // Re-verify dir identity and absPath still points to the exact dead inode we locked before unlinking.
+          assertVerifiedControlDir(verifiedDir, ops);
           const current = inspectExistingFile(absPath, ops);
           if (current) {
             if (current.stat.dev !== existing.stat.dev || current.stat.ino !== existing.stat.ino) {
@@ -889,8 +1075,20 @@ export function writeLauncherControlFile(
             if (current.record && isProcessAlive(current.record.pid) && current.record.pid !== process.pid) {
               throw new Error(`Another peekfeed launcher (pid ${current.record.pid}) already owns ${absPath}`);
             }
+            ops?.onPublicationStage?.("before-reclaim-unlink", { dir, targetPath: absPath, stagingPath });
+            assertVerifiedControlDir(verifiedDir, ops);
+            const preUnlinkStat = fsLstat(absPath);
+            if (
+              preUnlinkStat.isSymbolicLink() ||
+              !preUnlinkStat.isFile() ||
+              preUnlinkStat.dev !== existing.stat.dev ||
+              preUnlinkStat.ino !== existing.stat.ino
+            ) {
+              throw new Error(`Control file changed during reclamation: ${absPath}`);
+            }
             fsUnlink(absPath);
           }
+          assertReadyToLink();
           fsLink(stagingPath, absPath);
         } finally {
           releaseLock();
@@ -899,7 +1097,8 @@ export function writeLauncherControlFile(
     }
   } finally {
     try {
-      fsUnlink(stagingPath);
+      ops?.onPublicationStage?.("before-stage-cleanup", { dir, targetPath: absPath, stagingPath });
+      safeUnlinkVerifiedFile(stagingPath, { dev: writtenDev, ino: writtenIno }, verifiedDir, ops);
     } catch {
       // ignore
     }
@@ -911,6 +1110,8 @@ export function writeLauncherControlFile(
       {
         dev: writtenDev,
         ino: writtenIno,
+        dirDev: verifiedDir.dev,
+        dirIno: verifiedDir.ino,
         controlSecret: record.controlSecret,
       },
       ops,
@@ -920,17 +1121,28 @@ export function writeLauncherControlFile(
 
 export function removeLauncherControlFile(
   filePath: string,
-  expected?: { dev?: number; ino?: number; controlSecret?: string },
+  expected?: { dev?: number; ino?: number; dirDev?: number; dirIno?: number; controlSecret?: string },
   ops?: ControlFileFsDeps,
 ): void {
   const fsLstat = ops?.lstatSync ?? lstatSync;
   const fsUnlink = ops?.unlinkSync ?? unlinkSync;
+  const platform = ops?.platform ?? process.platform;
   const absPath = resolve(filePath);
   try {
     const dir = dirname(absPath);
-    assertNoSymlinkAncestors(dir, fsLstat);
+    ops?.onPublicationStage?.("before-remove", { dir, targetPath: absPath });
+    assertTrustedAncestors(dir, { lstatSync: fsLstat, platform, allowMissing: false });
     const dirStat = fsLstat(dir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+    const uid = currentUid();
+    if (platform !== "win32") {
+      if (uid !== undefined && dirStat.uid !== uid) return;
+      if ((dirStat.mode & 0o777) !== 0o700) return;
+    }
+    if (expected?.dirDev !== undefined && dirStat.dev !== expected.dirDev) return;
+    if (expected?.dirIno !== undefined && dirStat.ino !== expected.dirIno) return;
+    const verifiedDir: VerifiedControlDir = { dir, dev: dirStat.dev, ino: dirStat.ino };
+    assertVerifiedControlDir(verifiedDir, ops);
     const st = fsLstat(absPath);
     if (st.isSymbolicLink() || !st.isFile()) return;
     if (expected?.dev !== undefined && st.dev !== expected.dev) return;
@@ -939,8 +1151,13 @@ export function removeLauncherControlFile(
       const inspected = inspectExistingFile(absPath, ops);
       if (inspected?.record?.controlSecret !== expected.controlSecret) return;
     }
+    assertVerifiedControlDir(verifiedDir, ops);
+    const finalSt = fsLstat(absPath);
+    if (finalSt.isSymbolicLink() || !finalSt.isFile() || finalSt.dev !== st.dev || finalSt.ino !== st.ino) {
+      return;
+    }
     fsUnlink(absPath);
   } catch {
-    // Already removed or inaccessible.
+    // Already removed, changed, or inaccessible.
   }
 }

@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -16,8 +17,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, request, type Server } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { discoverSessions } from "../src/adapters/discover.ts";
 import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
@@ -107,7 +108,7 @@ let launcher: PeekfeedLauncherServer | undefined;
 const extraServers: Server[] = [];
 
 beforeEach(() => {
-  root = mkdtempSync(fileURLToPath(new URL("../.test-host-ux-v3-", import.meta.url)));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-host-ux-v3-")));
   workspaceDir = join(root, "repo-alpha");
   otherWorkspaceDir = join(root, "repo-beta");
   claudeDir = join(root, "claude-projects");

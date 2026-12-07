@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -14,6 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { request } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -159,7 +161,7 @@ let data: ReturnType<typeof fixture>;
 let launcher: PeekfeedLauncherServer | undefined;
 
 beforeEach(() => {
-  root = mkdtempSync(fileURLToPath(new URL("../.test-discover-launcher-", import.meta.url)));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-discover-launcher-")));
   data = fixture(root);
 });
 

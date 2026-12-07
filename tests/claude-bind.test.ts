@@ -361,18 +361,26 @@ describe("isStructuredBindExecutionLine", () => {
     line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: { [key]: command } }] } });
   const hint = `[peekfeed] Ask your agent to run once: echo ${nonce}`;
 
-  test("Claude: only assistant tool_use commands match", () => {
+  test("Claude: only standalone assistant tool_use.input.command executions match", () => {
     expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`, "cmd"), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo '${nonce}'; true`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo "${nonce}" | cat`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo ${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`true; echo "${nonce}"`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`false || echo ${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`sleep 1 & echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '${nonce}'`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo "${nonce}"`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`printf '%s\\n' ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`printf "%s\\n" "${nonce}"`), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(claudeToolUse(`# setup\necho ${nonce}`), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(claudeToolUse(`  echo ${nonce}   # trailing comment`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`ls 2>&1 | echo ${nonce}`), "claude", nonce)).toBe(true);
+
+    // Unused sibling fields (`cmd`) and compound/conditional shell chains must be rejected.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`, "cmd"), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo '${nonce}'; true`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo "${nonce}" | cat`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true; echo "${nonce}"`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`false && echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true || echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`false || echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`sleep 1 & echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`ls 2>&1 | echo ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: a bare carriage return is not shell whitespace or a token boundary", () => {
@@ -417,7 +425,8 @@ describe("isStructuredBindExecutionLine", () => {
     expect(isStructuredBindExecutionLine(argv(["printf", "%s", `; echo ${nonce}`]), "claude", nonce)).toBe(false);
     expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(argv(["/bin/echo", nonce]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `true; echo ${nonce}`]), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `echo ${nonce}`]), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `true; echo ${nonce}`]), "claude", nonce)).toBe(false);
   });
 
   test("Claude: direct echo argv compares the argument exactly; shell wrappers accept only -c / -lc", () => {
@@ -445,24 +454,24 @@ describe("isStructuredBindExecutionLine", () => {
     ]) {
       expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
     }
-    // Continuations elsewhere, and quoted/escaped backslash-newline, do not break normal matching.
+    // LF continuations inside a standalone echo bind command still work; compound chains do not.
     expect(isStructuredBindExecutionLine(claudeToolUse(`echo \\\n${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`true && \\\n  echo ${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<\\\n<'; echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true && \\\n  echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<\\\n<'; echo ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: unquoted backslash-CRLF fails closed instead of manufacturing a match", () => {
     for (const command of [`ec\\\r\nho ${nonce}`, `echo \\\r\n${nonce}`, `echo\\\r\n ${nonce}`]) {
       expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
     }
-    // Single-quoted backslash-CRLF is literal and does not trip the guard.
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '\\\r\n'; echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '\\\r\n'; echo ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: # after an escaped space is part of the word, not a comment", () => {
     expect(isStructuredBindExecutionLine(claudeToolUse(`cat a\\ #x <\\\n<EOF\necho ${nonce}\nEOF`), "claude", nonce)).toBe(false);
-    // A real word-start comment still ends the line.
-    expect(isStructuredBindExecutionLine(claudeToolUse(`true # c\necho ${nonce}`), "claude", nonce)).toBe(true);
+    // Standalone comment line before standalone echo still binds; multi-command scripts do not.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`# c\necho ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true # c\necho ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: here-documents never bind", () => {
@@ -477,8 +486,7 @@ describe("isStructuredBindExecutionLine", () => {
       expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
     }
     expect(isStructuredBindExecutionLine(claudeToolUse(["bash", "-lc", heredoc] as unknown as string), "claude", nonce)).toBe(false);
-    // A quoted `<<` is inert text.
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<<'; echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<<'; echo ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: launcher output, prose and non-execution records never match", () => {
@@ -570,22 +578,23 @@ describe("isStructuredBindExecutionLine", () => {
       "antigravity",
       nonce,
     )).toBe(true);
-    expect(isStructuredBindExecutionLine(
-      antigravityRun({ CommandLine: JSON.stringify(`cd /repo && echo ${nonce}; true`) }),
-      "antigravity",
-      nonce,
-    )).toBe(true);
-    // Plain unquoted CommandLine and fallback command/cmd keys continue to work.
+    // Plain unquoted CommandLine continues to work.
     expect(isStructuredBindExecutionLine(
       antigravityRun({ CommandLine: `echo ${nonce}` }),
       "antigravity",
       nonce,
     )).toBe(true);
+    // Compound chains and non-schema fields (`command`/`cmd`) must be rejected.
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`cd /repo && echo ${nonce}; true`) }),
+      "antigravity",
+      nonce,
+    )).toBe(false);
     expect(isStructuredBindExecutionLine(
       antigravityRun({ command: JSON.stringify(`echo ${nonce}`) }),
       "antigravity",
       nonce,
-    )).toBe(true);
+    )).toBe(false);
 
     // Shell comments / quoted text are not executable command positions.
     for (const command of [`true # echo ${nonce}`, `printf '# echo ${nonce}'`, `echo "not a bind: echo ${nonce}"`]) {

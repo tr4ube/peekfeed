@@ -24,12 +24,31 @@ import {
 export const BIND_NONCE_PREFIX = "pf-bind-";
 
 const BIND_NONCE_PATTERN = /^pf-bind-[0-9a-f]{8,32}$/;
-const CLAUDE_SHELL_TOOL_PATTERN = /^(?:bash|shell)$/i;
-const CODEX_SHELL_TOOL_PATTERN = /^(?:shell|shell_command|exec_command|local_shell|container\.exec|bash)$/i;
 const DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
 const DEFAULT_MAX_CANDIDATES = 40;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 400;
+
+type CommandValueKind = "string" | "string-or-argv";
+
+interface ToolCommandSchema {
+  readonly field: string;
+  readonly valueKind: CommandValueKind;
+}
+
+const CLAUDE_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
+  bash: { field: "command", valueKind: "string-or-argv" },
+  shell: { field: "command", valueKind: "string-or-argv" },
+};
+
+const CODEX_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
+  exec_command: { field: "cmd", valueKind: "string" },
+  shell_command: { field: "command", valueKind: "string" },
+  shell: { field: "command", valueKind: "string-or-argv" },
+  local_shell: { field: "command", valueKind: "string-or-argv" },
+  "container.exec": { field: "cmd", valueKind: "string-or-argv" },
+  bash: { field: "command", valueKind: "string" },
+};
 
 /** Thrown when more than one candidate session executed the same bind nonce. */
 export class AmbiguousBindNonceError extends Error {
@@ -118,22 +137,37 @@ function commandText(value: unknown): BindCommand | undefined {
     ) {
       return { kind: "shell", text: parts[2]! };
     }
-    // Any other argv keeps its boundaries: only a direct `echo <nonce>` invocation counts, and its
-    // single argument is compared as-is (never re-joined into a shell string).
+    // Any other argv keeps its boundaries: only a direct `echo <nonce>` or `printf '%s\n' <nonce>`
+    // invocation counts, and its nonce argument is compared as-is (never re-joined into a shell string).
     if (parts.length === 2 && /^(?:.*\/)?echo$/.test(parts[0]!)) return { kind: "direct-echo", arg: parts[1]! };
+    if (
+      parts.length === 3 &&
+      /^(?:.*\/)?printf$/.test(parts[0]!) &&
+      (parts[1] === "%s\\n" || parts[1] === "%s")
+    ) {
+      return { kind: "direct-echo", arg: parts[2]! };
+    }
     return undefined;
   }
   return undefined;
 }
 
-function commandFromFields(obj: JsonObject | undefined): BindCommand[] {
-  if (!obj) return [];
-  const out: BindCommand[] = [];
-  for (const key of ["command", "cmd"]) {
-    const command = commandText(obj[key]);
-    if (command !== undefined) out.push(command);
+function commandFromSchema(obj: JsonObject | undefined, schema: ToolCommandSchema): BindCommand | undefined {
+  if (!obj) return undefined;
+  const raw = obj[schema.field];
+  if (schema.valueKind === "string") {
+    return typeof raw === "string" ? { kind: "shell", text: raw } : undefined;
   }
-  return out;
+  return commandText(raw);
+}
+
+function lookupToolSchema(
+  schemas: Readonly<Record<string, ToolCommandSchema>>,
+  name: unknown,
+): ToolCommandSchema | undefined {
+  if (typeof name !== "string") return undefined;
+  const key = name.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(schemas, key) ? schemas[key] : undefined;
 }
 
 function parseArguments(value: unknown): JsonObject | undefined {
@@ -147,11 +181,21 @@ function parseArguments(value: unknown): JsonObject | undefined {
   return asObject(value);
 }
 
-function bindEchoPattern(nonce: string): RegExp {
+function matchesStandaloneBindLine(line: string, nonce: string): boolean {
   // Nonce is validated as `pf-bind-[0-9a-f]+`, so it contains no regex metacharacters except `-`.
-  // Anchored at the scan position (sticky); quotes must be balanced and the nonce must end at a
-  // shell token boundary (exact match: a longer nonce sharing our prefix never counts).
-  return new RegExp(String.raw`echo[ \t]+(['"]?)${nonce}\1(?=[ \t\n]|$|;|&|\|)`, "y");
+  // Matches ONLY a standalone `echo <nonce>` or `printf '%s\n' <nonce>` (with optional balanced
+  // single/double quotes and optional trailing `#` comment separated by horizontal whitespace).
+  // Compound/conditional chains (`&&`, `||`, `;`, `|`, `&`), subshells, redirections, control
+  // flow (`if`/`while`/`case`), extra arguments, and bare `\r` never match.
+  const binPrefix = String.raw`(?:(?:\/usr)?\/bin\/)?`;
+  const trailing = String.raw`(?:[ \t]+#.*|[ \t]*)$`;
+  const echoPattern = new RegExp(
+    String.raw`^[ \t]*${binPrefix}echo[ \t]+(['"]?)${nonce}\1${trailing}`,
+  );
+  const printfPattern = new RegExp(
+    String.raw`^[ \t]*${binPrefix}printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?")[ \t]+(['"]?)${nonce}\1${trailing}`,
+  );
+  return echoPattern.test(line) || printfPattern.test(line);
 }
 
 /**
@@ -247,73 +291,20 @@ function collapseLineContinuations(command: string): string | undefined {
 }
 
 /**
- * True when `command` runs `echo <nonce>` at an actual executable command position: at the start
- * of the string/line or right after an unquoted `;`, `&&`, `||`, `|`, `&` or newline. Text inside
- * quotes, arguments of other commands, and anything after an unquoted `#` comment never counts.
+ * True when `rawCommand` runs ONLY a standalone bind execution command (`echo <nonce>` or
+ * `printf '%s\n' <nonce>`), optionally surrounded by blank or `#` comment-only lines.
+ * Compound or conditional shell chains (`&&`, `||`, `;`, `|`, `&`, subshells, `if ...; then ...`,
+ * multi-command scripts, here-documents, redirections, quoted/commented text) always fail closed
+ * so unexecuted or short-circuited branches can never hijack binding.
  */
 function commandRunsBindEcho(rawCommand: string, nonce: string): boolean {
   const command = collapseLineContinuations(rawCommand);
   if (command === undefined) return false;
-  const pattern = bindEchoPattern(nonce);
-  const n = command.length;
-  let i = 0;
-  let atCommandStart = true;
-  let found = false;
-  while (i < n) {
-    const ch = command[i];
-    if (ch === "\n" || ch === ";" || ch === "|") {
-      atCommandStart = true;
-      i++;
-      continue;
-    }
-    if (ch === "&") {
-      // `2>&1`, `<&3`, `&>file` are redirections, not command separators.
-      if (command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">") atCommandStart = true;
-      i++;
-      continue;
-    }
-    if (ch === " " || ch === "\t") {
-      i++;
-      continue;
-    }
-    if (ch === "#") {
-      // `#` at the start of a word introduces a comment through the end of the line.
-      const nl = command.indexOf("\n", i);
-      if (nl === -1) break;
-      i = nl;
-      continue;
-    }
-    if (atCommandStart) {
-      pattern.lastIndex = i;
-      if (pattern.test(command)) found = true;
-      atCommandStart = false;
-    }
-    // Consume one shell word (honouring quotes/escapes) so separators or `#` inside it are inert.
-    while (i < n) {
-      const c = command[i];
-      if (c === "\\") {
-        i += 2;
-      } else if (c === "$" && command[i + 1] === "'") {
-        i = scanAnsiCQuoteEnd(command, i + 1);
-      } else if (c === "'") {
-        const close = command.indexOf("'", i + 1);
-        i = close === -1 ? n : close + 1;
-      } else if (c === '"') {
-        i++;
-        while (i < n && command[i] !== '"') i += command[i] === "\\" ? 2 : 1;
-        i++;
-      } else if (c === "<" && command[i + 1] === "<") {
-        // Unquoted here-document / here-string: bodies are not commands. Real bind commands never
-        // use them, so fail closed rather than parse here-doc bodies.
-        return false;
-      } else if (c === " " || c === "\t" || c === "\n" || c === ";" || c === "|" || c === "&") {
-        break;
-      } else {
-        i++;
-      }
-    }
-  }
-  return found;
+  const executableLines = command
+    .split("\n")
+    .filter((line) => !/^[ \t]*(?:#.*)?$/.test(line));
+  if (executableLines.length !== 1) return false;
+  return matchesStandaloneBindLine(executableLines[0]!, nonce);
 }
 
 /** Commands from structured command-execution records only (never tool output or prose). */
@@ -326,8 +317,10 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
     for (const block of content) {
       const b = asObject(block);
       if (b?.type !== "tool_use") continue;
-      if (typeof b.name !== "string" || !CLAUDE_SHELL_TOOL_PATTERN.test(b.name)) continue;
-      out.push(...commandFromFields(asObject(b.input)));
+      const schema = lookupToolSchema(CLAUDE_TOOL_SCHEMAS, b.name);
+      if (!schema) continue;
+      const cmd = commandFromSchema(asObject(b.input), schema);
+      if (cmd !== undefined) out.push(cmd);
     }
     return out;
   }
@@ -336,16 +329,23 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
     if (!payload) return [];
     if (record.type === "response_item") {
       if (payload.type === "function_call" || payload.type === "custom_tool_call") {
-        if (typeof payload.name !== "string" || !CODEX_SHELL_TOOL_PATTERN.test(payload.name)) return [];
-        return commandFromFields(parseArguments(payload.arguments ?? payload.input));
+        const schema = lookupToolSchema(CODEX_TOOL_SCHEMAS, payload.name);
+        if (!schema) return [];
+        const rawArgs = payload.type === "function_call" ? payload.arguments : payload.input;
+        const cmd = commandFromSchema(parseArguments(rawArgs), schema);
+        return cmd !== undefined ? [cmd] : [];
       }
       if (payload.type === "local_shell_call") {
-        return commandFromFields(asObject(payload.action));
+        const action = asObject(payload.action);
+        if (!action || (action.type !== undefined && action.type !== "exec")) return [];
+        const cmd = commandFromSchema(action, { field: "command", valueKind: "string-or-argv" });
+        return cmd !== undefined ? [cmd] : [];
       }
       return [];
     }
     if (record.type === "event_msg" && payload.type === "exec_command_begin") {
-      return commandFromFields(payload);
+      const cmd = commandFromSchema(payload, { field: "command", valueKind: "string-or-argv" });
+      return cmd !== undefined ? [cmd] : [];
     }
     return [];
   }
@@ -356,14 +356,17 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
       const c = asObject(call);
       if (c?.name !== "run_command") continue;
       const args = asObject(c.args);
-      const cmd = commandText(unwrapJsonQuotedString(args?.CommandLine ?? args?.command ?? args?.cmd));
-      if (cmd !== undefined) out.push(cmd);
+      if (typeof args?.CommandLine !== "string") continue;
+      const unwrapped = unwrapJsonQuotedString(args.CommandLine);
+      if (typeof unwrapped === "string") {
+        out.push({ kind: "shell", text: unwrapped });
+      }
     }
     return out;
   }
   // generic RawAgentEvent JSONL
   if (record.kind === "tool_call") {
-    const command = commandText(record.command);
+    const command = commandFromSchema(record, { field: "command", valueKind: "string-or-argv" });
     return command !== undefined ? [command] : [];
   }
   return [];
