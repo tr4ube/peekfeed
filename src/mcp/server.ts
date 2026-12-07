@@ -101,10 +101,13 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (err) {
-      if (this.guestToken && err instanceof Error && err.message.includes(this.guestToken)) {
-        throw new Error(this.scrubToken(err.message));
+      if (err instanceof Error) {
+        if (this.guestToken && err.message.includes(this.guestToken)) {
+          throw new Error(this.scrubToken(err.message));
+        }
+        throw err;
       }
-      throw err;
+      throw new Error(this.scrubToken(String(err)));
     }
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
@@ -118,11 +121,19 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
       }
       throw new Error(`peekfeed remote error (${res.status}): ${this.scrubToken(detail)}`);
     }
-    return (await res.json()) as T;
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+    }
   }
 
-  getStatus(): Promise<StreamStatusSnapshot> {
-    return this.fetchJson<StreamStatusSnapshot>("/api/stream/status");
+  async getStatus(): Promise<StreamStatusSnapshot> {
+    const res = await this.fetchJson<StreamStatusSnapshot>("/api/stream/status");
+    if (!isPlainObject(res)) {
+      throw new Error("Invalid JSON response from peekfeed host");
+    }
+    return res;
   }
 
   async getRecentEvents(options?: {
@@ -140,11 +151,17 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     const res = await this.fetchJson<{ events: ProjectedStreamEvent[] }>(
       `/api/stream/events${qs ? `?${qs}` : ""}`,
     );
+    if (!isPlainObject(res) || !Array.isArray(res.events)) {
+      throw new Error("Invalid JSON response from peekfeed host");
+    }
     return res.events;
   }
 
   async getDiffSummary(): Promise<DiffFileSummary[]> {
     const res = await this.fetchJson<{ files: DiffFileSummary[] }>("/api/stream/diff");
+    if (!isPlainObject(res) || !Array.isArray(res.files)) {
+      throw new Error("Invalid JSON response from peekfeed host");
+    }
     return res.files;
   }
 
@@ -153,6 +170,9 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     const res = await this.fetchJson<{ events: ProjectedStreamEvent[] }>(
       `/api/stream/search?${params.toString()}`,
     );
+    if (!isPlainObject(res) || !Array.isArray(res.events)) {
+      throw new Error("Invalid JSON response from peekfeed host");
+    }
     return res.events;
   }
 }

@@ -381,7 +381,11 @@ export class PeekfeedPublisherMcpServer {
     if (!res.ok) {
       throw new Error(`peekfeed host rejected the request (HTTP ${res.status})`);
     }
-    return res.json();
+    try {
+      return await res.json();
+    } catch {
+      throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+    }
   }
 
   private async publishStatus(connection: LocalHostConnection | undefined) {

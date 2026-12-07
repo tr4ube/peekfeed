@@ -182,6 +182,86 @@ describe("RemoteHttpStreamClient hardening", () => {
       await close();
     }
   });
+
+  test("returns a fixed safe MCP error when a 200 response has malformed JSON containing a guest token", async () => {
+    const token = "DUMMY_MALFORMED_200_TOKEN_123456";
+    const rawBody = `NOT_JSON_LEAK_${token}_RAW_PAYLOAD`;
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.includes("/events")) {
+        res.end(JSON.stringify(rawBody));
+        return;
+      }
+      res.end(rawBody);
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, token);
+
+      const statusResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "malformed-200",
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        },
+        client,
+      );
+      const statusResult = statusResp?.result as {
+        isError?: boolean;
+        content?: Array<{ type: string; text: string }>;
+      };
+      expect(statusResult?.isError).toBe(true);
+      const statusText = statusResult?.content?.[0]?.text ?? "";
+      expect(statusText).toBe("Invalid JSON response from peekfeed host (200)");
+      expect(statusText).not.toContain(token);
+      expect(statusText).not.toContain("NOT_JSON_LEAK");
+      expect(statusText).not.toContain("RAW_PAYLOAD");
+
+      const eventsResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "wrong-shape-200",
+          method: "tools/call",
+          params: { name: "peek_recent_events", arguments: {} },
+        },
+        client,
+      );
+      const eventsResult = eventsResp?.result as {
+        isError?: boolean;
+        content?: Array<{ type: string; text: string }>;
+      };
+      expect(eventsResult?.isError).toBe(true);
+      const eventsText = eventsResult?.content?.[0]?.text ?? "";
+      expect(eventsText).not.toContain(token);
+      expect(eventsText).not.toContain("RAW_PAYLOAD");
+
+      // Publisher MCP server also refuses to quote malformed 200 response bodies.
+      const pubServer = new PeekfeedPublisherMcpServer({
+        localUrl: baseUrl,
+        hostToken: token,
+        env: {},
+      });
+      const pubResp = await pubServer.handle({
+        jsonrpc: "2.0",
+        id: "pub-malformed-200",
+        method: "tools/call",
+        params: { name: "peek_publish_status", arguments: {} },
+      });
+      const pubResult = pubResp?.result as {
+        isError?: boolean;
+        content?: Array<{ type: string; text: string }>;
+      };
+      expect(pubResult?.isError).toBe(true);
+      const pubText = pubResult?.content?.[0]?.text ?? "";
+      expect(pubText).toBe("Invalid JSON response from peekfeed host (200)");
+      expect(pubText).not.toContain(token);
+      expect(pubText).not.toContain("RAW_PAYLOAD");
+    } finally {
+      await close();
+    }
+  });
 });
 
 describe("MCP JSON-RPC 2.0 id and params validation", () => {
@@ -611,6 +691,41 @@ describe("formatDiscordShareMessage hardening", () => {
     expect(manualMsg).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
     const mcpLine = manualLines[2]!;
     expect(mcpLine.split("`")).toHaveLength(3);
+  });
+
+  test("redacts emails and secrets split by control or zero-width characters before formatting", () => {
+    const splitEmailMsg = formatDiscordShareMessage({
+      shareUrl: "https://share.example.test/s/demo",
+      goal: "Notify al\x00ice@exa\x07mple.test and bob\u200b@example.test",
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(splitEmailMsg).not.toContain("alice@example.test");
+    expect(splitEmailMsg).not.toContain("bob@example.test");
+    expect(splitEmailMsg).toContain("[REDACTED:EMAIL]");
+
+    const splitSecretMsg = formatDiscordShareMessage({
+      shareUrl: "https://share.example.test/s/demo",
+      goal: "Rotate sk-\x07test-DUMMYKEY01234567 and ghp_\x00DUMMYTOKEN0123456789",
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(splitSecretMsg).not.toContain("sk-test-DUMMYKEY01234567");
+    expect(splitSecretMsg).not.toContain("ghp_DUMMYTOKEN0123456789");
+    expect(splitSecretMsg).toContain("[REDACTED:API_KEY]");
+
+    const ogHtml = renderOpenGraphMetaTags({
+      shareUrl: "https://live.example.test/",
+      title: "Key sk-\x00test-DUMMYKEY01234567",
+      goal: "Email al\x00ice@exa\x07mple.test",
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(ogHtml).not.toContain("sk-test-DUMMYKEY01234567");
+    expect(ogHtml).not.toContain("alice@example.test");
+    expect(ogHtml).not.toMatch(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/);
+    expect(ogHtml).toContain("[REDACTED:API_KEY]");
+    expect(ogHtml).toContain("[REDACTED:EMAIL]");
   });
 
   test("preserves normal OpenGraph meta tags output", () => {
