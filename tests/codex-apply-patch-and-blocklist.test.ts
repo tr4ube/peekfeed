@@ -1,0 +1,1001 @@
+import { describe, expect, test } from "bun:test";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CodexCliAdapter, CodexSessionParser } from "../src/adapters/codex.ts";
+import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
+import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
+import type { RawAgentEvent } from "../src/core/model.ts";
+import { evaluateScope } from "../src/core/scope.ts";
+import { PathSourceBlocklist } from "../src/security/blocklist.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
+
+function feed(parser: CodexSessionParser, ...records: unknown[]): RawAgentEvent[] {
+  return records.flatMap((r, i) => parser.parseLine(JSON.stringify(r), 1_000 + i));
+}
+
+async function waitFor(
+  condition: () => boolean,
+  timeoutMs = 2_000,
+  pollMs = 10,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
+function customApplyPatch(patch: string, extraPayload: Record<string, unknown> = {}) {
+  return {
+    type: "response_item",
+    payload: {
+      type: "custom_tool_call",
+      call_id: "patch-1",
+      name: "apply_patch",
+      input: patch,
+      ...extraPayload,
+    },
+  };
+}
+
+function fnApplyPatch(args: Record<string, unknown>) {
+  return {
+    type: "response_item",
+    payload: {
+      type: "function_call",
+      call_id: "patch-fn-1",
+      name: "apply_patch",
+      arguments: JSON.stringify(args),
+    },
+  };
+}
+
+describe("Codex apply_patch multi-file & Move to: security hardening", () => {
+  const blocklist = new PathSourceBlocklist();
+  const pipeline = new RedactionPipeline();
+
+  test("blocks multi-file apply_patch touching src/app.ts and .env", () => {
+    const patch = [
+      "*** Begin Patch",
+      "*** Update File: src/app.ts",
+      "@@",
+      "+export const ok = true;",
+      "*** Update File: .env",
+      "@@",
+      "+SYNTHETIC_API_KEY=dummy_value_12345",
+      "*** End Patch",
+    ].join("\n");
+
+    const [ev] = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws", git: { branch: "main" } } },
+      customApplyPatch(patch),
+    );
+
+    expect(ev).toBeDefined();
+    expect(ev!.kind).toBe("file_change");
+    if (ev!.kind === "file_change") {
+      expect(ev!.filePath).toBe("src/app.ts");
+      expect(ev!.context?.extraPaths).toContain(".env");
+    }
+    expect(blocklist.checkEvent(ev!)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(ev!, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
+  });
+
+  test("rejects multi-file apply_patch escaping workspace via relative or absolute secondary file", () => {
+    const scope = { kind: "project" as const, cutoff: { mode: "all" as const }, filter: { repoPath: "/ws" } };
+
+    for (const escaped of ["../other-repo/secret.ts", "/outside/secret.ts"]) {
+      const patch = [
+        "*** Begin Patch",
+        "*** Update File: src/app.ts",
+        "@@",
+        "+export const x = 1;",
+        `*** Add File: ${escaped}`,
+        "+export const leaked = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [ev] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: "/ws" } },
+        customApplyPatch(patch),
+      );
+
+      expect(ev).toBeDefined();
+      expect(ev!.kind).toBe("file_change");
+      expect(ev!.context?.extraPaths).toContain(escaped);
+      expect(verifyEventWorkspaceContainment(ev!, "/ws")).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: escaped,
+      });
+      expect(evaluateScope(ev!, scope)).toEqual({ allowed: false, reason: "repo_mismatch" });
+    }
+  });
+
+  test("blocks apply_patch Move to: .env and rejects Move to: ../outside/moved.ts", () => {
+    const scope = { kind: "project" as const, cutoff: { mode: "all" as const }, filter: { repoPath: "/ws" } };
+
+    const moveToEnv = [
+      "*** Begin Patch",
+      "*** Update File: src/app.ts",
+      "*** Move to: .env",
+      "@@",
+      "+SYNTHETIC_SECRET=dummy",
+      "*** End Patch",
+    ].join("\r\n");
+
+    const [envEv] = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      customApplyPatch(moveToEnv),
+    );
+    expect(envEv!.kind).toBe("file_change");
+    if (envEv!.kind === "file_change") {
+      expect(envEv!.filePath).toBe("src/app.ts");
+      expect(envEv!.changeType).toBe("rename");
+      expect(envEv!.context?.extraPaths).toContain(".env");
+    }
+    expect(blocklist.checkEvent(envEv!)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(envEv!, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    const moveOutside = [
+      "*** Begin Patch",
+      "*** Update File: src/app.ts",
+      "*** Move to: ../outside/moved.ts",
+      "@@",
+      "+export const moved = 1;",
+      "*** End Patch",
+    ].join("\n");
+
+    const [outsideEv] = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      customApplyPatch(moveOutside),
+    );
+    expect(outsideEv!.kind).toBe("file_change");
+    if (outsideEv!.kind === "file_change") {
+      expect(outsideEv!.changeType).toBe("rename");
+      expect(outsideEv!.context?.extraPaths).toContain("../outside/moved.ts");
+    }
+    expect(verifyEventWorkspaceContainment(outsideEv!, "/ws")).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "../outside/moved.ts",
+    });
+    expect(evaluateScope(outsideEv!, scope)).toEqual({ allowed: false, reason: "repo_mismatch" });
+  });
+
+  test("resolves relative apply_patch targets against explicit workdir for drift guard", () => {
+    const root = mkdtempSync(join(tmpdir(), "peekfeed-codex-patch-wd-"));
+    try {
+      const ws = join(root, "ws");
+      const outside = join(root, "outside");
+      mkdirSync(join(ws, "sub"), { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, "secret.ts"), "export const secret = 1;\n", "utf8");
+      symlinkSync(join(outside, "secret.ts"), join(ws, "sub", "link.ts"));
+
+      const escapePatch = [
+        "*** Begin Patch",
+        "*** Update File: ../../outside.ts",
+        "@@",
+        "+export const escaped = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [escapeEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        fnApplyPatch({ patch: escapePatch, workdir: "sub" }),
+      );
+      expect(escapeEv!.context?.repoPath).toBe(join(ws, "sub"));
+      expect(escapeEv!.context?.extraPaths).toContain(`${join(ws, "sub")}/../../outside.ts`);
+      expect(verifyEventWorkspaceContainment(escapeEv!, ws).allowed).toBe(false);
+
+      // Even a non-escaping relative filename resolves through workdir so symlinks inside sub/ are caught.
+      const symlinkPatch = [
+        "*** Begin Patch",
+        "*** Update File: link.ts",
+        "@@",
+        "+export const viaSymlink = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [symlinkEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        fnApplyPatch({ patch: symlinkPatch, workdir: "sub" }),
+      );
+      expect(symlinkEv!.context?.extraPaths).toContain(join(ws, "sub", "link.ts"));
+      expect(verifyEventWorkspaceContainment(symlinkEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(ws, "sub", "link.ts"),
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("resolves relative apply_patch targets and Move to: destinations against inherited turn_context subdirectory cwd", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-codex-patch-cwd-")));
+    try {
+      const ws = join(root, "ws");
+      const sub = join(ws, "sub");
+      const outside = join(root, "outside");
+      mkdirSync(sub, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(sub, "safe.ts"), "export const safe = 1;\n", "utf8");
+      writeFileSync(join(outside, "secret.ts"), "export const secret = 1;\n", "utf8");
+      symlinkSync(join(outside, "secret.ts"), join(sub, "link.ts"));
+      symlinkSync(outside, join(sub, "escape-dir"));
+
+      const symlinkUpdatePatch = [
+        "*** Begin Patch",
+        "*** Update File: link.ts",
+        "@@",
+        "+export const leaked = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [sessionMetaEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: sub } },
+        customApplyPatch(symlinkUpdatePatch),
+      );
+      expect(sessionMetaEv!.context?.repoPath).toBe(sub);
+      expect(sessionMetaEv!.context?.extraPaths).toContain(join(sub, "link.ts"));
+      expect(verifyEventWorkspaceContainment(sessionMetaEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(sub, "link.ts"),
+      });
+
+      const [updateEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        { type: "turn_context", payload: { cwd: sub } },
+        customApplyPatch(symlinkUpdatePatch),
+      );
+      expect(updateEv!.context?.repoPath).toBe(sub);
+      expect(updateEv!.context?.extraPaths).toContain(join(sub, "link.ts"));
+      expect(verifyEventWorkspaceContainment(updateEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(sub, "link.ts"),
+      });
+
+      const symlinkMoveDirPatch = [
+        "*** Begin Patch",
+        "*** Update File: safe.ts",
+        "*** Move to: escape-dir/moved.ts",
+        "@@",
+        "+export const moved = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [moveDirEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        { type: "turn_context", payload: { cwd: sub } },
+        customApplyPatch(symlinkMoveDirPatch),
+      );
+      expect(moveDirEv!.kind).toBe("file_change");
+      if (moveDirEv!.kind === "file_change") {
+        expect(moveDirEv!.changeType).toBe("rename");
+      }
+      expect(moveDirEv!.context?.repoPath).toBe(sub);
+      expect(moveDirEv!.context?.extraPaths).toContain(join(sub, "escape-dir/moved.ts"));
+      expect(verifyEventWorkspaceContainment(moveDirEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(sub, "escape-dir/moved.ts"),
+      });
+
+      const symlinkMoveFilePatch = [
+        "*** Begin Patch",
+        "*** Update File: safe.ts",
+        "*** Move to: link.ts",
+        "@@",
+        "+export const movedFile = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [moveFileEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        { type: "turn_context", payload: { cwd: sub } },
+        customApplyPatch(symlinkMoveFilePatch),
+      );
+      expect(moveFileEv!.context?.extraPaths).toContain(join(sub, "link.ts"));
+      expect(verifyEventWorkspaceContainment(moveFileEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(sub, "link.ts"),
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("sets observedPathsOverflowed and fails closed when apply_patch touches > 64 files", () => {
+    const sections = ["*** Begin Patch"];
+    for (let i = 0; i < 65; i += 1) {
+      sections.push(`*** Update File: src/file-${i}.ts`, "@@", `+export const f${i} = ${i};`);
+    }
+    sections.push("*** End Patch");
+
+    const [ev] = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      customApplyPatch(sections.join("\n")),
+    );
+
+    expect(ev).toBeDefined();
+    expect(ev!.context?.observedPathsOverflowed).toBe(true);
+    expect((ev!.context?.extraPaths ?? []).length).toBeLessThanOrEqual(64);
+    expect(verifyEventWorkspaceContainment(ev!, "/ws")).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+    });
+    expect(
+      evaluateScope(ev!, { kind: "project", cutoff: { mode: "all" }, filter: { repoPath: "/ws" } }),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+    expect(blocklist.checkEvent(ev!)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(ev!, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
+  });
+
+  test("ignores unanchored diff body lines like +*** Add File: fake.ts and preserves single-file changeTypes", () => {
+    const updateWithFakeBody = [
+      "*** Begin Patch",
+      "*** Update File: src/parser.ts",
+      "@@",
+      "+*** Add File: fake.ts",
+      "-*** Delete File: other.ts",
+      " *** Move to: .env",
+      "*** End Patch",
+    ].join("\n");
+
+    const [updateEv] = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      customApplyPatch(updateWithFakeBody),
+    );
+    expect(updateEv!.kind).toBe("file_change");
+    if (updateEv!.kind === "file_change") {
+      expect(updateEv!.filePath).toBe("src/parser.ts");
+      expect(updateEv!.changeType).toBe("modify");
+      expect(updateEv!.context?.extraPaths).toEqual(["/ws/src/parser.ts"]);
+    }
+    expect(blocklist.checkEvent(updateEv!)).toEqual({ blocked: false });
+
+    const [addEv] = feed(
+      new CodexSessionParser(),
+      customApplyPatch("*** Begin Patch\n*** Add File: src/new.ts\n+export const n = 1;\n*** End Patch"),
+    );
+    expect(addEv!.kind === "file_change" && addEv!.changeType).toBe("create");
+
+    const [delEv] = feed(
+      new CodexSessionParser(),
+      customApplyPatch("*** Begin Patch\n*** Delete File: src/old.ts\n*** End Patch"),
+    );
+    expect(delEv!.kind === "file_change" && delEv!.changeType).toBe("delete");
+  });
+});
+
+describe("CodexCliAdapter readHistory() -> watch() parser & byte-offset handoff", () => {
+  test("preserves session_meta, pending call/subagent state, seq counter, and lines appended between readHistory and watch", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-handoff-"));
+    const rolloutFile = join(tempDir, "rollout-handoff.jsonl");
+
+    try {
+      const initialLines = [
+        JSON.stringify({
+          timestamp: "2026-12-06T03:00:00.000Z",
+          type: "session_meta",
+          payload: { cwd: "/ws/project", git: { branch: "feat/handoff" } },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-06T03:00:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-1",
+            name: "shell",
+            arguments: JSON.stringify({ command: ["bun", "test"], workdir: "/ws/project/pkg" }),
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-06T03:00:02.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "sub-1",
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: "Audit Helper", task: "Inspect diff" }),
+          },
+        }),
+      ];
+      writeFileSync(rolloutFile, `${initialLines.join("\n")}\n`, "utf8");
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+      const desc = CodexCliAdapter.descriptorForFile(rolloutFile);
+
+      const history = await adapter.readHistory(desc);
+      expect(history).toHaveLength(2);
+      expect(history[0]!.id).toBe("codex-2:call");
+      expect(history[1]!.id).toBe("codex-3:substart");
+
+      // Append lines AFTER readHistory() and BEFORE watch() starts.
+      const betweenLines = [
+        JSON.stringify({
+          timestamp: "2026-12-06T03:00:03.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-1",
+            output: "all tests passed",
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-06T03:00:04.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-1",
+            output: "Audit clean",
+          },
+        }),
+      ];
+      appendFileSync(rolloutFile, `${betweenLines.join("\n")}\n`, "utf8");
+
+      const liveEvents: RawAgentEvent[] = [];
+      const stop = await adapter.watch(desc, (ev) => liveEvents.push(ev));
+
+      try {
+        // Also append another message after watch() is active.
+        appendFileSync(
+          rolloutFile,
+          `${JSON.stringify({
+            timestamp: "2026-12-06T03:00:05.000Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "Handoff complete." },
+          })}\n`,
+          "utf8",
+        );
+
+        await waitFor(() => liveEvents.length >= 3);
+
+        expect(liveEvents).toHaveLength(3);
+        // 1) Pending function_call completion matched and kept its workdir & branch.
+        expect(liveEvents[0]).toMatchObject({
+          id: "codex-4:out",
+          kind: "tool_call",
+          toolName: "shell",
+          summary: "shell: bun test (completed)",
+          context: { repoPath: "/ws/project/pkg", branch: "feat/handoff" },
+        });
+        // 2) Pending subagent completion matched and kept session_meta context.
+        expect(liveEvents[1]).toMatchObject({
+          id: "codex-5:subdone",
+          kind: "subagent_event",
+          childId: "sub-1",
+          title: "Audit Helper",
+          status: "done",
+          context: { repoPath: "/ws/project", branch: "feat/handoff" },
+        });
+        // 3) Live message kept session_meta cwd/branch and monotonic sequence ID (no codex-1 collision).
+        expect(liveEvents[2]).toMatchObject({
+          id: "codex-6:agent",
+          kind: "message",
+          role: "assistant",
+          text: "Handoff complete.",
+          context: { repoPath: "/ws/project", branch: "feat/handoff" },
+        });
+
+        const allIds = [...history, ...liveEvents].map((e) => e.id);
+        expect(new Set(allIds).size).toBe(allIds.length);
+      } finally {
+        await stop();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves partial trailing line across readHistory() -> watch() and rejects swapped inode", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-handoff-edge-"));
+    const rolloutFile = join(tempDir, "rollout-partial.jsonl");
+
+    try {
+      const meta = JSON.stringify({
+        timestamp: "2026-12-06T03:10:00.000Z",
+        type: "session_meta",
+        payload: { cwd: "/ws/partial", git: { branch: "main" } },
+      });
+      const fullSecond = JSON.stringify({
+        timestamp: "2026-12-06T03:10:01.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Completed after handoff" },
+      });
+      const splitAt = Math.floor(fullSecond.length / 2);
+      writeFileSync(rolloutFile, `${meta}\n${fullSecond.slice(0, splitAt)}`, "utf8");
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+      const desc = CodexCliAdapter.descriptorForFile(rolloutFile);
+
+      const history = await adapter.readHistory(desc);
+      expect(history).toEqual([]);
+
+      const liveEvents: RawAgentEvent[] = [];
+      const stop = await adapter.watch(desc, (ev) => liveEvents.push(ev));
+      try {
+        appendFileSync(rolloutFile, `${fullSecond.slice(splitAt)}\n`, "utf8");
+        await waitFor(() => liveEvents.length >= 1);
+
+        expect(liveEvents).toHaveLength(1);
+        expect(liveEvents[0]).toMatchObject({
+          kind: "message",
+          role: "assistant",
+          text: "Completed after handoff",
+          context: { repoPath: "/ws/partial", branch: "main" },
+        });
+      } finally {
+        await stop();
+      }
+
+      // If the file is atomically replaced with a same-size or larger file on a different inode
+      // between readHistory and watch, watch fails closed on inode mismatch (not shrinkage).
+      await adapter.readHistory(desc);
+      const originalStat = statSync(rolloutFile);
+      const replacementFile = join(tempDir, "rollout-replacement.jsonl");
+      const replacementContent = `${meta}\n${fullSecond}\n`;
+      expect(Buffer.byteLength(replacementContent, "utf8")).toBeGreaterThanOrEqual(originalStat.size);
+      writeFileSync(replacementFile, replacementContent, "utf8");
+      const replacementStat = statSync(replacementFile);
+      expect(replacementStat.size).toBeGreaterThanOrEqual(originalStat.size);
+      expect(
+        replacementStat.dev === originalStat.dev && replacementStat.ino === originalStat.ino,
+      ).toBe(false);
+      renameSync(replacementFile, rolloutFile);
+
+      let swapErr: unknown;
+      try {
+        await adapter.watch(desc, () => {});
+      } catch (err) {
+        swapErr = err;
+      }
+      expect(swapErr).toBeInstanceOf(SourceLostError);
+      expect((swapErr as Error).message).toMatch(/inode|device/i);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects readHistory before reading when file is replaced under pinned dev/ino", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-pin-history-"));
+    const rolloutFile = join(tempDir, "rollout-pinned.jsonl");
+    const replacementFile = join(tempDir, "rollout-replacement.jsonl");
+
+    try {
+      const originalLine = JSON.stringify({
+        timestamp: "2026-12-06T03:20:00.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Original pinned history" },
+      });
+      const replacementLine = JSON.stringify({
+        timestamp: "2026-12-06T03:20:01.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Untrusted replacement history" },
+      });
+      writeFileSync(rolloutFile, `${originalLine}\n`, "utf8");
+
+      const origStat = statSync(rolloutFile);
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+      const pinnedDesc = {
+        ...CodexCliAdapter.descriptorForFile(rolloutFile),
+        pinnedDev: origStat.dev,
+        pinnedIno: origStat.ino,
+      };
+
+      const initialHistory = await adapter.readHistory(pinnedDesc);
+      expect(initialHistory).toHaveLength(1);
+      expect(initialHistory[0]).toMatchObject({
+        kind: "message",
+        text: "Original pinned history",
+      });
+
+      // Mismatched pinnedDev fails closed before reading history.
+      await expect(
+        adapter.readHistory({ ...pinnedDesc, pinnedDev: origStat.dev + 1 }),
+      ).rejects.toThrow(SourceLostError);
+
+      // Atomically replace the rollout file with a distinct inode before readHistory().
+      writeFileSync(replacementFile, `${replacementLine}\n`, "utf8");
+      const replacementStat = statSync(replacementFile);
+      expect(
+        replacementStat.dev === origStat.dev && replacementStat.ino === origStat.ino,
+      ).toBe(false);
+      renameSync(replacementFile, rolloutFile);
+
+      let replaceErr: unknown;
+      try {
+        await adapter.readHistory(pinnedDesc);
+      } catch (err) {
+        replaceErr = err;
+      }
+      expect(replaceErr).toBeInstanceOf(SourceLostError);
+      expect((replaceErr as Error).message).toMatch(/inode|device/i);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("isolates readHistory() -> watch() handoffs across interleaved SessionDescriptor consumers on the same inode", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-handoff-multi-"));
+    const rolloutFile = join(tempDir, "rollout-interleaved.jsonl");
+
+    try {
+      const initialLines = [
+        JSON.stringify({
+          timestamp: "2026-12-07T01:00:00.000Z",
+          type: "session_meta",
+          payload: { cwd: "/ws/shared", git: { branch: "feat/isolated" } },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-07T01:00:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-1",
+            name: "shell",
+            arguments: JSON.stringify({ command: ["bun", "test"], workdir: "/ws/shared/pkg-a" }),
+          },
+        }),
+      ];
+      writeFileSync(rolloutFile, `${initialLines.join("\n")}\n`, "utf8");
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+      const sessionA = CodexCliAdapter.descriptorForFile(rolloutFile);
+      const sessionB = CodexCliAdapter.descriptorForFile(rolloutFile);
+
+      const historyA = await adapter.readHistory(sessionA);
+      expect(historyA).toHaveLength(1);
+      expect(historyA[0]!.id).toBe("codex-2:call");
+
+      // Append records AFTER sessionA.readHistory() and BEFORE sessionB.readHistory().
+      const betweenLines = [
+        JSON.stringify({
+          timestamp: "2026-12-07T01:00:02.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "Arrived between A and B" },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-07T01:00:03.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-2",
+            name: "shell",
+            arguments: JSON.stringify({ command: ["bun", "run", "lint"], workdir: "/ws/shared/pkg-b" }),
+          },
+        }),
+      ];
+      appendFileSync(rolloutFile, `${betweenLines.join("\n")}\n`, "utf8");
+
+      const historyB = await adapter.readHistory(sessionB);
+      expect(historyB).toHaveLength(3);
+      expect(historyB.map((e) => e.id)).toEqual(["codex-2:call", "codex-3:agent", "codex-4:call"]);
+
+      const liveA: RawAgentEvent[] = [];
+      const liveB: RawAgentEvent[] = [];
+      const stopA = await adapter.watch(sessionA, (ev) => liveA.push(ev));
+      const stopB = await adapter.watch(sessionB, (ev) => liveB.push(ev));
+
+      try {
+        await waitFor(() => liveA.length >= 2);
+
+        // Append completions after both watchers are active to verify both kept their own parser state.
+        const completionLines = [
+          JSON.stringify({
+            timestamp: "2026-12-07T01:00:04.000Z",
+            type: "response_item",
+            payload: {
+              type: "function_call_output",
+              call_id: "call-1",
+              output: "pkg-a ok",
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-07T01:00:05.000Z",
+            type: "response_item",
+            payload: {
+              type: "function_call_output",
+              call_id: "call-2",
+              output: "pkg-b ok",
+            },
+          }),
+        ];
+        appendFileSync(rolloutFile, `${completionLines.join("\n")}\n`, "utf8");
+
+        await waitFor(() => liveA.length >= 4 && liveB.length >= 2);
+
+        expect(liveA).toHaveLength(4);
+        expect(liveA[0]).toMatchObject({
+          id: "codex-3:agent",
+          kind: "message",
+          role: "assistant",
+          text: "Arrived between A and B",
+          context: { repoPath: "/ws/shared", branch: "feat/isolated" },
+        });
+        expect(liveA[1]).toMatchObject({
+          id: "codex-4:call",
+          kind: "tool_call",
+          toolName: "shell",
+          context: { repoPath: "/ws/shared/pkg-b", branch: "feat/isolated" },
+        });
+        expect(liveA[2]).toMatchObject({
+          id: "codex-5:out",
+          kind: "tool_call",
+          toolName: "shell",
+          summary: "shell: bun test (completed)",
+          context: { repoPath: "/ws/shared/pkg-a", branch: "feat/isolated" },
+        });
+        expect(liveA[3]).toMatchObject({
+          id: "codex-6:out",
+          kind: "tool_call",
+          toolName: "shell",
+          summary: "shell: bun run lint (completed)",
+          context: { repoPath: "/ws/shared/pkg-b", branch: "feat/isolated" },
+        });
+
+        // Consumer B must NOT duplicate the between-records and must keep its own parser state.
+        expect(liveB).toHaveLength(2);
+        expect(liveB[0]).toMatchObject({
+          id: "codex-5:out",
+          kind: "tool_call",
+          toolName: "shell",
+          summary: "shell: bun test (completed)",
+          context: { repoPath: "/ws/shared/pkg-a", branch: "feat/isolated" },
+        });
+        expect(liveB[1]).toMatchObject({
+          id: "codex-6:out",
+          kind: "tool_call",
+          toolName: "shell",
+          summary: "shell: bun run lint (completed)",
+          context: { repoPath: "/ws/shared/pkg-b", branch: "feat/isolated" },
+        });
+
+        const idsA = [...historyA, ...liveA].map((e) => e.id);
+        const idsB = [...historyB, ...liveB].map((e) => e.id);
+        expect(new Set(idsA).size).toBe(idsA.length);
+        expect(new Set(idsB).size).toBe(idsB.length);
+      } finally {
+        await stopA();
+        await stopB();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("consumes pending handoff on explicit startOffset watch so a later ordinary watch does not replay it", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-handoff-explicit-"));
+    const rolloutFile = join(tempDir, "rollout-explicit-offset.jsonl");
+
+    try {
+      const initialLines = [
+        JSON.stringify({
+          timestamp: "2026-12-07T01:10:00.000Z",
+          type: "session_meta",
+          payload: { cwd: "/ws/explicit", git: { branch: "feat/explicit" } },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-07T01:10:01.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "History message" },
+        }),
+      ];
+      writeFileSync(rolloutFile, `${initialLines.join("\n")}\n`, "utf8");
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+      const sessionA = CodexCliAdapter.descriptorForFile(rolloutFile);
+
+      const history = await adapter.readHistory(sessionA);
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({
+        id: "codex-2:agent",
+        kind: "message",
+        text: "History message",
+      });
+
+      // Append a record that would be replayed if the stale handoff survived an explicit-offset watch.
+      appendFileSync(
+        rolloutFile,
+        `${JSON.stringify({
+          timestamp: "2026-12-07T01:10:02.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "Between history and explicit watch" },
+        })}\n`,
+        "utf8",
+      );
+
+      // Watch with explicit startOffset on sessionA: must bypass AND clear the pending handoff.
+      sessionA.startOffset = 0;
+      const explicitEvents: RawAgentEvent[] = [];
+      const stopExplicit = await adapter.watch(sessionA, (ev) => explicitEvents.push(ev));
+      try {
+        await waitFor(() => explicitEvents.length >= 2);
+        expect(explicitEvents).toHaveLength(2);
+        expect(explicitEvents.map((e) => (e.kind === "message" ? e.text : ""))).toEqual([
+          "History message",
+          "Between history and explicit watch",
+        ]);
+      } finally {
+        await stopExplicit();
+      }
+
+      // Subsequent ordinary watch without startOffset must start fresh at EOF, NOT replay the stale handoff.
+      sessionA.startOffset = undefined;
+      const ordinaryEvents: RawAgentEvent[] = [];
+      const stopOrdinary = await adapter.watch(sessionA, (ev) => ordinaryEvents.push(ev));
+      try {
+        appendFileSync(
+          rolloutFile,
+          `${JSON.stringify({
+            timestamp: "2026-12-07T01:10:03.000Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "Live after ordinary watch" },
+          })}\n`,
+          "utf8",
+        );
+
+        await waitFor(() => ordinaryEvents.length >= 1);
+        expect(ordinaryEvents).toHaveLength(1);
+        expect(ordinaryEvents[0]).toMatchObject({
+          id: "codex-1:agent",
+          kind: "message",
+          role: "assistant",
+          text: "Live after ordinary watch",
+        });
+        expect(ordinaryEvents[0]!.context?.repoPath).toBeUndefined();
+        expect(ordinaryEvents[0]!.context?.branch).toBeUndefined();
+      } finally {
+        await stopOrdinary();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PathSourceBlocklist .t3/worktrees & dot-segment bypass hardening", () => {
+  const blocklist = new PathSourceBlocklist({
+    extraDenyPatterns: ["**/private-vault/**"],
+  });
+
+  test("blocks denied parent directories prefixing .t3/worktrees and nested/short worktree paths", () => {
+    const blocked = [
+      "/home/alice/.ssh/.t3/worktrees/proj/branch/key.txt",
+      "/home/alice/.t3/userdata/.t3/worktrees/proj/branch/tokens.txt",
+      "/home/alice/.claude/.t3/worktrees/proj/branch/notes.txt",
+      "/home/alice/.gemini/.t3/worktrees/proj/branch/brain.md",
+      "/home/alice/.codex/.t3/worktrees/proj/branch/rollout.jsonl",
+      "/home/alice/private-vault/.t3/worktrees/proj/branch/secret.ts",
+      "~/.ssh/.t3/worktrees/proj/branch/key.txt",
+      String.raw`C:\Users\alice\.ssh\.t3\worktrees\proj\branch\key.txt`,
+      "/home/alice/.t3/worktrees/a/b/.t3/worktrees/c/d/x.ts",
+      "/home/alice/.t3/worktrees/.t3/worktrees/c/d/x.ts",
+      "/home/alice/.t3/worktrees",
+      "/home/alice/.t3/worktrees/onlyone",
+      "/home/alice/.t3/worktrees/single-file.txt",
+      "/home/alice/.t3/worktrees/./secret.txt",
+      "/home/alice/.t3/worktrees/./.",
+      "/home/alice/.t3/worktrees/myrepo/.",
+      "/home/alice/.t3/worktrees/myrepo/feat-demo/.t3",
+      "/home/alice/.t3/worktrees/myrepo/feat-demo/.env",
+      "/home/alice/.t3/worktrees/myrepo/feat-demo/../../../userdata/state.json",
+    ];
+
+    for (const candidate of blocked) {
+      expect(blocklist.isBlockedPath(candidate)).toBe(true);
+    }
+  });
+
+  test("blocks trailing /. and interior /./ dot-segment bypasses while keeping .. traversal blocked", () => {
+    const blocked = [
+      ".env/.",
+      "/repo/.env/.",
+      "/repo/.env/./.",
+      "sub/./.env",
+      "./.env/.",
+      "config/credentials.json/.",
+      "/home/alice/credentials.json/./",
+      String.raw`C:\repo\.env\.`,
+      "~/.ssh/.",
+      "~/./.ssh/id_rsa/.",
+      "/home/alice/.ssh/../foo",
+      "/home/alice/.claude/../bar.ts",
+      "/home/alice/.t3/worktrees/myrepo/feat-demo/.env/.",
+    ];
+
+    for (const candidate of blocked) {
+      expect(blocklist.isBlockedPath(candidate)).toBe(true);
+    }
+
+    expect(blocklist.containsBlockedPathReference("cat .env/.")).toBe(true);
+    expect(blocklist.containsBlockedPathReference("cat config/credentials.json/.")).toBe(true);
+  });
+
+  test("still allows valid T3 worktree project files and normal paths", () => {
+    const allowed = [
+      "/home/alice/.t3/worktrees/myrepo/feat-demo/src/app.ts",
+      "/home/alice/.t3/worktrees/myrepo/feat-demo",
+      ".t3/worktrees/myrepo/feat-demo/src/index.ts",
+      String.raw`C:\Users\alice\.t3\worktrees\myrepo\feat-demo\src\app.ts`,
+      "/home/alice/.t3/worktrees/myrepo/feat-demo/./src/./app.ts",
+      "/repo/src/index.ts",
+      "./src/app.ts",
+    ];
+
+    for (const candidate of allowed) {
+      expect(blocklist.isBlockedPath(candidate)).toBe(false);
+    }
+  });
+
+  test("preserves anchored custom extraDenyPatterns against absolute .t3/worktrees paths while enforcing outer ancestor blocks", () => {
+    const anchoredBlocklist = new PathSourceBlocklist({
+      extraDenyPatterns: ["project/branch/private/**"],
+    });
+
+    expect(
+      anchoredBlocklist.isBlockedPath("/home/alice/.t3/worktrees/project/branch/private/secret.txt"),
+    ).toBe(true);
+    expect(
+      anchoredBlocklist.isBlockedPath("/home/alice/.t3/worktrees/project/branch/private"),
+    ).toBe(true);
+    expect(
+      anchoredBlocklist.isBlockedPath(
+        String.raw`C:\Users\alice\.t3\worktrees\project\branch\private\secret.txt`,
+      ),
+    ).toBe(true);
+    expect(
+      anchoredBlocklist.isBlockedPath(".t3/worktrees/project/branch/private/secret.txt"),
+    ).toBe(true);
+
+    // Outer denied ancestors still stay blocked even for non-private paths inside the worktree.
+    expect(
+      anchoredBlocklist.isBlockedPath("/home/alice/.ssh/.t3/worktrees/project/branch/src/app.ts"),
+    ).toBe(true);
+    expect(
+      anchoredBlocklist.isBlockedPath(
+        "/home/alice/.t3/userdata/.t3/worktrees/project/branch/src/app.ts",
+      ),
+    ).toBe(true);
+
+    // Non-matching paths inside the worktree remain allowed.
+    expect(
+      anchoredBlocklist.isBlockedPath("/home/alice/.t3/worktrees/project/branch/src/app.ts"),
+    ).toBe(false);
+    expect(
+      anchoredBlocklist.isBlockedPath(
+        "/home/alice/.t3/worktrees/other-project/branch/private/note.txt",
+      ),
+    ).toBe(false);
+  });
+});
