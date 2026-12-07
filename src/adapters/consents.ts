@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync,
   openSync, readlinkSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
@@ -15,13 +15,16 @@ const MAX_STAT_ID_DIGITS = 39;
 const CANONICAL_UINT_RE = /^(?:0|[1-9][0-9]*)$/;
 
 const LOCK_FILENAME = ".consents.lock";
-const RECLAIM_LOCK_FILENAME = ".consents.lock.reclaim";
+const RECLAIM_LOCK_PREFIX = ".consents.lock.reclaim.";
+const MAX_RECLAIM_GENERATIONS = 32;
 const LOCK_TIMEOUT_MS = 5_000;
 const LOCK_CORRUPT_GRACE_MS = 2_000;
 const MAX_LOCK_FILE_BYTES = 4096;
+const MAX_POSIX_DB_BYTES = 4 * 1024 * 1024;
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
 
 export type ConsentStatId = number | string;
+export type GroupMemberLookup = (gid: bigint) => Iterable<bigint> | null | undefined;
 
 export interface DirectoryConsent {
   id: string;
@@ -40,6 +43,14 @@ export interface DirectoryConsentSnapshot {
 export interface ConsentStoreOptions {
   configDir?: string;
   lockTimeoutMs?: number;
+  lookupGroupMembers?: GroupMemberLookup;
+}
+
+class BoundedReadSizeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Consent store exceeds maximum size of ${maxBytes} bytes`);
+    this.name = "BoundedReadSizeError";
+  }
 }
 
 interface LockMetadata {
@@ -64,8 +75,10 @@ interface StagedLockFile {
   fd?: number;
 }
 
-interface StaleLockInspection {
-  stale: boolean;
+type LockInspectionStatus = "missing" | "live" | "stale" | "undetermined";
+
+interface LockInspection {
+  status: LockInspectionStatus;
   stat?: BigIntStats;
   meta?: LockMetadata;
 }
@@ -90,6 +103,126 @@ function missing(error: unknown): boolean {
 
 function currentUid(): bigint | undefined {
   return typeof process.getuid === "function" ? BigInt(process.getuid()) : undefined;
+}
+
+function currentGid(): bigint | undefined {
+  return typeof process.getgid === "function" ? BigInt(process.getgid()) : undefined;
+}
+
+export function parsePosixGroupMembers(
+  targetGid: bigint,
+  passwdContent: string,
+  groupContent: string,
+): Set<bigint> | undefined {
+  if (targetGid < 0n) return undefined;
+  const uidsByUsername = new Map<string, Set<bigint>>();
+  const memberUids = new Set<bigint>();
+
+  for (const rawLine of passwdContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("+") || line.startsWith("-")) {
+      // Fail closed on NIS/compat directives whose membership cannot be resolved locally.
+      return undefined;
+    }
+    const fields = line.split(":");
+    if (fields.length < 7) return undefined;
+    const username = fields[0]!;
+    const uid = parseStatId(fields[2]);
+    const gid = parseStatId(fields[3]);
+    if (!username || uid === undefined || gid === undefined) return undefined;
+    let uids = uidsByUsername.get(username);
+    if (!uids) {
+      uids = new Set<bigint>();
+      uidsByUsername.set(username, uids);
+    }
+    uids.add(uid);
+    if (gid === targetGid) {
+      memberUids.add(uid);
+    }
+  }
+
+  let matchedGroupLines = 0;
+  for (const rawLine of groupContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("+") || line.startsWith("-")) {
+      return undefined;
+    }
+    const fields = line.split(":");
+    if (fields.length < 4) return undefined;
+    const gid = parseStatId(fields[2]);
+    if (gid === undefined) return undefined;
+    if (gid !== targetGid) continue;
+    matchedGroupLines++;
+    const memberField = fields[3]!;
+    if (memberField.length === 0) continue;
+    for (const rawMember of memberField.split(",")) {
+      const member = rawMember.trim();
+      if (!member) continue;
+      const mapped = uidsByUsername.get(member);
+      if (!mapped || mapped.size === 0) {
+        // Unknown member username (e.g. external NSS/LDAP user) -> fail closed.
+        return undefined;
+      }
+      for (const uid of mapped) {
+        memberUids.add(uid);
+      }
+    }
+  }
+
+  if (matchedGroupLines === 0 || memberUids.size === 0) {
+    return undefined;
+  }
+  return memberUids;
+}
+
+function readSmallPosixDb(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY);
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.size > BigInt(MAX_POSIX_DB_BYTES)) {
+      return undefined;
+    }
+    return readBoundedUtf8(fd, MAX_POSIX_DB_BYTES);
+  } catch {
+    return undefined;
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
+function lookupPosixGroupMembers(gid: bigint): Set<bigint> | undefined {
+  if (process.platform === "win32") return undefined;
+  const passwdContent = readSmallPosixDb("/etc/passwd");
+  const groupContent = readSmallPosixDb("/etc/group");
+  if (passwdContent === undefined || groupContent === undefined) {
+    return undefined;
+  }
+  return parsePosixGroupMembers(gid, passwdContent, groupContent);
+}
+
+function isSingleMemberUserPrivateGroup(
+  uid: bigint,
+  gid: bigint,
+  lookupGroupMembers: GroupMemberLookup,
+): boolean {
+  let members: Iterable<bigint> | null | undefined;
+  try {
+    members = lookupGroupMembers(gid);
+  } catch {
+    return false;
+  }
+  if (!members) return false;
+  let sawUid = false;
+  for (const memberUid of members) {
+    if (typeof memberUid !== "bigint" || memberUid !== uid) {
+      return false;
+    }
+    sawUid = true;
+  }
+  return sawUid;
 }
 
 function sleepSync(ms: number): void {
@@ -264,7 +397,7 @@ function readBoundedUtf8(fd: number, maxBytes: number): string {
     if (bytesRead === 0) break;
     total += bytesRead;
     if (total > maxBytes) {
-      throw new Error(`Consent store exceeds maximum size of ${maxBytes} bytes`);
+      throw new BoundedReadSizeError(maxBytes);
     }
     chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
   }
@@ -274,6 +407,8 @@ function readBoundedUtf8(fd: number, maxBytes: number): string {
 function assertSafeAncestorDir(
   stat: BigIntStats,
   uid: bigint | undefined,
+  gid: bigint | undefined,
+  lookupGroupMembers: GroupMemberLookup,
 ): void {
   if (uid === undefined) return;
   const isOwner = stat.uid === uid;
@@ -289,11 +424,23 @@ function assertSafeAncestorDir(
     throw new Error("Consent config ancestor must not be world-writable");
   }
   if (isGroupWritable && !(isRoot && isSticky)) {
-    throw new Error("Consent config ancestor must not be group-writable");
+    const isSingleMemberUpg =
+      !isWorldWritable &&
+      isOwner &&
+      gid !== undefined &&
+      stat.gid === gid &&
+      isSingleMemberUserPrivateGroup(uid, gid, lookupGroupMembers);
+    if (!isSingleMemberUpg) {
+      throw new Error("Consent config ancestor must not be group-writable");
+    }
   }
 }
 
-function checkedConfigDir(path: string, create: boolean): BigIntStats | undefined {
+function checkedConfigDir(
+  path: string,
+  create: boolean,
+  lookupGroupMembers: GroupMemberLookup = lookupPosixGroupMembers,
+): BigIntStats | undefined {
   const resolved = resolve(path);
   const { root } = parse(resolved);
   const segments = splitPathSegments(resolved.slice(root.length));
@@ -305,6 +452,7 @@ function checkedConfigDir(path: string, create: boolean): BigIntStats | undefine
   }
 
   const uid = currentUid();
+  const gid = currentGid();
   let leafStat: BigIntStats | undefined;
 
   for (let i = 0; i < prefixes.length; i++) {
@@ -328,7 +476,7 @@ function checkedConfigDir(path: string, create: boolean): BigIntStats | undefine
       throw new Error("Consent config path must be a directory without symlinks");
     }
     if (!isLeaf) {
-      assertSafeAncestorDir(stat, uid);
+      assertSafeAncestorDir(stat, uid, gid, lookupGroupMembers);
     } else {
       if (uid !== undefined && stat.uid !== uid) {
         throw new Error("Consent config directory must be owned by the current user");
@@ -354,9 +502,10 @@ function safeUnlinkVerifiedRegularFile(
   expectedConfig: BigIntStats,
   filePath: string,
   expectedFile: BigIntStats,
+  lookupGroupMembers: GroupMemberLookup = lookupPosixGroupMembers,
 ): void {
   try {
-    const currentDir = checkedConfigDir(configDir, false);
+    const currentDir = checkedConfigDir(configDir, false, lookupGroupMembers);
     if (!currentDir || !sameIdentity(currentDir, expectedConfig)) return;
     const currentFile = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
     if (!currentFile || !currentFile.isFile() || !sameIdentity(currentFile, expectedFile)) return;
@@ -397,7 +546,14 @@ function closeQuietly(fd: number | undefined): void {
   }
 }
 
-function sameStaleLockIdentity(expected: StaleLockInspection, current: StaleLockInspection): boolean {
+function computeStaleLockKey(stat: BigIntStats, meta: LockMetadata | undefined): string {
+  const identity = meta
+    ? `${stat.dev}:${stat.ino}:${meta.pid}:${meta.token}`
+    : `${stat.dev}:${stat.ino}:corrupt`;
+  return createHash("sha256").update(identity).digest("hex").slice(0, 24);
+}
+
+function sameStaleLockIdentity(expected: LockInspection, current: LockInspection): boolean {
   if (!expected.stat || !current.stat || !sameIdentity(current.stat, expected.stat)) {
     return false;
   }
@@ -411,34 +567,39 @@ function sameStaleLockIdentity(expected: StaleLockInspection, current: StaleLock
   return current.meta === undefined;
 }
 
-function safeUnlinkStaleLockFile(
+function safeUnlinkVerifiedStaleTombstone(
   configDir: string,
   expectedConfig: BigIntStats,
-  lockPath: string,
-  expected: StaleLockInspection,
+  tombstonePath: string,
+  expected: LockInspection,
   corruptGraceMs: number,
   uid: bigint | undefined,
-): boolean {
-  if (!expected.stale || !expected.stat) return false;
+  lookupGroupMembers: GroupMemberLookup,
+): void {
+  if (expected.status !== "stale" || !expected.stat) return;
   try {
-    const currentDir = checkedConfigDir(configDir, false);
-    if (!currentDir || !sameIdentity(currentDir, expectedConfig)) return false;
-    const recheck = isLockFileStale(lockPath, corruptGraceMs, uid);
-    if (!recheck.stale || !sameStaleLockIdentity(expected, recheck)) return false;
-    unlinkSync(lockPath);
-    return true;
+    const currentDir = checkedConfigDir(configDir, false, lookupGroupMembers);
+    if (!currentDir || !sameIdentity(currentDir, expectedConfig)) return;
+    const recheck = inspectLockFile(tombstonePath, corruptGraceMs, uid);
+    if (recheck.status !== "stale" || !sameStaleLockIdentity(expected, recheck)) return;
+    unlinkSync(tombstonePath);
   } catch {
-    return false;
+    // Ignore cleanup errors so live/swapped files are never touched.
   }
 }
 
-function isLockFileStale(
+function inspectLockFile(
   lockPath: string,
   corruptGraceMs: number,
   uid: bigint | undefined,
-): StaleLockInspection {
-  const stat = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
-  if (!stat) return { stale: false };
+): LockInspection {
+  let stat: BigIntStats | undefined;
+  try {
+    stat = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+  } catch {
+    return { status: "undetermined" };
+  }
+  if (!stat) return { status: "missing" };
   if (!stat.isFile()) {
     throw new Error("Consent lock path must be a regular file without a symlink");
   }
@@ -450,32 +611,63 @@ function isLockFileStale(
   try {
     fd = openSync(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
-    if (missing(error)) return { stale: false };
-    throw error;
+    if (missing(error)) return { status: "missing" };
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+      throw new Error("Consent lock path must be a regular file without a symlink");
+    }
+    // Transient or permission I/O error (EACCES, EIO, EMFILE, etc.) -> fail closed, never reclaim.
+    return { status: "undetermined", stat };
   }
 
   try {
-    const opened = fstatSync(fd, { bigint: true });
-    if (!opened.isFile() || !sameIdentity(opened, stat)) {
-      return { stale: false };
+    let opened: BigIntStats;
+    try {
+      opened = fstatSync(fd, { bigint: true });
+    } catch {
+      return { status: "undetermined", stat };
+    }
+    if (!opened.isFile()) {
+      throw new Error("Consent lock path must be a regular file without a symlink");
+    }
+    if (!sameIdentity(opened, stat)) {
+      return { status: "undetermined" };
     }
     if (uid !== undefined && opened.uid !== uid) {
       throw new Error("Consent lock file must be owned by the current user");
     }
+
     let raw = "";
+    let oversized = false;
     try {
       raw = readBoundedUtf8(fd, MAX_LOCK_FILE_BYTES);
-    } catch {
-      // Oversized lock file is treated as malformed and only reclaimed after grace period.
+    } catch (readError) {
+      if (readError instanceof BoundedReadSizeError) {
+        // Successfully read beyond MAX_LOCK_FILE_BYTES -> confirmed malformed/oversized content.
+        oversized = true;
+      } else {
+        // Any I/O/read error (EACCES, EIO, EMFILE, etc.) MUST fail closed and NEVER become reclaimable.
+        return { status: "undetermined", stat: opened };
+      }
     }
+
     const now = Date.now();
     const mtimeAgeMs = now - Number(opened.mtimeMs);
-    const meta = parseLockMetadata(raw);
-    if (meta) {
-      // Never reclaim a lock while its owner PID is still alive (or cannot be confirmed dead with ESRCH).
-      return { stale: isProcessConfirmedDead(meta.pid), stat: opened, meta };
+    if (!oversized) {
+      const meta = parseLockMetadata(raw);
+      if (meta) {
+        // Never reclaim a lock while its owner PID is still alive (or cannot be confirmed dead with ESRCH).
+        return {
+          status: isProcessConfirmedDead(meta.pid) ? "stale" : "live",
+          stat: opened,
+          meta,
+        };
+      }
     }
-    return { stale: mtimeAgeMs > corruptGraceMs, stat: opened, meta: undefined };
+    return {
+      status: mtimeAgeMs > corruptGraceMs ? "stale" : "live",
+      stat: opened,
+      meta: undefined,
+    };
   } finally {
     closeSync(fd);
   }
@@ -524,7 +716,7 @@ function isDirectoryConsent(value: unknown): value is DirectoryConsent {
 
 class IndexedConsentSnapshot implements DirectoryConsentSnapshot {
   readonly grants: readonly DirectoryConsent[];
-  private readonly byKey = new Map<string, Array<{ dev: bigint; ino: bigint }>>();
+  private readonly byKey = new Map<string, Set<string>>();
 
   constructor(grants: readonly DirectoryConsent[]) {
     this.grants = grants;
@@ -532,13 +724,14 @@ class IndexedConsentSnapshot implements DirectoryConsentSnapshot {
       const dev = parseStatId(grant.dev);
       const ino = parseStatId(grant.ino);
       if (dev === undefined || ino === undefined) continue;
-      const key = `${grant.agent}:${grant.realpath}`;
-      const existing = this.byKey.get(key);
-      if (existing) {
-        existing.push({ dev, ino });
-      } else {
-        this.byKey.set(key, [{ dev, ino }]);
+      const key = `${grant.agent}\0${grant.realpath}`;
+      const identity = `${dev}:${ino}`;
+      let identities = this.byKey.get(key);
+      if (!identities) {
+        identities = new Set<string>();
+        this.byKey.set(key, identities);
       }
+      identities.add(identity);
     }
   }
 
@@ -546,9 +739,9 @@ class IndexedConsentSnapshot implements DirectoryConsentSnapshot {
     if (agent !== "antigravity") return false;
     try {
       const { path, stat } = directoryIdentity(dir);
-      const entries = this.byKey.get(`${agent}:${path}`);
-      if (!entries) return false;
-      return entries.some((entry) => entry.dev === stat.dev && entry.ino === stat.ino);
+      const identities = this.byKey.get(`${agent}\0${path}`);
+      if (!identities) return false;
+      return identities.has(`${stat.dev}:${stat.ino}`);
     } catch {
       return false;
     }
@@ -559,8 +752,8 @@ export class DirectoryConsentStore {
   private readonly configDir: string;
   private readonly filePath: string;
   private readonly lockPath: string;
-  private readonly reclaimLockPath: string;
   private readonly lockTimeoutMs: number;
+  private readonly lookupGroupMembers: GroupMemberLookup;
   private lastReadMeta: ConsentStoreReadMeta | undefined;
 
   constructor(options: ConsentStoreOptions = {}) {
@@ -571,7 +764,6 @@ export class DirectoryConsentStore {
     this.configDir = resolve(options.configDir ?? join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".config"), "peekfeed"));
     this.filePath = join(this.configDir, "consents.json");
     this.lockPath = join(this.configDir, LOCK_FILENAME);
-    this.reclaimLockPath = join(this.configDir, RECLAIM_LOCK_FILENAME);
     this.lockTimeoutMs =
       options.lockTimeoutMs !== undefined &&
       typeof options.lockTimeoutMs === "number" &&
@@ -579,6 +771,7 @@ export class DirectoryConsentStore {
       options.lockTimeoutMs >= 0
         ? Math.floor(options.lockTimeoutMs)
         : LOCK_TIMEOUT_MS;
+    this.lookupGroupMembers = options.lookupGroupMembers ?? lookupPosixGroupMembers;
     this.assertSafeConfigLocation();
   }
 
@@ -618,7 +811,7 @@ export class DirectoryConsentStore {
 
   private readStore(expectedConfig?: BigIntStats): DirectoryConsent[] {
     this.assertSafeConfigLocation();
-    const config = checkedConfigDir(this.configDir, false);
+    const config = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
     if (!config) {
       if (expectedConfig) {
         throw new Error("Consent store changed during verification");
@@ -653,7 +846,7 @@ export class DirectoryConsentStore {
     try {
       const opened = fstatSync(fd, { bigint: true });
       this.assertSafeConfigLocation();
-      const current = checkedConfigDir(this.configDir, false);
+      const current = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
       if (!opened.isFile() || !sameIdentity(opened, stat) || !current || !sameIdentity(current, config)) {
         throw new Error("Consent store changed during verification");
       }
@@ -698,7 +891,7 @@ export class DirectoryConsentStore {
     if (!meta || meta.store !== this) return this.snapshot();
 
     this.assertSafeConfigLocation();
-    const config = checkedConfigDir(this.configDir, false);
+    const config = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
     if (!config) {
       if (!meta.configStat && !meta.fileStat) return current;
       return this.snapshot();
@@ -761,7 +954,7 @@ export class DirectoryConsentStore {
       try {
         const failedStat = fstatSync(fd, { bigint: true });
         closeQuietly(fd);
-        safeUnlinkVerifiedRegularFile(this.configDir, configStat, stagingPath, failedStat);
+        safeUnlinkVerifiedRegularFile(this.configDir, configStat, stagingPath, failedStat, this.lookupGroupMembers);
       } catch {
         closeQuietly(fd);
       }
@@ -770,7 +963,7 @@ export class DirectoryConsentStore {
 
     if (!stagingStat.isFile() || (stagingStat.mode & 0o777n) !== 0o600n || (uid !== undefined && stagingStat.uid !== uid)) {
       closeQuietly(fd);
-      safeUnlinkVerifiedRegularFile(this.configDir, configStat, stagingPath, stagingStat);
+      safeUnlinkVerifiedRegularFile(this.configDir, configStat, stagingPath, stagingStat, this.lookupGroupMembers);
       throw new Error("Consent lock file failed verification");
     }
 
@@ -856,7 +1049,7 @@ export class DirectoryConsentStore {
     const uid = currentUid();
     try {
       if (lock.ownershipLost) return;
-      const currentDir = checkedConfigDir(this.configDir, false);
+      const currentDir = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
       if (!currentDir || !sameIdentity(currentDir, lock.configStat)) return;
 
       if (lock.fd !== undefined) {
@@ -914,75 +1107,149 @@ export class DirectoryConsentStore {
   private tryReclaimStaleLock(configStat: BigIntStats): boolean {
     const uid = currentUid();
     this.assertSafeConfigLocation();
-    const currentConfig = checkedConfigDir(this.configDir, false);
-    if (!currentConfig || !sameIdentity(currentConfig, configStat)) {
+    const currentConfig = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
+    if (!currentConfig || !sameIdentity(currentConfig, configStat) || (currentConfig.mode & 0o777n) !== 0o700n) {
       throw new Error("Consent config directory changed while acquiring lock");
     }
 
-    const inspection = isLockFileStale(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid);
-    if (!inspection.stat) return true; // Disappeared between EEXIST and inspect; retry immediately.
-    if (!inspection.stale) return false;
+    const inspection = inspectLockFile(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid);
+    if (inspection.status === "missing") return true; // Disappeared between EEXIST and inspect; retry immediately.
+    if (inspection.status !== "stale" || !inspection.stat) return false;
+
+    const staleKey = computeStaleLockKey(inspection.stat, inspection.meta);
+    const reclaimPathFor = (generation: number) =>
+      join(this.configDir, `${RECLAIM_LOCK_PREFIX}${staleKey}.${generation}`);
 
     const staged = this.stagePopulatedLockFile(configStat, uid);
     let reclaimLock: AcquiredLock | undefined;
+    let acquiredGen = -1;
+    const tombstones: Array<{ path: string; inspection: LockInspection }> = [];
+
     try {
-      this.assertSafeConfigLocation();
-      const verifiedBeforeLink = checkedConfigDir(this.configDir, false);
-      if (!verifiedBeforeLink || !sameIdentity(verifiedBeforeLink, configStat) || (verifiedBeforeLink.mode & 0o777n) !== 0o700n) {
-        throw new Error("Consent config directory changed while reclaiming lock");
-      }
-      try {
-        linkSync(staged.stagingPath, this.reclaimLockPath);
-        reclaimLock = {
-          configStat,
-          lockStat: staged.stagingStat,
-          pid: staged.meta.pid,
-          token: staged.meta.token,
-          fd: staged.fd,
-          ownershipLost: false,
-        };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-          // Recover an abandoned reclaim lock only when its owner PID is confirmed dead (or corrupt past grace).
-          const reclaimCheck = isLockFileStale(this.reclaimLockPath, LOCK_CORRUPT_GRACE_MS, uid);
-          if (reclaimCheck.stale && reclaimCheck.stat) {
-            safeUnlinkStaleLockFile(this.configDir, configStat, this.reclaimLockPath, reclaimCheck, LOCK_CORRUPT_GRACE_MS, uid);
-          }
-          return false;
+      for (let gen = 0; gen <= MAX_RECLAIM_GENERATIONS; gen++) {
+        this.assertSafeConfigLocation();
+        const verifiedBeforeLink = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
+        if (
+          !verifiedBeforeLink ||
+          !sameIdentity(verifiedBeforeLink, configStat) ||
+          (verifiedBeforeLink.mode & 0o777n) !== 0o700n
+        ) {
+          throw new Error("Consent config directory changed while reclaiming lock");
         }
-        throw error;
+        const candidatePath = reclaimPathFor(gen);
+        try {
+          linkSync(staged.stagingPath, candidatePath);
+          acquiredGen = gen;
+          reclaimLock = {
+            configStat,
+            lockStat: staged.stagingStat,
+            pid: staged.meta.pid,
+            token: staged.meta.token,
+            fd: staged.fd,
+            ownershipLost: false,
+          };
+          break;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+            throw error;
+          }
+          // NEVER unlink a dead generation-g reclaim lock in place; leave it as a tombstone
+          // and atomically compete via linkSync for generation g + 1.
+          const reclaimCheck = inspectLockFile(candidatePath, LOCK_CORRUPT_GRACE_MS, uid);
+          if (reclaimCheck.status === "missing") {
+            const mainCheck = lstatSync(this.lockPath, { bigint: true, throwIfNoEntry: false });
+            return !mainCheck;
+          }
+          if (reclaimCheck.status !== "stale" || !reclaimCheck.stat) {
+            return false;
+          }
+          tombstones.push({ path: candidatePath, inspection: reclaimCheck });
+        }
       }
     } finally {
-      safeUnlinkVerifiedRegularFile(this.configDir, configStat, staged.stagingPath, staged.stagingStat);
+      safeUnlinkVerifiedRegularFile(
+        this.configDir,
+        configStat,
+        staged.stagingPath,
+        staged.stagingStat,
+        this.lookupGroupMembers,
+      );
       if (!reclaimLock) {
         closeQuietly(staged.fd);
       }
     }
 
+    if (!reclaimLock || acquiredGen < 0) {
+      return false;
+    }
+
+    const reclaimPath = reclaimPathFor(acquiredGen);
+    const nextGenPath = reclaimPathFor(acquiredGen + 1);
+    let supersededByNextGen = false;
+    let targetLockGone = false;
+
     try {
       this.assertSafeConfigLocation();
-      const verifiedConfig = checkedConfigDir(this.configDir, false);
-      if (!verifiedConfig || !sameIdentity(verifiedConfig, configStat)) {
+      const verifiedConfig = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
+      if (!verifiedConfig || !sameIdentity(verifiedConfig, configStat) || (verifiedConfig.mode & 0o777n) !== 0o700n) {
         throw new Error("Consent config directory changed while reclaiming lock");
       }
       try {
-        this.verifyHeldLock(reclaimLock, uid, this.reclaimLockPath);
+        this.verifyHeldLock(reclaimLock, uid, reclaimPath);
       } catch {
         return false;
       }
-      const recheck = isLockFileStale(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid);
-      if (!recheck.stat) return true;
-      if (recheck.stale && sameStaleLockIdentity(inspection, recheck)) {
-        try {
-          unlinkSync(this.lockPath);
-        } catch (unlinkError) {
-          if (!missing(unlinkError)) throw unlinkError;
-        }
+      if (lstatSync(nextGenPath, { bigint: true, throwIfNoEntry: false })) {
+        supersededByNextGen = true;
+        return false;
+      }
+      const recheck = inspectLockFile(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid);
+      if (recheck.status === "missing") {
+        targetLockGone = true;
         return true;
       }
-      return false;
+      if (recheck.status !== "stale" || !sameStaleLockIdentity(inspection, recheck)) {
+        if (recheck.stat && !sameStaleLockIdentity(inspection, recheck)) {
+          targetLockGone = true;
+        }
+        return false;
+      }
+      if (lstatSync(nextGenPath, { bigint: true, throwIfNoEntry: false })) {
+        supersededByNextGen = true;
+        return false;
+      }
+      try {
+        this.verifyHeldLock(reclaimLock, uid, reclaimPath);
+      } catch {
+        return false;
+      }
+      try {
+        unlinkSync(this.lockPath);
+      } catch (unlinkError) {
+        if (!missing(unlinkError)) throw unlinkError;
+      }
+      targetLockGone = true;
+      return true;
     } finally {
-      this.releaseLock(reclaimLock, this.reclaimLockPath);
+      if (targetLockGone && !supersededByNextGen) {
+        for (const tombstone of tombstones) {
+          safeUnlinkVerifiedStaleTombstone(
+            this.configDir,
+            configStat,
+            tombstone.path,
+            tombstone.inspection,
+            LOCK_CORRUPT_GRACE_MS,
+            uid,
+            this.lookupGroupMembers,
+          );
+        }
+      }
+      if (supersededByNextGen) {
+        closeQuietly(reclaimLock.fd);
+        reclaimLock.fd = undefined;
+      } else {
+        this.releaseLock(reclaimLock, reclaimPath);
+      }
     }
   }
 
@@ -995,7 +1262,7 @@ export class DirectoryConsentStore {
     try {
       while (true) {
         this.assertSafeConfigLocation();
-        const configStat = checkedConfigDir(this.configDir, true)!;
+        const configStat = checkedConfigDir(this.configDir, true, this.lookupGroupMembers)!;
         if ((configStat.mode & 0o777n) !== 0o700n) {
           throw new Error("Consent config directory requires mode 0700");
         }
@@ -1004,7 +1271,13 @@ export class DirectoryConsentStore {
           if (staged) {
             const oldStaged = staged;
             staged = undefined;
-            safeUnlinkVerifiedRegularFile(this.configDir, oldStaged.configStat, oldStaged.stagingPath, oldStaged.stagingStat);
+            safeUnlinkVerifiedRegularFile(
+              this.configDir,
+              oldStaged.configStat,
+              oldStaged.stagingPath,
+              oldStaged.stagingStat,
+              this.lookupGroupMembers,
+            );
             closeQuietly(oldStaged.fd);
           }
           const created = this.stagePopulatedLockFile(configStat, uid);
@@ -1012,7 +1285,7 @@ export class DirectoryConsentStore {
         }
 
         this.assertSafeConfigLocation();
-        const verifiedBeforeLink = checkedConfigDir(this.configDir, false);
+        const verifiedBeforeLink = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
         if (!verifiedBeforeLink || !sameIdentity(verifiedBeforeLink, configStat) || (verifiedBeforeLink.mode & 0o777n) !== 0o700n) {
           throw new Error("Consent config directory changed while acquiring lock");
         }
@@ -1049,11 +1322,17 @@ export class DirectoryConsentStore {
         staged = undefined;
 
         // Remove the staging link so only `.consents.lock` remains bound to the lock inode.
-        safeUnlinkVerifiedRegularFile(this.configDir, stagingConfigStat, stagingPath, stagingStat);
+        safeUnlinkVerifiedRegularFile(
+          this.configDir,
+          stagingConfigStat,
+          stagingPath,
+          stagingStat,
+          this.lookupGroupMembers,
+        );
 
         try {
           this.assertSafeConfigLocation();
-          const verifiedConfig = checkedConfigDir(this.configDir, false);
+          const verifiedConfig = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
           if (!verifiedConfig || !sameIdentity(verifiedConfig, configStat) || (verifiedConfig.mode & 0o777n) !== 0o700n) {
             throw new Error("Consent config directory changed while acquiring lock");
           }
@@ -1070,7 +1349,13 @@ export class DirectoryConsentStore {
       }
     } finally {
       if (staged) {
-        safeUnlinkVerifiedRegularFile(this.configDir, staged.configStat, staged.stagingPath, staged.stagingStat);
+        safeUnlinkVerifiedRegularFile(
+          this.configDir,
+          staged.configStat,
+          staged.stagingPath,
+          staged.stagingStat,
+          this.lookupGroupMembers,
+        );
         closeQuietly(staged.fd);
       }
     }
@@ -1118,7 +1403,7 @@ export class DirectoryConsentStore {
 
   revoke(id: string): DirectoryConsent | undefined {
     this.assertSafeConfigLocation();
-    const existingDir = checkedConfigDir(this.configDir, false);
+    const existingDir = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
     if (!existingDir) return undefined;
     return this.withWriteLock((lock) => {
       const grants = this.readStore(lock.configStat);
@@ -1153,7 +1438,7 @@ export class DirectoryConsentStore {
     }
     const uid = currentUid();
     this.assertSafeConfigLocation();
-    const config = checkedConfigDir(this.configDir, true)!;
+    const config = checkedConfigDir(this.configDir, true, this.lookupGroupMembers)!;
     if (!sameIdentity(config, lock.configStat)) {
       throw new Error("Consent config directory changed before write");
     }
@@ -1177,7 +1462,7 @@ export class DirectoryConsentStore {
       try {
         const failedStat = fstatSync(fd, { bigint: true });
         closeSync(fd);
-        safeUnlinkVerifiedRegularFile(this.configDir, config, temporaryFile, failedStat);
+        safeUnlinkVerifiedRegularFile(this.configDir, config, temporaryFile, failedStat, this.lookupGroupMembers);
       } catch {
         try {
           closeSync(fd);
@@ -1197,7 +1482,7 @@ export class DirectoryConsentStore {
 
       // Revalidate protected-directory policy, ancestors, configDir, lock ownership, temp file, and destination right before publish.
       this.assertSafeConfigLocation();
-      const current = checkedConfigDir(this.configDir, false);
+      const current = checkedConfigDir(this.configDir, false, this.lookupGroupMembers);
       if (!current || !sameIdentity(current, config) || (current.mode & 0o777n) !== 0o700n) {
         throw new Error("Consent config directory changed before write");
       }
@@ -1220,7 +1505,7 @@ export class DirectoryConsentStore {
       published = true;
     } finally {
       if (!published) {
-        safeUnlinkVerifiedRegularFile(this.configDir, config, temporaryFile, tempStat);
+        safeUnlinkVerifiedRegularFile(this.configDir, config, temporaryFile, tempStat, this.lookupGroupMembers);
       }
     }
   }

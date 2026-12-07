@@ -53,11 +53,16 @@ export interface AnalyzeDiscoveredSessionsOptions {
   truncated?: boolean;
 }
 
+export interface PickBestWorkspaceSessionOptions {
+  truncated?: boolean;
+}
+
 export interface DiscoveryAnalysis {
   sessions: DiscoveredSession[];
   ambiguous: boolean;
   ambiguousIds: string[];
   focusId: string | null;
+  truncated: boolean;
 }
 
 // Read up to 64 KiB so large Codex `session_meta` lines (> 4 KiB) are not dropped.
@@ -491,6 +496,11 @@ interface ScanBudget {
   truncated: boolean;
 }
 
+function isMissingOrNotDir(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
 function scanAgentDirectory(
   agent: "claude" | "codex",
   rootPath: string,
@@ -508,7 +518,10 @@ function scanAgentDirectory(
     let dirHandle: Dir;
     try {
       dirHandle = opendirSync(dir);
-    } catch {
+    } catch (error) {
+      if (!isMissingOrNotDir(error)) {
+        budget.truncated = true;
+      }
       return;
     }
     let exhaustedDir = false;
@@ -527,7 +540,10 @@ function scanAgentDirectory(
         let stat: Stats;
         try {
           stat = lstatSync(full);
-        } catch {
+        } catch (error) {
+          if (!isMissingOrNotDir(error)) {
+            budget.truncated = true;
+          }
           continue;
         }
         if (stat.isSymbolicLink()) continue;
@@ -580,7 +596,10 @@ function scanAntigravityDirectory(
   let dirHandle: Dir;
   try {
     dirHandle = opendirSync(rootPath);
-  } catch {
+  } catch (error) {
+    if (!isMissingOrNotDir(error)) {
+      budget.truncated = true;
+    }
     return;
   }
   let exhaustedDir = false;
@@ -656,7 +675,10 @@ function scanGenericDirectory(
   let dirHandle: Dir;
   try {
     dirHandle = opendirSync(rootPath);
-  } catch {
+  } catch (error) {
+    if (!isMissingOrNotDir(error)) {
+      budget.truncated = true;
+    }
     return;
   }
   let exhaustedDir = false;
@@ -939,7 +961,12 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
   return result.sessions;
 }
 
-export function pickBestWorkspaceSession(sessions: readonly DiscoveredSession[]): DiscoveredSession | undefined {
+export function pickBestWorkspaceSession(
+  sessions: readonly DiscoveredSession[],
+  options?: PickBestWorkspaceSessionOptions,
+): DiscoveredSession | undefined {
+  const truncated = options?.truncated ?? isDiscoveryTruncated(sessions);
+  if (truncated) return undefined;
   let best: DiscoveredSession | undefined;
   for (const session of sessions) {
     if (session.matchesWorkspace && session.resolvable !== false && (!best || session.updatedAt > best.updatedAt)) {
@@ -961,12 +988,13 @@ export function analyzeDiscoveredSessions(
     .sort((a, b) => b.updatedAt - a.updatedAt);
   const top = candidates[0];
   const recent = top ? candidates.filter((session) => session.updatedAt >= top.updatedAt - normalizedWindowMs) : [];
-  const ambiguous = recent.length >= 2 || (truncated && candidates.length > 0);
+  const ambiguous = recent.length >= 2;
   return {
     sessions: [...sessions],
     ambiguous,
     ambiguousIds: ambiguous ? recent.map((session) => session.id) : [],
-    focusId: ambiguous ? null : top?.id ?? null,
+    focusId: ambiguous || truncated ? null : top?.id ?? null,
+    truncated,
   };
 }
 

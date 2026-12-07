@@ -867,10 +867,12 @@ export class PeekfeedLauncherServer {
       return this.sanitizeSessionForClient(session, pin, identityHash);
     });
 
-    const ambiguousPins = analyzed.ambiguousIds
+    const rawAmbiguousPins = analyzed.ambiguousIds
       .map((id) => idToPin.get(id))
       .filter((pin): pin is string => Boolean(pin));
-    const focus = discovery.truncated || analyzed.ambiguous
+    const ambiguous = analyzed.ambiguous && rawAmbiguousPins.length >= 2;
+    const ambiguousPins = ambiguous ? rawAmbiguousPins : [];
+    const focus = analyzed.truncated || ambiguous
       ? null
       : (analyzed.focusId ? (idToPin.get(analyzed.focusId) ?? null) : null);
 
@@ -893,10 +895,10 @@ export class PeekfeedLauncherServer {
     return {
       snapshotId,
       sessions: clientSessions,
-      ambiguous: analyzed.ambiguous,
+      ambiguous,
       ambiguousPins,
       focus,
-      truncated: discovery.truncated,
+      truncated: analyzed.truncated,
     };
   }
 

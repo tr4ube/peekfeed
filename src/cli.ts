@@ -9,7 +9,11 @@ import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
 import { formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
-import { discoverSessions, pickBestWorkspaceSession } from "./adapters/discover.ts";
+import {
+  discoverSessionsWithMeta,
+  pickBestWorkspaceSession,
+  type DiscoveredSession,
+} from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
@@ -313,6 +317,40 @@ async function knockAndWaitForApproval(
   }
 }
 
+export async function resolveAutoDetectedShareSession(options: {
+  workspaceDir: string;
+  explicitAgent?: string;
+  antigravityBrainDir?: string;
+  claudeProjectsDir?: string;
+  codexSessionsDir?: string;
+  genericDirs?: string[];
+  includeDefaultAgentDirs?: boolean;
+}): Promise<DiscoveredSession | undefined> {
+  const discovered = await discoverSessionsWithMeta({
+    workspaceDir: options.workspaceDir,
+    antigravityBrainDir: options.antigravityBrainDir,
+    claudeProjectsDir: options.claudeProjectsDir,
+    codexSessionsDir: options.codexSessionsDir,
+    genericDirs: options.genericDirs,
+    includeDefaultAgentDirs: options.includeDefaultAgentDirs,
+  });
+  const candidates = options.explicitAgent
+    ? discovered.sessions.filter((s) => s.agent === options.explicitAgent)
+    : discovered.sessions;
+  if (discovered.truncated) {
+    throw new Error(
+      `Session discovery for workspace "${sanitizeTerminalText(basename(options.workspaceDir))}" was truncated before all sessions could be inspected, so automatic session selection was skipped. Run \`bun run src/cli.ts\` for the Picker, pass --session <path>, or use --bind / --workspace-live.`,
+    );
+  }
+  const best = pickBestWorkspaceSession(candidates, { truncated: discovered.truncated });
+  if (!best && !options.explicitAgent) {
+    throw new Error(
+      `No active session found for workspace "${sanitizeTerminalText(basename(options.workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
+    );
+  }
+  return best;
+}
+
 async function runShare(flags: Record<string, string | boolean>): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
@@ -412,24 +450,17 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   // Zero-arg workspace auto-detection when no explicit session/thread/demo/workspace-live is given.
   if (!isDemo && !workspaceLiveOnly && !sessionPath && !threadId && !t3Push && agent !== "t3") {
-    const discovered = await discoverSessions({
+    const best = await resolveAutoDetectedShareSession({
       workspaceDir,
+      explicitAgent,
       antigravityBrainDir,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
     });
-    const candidates = explicitAgent
-      ? discovered.filter((s) => s.agent === explicitAgent)
-      : discovered;
-    const best = pickBestWorkspaceSession(candidates);
     if (best) {
       agent = best.agent;
       sessionPath = best.sourceLocation;
       autoTitle = best.title;
       boundWorkspaceDir = best.resolvedWorkspaceDir;
-    } else if (!explicitAgent) {
-      throw new Error(
-        `No active session found for workspace "${sanitizeTerminalText(basename(workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
-      );
     }
   }
 

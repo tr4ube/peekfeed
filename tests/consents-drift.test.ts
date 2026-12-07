@@ -219,7 +219,7 @@ describe("discovery analysis and pasted sources", () => {
 
     const sessions = [other, unverified, newest];
     expect(analyzeDiscoveredSessions(sessions)).toEqual({
-      sessions, ambiguous: true, focusId: null, ambiguousIds: ["newest", "other"],
+      sessions, ambiguous: true, focusId: null, ambiguousIds: ["newest", "other"], truncated: false,
     });
     expect(analyzeDiscoveredSessions([{ ...other, updatedAt: newest.updatedAt - 600_000 }, newest])).toMatchObject({
       ambiguous: false, focusId: "newest", ambiguousIds: [],
