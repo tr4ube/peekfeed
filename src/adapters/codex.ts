@@ -1824,6 +1824,7 @@ interface CodexHistoryHandoff {
   sourceLocation: string;
   offset: number;
   minObservedSize: number;
+  prefixSha256: string;
   dev: number;
   ino: number;
   parser: CodexSessionParser;
@@ -1902,6 +1903,7 @@ export class CodexCliAdapter implements PublisherAdapter {
     let dev: number;
     let ino: number;
     let consumedOffset = 0;
+    let consumedSha256 = "";
     let minObservedSize = 0;
     try {
       const st = this.historyFstatFn(fd);
@@ -1934,6 +1936,7 @@ export class CodexCliAdapter implements PublisherAdapter {
         throw new SourceLostError(`Codex session source truncated during read: ${session.sourceLocation}`);
       }
       consumedOffset = result.consumedOffset;
+      consumedSha256 = result.consumedSha256;
       minObservedSize = Math.max(targetSize, pathStat.size, result.bytesRead);
     } finally {
       try {
@@ -1947,6 +1950,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       sourceLocation: session.sourceLocation,
       offset: consumedOffset,
       minObservedSize,
+      prefixSha256: consumedSha256,
       dev,
       ino,
       parser,
@@ -1987,6 +1991,8 @@ export class CodexCliAdapter implements PublisherAdapter {
       pinnedIno: session.pinnedIno ?? handoff?.ino,
       startOffset: session.startOffset ?? handoff?.offset,
       minObservedSize: session.startOffset === undefined ? handoff?.minObservedSize : undefined,
+      expectedPrefixSha256: session.startOffset === undefined ? handoff?.prefixSha256 : undefined,
+      expectedPrefixBytes: session.startOffset === undefined ? handoff?.offset : undefined,
     });
     // Consume the handoff only after pinned open/validation succeeds, and strictly before
     // tailer.start() synchronously drains records and invokes onEvent.

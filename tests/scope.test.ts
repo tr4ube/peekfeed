@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { evaluateScope, isPathWithin, resolvePathForMatch } from "../src/core/scope.ts";
+import { SharedStreamSession } from "../src/core/stream.ts";
 import type { RawAgentEvent, RawAttachment, StreamScope } from "../src/core/model.ts";
 
 describe("scope & cutoff evaluation", () => {
@@ -727,6 +728,249 @@ describe("scope & cutoff evaluation", () => {
           relativeScope,
         ),
       ).toEqual({ allowed: true });
+    });
+
+    test("an in-scope attachment or explicit target never admits an out-of-scope message or event context", () => {
+      const publicScope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "/public" },
+      };
+      const deny = { allowed: false, reason: "repo_mismatch" };
+
+      // 1. Out-of-scope /private message with an in-scope /public/notes.txt attachment must stay rejected
+      //    across all attachment path aliases (sourcePath, filePath, path).
+      for (const aliasField of ["sourcePath", "filePath", "path"] as const) {
+        const privateMsgWithPublicAtt: RawAgentEvent = {
+          id: `priv-msg-pub-att-${aliasField}`,
+          ts: 4000,
+          kind: "message",
+          role: "assistant",
+          text: "SYNTHETIC_PRIVATE_CONVERSATION_TEXT",
+          context: { repoPath: "/private" },
+          attachments: [
+            {
+              id: `att-${aliasField}`,
+              name: "notes.txt",
+              mimeType: "text/plain",
+              kind: "file",
+              [aliasField]: "/public/notes.txt",
+            } as unknown as RawAttachment,
+          ],
+        };
+        expect(evaluateScope(privateMsgWithPublicAtt, publicScope)).toEqual(deny);
+      }
+
+      // 2. Contextless message or message with out-of-scope sourcePath cannot be admitted by an in-scope attachment.
+      for (const context of [undefined, {}, { sourcePath: "/private/session.jsonl" }] as const) {
+        const msg: RawAgentEvent = {
+          id: "ctxless-msg-pub-att",
+          ts: 4001,
+          kind: "message",
+          role: "user",
+          text: "SYNTHETIC_UNSCOPED_MESSAGE",
+          ...(context !== undefined ? { context } : {}),
+          attachments: [
+            {
+              id: "att-pub",
+              name: "notes.txt",
+              mimeType: "text/plain",
+              kind: "file",
+              sourcePath: "/public/notes.txt",
+            },
+          ],
+        };
+        expect(evaluateScope(msg, publicScope)).toEqual(deny);
+      }
+
+      // 3. Out-of-scope repoPath cannot be overridden by an in-scope sourcePath.
+      expect(
+        evaluateScope(
+          {
+            id: "priv-repo-pub-source",
+            ts: 4002,
+            kind: "message",
+            role: "assistant",
+            text: "SYNTHETIC_PRIVATE_TEXT",
+            context: { repoPath: "/private", sourcePath: "/public/session.jsonl" },
+          },
+          publicScope,
+        ),
+      ).toEqual(deny);
+
+      // 4. Sibling event kinds (tool_call, file_change, subagent_event) from /private cannot be
+      //    admitted solely because their explicit file target points inside /public.
+      const siblingEvents: RawAgentEvent[] = [
+        {
+          id: "priv-tool-pub-target",
+          ts: 4003,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "SYNTHETIC_PRIVATE_TOOL_SUMMARY",
+          filePath: "/public/notes.txt",
+          context: { repoPath: "/private" },
+        },
+        {
+          id: "priv-fc-pub-target",
+          ts: 4004,
+          kind: "file_change",
+          filePath: "/public/notes.txt",
+          changeType: "modify",
+          context: { repoPath: "/private" },
+        },
+        {
+          id: "priv-sub-pub-target",
+          ts: 4005,
+          kind: "subagent_event",
+          parentEventId: "p-priv",
+          childId: "c-priv",
+          title: "SYNTHETIC_PRIVATE_SUBAGENT",
+          status: "done",
+          touchedFiles: ["/public/notes.txt"],
+          context: { repoPath: "/private" },
+        },
+      ];
+      for (const ev of siblingEvents) {
+        expect(evaluateScope(ev, publicScope)).toEqual(deny);
+      }
+
+      // 5. Positive control: in-scope message with in-scope attachment (absolute or relative,
+      //    even when transcript sourcePath lives outside /public) is allowed.
+      for (const attPath of ["/public/notes.txt", "notes.txt"] as const) {
+        expect(
+          evaluateScope(
+            {
+              id: `pub-msg-pub-att-${attPath}`,
+              ts: 4006,
+              kind: "message",
+              role: "assistant",
+              text: "Public note attached",
+              context: { repoPath: "/public", sourcePath: "/home/dummy/.agent/session.jsonl" },
+              attachments: [
+                {
+                  id: "att-ok",
+                  name: "notes.txt",
+                  mimeType: "text/plain",
+                  kind: "file",
+                  sourcePath: attPath,
+                },
+              ],
+            },
+            publicScope,
+          ),
+        ).toEqual({ allowed: true });
+      }
+
+      // 6. In-scope message with an out-of-scope attachment (alone or mixed with an in-scope one) is rejected.
+      for (const badAttPath of ["/private/secret.txt", "../private/secret.txt"] as const) {
+        expect(
+          evaluateScope(
+            {
+              id: `pub-msg-priv-att-${badAttPath}`,
+              ts: 4007,
+              kind: "message",
+              role: "assistant",
+              text: "Public message with bad attachment",
+              context: { repoPath: "/public" },
+              attachments: [
+                {
+                  id: "att-ok",
+                  name: "notes.txt",
+                  mimeType: "text/plain",
+                  kind: "file",
+                  sourcePath: "/public/notes.txt",
+                },
+                {
+                  id: "att-bad",
+                  name: "secret.txt",
+                  mimeType: "text/plain",
+                  kind: "file",
+                  sourcePath: badAttPath,
+                },
+              ],
+            },
+            publicScope,
+          ),
+        ).toEqual(deny);
+      }
+
+      // 7. End-to-end SharedStreamSession check: private message with public attachment emits nothing.
+      const session = new SharedStreamSession({
+        title: "Public repo scope check",
+        publisher: { kind: "claude", sessionId: "scope-att-test" },
+        scope: publicScope,
+        disclosure: { level: "activity_plus_chat", attachmentPolicy: "auto_share" },
+        admissionMode: "auto",
+      });
+      try {
+        const guest = session.knock();
+        const droppedPrivate = session.ingest({
+          id: "stream-priv-msg",
+          ts: 4010,
+          kind: "message",
+          role: "assistant",
+          text: "SYNTHETIC_PRIVATE_CONVERSATION_SHOULD_NOT_LEAK",
+          context: { repoPath: "/private" },
+          attachments: [
+            {
+              id: "att-pub-on-priv",
+              name: "notes.txt",
+              mimeType: "text/plain",
+              kind: "file",
+              sourcePath: "/public/notes.txt",
+              dataBase64: Buffer.from("public note").toString("base64"),
+            },
+          ],
+        });
+        expect(droppedPrivate).toEqual({ status: "dropped", reason: "repo_mismatch" });
+
+        const droppedOutAtt = session.ingest({
+          id: "stream-pub-msg-priv-att",
+          ts: 4011,
+          kind: "message",
+          role: "assistant",
+          text: "SYNTHETIC_IN_SCOPE_WITH_PRIVATE_ATT",
+          context: { repoPath: "/public" },
+          attachments: [
+            {
+              id: "att-priv-on-pub",
+              name: "secret.txt",
+              mimeType: "text/plain",
+              kind: "file",
+              sourcePath: "/private/secret.txt",
+            },
+          ],
+        });
+        expect(droppedOutAtt).toEqual({ status: "dropped", reason: "repo_mismatch" });
+
+        const emittedPublic = session.ingest({
+          id: "stream-pub-msg-ok",
+          ts: 4012,
+          kind: "message",
+          role: "assistant",
+          text: "SYNTHETIC_PUBLIC_MESSAGE_OK",
+          context: { repoPath: "/public" },
+          attachments: [
+            {
+              id: "att-pub-ok",
+              name: "notes.txt",
+              mimeType: "text/plain",
+              kind: "file",
+              sourcePath: "/public/notes.txt",
+            },
+          ],
+        });
+        expect(emittedPublic.status).toBe("emitted");
+
+        const events = session.getRecentEventsForGuest(guest.guestId);
+        expect(events).toHaveLength(1);
+        expect(JSON.stringify(events)).toContain("SYNTHETIC_PUBLIC_MESSAGE_OK");
+        expect(JSON.stringify(events)).not.toContain("SYNTHETIC_PRIVATE_CONVERSATION_SHOULD_NOT_LEAK");
+        expect(JSON.stringify(events)).not.toContain("SYNTHETIC_IN_SCOPE_WITH_PRIVATE_ATT");
+        expect(session.getAttachmentForGuest(guest.guestId, "att-pub-on-priv")).toBeUndefined();
+      } finally {
+        session.stop();
+      }
     });
   });
 });

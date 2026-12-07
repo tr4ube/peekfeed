@@ -305,18 +305,6 @@ function collectExplicitTargets(event: RawAgentEvent): ExplicitTargetsResult {
   return { valid: true, targets: [] };
 }
 
-/** Session-level context paths, used only for events without explicit file targets. */
-function collectContextPaths(event: RawAgentEvent): string[] {
-  const paths: string[] = [];
-  if (event.context?.repoPath) {
-    paths.push(event.context.repoPath);
-  }
-  if (event.context?.sourcePath) {
-    paths.push(event.context.sourcePath);
-  }
-  return paths;
-}
-
 const MAX_VALID_SCOPE_DATE_MS = 8_640_000_000_000_000;
 
 function hasUnusableCutoffTimestamp(event: RawAgentEvent): boolean {
@@ -360,10 +348,9 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
 
   if (filter.repoPath) {
     const repoFilter = filter.repoPath;
-    // Explicit file targets decide on their own: an in-scope session must never publish an
-    // out-of-scope file, so ALL targets must be contained (relative ones are resolved against
-    // the event's own repo root, failing closed without one). Malformed explicit targets fail
-    // closed immediately instead of falling back to session context paths.
+    // Every explicit target (filePath, touchedFiles, or message attachment path) must be valid
+    // and contained (relative targets resolve against the event's own repo root, failing closed
+    // without one). Malformed explicit targets fail closed immediately.
     const explicitResult = collectExplicitTargets(event);
     if (!explicitResult.valid) {
       return { allowed: false, reason: "repo_mismatch" };
@@ -377,30 +364,44 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
       return { allowed: false, reason: "repo_mismatch" };
     }
     const eventRoot = rawEventRoot;
+    const sourcePath = rawSourcePath;
+    // Whenever the event declares a repository context, that repository context MUST itself be
+    // within the filter. An in-scope attachment, filePath, touchedFiles entry, or sourcePath must
+    // never override an out-of-scope repoPath.
+    if (eventRoot !== undefined && !isPathWithin(eventRoot, repoFilter)) {
+      return { allowed: false, reason: "repo_mismatch" };
+    }
     // Every additional observed path (extra directories/files from a multi-start call) must be
     // contained as well (overflow is rejected above).
     const rawExtraPaths: unknown = event.context?.extraPaths;
-    let extrasContained = true;
     if (rawExtraPaths !== undefined) {
       if (!Array.isArray(rawExtraPaths)) {
-        extrasContained = false;
-      } else {
-        for (let i = 0; i < rawExtraPaths.length; i += 1) {
-          const entry: unknown = rawExtraPaths[i];
-          if (typeof entry !== "string" || entry.length === 0 || !isPathWithin(entry, repoFilter, eventRoot)) {
-            extrasContained = false;
-            break;
-          }
+        return { allowed: false, reason: "repo_mismatch" };
+      }
+      for (let i = 0; i < rawExtraPaths.length; i += 1) {
+        const entry: unknown = rawExtraPaths[i];
+        if (typeof entry !== "string" || entry.length === 0 || !isPathWithin(entry, repoFilter, eventRoot)) {
+          return { allowed: false, reason: "repo_mismatch" };
         }
       }
     }
-    const matched =
-      extrasContained &&
-      (explicitResult.targets.length > 0
-        ? explicitResult.targets.every((p) => isPathWithin(p, repoFilter, eventRoot))
-        : collectContextPaths(event).some((p) => isPathWithin(p, repoFilter)));
-    if (!matched) {
+    if (
+      explicitResult.targets.length > 0 &&
+      !explicitResult.targets.every((p) => isPathWithin(p, repoFilter, eventRoot))
+    ) {
       return { allowed: false, reason: "repo_mismatch" };
+    }
+    // Messages always carry conversation text scoped by their own context: attachments are checked
+    // in addition to (never instead of) the message's own repository context. Events without
+    // explicit file targets also require their own context to match.
+    if (event.kind === "message" || explicitResult.targets.length === 0) {
+      const ownContextMatched =
+        eventRoot !== undefined
+          ? true // Already verified `isPathWithin(eventRoot, repoFilter)` above.
+          : sourcePath !== undefined && isPathWithin(sourcePath, repoFilter);
+      if (!ownContextMatched) {
+        return { allowed: false, reason: "repo_mismatch" };
+      }
     }
   }
 

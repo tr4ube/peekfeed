@@ -2383,6 +2383,8 @@ export class PeekfeedLauncherServer {
         let initialOffset = verifiedInfo.size;
         let minObservedSize = verifiedInfo.size;
         let initialPendingBytes: Buffer | undefined;
+        let expectedPrefixSha256: string | undefined;
+        let expectedPrefixBytes: number | undefined;
         let crossingCutoffOffset: number | undefined;
         const recordParserHandle = createRecordParser(discovered.agent, {
           maxPendingEntries: this.maxParserPendingEntries,
@@ -2490,6 +2492,8 @@ export class PeekfeedLauncherServer {
               }
               initialOffset = primed.consumedOffset;
               minObservedSize = Math.max(verifiedInfo.size, primed.bytesRead);
+              expectedPrefixSha256 = primed.consumedSha256;
+              expectedPrefixBytes = primed.consumedOffset;
               if (primed.consumedOffset < verifiedInfo.size) {
                 crossingCutoffOffset = verifiedInfo.size;
               }
@@ -2510,6 +2514,8 @@ export class PeekfeedLauncherServer {
               pinnedIno: verifiedInfo.ino,
               startOffset: initialOffset,
               minObservedSize,
+              expectedPrefixSha256,
+              expectedPrefixBytes,
               initialPendingBytes,
               maxLineBytes: this.maxPrimeLineBytes,
             });

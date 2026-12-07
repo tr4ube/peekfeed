@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
@@ -11450,6 +11450,234 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     const shrinkOpenDesc = CodexCliAdapter.descriptorForFile(codexShrinkOpenPath);
     await expect(shrinkOpenAdapter.readHistory(shrinkOpenDesc)).rejects.toThrow(SourceLostError);
+  });
+
+  test("Codex, Claude, and Generic history-to-live handoffs reject same-length in-place prefix rewrites preserving dev/ino/size without re-hashing on live appends", async () => {
+    const publicWs = join(root, "ws-public-a");
+    const privateWs = join(root, "ws-privat-b");
+    expect(Buffer.byteLength(publicWs, "utf8")).toBe(Buffer.byteLength(privateWs, "utf8"));
+
+    // 1. CodexCliAdapter: same-length in-place rewrite of consumed session_meta prefix
+    //    preserving exact (dev, ino, size) — and also when followed by a live appended message —
+    //    must reject with SourceLostError and never emit live messages attributed to publicWs.
+    const codexSameLenPath = join(root, "codex-same-len-prefix-rewrite.jsonl");
+    const codexPublicMeta =
+      JSON.stringify({
+        timestamp: "2026-12-07T03:00:00.000Z",
+        type: "session_meta",
+        payload: { cwd: publicWs, git: { branch: "feat/public" } },
+      }) + "\n";
+    const codexPrivateMeta =
+      JSON.stringify({
+        timestamp: "2026-12-07T03:00:00.000Z",
+        type: "session_meta",
+        payload: { cwd: privateWs, git: { branch: "feat/public" } },
+      }) + "\n";
+    expect(Buffer.byteLength(codexPrivateMeta, "utf8")).toBe(Buffer.byteLength(codexPublicMeta, "utf8"));
+    const codexHistMsg =
+      JSON.stringify({
+        timestamp: "2026-12-07T03:00:01.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Initial public history message" },
+      }) + "\n";
+    const codexLivePrivateMsg =
+      JSON.stringify({
+        timestamp: "2026-12-07T03:00:02.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "SYNTHETIC_PRIVATE_LIVE_MESSAGE" },
+      }) + "\n";
+
+    writeFileSync(codexSameLenPath, codexPublicMeta + codexHistMsg, "utf8");
+    const beforeCodexStat = lstatSync(codexSameLenPath);
+    const codexAdapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+    const codexDesc = CodexCliAdapter.descriptorForFile(codexSameLenPath);
+    const codexHist = await codexAdapter.readHistory(codexDesc);
+    expect(codexHist).toHaveLength(1);
+    expect(codexHist[0]!.context?.repoPath).toBe(publicWs);
+
+    // Overwrite byte 0 in-place with same-length private session_meta (preserving dev, ino, size).
+    const rwCodexFd = openSync(codexSameLenPath, "r+");
+    try {
+      const buf = Buffer.from(codexPrivateMeta, "utf8");
+      writeSync(rwCodexFd, buf, 0, buf.length, 0);
+    } finally {
+      closeSync(rwCodexFd);
+    }
+    const afterCodexSameSizeStat = lstatSync(codexSameLenPath);
+    expect(afterCodexSameSizeStat.dev).toBe(beforeCodexStat.dev);
+    expect(afterCodexSameSizeStat.ino).toBe(beforeCodexStat.ino);
+    expect(afterCodexSameSizeStat.size).toBe(beforeCodexStat.size);
+
+    const codexEmitted: RawAgentEvent[] = [];
+    await expect(codexAdapter.watch(codexDesc, (ev) => codexEmitted.push(ev))).rejects.toThrow(SourceLostError);
+    expect(codexEmitted).toEqual([]);
+
+    // Even after appending a live message (size > beforeCodexStat.size on same dev/ino) and retrying
+    // watch() on the same descriptor, the stale handoff must STILL reject and emit nothing.
+    appendFileSync(codexSameLenPath, codexLivePrivateMsg, "utf8");
+    const afterCodexAppendStat = lstatSync(codexSameLenPath);
+    expect(afterCodexAppendStat.dev).toBe(beforeCodexStat.dev);
+    expect(afterCodexAppendStat.ino).toBe(beforeCodexStat.ino);
+    expect(afterCodexAppendStat.size).toBeGreaterThan(beforeCodexStat.size);
+    await expect(codexAdapter.watch(codexDesc, (ev) => codexEmitted.push(ev))).rejects.toThrow(SourceLostError);
+    expect(codexEmitted).toEqual([]);
+
+    // Positive control: untouched prefix resumes cleanly and preserves publicWs context.
+    const codexOkPath = join(root, "codex-same-len-prefix-ok.jsonl");
+    writeFileSync(codexOkPath, codexPublicMeta + codexHistMsg, "utf8");
+    const codexOkAdapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+    const codexOkDesc = CodexCliAdapter.descriptorForFile(codexOkPath);
+    expect(await codexOkAdapter.readHistory(codexOkDesc)).toHaveLength(1);
+    const codexOkLive: RawAgentEvent[] = [];
+    const stopCodexOk = await codexOkAdapter.watch(codexOkDesc, (ev) => codexOkLive.push(ev));
+    try {
+      appendFileSync(
+        codexOkPath,
+        JSON.stringify({
+          timestamp: "2026-12-07T03:00:03.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "SYNTHETIC_PUBLIC_LIVE_OK" },
+        }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => codexOkLive.length === 1);
+      expect(codexOkLive[0]!.context?.repoPath).toBe(publicWs);
+    } finally {
+      await stopCodexOk();
+    }
+
+    // 2. ClaudeCodeAdapter: same-length in-place rewrite of consumed cwd prefix preserving dev/ino/size.
+    const claudeSameLenPath = join(root, "claude-same-len-prefix-rewrite.jsonl");
+    const claudePublicLine =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "claude-prefix-1",
+        cwd: publicWs,
+        timestamp: 1000,
+        message: { role: "assistant", content: "Initial Claude public message" },
+      }) + "\n";
+    const claudePrivateLine =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "claude-prefix-1",
+        cwd: privateWs,
+        timestamp: 1000,
+        message: { role: "assistant", content: "Initial Claude public message" },
+      }) + "\n";
+    expect(Buffer.byteLength(claudePrivateLine, "utf8")).toBe(Buffer.byteLength(claudePublicLine, "utf8"));
+    writeFileSync(claudeSameLenPath, claudePublicLine, "utf8");
+    const beforeClaudeStat = lstatSync(claudeSameLenPath);
+    const claudeAdapter = new ClaudeCodeAdapter({ pollIntervalMs: 25 });
+    const claudeDesc = ClaudeCodeAdapter.descriptorForFile(claudeSameLenPath);
+    const claudeHist = await claudeAdapter.readHistory(claudeDesc);
+    expect(claudeHist).toHaveLength(1);
+    expect(claudeHist[0]!.context?.repoPath).toBe(publicWs);
+
+    const rwClaudeFd = openSync(claudeSameLenPath, "r+");
+    try {
+      const buf = Buffer.from(claudePrivateLine, "utf8");
+      writeSync(rwClaudeFd, buf, 0, buf.length, 0);
+    } finally {
+      closeSync(rwClaudeFd);
+    }
+    const afterClaudeStat = lstatSync(claudeSameLenPath);
+    expect(afterClaudeStat.dev).toBe(beforeClaudeStat.dev);
+    expect(afterClaudeStat.ino).toBe(beforeClaudeStat.ino);
+    expect(afterClaudeStat.size).toBe(beforeClaudeStat.size);
+
+    const claudeEmitted: RawAgentEvent[] = [];
+    await expect(claudeAdapter.watch(claudeDesc, (ev) => claudeEmitted.push(ev))).rejects.toThrow(SourceLostError);
+    expect(claudeEmitted).toEqual([]);
+
+    // 3. GenericJsonlAdapter: same-length in-place rewrite preserving dev/ino/size.
+    const genericSameLenPath = join(root, "generic-same-len-prefix-rewrite.jsonl");
+    const genericOrig = JSON.stringify({ ts: 1000, kind: "message", role: "assistant", text: "AAAA" }) + "\n";
+    const genericTampered = JSON.stringify({ ts: 1000, kind: "message", role: "assistant", text: "BBBB" }) + "\n";
+    expect(Buffer.byteLength(genericTampered, "utf8")).toBe(Buffer.byteLength(genericOrig, "utf8"));
+    writeFileSync(genericSameLenPath, genericOrig, "utf8");
+    const beforeGenericStat = lstatSync(genericSameLenPath);
+    const genericAdapter = new GenericJsonlAdapter({ pollIntervalMs: 25 });
+    const genericDesc = GenericJsonlAdapter.descriptorForFile(genericSameLenPath);
+    expect(await genericAdapter.readHistory(genericDesc)).toHaveLength(1);
+
+    const rwGenericFd = openSync(genericSameLenPath, "r+");
+    try {
+      const buf = Buffer.from(genericTampered, "utf8");
+      writeSync(rwGenericFd, buf, 0, buf.length, 0);
+    } finally {
+      closeSync(rwGenericFd);
+    }
+    const afterGenericStat = lstatSync(genericSameLenPath);
+    expect(afterGenericStat.dev).toBe(beforeGenericStat.dev);
+    expect(afterGenericStat.ino).toBe(beforeGenericStat.ino);
+    expect(afterGenericStat.size).toBe(beforeGenericStat.size);
+
+    const genericEmitted: RawAgentEvent[] = [];
+    await expect(genericAdapter.watch(genericDesc, (ev) => genericEmitted.push(ev))).rejects.toThrow(SourceLostError);
+    expect(genericEmitted).toEqual([]);
+
+    // 4. JsonlFileTailer direct checks: malformed digest, unreadable prefix during open, and
+    //    verifying prefix ONCE on open (no re-read of offset 0 on subsequent live appends).
+    const directPath = join(root, "tailer-prefix-digest-once.jsonl");
+    const prefixContent = JSON.stringify({ step: 1, tag: "prefix" }) + "\n";
+    writeFileSync(directPath, prefixContent, "utf8");
+    const directStat = lstatSync(directPath);
+    const prefixLen = Buffer.byteLength(prefixContent, "utf8");
+    const prefixSha = createHash("sha256").update(prefixContent, "utf8").digest("hex");
+
+    expect(
+      () =>
+        new JsonlFileTailer(directPath, {
+          pinnedDev: directStat.dev,
+          pinnedIno: directStat.ino,
+          startOffset: prefixLen,
+          expectedPrefixSha256: "not-a-valid-sha256",
+          expectedPrefixBytes: prefixLen,
+        }),
+    ).toThrow(SourceLostError);
+
+    expect(
+      () =>
+        new JsonlFileTailer(directPath, {
+          pinnedDev: directStat.dev,
+          pinnedIno: directStat.ino,
+          startOffset: prefixLen,
+          expectedPrefixSha256: prefixSha,
+          expectedPrefixBytes: prefixLen,
+          readSync: () => {
+            throw Object.assign(new Error("Synthetic I/O error"), { code: "EIO" });
+          },
+        }),
+    ).toThrow(SourceLostError);
+
+    const readPositions: Array<number | null> = [];
+    const verifiedTailer = new JsonlFileTailer(directPath, {
+      pollIntervalMs: 25,
+      pinnedDev: directStat.dev,
+      pinnedIno: directStat.ino,
+      startOffset: prefixLen,
+      expectedPrefixSha256: prefixSha,
+      expectedPrefixBytes: prefixLen,
+      readSync: (fd, buf, off, len, pos) => {
+        readPositions.push(pos);
+        return readSync(fd, buf, off, len, pos);
+      },
+    });
+    // Prefix verification read offset 0 exactly once during constructor/open.
+    expect(readPositions).toEqual([0]);
+    const liveLines: string[] = [];
+    const stopVerified = verifiedTailer.start((line) => liveLines.push(line));
+    try {
+      appendFileSync(directPath, JSON.stringify({ step: 2 }) + "\n", "utf8");
+      await waitFor(() => liveLines.length === 1);
+      appendFileSync(directPath, JSON.stringify({ step: 3 }) + "\n", "utf8");
+      await waitFor(() => liveLines.length === 2);
+      // Subsequent live appends must NOT re-read offset 0 (no quadratic prefix hashing).
+      expect(readPositions.filter((pos) => pos === 0)).toHaveLength(1);
+      expect(readPositions.slice(1).every((pos) => typeof pos === "number" && pos >= prefixLen)).toBe(true);
+    } finally {
+      stopVerified();
+    }
   });
 
   test("CodexSessionParser suppresses mirrored exec_command_begin and its completion after call eviction forgets a blocked path", () => {

@@ -1,4 +1,14 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher, type Stats } from "node:fs";
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function sha256HexEqual(a: string, b: string): boolean {
+  if (!SHA256_HEX_RE.test(a) || !SHA256_HEX_RE.test(b)) {
+    return false;
+  }
+  return timingSafeEqual(Buffer.from(a.toLowerCase(), "hex"), Buffer.from(b.toLowerCase(), "hex"));
+}
 
 export class SourceLostError extends Error {
   readonly code = "source_lost" as const;
@@ -41,6 +51,8 @@ export interface StreamJsonlResult {
   bytesRead: number;
   /** Exact byte offset immediately after the last consumed line (`<= bytesRead`). */
   consumedOffset: number;
+  /** Hex-encoded SHA-256 digest of the exact consumed prefix bytes `[0, consumedOffset)`. */
+  consumedSha256: string;
   /** True when unconsumed trailing bytes remain after the last consumed line (an incomplete trailing record). */
   hasTrailingIncomplete: boolean;
   /** True when `readSync` reached EOF before `maxBytes` (file shrunk during read). */
@@ -59,9 +71,16 @@ export function streamCompleteJsonlLinesFromFd(
   onLine: (line: string) => void,
   options: StreamJsonlOptions,
 ): StreamJsonlResult {
+  const consumedHash = createHash("sha256");
   const maxBytes = Math.max(0, options.maxBytes);
   if (maxBytes === 0) {
-    return { bytesRead: 0, consumedOffset: 0, hasTrailingIncomplete: false, eofEarly: false };
+    return {
+      bytesRead: 0,
+      consumedOffset: 0,
+      consumedSha256: consumedHash.digest("hex"),
+      hasTrailingIncomplete: false,
+      eofEarly: false,
+    };
   }
   const chunkSize = Math.max(1, options.chunkSize ?? 64 * 1024);
   const maxLineBytes = options.maxLineBytes;
@@ -94,6 +113,9 @@ export function streamCompleteJsonlLinesFromFd(
         if (maxLineBytes !== undefined && pendingBytes + segment.length > maxLineBytes) {
           throw new JsonlLineTooLongError(maxLineBytes);
         }
+        for (const chunk of pendingChunks) {
+          consumedHash.update(chunk);
+        }
         if (segment.length > 0) {
           pendingChunks.push(segment);
           pendingBytes += segment.length;
@@ -110,6 +132,7 @@ export function streamCompleteJsonlLinesFromFd(
           throw new JsonlLineTooLongError(maxLineBytes);
         }
       }
+      consumedHash.update(incoming.subarray(cursor, nlIdx + 1));
 
       let lineEnd = lineBuf.length;
       if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
@@ -157,6 +180,7 @@ export function streamCompleteJsonlLinesFromFd(
       validFinalLine = undefined;
     }
     if (validFinalLine !== undefined) {
+      consumedHash.update(lineBuf);
       consumedOffset = bytesRead;
       pendingChunks = [];
       pendingBytes = 0;
@@ -167,6 +191,7 @@ export function streamCompleteJsonlLinesFromFd(
   return {
     bytesRead,
     consumedOffset,
+    consumedSha256: consumedHash.digest("hex"),
     hasTrailingIncomplete: pendingBytes > 0,
     eofEarly,
   };
@@ -204,6 +229,15 @@ export interface JsonlTailerOptions {
    */
   minObservedSize?: number;
   /**
+   * Expected hex-encoded SHA-256 digest of bytes `[0, expectedPrefixBytes)` (defaulting to
+   * `startOffset ?? 0`). Verified ONCE against the opened pinned fd during startup before any
+   * live records are delivered, failing closed with `SourceLostError` on mismatch or read error
+   * to prevent same-length in-place prefix rewrites from reusing stale historical parser state.
+   */
+  expectedPrefixSha256?: string;
+  /** Byte length of the prefix covered by `expectedPrefixSha256` (defaults to `startOffset ?? 0`). */
+  expectedPrefixBytes?: number;
+  /**
    * Already-verified trailing partial-line bytes ending at `startOffset`.
    * Seeded directly into the pending line buffer so live tailing continues reading from
    * `startOffset` without re-reading those verified prefix bytes from disk.
@@ -232,6 +266,8 @@ export class JsonlFileTailer {
   private readonly maxLineBytes: number;
   private readonly startFrom: "start" | "end";
   private readonly explicitStartOffset?: number;
+  private readonly expectedPrefixSha256?: string;
+  private readonly expectedPrefixBytes?: number;
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
   private readonly fstatFn: (fd: number) => Stats;
@@ -294,10 +330,18 @@ export class JsonlFileTailer {
       this.pendingBytes = seed.length;
     }
     this.minObservedSize = Math.max(initialMinObserved, initialStart, initialPendingLen);
+    this.expectedPrefixSha256 = options.expectedPrefixSha256;
+    this.expectedPrefixBytes = options.expectedPrefixBytes;
+    if (this.expectedPrefixSha256 !== undefined && !SHA256_HEX_RE.test(this.expectedPrefixSha256)) {
+      throw new SourceLostError("Invalid expected prefix digest");
+    }
     this.failOnShrink = options.failOnShrink ?? true;
     this.pinnedDev = options.pinnedDev;
     this.pinnedIno = options.pinnedIno;
-    this.strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
+    this.strictPin =
+      options.pinnedDev !== undefined ||
+      options.pinnedIno !== undefined ||
+      options.expectedPrefixSha256 !== undefined;
     this.fstatFn = options.fstatSync ?? ((fd) => fstatSync(fd));
     this.lstatFn = options.lstatSync ?? ((path) => lstatSync(path));
     this.readFn = options.readSync ?? ((fd, buf, off, len, pos) => readSync(fd, buf, off, len, pos));
@@ -373,6 +417,50 @@ export class JsonlFileTailer {
       }
       if (this.failOnShrink && fdStat.size < pathStat.size) {
         throw new SourceLostError("Source file shrunk before live tailing started");
+      }
+      if (this.expectedPrefixSha256 !== undefined) {
+        const prefixBytes = this.expectedPrefixBytes ?? this.explicitStartOffset ?? 0;
+        if (
+          !Number.isSafeInteger(prefixBytes) ||
+          prefixBytes < 0 ||
+          pathStat.size < prefixBytes ||
+          fdStat.size < prefixBytes
+        ) {
+          throw new SourceLostError("Source file prefix length mismatch before live tailing started");
+        }
+        const hash = createHash("sha256");
+        if (prefixBytes > 0) {
+          const verifyBuf = Buffer.allocUnsafe(Math.min(this.chunkSize, prefixBytes));
+          let verifiedPos = 0;
+          while (verifiedPos < prefixBytes) {
+            const toRead = Math.min(verifyBuf.length, prefixBytes - verifiedPos);
+            let n: number;
+            try {
+              n = this.readFn(fd, verifyBuf, 0, toRead, verifiedPos);
+            } catch {
+              throw new SourceLostError("Source file unreadable while verifying handoff prefix");
+            }
+            if (n <= 0 || n > toRead) {
+              throw new SourceLostError("Source file truncated while verifying handoff prefix");
+            }
+            hash.update(verifyBuf.subarray(0, n));
+            verifiedPos += n;
+          }
+          const postVerifyStat = this.fstatFn(fd);
+          if (
+            !postVerifyStat.isFile() ||
+            postVerifyStat.nlink === 0 ||
+            postVerifyStat.dev !== fdStat.dev ||
+            postVerifyStat.ino !== fdStat.ino ||
+            postVerifyStat.size < Math.max(minRequiredSize, prefixBytes)
+          ) {
+            throw new SourceLostError("Source file changed while verifying handoff prefix");
+          }
+        }
+        const actualDigest = hash.digest("hex");
+        if (!sha256HexEqual(actualDigest, this.expectedPrefixSha256)) {
+          throw new SourceLostError("Source file prefix digest mismatch before live tailing started");
+        }
       }
       this.pinnedDev = fdStat.dev;
       this.pinnedIno = fdStat.ino;
