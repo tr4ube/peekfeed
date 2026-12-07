@@ -733,7 +733,8 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(truncatedBeforeKv.text).not.toContain("truncated-pass");
     expect(truncatedBeforeKv.text).not.toContain("synthetic-kv-val");
 
-    // Single-line truncated JSON secret before another JSON key on the same line redacts both.
+    // Single-line truncated JSON secret before another JSON key on the same line redacts both,
+    // even when the second field uses single quotes (handled by scrubKvSecretFields).
     const truncatedSameLine = scrubSecretsAndPii(
       '{"password": "truncated-same, "token": "same-line-secret"}',
       { redactHighEntropy: false },
@@ -741,12 +742,58 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(truncatedSameLine.text).not.toContain("truncated-same");
     expect(truncatedSameLine.text).not.toContain("same-line-secret");
 
-    // Linear-time guard on large adversarial unterminated inputs (many escapes and repeated truncated lines).
+    const truncatedSameLineMixedQuote = scrubSecretsAndPii(
+      `{"password": "truncated-same, "token": 'single-quoted-secret'}`,
+      { redactHighEntropy: false },
+    );
+    expect(truncatedSameLineMixedQuote.text).not.toContain("truncated-same");
+    expect(truncatedSameLineMixedQuote.text).not.toContain("single-quoted-secret");
+    expect(truncatedSameLineMixedQuote.count).toBe(2);
+
+    // Indented quoted YAML/JSON keys and comma-prefixed KV values after an unterminated quoted
+    // secret must never have their opening quote consumed by YAML multiline continuation scanning.
+    const yamlSingleBeforeIndentedKey = scrubSecretsAndPii(
+      "password: 'unclosed_secret\n  'token': 'indented-single-secret'",
+      { redactHighEntropy: false },
+    );
+    expect(yamlSingleBeforeIndentedKey.text).toBe(
+      "password: '[REDACTED:SECRET]\n  'token': '[REDACTED:SECRET]'",
+    );
+    expect(yamlSingleBeforeIndentedKey.count).toBe(2);
+    expect(scrubSecretsAndPii(yamlSingleBeforeIndentedKey.text, { redactHighEntropy: false }).count).toBe(0);
+
+    const truncatedBeforeCommaKv = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\ntoken=",ml-comma-secret"',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeCommaKv.text).toBe(
+      '{"password": "[REDACTED:SECRET]\ntoken="[REDACTED:SECRET]"',
+    );
+    expect(truncatedBeforeCommaKv.text).not.toContain("ml-secret-1");
+    expect(truncatedBeforeCommaKv.text).not.toContain("ml-comma-secret");
+    expect(truncatedBeforeCommaKv.count).toBe(2);
+    expect(scrubSecretsAndPii(truncatedBeforeCommaKv.text, { redactHighEntropy: false }).count).toBe(0);
+
+    // Multiline double-quoted secret with a trailing YAML comment on the closing line preserves the next key.
+    const multilineWithComment = scrubSecretsAndPii(
+      '"password": "line-one-secret\n  line-two-secret" # comment\nnext_key: visible',
+      { redactHighEntropy: false },
+    );
+    expect(multilineWithComment.text).toBe('"password": "[REDACTED:SECRET]" # comment\nnext_key: visible');
+    expect(multilineWithComment.count).toBe(1);
+
+    // Linear-time guard on large adversarial unterminated inputs (many escapes, stray quotes, and repeated truncated lines).
     const largeUnterminated = '{"password": "' + "\\a".repeat(25_000);
     const start = performance.now();
     const resLarge = scrubSecretsAndPii(largeUnterminated, { redactHighEntropy: false });
     expect(performance.now() - start).toBeLessThan(200);
     expect(resLarge.text).toBe('{"password": "[REDACTED:SECRET]');
+
+    const manyStrayQuotes = '{"password": "line1\n' + 'x"'.repeat(25_000) + "tail";
+    const startStray = performance.now();
+    const resStray = scrubSecretsAndPii(manyStrayQuotes, { redactHighEntropy: false });
+    expect(performance.now() - startStray).toBeLessThan(200);
+    expect(resStray.text).toBe('{"password": "[REDACTED:SECRET]');
 
     const repeatedTruncated = '{"password": "truncated-pass\n'.repeat(10_000) + '{"token": "final-secret"}';
     const startRepeated = performance.now();

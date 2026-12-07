@@ -540,6 +540,7 @@ const JSON_SECRET_FIELD_PREFIX_RE = new RegExp(
   "gi",
 );
 const JSON_KEY_AT_RE = /"[A-Za-z0-9_.$@-]+"\s*:/y;
+const SINGLE_QUOTED_KEY_AT_RE = /'[A-Za-z0-9_.$@-]+'\s*:/y;
 const JSON_KEY_LINE_PREFIX_RE = /^[ \t{[,]*$/;
 const LINE_KV_SECRET_OPEN_QUOTE_RE = new RegExp(
   `^[ \\t]*(?:["']?${SECRET_FIELD_KEY_PATTERN}["']?[ \\t]*[:=][ \\t]*)$`,
@@ -1188,32 +1189,72 @@ function scrubYamlBlockScalars(input: string): { text: string; count: number } {
   return { text: out.join(""), count };
 }
 
-function hasClosingQuoteOnLine(input: string, start: number, quoteChar: "'" | '"'): boolean {
-  let i = start;
-  while (i < input.length) {
-    const ch = input[i]!;
-    if (ch === "\r" || ch === "\n") {
+function isQuotedKeyStartAt(input: string, index: number, quoteChar: "'" | '"'): boolean {
+  const re = quoteChar === '"' ? JSON_KEY_AT_RE : SINGLE_QUOTED_KEY_AT_RE;
+  re.lastIndex = index;
+  return re.test(input);
+}
+
+function isValidMultilineQuoteClose(
+  input: string,
+  closeIdx: number,
+  lineStart: number,
+  quoteChar: "'" | '"',
+  lineEnd: number = input.length,
+  checkKvOpenPrefix = true,
+): boolean {
+  if (isQuotedKeyStartAt(input, closeIdx, quoteChar)) {
+    return false;
+  }
+  let j = closeIdx + 1;
+  while (j < lineEnd && isHorizontalSpaceCode(input.charCodeAt(j))) {
+    j += 1;
+  }
+  const atLineEnd = j === lineEnd || isEolCode(input.charCodeAt(j));
+  const hasTrailingComment = !atLineEnd && j > closeIdx + 1 && input.charCodeAt(j) === 35;
+  if (!atLineEnd && !hasTrailingComment) {
+    const ch = input[j]!;
+    if (ch !== "," && ch !== "}" && ch !== "]" && ch !== ";") {
       return false;
     }
+  }
+  if (checkKvOpenPrefix) {
+    const beforeQuoteOnLine = input.slice(lineStart, closeIdx);
+    if (LINE_KV_SECRET_OPEN_QUOTE_RE.test(beforeQuoteOnLine)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findFirstUnescapedQuoteOnLine(
+  input: string,
+  start: number,
+  lineEnd: number,
+  quoteChar: "'" | '"',
+): number {
+  let i = start;
+  while (i < lineEnd) {
+    const ch = input[i]!;
     if (ch === quoteChar) {
-      if (quoteChar === "'" && input[i + 1] === "'") {
+      if (quoteChar === "'" && i + 1 < lineEnd && input[i + 1] === "'") {
         i += 2;
         continue;
       }
-      return true;
+      return i;
     }
     if (ch === "\\") {
       if (quoteChar === '"') {
-        i += i + 1 < input.length && !isEolCode(input.charCodeAt(i + 1)) ? 2 : 1;
+        i += i + 1 < lineEnd ? 2 : 1;
         continue;
       }
-      const next = input[i + 1];
+      const next = i + 1 < lineEnd ? input[i + 1] : undefined;
       if (next === "\\") {
         i += 2;
         continue;
       }
       if (next === "'") {
-        if (input[i + 2] === "'") {
+        if (i + 2 < lineEnd && input[i + 2] === "'") {
           i += 1;
           continue;
         }
@@ -1223,20 +1264,22 @@ function hasClosingQuoteOnLine(input: string, start: number, quoteChar: "'" | '"
     }
     i += 1;
   }
-  return false;
+  return -1;
 }
 
 /**
  * Finds the next non-blank indented continuation line for a YAML multiline quoted scalar.
  * Returns the position of the first non-whitespace char on that line if its indentation exceeds
- * `keyIndent` (or if it is a closed zero-indent continuation inside a top-level flow mapping),
- * or -1 if the scalar cannot validly continue past `eolPos`.
+ * `keyIndent` (or if it is a closed zero-indent continuation inside a top-level flow mapping)
+ * and any unescaped quote on that line is a valid closing quote rather than a new JSON/YAML key
+ * or KV secret opener; returns -1 if the scalar cannot validly continue past `eolPos`.
  */
 function findYamlQuotedContinuation(
   input: string,
   eolPos: number,
   keyIndent: number,
-  allowZeroIndentClosedQuote?: "'" | '"',
+  quoteChar: "'" | '"',
+  allowZeroIndentClosedQuote: boolean,
 ): number {
   let pos = advancePastEol(input, eolPos);
   while (pos < input.length) {
@@ -1249,16 +1292,28 @@ function findYamlQuotedContinuation(
       continue;
     }
     if (indentLen > keyIndent) {
+      const closeIdx = findFirstUnescapedQuoteOnLine(input, contentStart, lineEnd, quoteChar);
+      if (
+        closeIdx !== -1 &&
+        !isValidMultilineQuoteClose(input, closeIdx, pos, quoteChar, lineEnd)
+      ) {
+        return -1;
+      }
       return contentStart;
     }
     if (
-      allowZeroIndentClosedQuote !== undefined &&
+      allowZeroIndentClosedQuote &&
       keyIndent === 0 &&
       indentLen === 0 &&
-      !isYamlNestedMappingEntryAt(input, contentStart) &&
-      hasClosingQuoteOnLine(input, contentStart, allowZeroIndentClosedQuote)
+      !isYamlNestedMappingEntryAt(input, contentStart)
     ) {
-      return contentStart;
+      const closeIdx = findFirstUnescapedQuoteOnLine(input, contentStart, lineEnd, quoteChar);
+      if (
+        closeIdx !== -1 &&
+        isValidMultilineQuoteClose(input, closeIdx, pos, quoteChar, lineEnd)
+      ) {
+        return contentStart;
+      }
     }
     return -1;
   }
@@ -2224,13 +2279,18 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       openQuote = "'";
       let i = valueStart + 1;
       let closed = false;
-      const allowZeroIndentQuote = isYamlFlowMappingEntry ? ("'" as const) : undefined;
+      const allowZeroIndentQuote = isYamlFlowMappingEntry;
       while (i < input.length) {
         const ch = input[i]!;
         if (ch === "'") {
           if (input[i + 1] === "'") {
             i += 2;
             continue;
+          }
+          if (isQuotedKeyStartAt(input, i, "'")) {
+            valueEnd = i;
+            matchEnd = i;
+            break;
           }
           closed = true;
           valueEnd = i;
@@ -2267,6 +2327,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               input,
               i,
               continuationBaseIndent,
+              "'",
               allowZeroIndentQuote,
             );
             if (contPos !== -1) {
@@ -2288,10 +2349,15 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       openQuote = '"';
       let i = valueStart + 1;
       let closed = false;
-      const allowZeroIndentQuote = isYamlFlowMappingEntry ? ('"' as const) : undefined;
+      const allowZeroIndentQuote = isYamlFlowMappingEntry;
       while (i < input.length) {
         const ch = input[i]!;
         if (ch === '"') {
+          if (isQuotedKeyStartAt(input, i, '"')) {
+            valueEnd = i;
+            matchEnd = i;
+            break;
+          }
           closed = true;
           valueEnd = i;
           matchEnd = i + 1;
@@ -2306,6 +2372,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
                 input,
                 i + 1,
                 continuationBaseIndent,
+                '"',
                 allowZeroIndentQuote,
               );
               if (contPos !== -1) {
@@ -2326,6 +2393,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               input,
               i,
               continuationBaseIndent,
+              '"',
               allowZeroIndentQuote,
             );
             if (contPos !== -1) {
@@ -3017,34 +3085,6 @@ function isLikelySecretHighEntropy(token: string, trailingText = "", precededByD
   return shannonEntropy(token) >= minEntropy;
 }
 
-function isJsonKeyStartAt(input: string, index: number): boolean {
-  JSON_KEY_AT_RE.lastIndex = index;
-  return JSON_KEY_AT_RE.test(input);
-}
-
-function isValidMultilineJsonClose(input: string, closeIdx: number, lineStart: number): boolean {
-  if (isJsonKeyStartAt(input, closeIdx)) {
-    return false;
-  }
-  let j = closeIdx + 1;
-  while (j < input.length && (input[j] === " " || input[j] === "\t")) {
-    j += 1;
-  }
-  if (j < input.length) {
-    const ch = input[j]!;
-    if (ch !== "," && ch !== "}" && ch !== "]" && ch !== ";" && ch !== "\r" && ch !== "\n") {
-      return false;
-    }
-  }
-  if (j === input.length || input[j] === "\r" || input[j] === "\n") {
-    const beforeQuoteOnLine = input.slice(lineStart, closeIdx);
-    if (LINE_KV_SECRET_OPEN_QUOTE_RE.test(beforeQuoteOnLine)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function redactJsonSecretFields(input: string): { text: string; count: number } {
   JSON_SECRET_FIELD_PREFIX_RE.lastIndex = 0;
   let match = JSON_SECRET_FIELD_PREFIX_RE.exec(input);
@@ -3062,6 +3102,7 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
     let crossedNewline = false;
     let prevLineEnd = input.length;
     let lineStart = valueStart;
+    let quotesSeenOnLine = 0;
     let closeQuoteIdx = -1;
     let boundaryStopIdx = -1;
 
@@ -3073,6 +3114,7 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
           if (next === "\r") {
             prevLineEnd = i + 1;
             crossedNewline = true;
+            quotesSeenOnLine = 0;
             if (i + 2 < input.length && input[i + 2] === "\n") {
               lineStart = i + 3;
               i += 3;
@@ -3085,6 +3127,7 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
           if (next === "\n") {
             prevLineEnd = i + 1;
             crossedNewline = true;
+            quotesSeenOnLine = 0;
             lineStart = i + 2;
             i += 2;
             continue;
@@ -3098,6 +3141,7 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
       if (ch === "\r") {
         prevLineEnd = i;
         crossedNewline = true;
+        quotesSeenOnLine = 0;
         if (i + 1 < input.length && input[i + 1] === "\n") {
           lineStart = i + 2;
           i += 2;
@@ -3110,30 +3154,33 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
       if (ch === "\n") {
         prevLineEnd = i;
         crossedNewline = true;
+        quotesSeenOnLine = 0;
         lineStart = i + 1;
         i += 1;
         continue;
       }
       if (ch === '"') {
         if (crossedNewline) {
-          if (isValidMultilineJsonClose(input, i, lineStart)) {
+          const checkKvOpenPrefix = quotesSeenOnLine <= 2;
+          if (isValidMultilineQuoteClose(input, i, lineStart, '"', input.length, checkKvOpenPrefix)) {
             closeQuoteIdx = i;
             break;
           }
-          const linePrefix = input.slice(lineStart, i);
-          if (isJsonKeyStartAt(input, i)) {
+          if (isQuotedKeyStartAt(input, i, '"')) {
+            const linePrefix = input.slice(lineStart, i);
             boundaryStopIdx = JSON_KEY_LINE_PREFIX_RE.test(linePrefix) ? prevLineEnd : i;
             break;
           }
-          if (LINE_KV_SECRET_OPEN_QUOTE_RE.test(linePrefix)) {
+          if (checkKvOpenPrefix && LINE_KV_SECRET_OPEN_QUOTE_RE.test(input.slice(lineStart, i))) {
             boundaryStopIdx = prevLineEnd;
             break;
           }
           // Stray unescaped quote inside an unclosed multiline secret; keep scanning.
+          quotesSeenOnLine += 1;
           i += 1;
           continue;
         }
-        if (!isJsonKeyStartAt(input, i)) {
+        if (!isQuotedKeyStartAt(input, i, '"')) {
           closeQuoteIdx = i;
         }
         break;
