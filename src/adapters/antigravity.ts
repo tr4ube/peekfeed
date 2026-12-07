@@ -6,7 +6,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, SourceLostError } from "./jsonl-tailer.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface AntigravityAdapterOptions {
@@ -243,10 +243,10 @@ function assertPinnedIdentity(
   session: Pick<SessionDescriptor, "pinnedDev" | "pinnedIno">,
 ): void {
   if (session.pinnedDev !== undefined && stat.dev !== session.pinnedDev) {
-    throw new Error("Antigravity transcript device does not match pin");
+    throw new SourceLostError("Antigravity transcript device does not match pin");
   }
   if (session.pinnedIno !== undefined && stat.ino !== session.pinnedIno) {
-    throw new Error("Antigravity transcript inode does not match pin");
+    throw new SourceLostError("Antigravity transcript inode does not match pin");
   }
 }
 
@@ -410,39 +410,42 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const candidate = this.historyHandoffs.get(session);
     const root = this.canonicalBrainDir();
     const source = resolve(session.sourceLocation);
     const { path, stat } = checkedSource(source, root);
     assertPinnedIdentity(stat, session);
 
-    const candidate = this.historyHandoffs.get(session);
-    if (candidate) {
-      this.historyHandoffs.delete(session);
+    let handoff: AntigravityHistoryHandoff | undefined;
+    if (session.startOffset === undefined && candidate) {
+      const expectedDev = session.pinnedDev ?? candidate.dev;
+      const expectedIno = session.pinnedIno ?? candidate.ino;
+      if (candidate.path !== path || stat.dev !== expectedDev || stat.ino !== expectedIno) {
+        throw new SourceLostError("Antigravity transcript identity changed after history read");
+      }
+      handoff = candidate;
     }
-    const handoff =
-      session.startOffset === undefined &&
-      candidate &&
-      candidate.path === path &&
-      candidate.dev === stat.dev &&
-      candidate.ino === stat.ino
-        ? candidate
-        : undefined;
 
+    const pinnedDev = session.pinnedDev ?? handoff?.dev ?? stat.dev;
+    const pinnedIno = session.pinnedIno ?? handoff?.ino ?? stat.ino;
     const parser = handoff?.parser ?? new AntigravitySessionParser();
     const tailer = new JsonlFileTailer(path, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev ?? stat.dev,
-      pinnedIno: session.pinnedIno ?? stat.ino,
+      pinnedDev,
+      pinnedIno,
       startOffset: session.startOffset ?? handoff?.offset,
     });
     try {
       if (!sameFile(lstatSync(path), stat)) {
-        throw new Error("Antigravity transcript changed before live tailing");
+        throw new SourceLostError("Antigravity transcript changed before live tailing");
       }
     } catch (err) {
       tailer.stop();
       throw err;
+    }
+    if (candidate) {
+      this.historyHandoffs.delete(session);
     }
     let stopped = false;
     const fail = (error: Error) => {
@@ -456,7 +459,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       try {
         const current = checkedSource(source, root);
         if (current.path !== path || !sameFile(current.stat, stat)) {
-          throw new Error("Antigravity transcript changed during live tailing");
+          throw new SourceLostError("Antigravity transcript changed during live tailing");
         }
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)));

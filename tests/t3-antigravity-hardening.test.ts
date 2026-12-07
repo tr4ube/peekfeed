@@ -10,7 +10,10 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
+import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import {
+  MAX_OBSERVED_DIFF_PATHS,
+  MAX_TRACKED_ITEMS_PER_THREAD,
   parseT3ThreadItems,
   reduceT3ThreadPage,
   T3IngestState,
@@ -20,6 +23,7 @@ import {
 } from "../src/adapters/t3-thread.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
 
 const POLL_MS = 10;
 const fixtureDirs: string[] = [];
@@ -359,6 +363,181 @@ describe("T3 thread adapter hardening", () => {
     expect(r3.updates).toMatchObject([{ event: { id: "item-A", text: "Final completion of A" } }]);
   });
 
+  test("Bug 2c: tracking cap preserves unresolvedFloor in reduceT3ThreadPage, readDelta, and T3IngestState", async () => {
+    const totalRunning = MAX_TRACKED_ITEMS_PER_THREAD + 1;
+    const runningItems: T3ThreadItem[] = Array.from({ length: totalRunning }, (_, idx) => {
+      const pos = idx + 1;
+      return threadItem(pos, {
+        itemId: `run-${pos}`,
+        type: "assistant_message",
+        status: "running",
+        text: `Working ${pos}`,
+      });
+    });
+
+    // 1. reduceT3ThreadPage: cursor must NOT advance past earliest running item (pos 1)
+    //    even across a partial page omitting item 1, nor past overflowed item 5001 once 1..5000 complete.
+    const reduced1 = reduceT3ThreadPage(
+      { items: runningItems, hasMore: false, nextPosition: totalRunning },
+      undefined,
+      { threadId: "synthetic-cap-reduce" },
+    );
+    expect(reduced1.nextCursor.afterPosition).toBe(0);
+    expect(reduced1.nextCursor.mutablePositions?.size).toBe(MAX_TRACKED_ITEMS_PER_THREAD);
+    expect(reduced1.nextCursor.unresolvedFloor).toBe(totalRunning);
+
+    const reduced2 = reduceT3ThreadPage(
+      { items: [], hasMore: false, nextPosition: null },
+      reduced1.nextCursor,
+      { threadId: "synthetic-cap-reduce" },
+    );
+    expect(reduced2.nextCursor.afterPosition).toBe(0);
+
+    // Complete items 1..5000 while omitting overflowed item 5001: cursor must stop at 5000 (5001 - 1).
+    const firstBatchCompleted = runningItems
+      .slice(0, MAX_TRACKED_ITEMS_PER_THREAD)
+      .map((item) => ({ ...item, status: "completed", text: `Done ${item.position}` }));
+    const reduced3 = reduceT3ThreadPage(
+      { items: firstBatchCompleted, hasMore: false, nextPosition: totalRunning },
+      reduced2.nextCursor,
+      { threadId: "synthetic-cap-reduce" },
+    );
+    expect(reduced3.nextCursor.mutablePositions).toBeUndefined();
+    expect(reduced3.nextCursor.unresolvedFloor).toBe(totalRunning);
+    expect(reduced3.nextCursor.afterPosition).toBe(totalRunning - 1);
+
+    // Out-of-order earlier running item arriving while mutablePositions is at cap also pins unresolvedFloor.
+    const shiftedRunning: T3ThreadItem[] = Array.from({ length: MAX_TRACKED_ITEMS_PER_THREAD }, (_, idx) => {
+      const pos = idx + 10;
+      return threadItem(pos, {
+        itemId: `shift-${pos}`,
+        type: "assistant_message",
+        status: "running",
+        text: `Shift ${pos}`,
+      });
+    });
+    const rShift1 = reduceT3ThreadPage(
+      { items: shiftedRunning, hasMore: false, nextPosition: MAX_TRACKED_ITEMS_PER_THREAD + 9 },
+      undefined,
+      { threadId: "synthetic-cap-ooo" },
+    );
+    const rShift2 = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(5, {
+            itemId: "shift-5",
+            type: "assistant_message",
+            status: "running",
+            text: "Earlier out-of-order running item",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: MAX_TRACKED_ITEMS_PER_THREAD + 9,
+      },
+      rShift1.nextCursor,
+      { threadId: "synthetic-cap-ooo" },
+    );
+    expect(rShift2.nextCursor.unresolvedFloor).toBe(5);
+    expect(rShift2.nextCursor.afterPosition).toBe(4);
+    const rShift3 = reduceT3ThreadPage(
+      { items: [], hasMore: false, nextPosition: null },
+      rShift2.nextCursor,
+      { threadId: "synthetic-cap-ooo" },
+    );
+    expect(rShift3.nextCursor.afterPosition).toBe(4);
+
+    // 2. T3ThreadAdapter.readDelta (readHistory -> watch): must keep afterPosition=0 on 5,001 running items,
+    //    deliver item 1's completion, and keep afterPosition=5000 when 1..5000 complete while 5001 is omitted.
+    let pollCount = 0;
+    const seenAfterPositions: number[] = [];
+    const fetcher: T3ThreadFetcher = async (req) => {
+      pollCount += 1;
+      const after = req.afterPosition ?? -1;
+      seenAfterPositions.push(after);
+      if (pollCount === 1) {
+        return {
+          items: runningItems.filter((item) => item.position > after),
+          hasMore: false,
+          nextPosition: totalRunning,
+        };
+      }
+      if (pollCount === 2) {
+        // Complete item 1 while leaving 2..5000 running and omitting 5001.
+        const completed1 = { ...runningItems[0]!, status: "completed", text: "Completed first item" };
+        return {
+          items: [completed1].filter((item) => item.position > after),
+          hasMore: false,
+          nextPosition: totalRunning,
+        };
+      }
+      if (pollCount === 3) {
+        // Complete items 2..5000 while still omitting overflowed item 5001.
+        const restCompleted = runningItems
+          .slice(1, MAX_TRACKED_ITEMS_PER_THREAD)
+          .map((item) => ({ ...item, status: "completed", text: `Done ${item.position}` }));
+        return {
+          items: restCompleted.filter((item) => item.position > after),
+          hasMore: false,
+          nextPosition: totalRunning,
+        };
+      }
+      // Poll 4+: item 5001 finally completes.
+      const completedLast = {
+        ...runningItems[totalRunning - 1]!,
+        status: "completed",
+        text: "Completed overflowed item",
+      };
+      return {
+        items: [completedLast].filter((item) => item.position > after),
+        hasMore: false,
+        nextPosition: totalRunning,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-cap-read-delta",
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(totalRunning);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => live.some((ev) => ev.id === `run-${totalRunning}`), 2000);
+      expect(errors).toEqual([]);
+      // Poll 1: -1 -> Poll 2: 0 (did NOT skip run-1!) -> Poll 3: 1 -> Poll 4: 5000 (did NOT skip run-5001!)
+      expect(seenAfterPositions.slice(0, 4)).toEqual([-1, 0, 1, totalRunning - 1]);
+      expect(live.find((ev) => ev.id === "run-1")).toMatchObject({
+        id: "run-1",
+        text: "Completed first item",
+      });
+      expect(live.find((ev) => ev.id === `run-${totalRunning}`)).toMatchObject({
+        id: `run-${totalRunning}`,
+        text: "Completed overflowed item",
+      });
+    } finally {
+      stop();
+    }
+
+    // 3. T3IngestState: nextAfterPosition also stays pinned at 0 when > MAX_TRACKED_ITEMS_PER_THREAD running.
+    const ingest = new T3IngestState();
+    const ingestRes = ingest.ingestPage({
+      thread: { threadId: "synthetic-cap-ingest" },
+      items: runningItems,
+      hasMore: false,
+      nextPosition: totalRunning,
+    });
+    expect(ingestRes.nextAfterPosition).toBe(0);
+  });
+
   test("Bug 3: T3IngestState namespaces subagent childId, parentEventId, and parentChildId in unpinned mode", () => {
     const ingest = new T3IngestState();
     const makeSubagentPage = (threadId: string, label: string) => ({
@@ -687,6 +866,155 @@ describe("T3 thread adapter hardening", () => {
       expect(events).toEqual([]);
     }
   });
+
+  test("Bug 4d: multi-file diffs preserve secondary paths in context.extraPaths for custom deny rules and fail closed on overflow", () => {
+    const customPipeline = new RedactionPipeline({
+      blocklist: { extraDenyPatterns: ["private/**"] },
+    });
+
+    // 1. Multi-file patch whose primary file is public (src/public.ts) and secondary file is private/secret.ts.
+    const multiFileSecretPatch = [
+      "src/public.ts",
+      "diff --git a/src/public.ts b/src/public.ts",
+      "--- a/src/public.ts",
+      "+++ b/src/public.ts",
+      "@@ -1 +1 @@",
+      "-export const a = 1;",
+      "+export const a = 2;",
+      "diff --git a/private/secret.ts b/private/secret.ts",
+      "--- a/private/secret.ts",
+      "+++ b/private/secret.ts",
+      "@@ -1 +1 @@",
+      "-export const secret = 'old';",
+      "+export const secret = 'new';",
+    ].join("\n");
+
+    const parsed = parseT3ThreadItems([
+      threadItem(401, {
+        type: "file_change",
+        title: "Updated public and private files",
+        text: multiFileSecretPatch,
+      }),
+    ]);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toMatchObject({
+      kind: "file_change",
+      filePath: "src/public.ts",
+      context: {
+        extraPaths: ["private/secret.ts"],
+      },
+    });
+    expect(customPipeline.project(parsed[0]!, 1)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    // Also verify threadId is preserved alongside extraPaths when reduced through reduceT3ThreadPage.
+    const reduced = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(402, {
+            type: "file_change",
+            title: "Updated public and private files",
+            text: multiFileSecretPatch,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 402,
+      },
+      undefined,
+      { threadId: "thread-custom-deny" },
+    );
+    expect(reduced.updates).toHaveLength(1);
+    expect(reduced.updates[0]!.event.context).toEqual({
+      threadId: "thread-custom-deny",
+      extraPaths: ["private/secret.ts"],
+    });
+    expect(customPipeline.project(reduced.updates[0]!.event, 2)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    // Quoted / rename secondary paths targeting private/** are also captured in extraPaths and blocked.
+    const renameToPrivatePatch = [
+      "src/public.ts",
+      'diff --git "a/src/public.ts" "b/private/\\163ecret.ts"',
+      "rename from src/public.ts",
+      "rename to private/secret.ts",
+    ].join("\n");
+    const renameParsed = parseT3ThreadItems([
+      threadItem(403, {
+        type: "file_change",
+        title: "Rename to private",
+        text: renameToPrivatePatch,
+      }),
+    ]);
+    expect(renameParsed).toHaveLength(1);
+    expect(renameParsed[0]!.context?.extraPaths).toContain("private/secret.ts");
+    expect(customPipeline.project(renameParsed[0]!, 3)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    // Benign multi-file diff outside private/** is still emitted by customPipeline.
+    const benignMultiPatch = [
+      "src/public.ts",
+      "diff --git a/src/public.ts b/src/public.ts",
+      "--- a/src/public.ts",
+      "+++ b/src/public.ts",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/src/helper.ts b/src/helper.ts",
+      "--- a/src/helper.ts",
+      "+++ b/src/helper.ts",
+      "@@ -1 +1 @@",
+      "-c",
+      "+d",
+    ].join("\n");
+    const benignParsed = parseT3ThreadItems([
+      threadItem(404, {
+        type: "file_change",
+        title: "Benign multi-file change",
+        text: benignMultiPatch,
+      }),
+    ]);
+    expect(benignParsed).toHaveLength(1);
+    expect(benignParsed[0]!.context?.extraPaths).toEqual(["src/helper.ts"]);
+    expect(benignParsed[0]!.context?.observedPathsOverflowed).toBeUndefined();
+    expect(customPipeline.project(benignParsed[0]!, 4).status).toBe("emitted");
+
+    // 2. Overflow: a multi-file diff with > MAX_OBSERVED_DIFF_PATHS distinct paths sets
+    //    observedPathsOverflowed = true and fails closed in RedactionPipeline (even with default rules).
+    const overflowSections: string[] = ["src/file-0.ts"];
+    for (let i = 0; i <= MAX_OBSERVED_DIFF_PATHS; i += 1) {
+      overflowSections.push(
+        `diff --git a/src/file-${i}.ts b/src/file-${i}.ts`,
+        `--- a/src/file-${i}.ts`,
+        `+++ b/src/file-${i}.ts`,
+        "@@ -1 +1 @@",
+        `-old_${i}`,
+        `+new_${i}`,
+      );
+    }
+    const overflowParsed = parseT3ThreadItems([
+      threadItem(405, {
+        type: "file_change",
+        title: "Huge multi-file change",
+        text: overflowSections.join("\n"),
+      }),
+    ]);
+    expect(overflowParsed).toHaveLength(1);
+    expect(overflowParsed[0]!.context?.observedPathsOverflowed).toBe(true);
+    expect((overflowParsed[0]!.context?.extraPaths ?? []).length).toBeLessThanOrEqual(
+      MAX_OBSERVED_DIFF_PATHS,
+    );
+    const defaultPipeline = new RedactionPipeline();
+    expect(defaultPipeline.project(overflowParsed[0]!, 5)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+  });
 });
 
 describe("Antigravity transcript adapter hardening", () => {
@@ -875,7 +1203,7 @@ describe("Antigravity transcript adapter hardening", () => {
     }
   });
 
-  test("Bug 6d: watch honors explicit startOffset, consumes cached handoff, and ignores stale handoff after file replacement", async () => {
+  test("Bug 6d: watch honors explicit startOffset, consumes cached handoff, and rejects with SourceLostError after file replacement", async () => {
     const fixture = createFixture();
     const filePath = join(fixture, "explicit-offset.jsonl");
     const line1 = JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Line one" }) + "\n";
@@ -940,7 +1268,8 @@ describe("Antigravity transcript adapter hardening", () => {
       stopFresh();
     }
 
-    // Repopulate handoff via readHistory, then replace the file with a new inode; stale handoff is ignored.
+    // Repopulate handoff via readHistory on an unpinned descriptor, then replace the file with a new inode.
+    // watch() must enforce the handoff's (dev, ino) pin and reject with SourceLostError instead of tailing the replacement.
     await adapter.readHistory(desc);
     const swappedPath = join(fixture, "swapped.jsonl");
     writeFileSync(
@@ -950,14 +1279,32 @@ describe("Antigravity transcript adapter hardening", () => {
     renameSync(swappedPath, filePath);
 
     const swappedLive: RawAgentEvent[] = [];
-    const stopSwapped = await adapter.watch(desc, (ev) => swappedLive.push(ev));
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 35));
-      // Started at EOF of the new inode instead of replaying from the old inode's offset.
-      expect(swappedLive).toEqual([]);
-    } finally {
-      stopSwapped();
-    }
+    const swappedErrors: Error[] = [];
+    await expect(
+      adapter.watch(
+        desc,
+        (ev) => swappedLive.push(ev),
+        (err) => swappedErrors.push(err),
+      ),
+    ).rejects.toThrow(SourceLostError);
+
+    // Retrying watch() on the same descriptor also rejects rather than silently tailing the replacement inode.
+    await expect(
+      adapter.watch(
+        desc,
+        (ev) => swappedLive.push(ev),
+        (err) => swappedErrors.push(err),
+      ),
+    ).rejects.toThrow(SourceLostError);
+
+    // Even if more records are appended to the replacement inode, nothing is delivered.
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 100, content: "Replacement append" }) + "\n",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(swappedLive).toEqual([]);
+    expect(swappedErrors).toEqual([]);
   });
 
   test("Bug 6e: interleaved readHistory and watch consumers on the same inode keep isolated handoffs and parser state", async () => {
