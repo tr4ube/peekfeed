@@ -8,6 +8,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -10227,6 +10228,499 @@ describe("Antigravity transcript adapter hardening", () => {
       } finally {
         stopRepin();
       }
+    }
+
+    // 4. AntigravityTranscriptAdapter
+    {
+      const agyPath = join(fixture, "agy-explicit-offset-retry.jsonl");
+      const rec1Line = JSON.stringify({
+        type: "USER_INPUT",
+        content: "<USER_REQUEST>First antigravity explicit-offset record</USER_REQUEST>",
+      });
+      const rec2Line = JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        content: "Second antigravity explicit-offset record",
+      });
+      writeFileSync(agyPath, `${[rec1Line, rec2Line].join("\n")}\n`, "utf8");
+      const st = statSync(agyPath);
+
+      const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+      const desc = {
+        ...AntigravityTranscriptAdapter.descriptorForFile(agyPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: 0,
+      };
+
+      const firstAccepted: RawAgentEvent[] = [];
+      let attempts = 0;
+      await expect(
+        adapter.watch(desc, (ev) => {
+          attempts += 1;
+          if (attempts === 2) throw new Error("Antigravity explicit-offset fail on #2");
+          firstAccepted.push(ev);
+        }),
+      ).rejects.toThrow("Antigravity explicit-offset fail on #2");
+      expect(firstAccepted).toHaveLength(1);
+      expect(firstAccepted[0]).toMatchObject({
+        kind: "message",
+        role: "user",
+        text: "First antigravity explicit-offset record",
+      });
+      const unindexedPrefix = firstAccepted[0]!.id.replace(/-1-user$/, "");
+
+      const retryDelivered: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await adapter.watch(
+        desc,
+        (ev) => retryDelivered.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        expect(retryDelivered).toHaveLength(1);
+        expect(retryDelivered[0]).toMatchObject({
+          id: `${unindexedPrefix}-2-assistant`,
+          kind: "message",
+          role: "assistant",
+          text: "Second antigravity explicit-offset record",
+        });
+
+        appendFileSync(
+          agyPath,
+          `${JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            content: "Third antigravity explicit-offset live record",
+          })}\n`,
+          "utf8",
+        );
+        await until(() => retryDelivered.length >= 2);
+        expect(errors).toEqual([]);
+        expect(retryDelivered[1]).toMatchObject({
+          id: `${unindexedPrefix}-3-assistant`,
+          kind: "message",
+          role: "assistant",
+          text: "Third antigravity explicit-offset live record",
+        });
+      } finally {
+        stop();
+      }
+
+      // Different explicit startOffset discards checkpoint and starts a fresh replay.
+      const rec2Offset = Buffer.byteLength(`${rec1Line}\n`, "utf8");
+      const descFresh = {
+        ...AntigravityTranscriptAdapter.descriptorForFile(agyPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: rec2Offset,
+      };
+      let freshAttempt = 0;
+      await expect(
+        adapter.watch(descFresh, () => {
+          freshAttempt += 1;
+          if (freshAttempt === 2) throw new Error("Antigravity fail before offset change");
+        }),
+      ).rejects.toThrow("Antigravity fail before offset change");
+
+      descFresh.startOffset = 0;
+      const replayed: RawAgentEvent[] = [];
+      const stopReplay = await adapter.watch(descFresh, (ev) => replayed.push(ev));
+      try {
+        expect(replayed).toMatchObject([
+          { kind: "message", role: "user", text: "First antigravity explicit-offset record" },
+          { kind: "message", role: "assistant", text: "Second antigravity explicit-offset record" },
+          { kind: "message", role: "assistant", text: "Third antigravity explicit-offset live record" },
+        ]);
+      } finally {
+        stopReplay();
+      }
+
+      // Changed file identity (repinned to a replacement inode) with same startOffset=0 also discards checkpoint.
+      const descRepin = {
+        ...AntigravityTranscriptAdapter.descriptorForFile(agyPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: 0,
+      };
+      let repinAttempt = 0;
+      await expect(
+        adapter.watch(descRepin, () => {
+          repinAttempt += 1;
+          if (repinAttempt === 2) throw new Error("Antigravity fail before repin");
+        }),
+      ).rejects.toThrow("Antigravity fail before repin");
+
+      const replacementPath = join(fixture, "agy-explicit-replacement.jsonl");
+      writeFileSync(
+        replacementPath,
+        `${JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 77,
+          content: "<USER_REQUEST>Replacement antigravity record 1</USER_REQUEST>",
+        })}\n`,
+        "utf8",
+      );
+      renameSync(replacementPath, agyPath);
+      const repStat = statSync(agyPath);
+      descRepin.pinnedDev = repStat.dev;
+      descRepin.pinnedIno = repStat.ino;
+
+      const repDelivered: RawAgentEvent[] = [];
+      const stopRepin = await adapter.watch(descRepin, (ev) => repDelivered.push(ev));
+      try {
+        expect(repDelivered).toMatchObject([
+          { id: "agy-77-user", kind: "message", text: "Replacement antigravity record 1" },
+        ]);
+      } finally {
+        stopRepin();
+      }
+    }
+
+    // 5. Unpinned descriptorForFile() with explicit startOffset=0: partial-delivery retry avoids duplication
+    //    and same-inode truncation to 0 bytes before retry rejects with SourceLostError without emitting stale pending events.
+    for (const kind of ["codex", "claude", "generic", "antigravity"] as const) {
+      const filePath = join(fixture, `${kind}-unpinned-explicit-retry.jsonl`);
+      const lines =
+        kind === "codex"
+          ? [
+              JSON.stringify({
+                timestamp: "2026-12-07T09:30:01.000Z",
+                type: "event_msg",
+                payload: { type: "agent_message", message: "Unpinned msg 1" },
+              }),
+              JSON.stringify({
+                timestamp: "2026-12-07T09:30:02.000Z",
+                type: "event_msg",
+                payload: { type: "agent_message", message: "Unpinned msg 2" },
+              }),
+            ]
+          : kind === "claude"
+            ? [
+                JSON.stringify({
+                  type: "assistant",
+                  uuid: "unp-1",
+                  timestamp: "2026-12-07T09:30:01.000Z",
+                  message: { role: "assistant", content: "Unpinned msg 1" },
+                }),
+                JSON.stringify({
+                  type: "assistant",
+                  uuid: "unp-2",
+                  timestamp: "2026-12-07T09:30:02.000Z",
+                  message: { role: "assistant", content: "Unpinned msg 2" },
+                }),
+              ]
+            : kind === "generic"
+              ? [
+                  JSON.stringify({ id: "unp-1", ts: 1_700_000_040_001, kind: "message", role: "assistant", text: "Unpinned msg 1" }),
+                  JSON.stringify({ id: "unp-2", ts: 1_700_000_040_002, kind: "message", role: "assistant", text: "Unpinned msg 2" }),
+                ]
+              : [
+                  JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 1, content: "Unpinned msg 1" }),
+                  JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, content: "Unpinned msg 2" }),
+                ];
+      writeFileSync(filePath, `${lines.join("\n")}\n`, "utf8");
+
+      const adapter =
+        kind === "codex"
+          ? new CodexCliAdapter({ pollIntervalMs: POLL_MS })
+          : kind === "claude"
+            ? new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS })
+            : kind === "generic"
+              ? new GenericJsonlAdapter({ filePath, pollIntervalMs: POLL_MS })
+              : new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+      const desc =
+        kind === "codex"
+          ? { ...CodexCliAdapter.descriptorForFile(filePath), startOffset: 0 }
+          : kind === "claude"
+            ? { ...ClaudeCodeAdapter.descriptorForFile(filePath), startOffset: 0 }
+            : kind === "generic"
+              ? { ...GenericJsonlAdapter.descriptorForFile(filePath), startOffset: 0 }
+              : { ...AntigravityTranscriptAdapter.descriptorForFile(filePath), startOffset: 0 };
+
+      const accepted: RawAgentEvent[] = [];
+      let count = 0;
+      await expect(
+        adapter.watch(desc, (ev) => {
+          count += 1;
+          if (count === 2) throw new Error(`Unpinned ${kind} fail on #2`);
+          accepted.push(ev);
+        }),
+      ).rejects.toThrow(`Unpinned ${kind} fail on #2`);
+      expect(accepted).toMatchObject([{ kind: "message", text: "Unpinned msg 1" }]);
+
+      // Same-inode truncate to 0 bytes before retry MUST fail closed with SourceLostError
+      // and must NOT emit the stale checkpointed event #2.
+      truncateSync(filePath, 0);
+      const afterTruncate: RawAgentEvent[] = [];
+      await expect(
+        adapter.watch(desc, (ev) => afterTruncate.push(ev)),
+      ).rejects.toThrow(SourceLostError);
+      expect(afterTruncate).toEqual([]);
+    }
+  });
+
+  test("readHistory() -> watch() rejects same-inode truncation to zero after an incomplete JSON record across Antigravity, Codex, Claude, Generic, and JsonlFileTailer", async () => {
+    const fixture = createFixture();
+
+    // 1. Antigravity: pre-watch truncate-to-zero after readHistory() on an incomplete JSON record
+    {
+      const filePath = join(fixture, "agy-incomplete-truncate-prewatch.jsonl");
+      const incompletePrefix = '{"type":"USER_INPUT","step_index":1,"content":"incomplete';
+      writeFileSync(filePath, incompletePrefix, "utf8");
+      const beforeStat = statSync(filePath);
+      expect(beforeStat.size).toBeGreaterThan(0);
+
+      const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+      const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+      const history = await adapter.readHistory(desc);
+      expect(history).toEqual([]);
+
+      // Truncate the same file (same inode) to zero bytes before watch().
+      truncateSync(filePath, 0);
+      const afterTruncateStat = statSync(filePath);
+      expect(afterTruncateStat.dev).toBe(beforeStat.dev);
+      expect(afterTruncateStat.ino).toBe(beforeStat.ino);
+      expect(afterTruncateStat.size).toBe(0);
+
+      const emitted: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      await expect(
+        adapter.watch(
+          desc,
+          (ev) => emitted.push(ev),
+          (err) => errors.push(err),
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      // Subsequent replacement records written to that truncated file must not publish on the share.
+      appendFileSync(
+        filePath,
+        `${JSON.stringify({ type: "USER_INPUT", step_index: 99, content: "Replacement after truncate" })}\n`,
+        "utf8",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(emitted).toEqual([]);
+      expect(errors).toEqual([]);
+    }
+
+    // 2. Antigravity: truncation to zero (and shorter replacement write) inside beforeTailerStart and beforeTailerDrain
+    for (const seam of ["beforeTailerStart", "beforeTailerDrain"] as const) {
+      for (const writeShorterReplacement of [false, true]) {
+        const filePath = join(fixture, `agy-incomplete-truncate-${seam}-${writeShorterReplacement}.jsonl`);
+        const incompletePrefix =
+          '{"type":"USER_INPUT","step_index":1,"content":"long synthetic incomplete prefix padding 1234567890';
+        writeFileSync(filePath, incompletePrefix, "utf8");
+        const beforeStat = statSync(filePath);
+
+        let truncated = false;
+        const truncateInSeam = () => {
+          if (truncated) return;
+          truncated = true;
+          truncateSync(filePath, 0);
+          if (writeShorterReplacement) {
+            const replacement = `${JSON.stringify({ type: "USER_INPUT", step_index: 2, content: "short" })}\n`;
+            expect(Buffer.byteLength(replacement, "utf8")).toBeLessThan(beforeStat.size);
+            appendFileSync(filePath, replacement, "utf8");
+          }
+        };
+
+        const adapter = new AntigravityTranscriptAdapter({
+          pollIntervalMs: POLL_MS,
+          ...(seam === "beforeTailerStart"
+            ? { beforeTailerStart: truncateInSeam }
+            : { beforeTailerDrain: truncateInSeam }),
+        });
+        const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+        expect(await adapter.readHistory(desc)).toEqual([]);
+
+        const emitted: RawAgentEvent[] = [];
+        const errors: Error[] = [];
+        await expect(
+          adapter.watch(
+            desc,
+            (ev) => emitted.push(ev),
+            (err) => errors.push(err),
+          ),
+        ).rejects.toThrow(SourceLostError);
+        expect(truncated).toBe(true);
+        expect(emitted).toEqual([]);
+        expect(errors).toEqual([]);
+      }
+    }
+
+    // 3. Antigravity: complete line + incomplete trailing line truncated back to exact replay offset
+    {
+      const filePath = join(fixture, "agy-multiline-partial-shrink.jsonl");
+      const firstLine = `${JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Complete line 1" })}\n`;
+      const incompleteSecond = '{"type":"USER_INPUT","step_index":2,"content":"partial second';
+      writeFileSync(filePath, `${firstLine}${incompleteSecond}`, "utf8");
+      const offsetAfterFirst = Buffer.byteLength(firstLine, "utf8");
+
+      const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+      const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+      const history = await adapter.readHistory(desc);
+      expect(history).toMatchObject([{ id: "agy-1-user", kind: "message", text: "Complete line 1" }]);
+
+      // Shrink to exact replay offset (< observedByteLength): must still fail closed with SourceLostError!
+      truncateSync(filePath, offsetAfterFirst);
+      const emitted: RawAgentEvent[] = [];
+      await expect(
+        adapter.watch(desc, (ev) => emitted.push(ev)),
+      ).rejects.toThrow(SourceLostError);
+      expect(emitted).toEqual([]);
+    }
+
+    // 4. Codex, Claude, Generic, and Antigravity: incomplete first record truncated to zero fails closed,
+    //    while non-truncated completion succeeds cleanly.
+    const adapters = [
+      {
+        kind: "antigravity" as const,
+        fullLine: JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 1,
+          content: "Completed antigravity first line",
+        }),
+        expectedText: "Completed antigravity first line",
+        makeAdapter: () => new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS }),
+        makeDesc: (p: string) => AntigravityTranscriptAdapter.descriptorForFile(p),
+      },
+      {
+        kind: "codex" as const,
+        fullLine: JSON.stringify({
+          timestamp: "2026-12-07T10:00:00.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "Completed codex first line" },
+        }),
+        expectedText: "Completed codex first line",
+        makeAdapter: () => new CodexCliAdapter({ pollIntervalMs: POLL_MS }),
+        makeDesc: (p: string) => CodexCliAdapter.descriptorForFile(p),
+      },
+      {
+        kind: "claude" as const,
+        fullLine: JSON.stringify({
+          type: "assistant",
+          uuid: "claude-first-1",
+          timestamp: "2026-12-07T10:00:00.000Z",
+          message: { role: "assistant", content: "Completed claude first line" },
+        }),
+        expectedText: "Completed claude first line",
+        makeAdapter: () => new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS }),
+        makeDesc: (p: string) => ClaudeCodeAdapter.descriptorForFile(p),
+      },
+      {
+        kind: "generic" as const,
+        fullLine: JSON.stringify({
+          id: "generic-first-1",
+          ts: 1_700_000_050_000,
+          kind: "message",
+          role: "assistant",
+          text: "Completed generic first line",
+        }),
+        expectedText: "Completed generic first line",
+        makeAdapter: (p: string) => new GenericJsonlAdapter({ filePath: p, pollIntervalMs: POLL_MS }),
+        makeDesc: (p: string) => GenericJsonlAdapter.descriptorForFile(p),
+      },
+    ];
+
+    for (const entry of adapters) {
+      // 4a. Truncated to zero after readHistory() on incomplete first record -> SourceLostError
+      const truncPath = join(fixture, `${entry.kind}-incomplete-trunc.jsonl`);
+      const splitAt = Math.floor(entry.fullLine.length / 2);
+      writeFileSync(truncPath, entry.fullLine.slice(0, splitAt), "utf8");
+      const origStat = statSync(truncPath);
+
+      const adapter = entry.makeAdapter(truncPath);
+      const desc = entry.makeDesc(truncPath);
+      expect(await adapter.readHistory(desc)).toEqual([]);
+
+      truncateSync(truncPath, 0);
+      const truncStat = statSync(truncPath);
+      expect(truncStat.dev).toBe(origStat.dev);
+      expect(truncStat.ino).toBe(origStat.ino);
+      expect(truncStat.size).toBe(0);
+
+      const emitted: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      await expect(
+        adapter.watch(
+          desc,
+          (ev) => emitted.push(ev),
+          (err) => errors.push(err),
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      appendFileSync(truncPath, `${entry.fullLine}\n`, "utf8");
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(emitted).toEqual([]);
+      expect(errors).toEqual([]);
+
+      // 4b. Control: not truncated -> completing the first line after watch() starts delivers cleanly
+      const okPath = join(fixture, `${entry.kind}-incomplete-ok.jsonl`);
+      writeFileSync(okPath, entry.fullLine.slice(0, splitAt), "utf8");
+      const okAdapter = entry.makeAdapter(okPath);
+      const okDesc = entry.makeDesc(okPath);
+      expect(await okAdapter.readHistory(okDesc)).toEqual([]);
+
+      const okEvents: RawAgentEvent[] = [];
+      const okErrors: Error[] = [];
+      const stopOk = await okAdapter.watch(
+        okDesc,
+        (ev) => okEvents.push(ev),
+        (err) => okErrors.push(err),
+      );
+      try {
+        expect(okEvents).toEqual([]);
+        appendFileSync(okPath, `${entry.fullLine.slice(splitAt)}\n`, "utf8");
+        await until(() => okEvents.length >= 1);
+        expect(okErrors).toEqual([]);
+        expect(okEvents).toMatchObject([{ kind: "message", text: entry.expectedText }]);
+      } finally {
+        stopOk();
+      }
+    }
+
+    // 5. Direct JsonlFileTailer: observedByteLength rejects shrink on open and on first drain
+    {
+      const tailerPath = join(fixture, "tailer-observed-size.jsonl");
+      writeFileSync(tailerPath, '{"partial":"payload-longer-than-zero"', "utf8");
+      const st = statSync(tailerPath);
+
+      // Open with startOffset=0 and observedByteLength=st.size, then truncate to 0 before start().
+      const tailer = new JsonlFileTailer(tailerPath, {
+        startFrom: "end",
+        pollIntervalMs: POLL_MS,
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: 0,
+        observedByteLength: st.size,
+      });
+      truncateSync(tailerPath, 0);
+
+      const lines: string[] = [];
+      const errors: Error[] = [];
+      const stop = tailer.start(
+        (line) => lines.push(line),
+        (err) => errors.push(err),
+      );
+      try {
+        expect(lines).toEqual([]);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]).toBeInstanceOf(SourceLostError);
+      } finally {
+        stop();
+      }
+
+      // Opening a fresh tailer on the already-truncated file with observedByteLength > 0 throws immediately.
+      expect(
+        () =>
+          new JsonlFileTailer(tailerPath, {
+            startFrom: "end",
+            pollIntervalMs: POLL_MS,
+            pinnedDev: st.dev,
+            pinnedIno: st.ino,
+            startOffset: 0,
+            observedByteLength: st.size,
+          }),
+      ).toThrow(SourceLostError);
     }
   });
 

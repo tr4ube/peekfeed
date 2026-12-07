@@ -284,6 +284,7 @@ interface AntigravityHistoryHandoff {
   dev: number;
   ino: number;
   offset: number;
+  observedByteLength: number;
   parser: AntigravitySessionParser;
   pendingEvents?: RawAgentEvent[];
   requestedStartOffset?: number;
@@ -334,7 +335,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   private readonly beforeTailerDrain?: () => void;
   private readonly historyPins = new WeakMap<
     SessionDescriptor,
-    { path: string; dev: number; ino: number }
+    { path: string; dev: number; ino: number; observedByteLength: number }
   >();
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, AntigravityHistoryHandoff>();
 
@@ -513,16 +514,19 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       }
     }
 
+    const observedByteLength = Math.max(fdStat.size, raw.length);
     this.historyPins.set(session, {
       path,
       dev: fdStat.dev,
       ino: fdStat.ino,
+      observedByteLength,
     });
     this.historyHandoffs.set(session, {
       path,
       dev: fdStat.dev,
       ino: fdStat.ino,
       offset: handoffOffset,
+      observedByteLength,
       parser,
     });
 
@@ -535,7 +539,8 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     onError?: (error: Error) => void,
   ): Promise<() => void> {
     const candidate = this.historyHandoffs.get(session);
-    const cachedPin = candidate ?? this.historyPins.get(session);
+    const historyPin = this.historyPins.get(session);
+    const cachedPin = candidate ?? historyPin;
     const brainRoot = this.canonicalBrainDir();
     const root = brainRoot?.path;
     const source = resolve(session.sourceLocation);
@@ -545,10 +550,22 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     let handoff: AntigravityHistoryHandoff | undefined;
     let callerRepinnedAway = false;
     let startOffset = session.startOffset;
+    let observedByteLength: number | undefined;
     if (cachedPin) {
       const cachedPinMatchesFile =
         cachedPin.path === path && stat.dev === cachedPin.dev && stat.ino === cachedPin.ino;
       if (cachedPinMatchesFile) {
+        const historyPinObserved =
+          historyPin &&
+          historyPin.path === path &&
+          historyPin.dev === stat.dev &&
+          historyPin.ino === stat.ino
+            ? historyPin.observedByteLength
+            : 0;
+        observedByteLength = Math.max(cachedPin.observedByteLength, historyPinObserved);
+        if (stat.size < observedByteLength) {
+          throw new SourceLostError("Antigravity transcript shrunk after history read");
+        }
         if (candidate && candidate.requestedStartOffset === session.startOffset) {
           handoff = candidate;
           startOffset = candidate.offset;
@@ -604,6 +621,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       pinnedDev,
       pinnedIno,
       startOffset,
+      observedByteLength,
     });
 
     try {
@@ -677,6 +695,10 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     }
 
     const drainedOffset = Math.max(0, tailer.byteOffset - tailer.pendingByteLength);
+    const checkpointObservedByteLength = Math.max(
+      observedByteLength ?? 0,
+      tailer.observedByteLength,
+    );
 
     const saveRetryCheckpoint = (fromIndex: number) => {
       this.historyHandoffs.set(session, {
@@ -684,6 +706,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         dev: pinnedDev,
         ino: pinnedIno,
         offset: drainedOffset,
+        observedByteLength: checkpointObservedByteLength,
         parser,
         pendingEvents: initialEvents.slice(fromIndex),
         requestedStartOffset: session.startOffset,
@@ -715,6 +738,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         path,
         dev: pinnedDev,
         ino: pinnedIno,
+        observedByteLength: checkpointObservedByteLength,
       });
     }
 

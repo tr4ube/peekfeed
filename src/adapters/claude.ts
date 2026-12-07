@@ -582,6 +582,7 @@ function collectJsonlFiles(rootDir: string, maxDepth = 2): string[] {
 interface ClaudeHistoryHandoff {
   sourceLocation: string;
   offset: number;
+  observedByteLength: number;
   dev: number;
   ino: number;
   parser: ClaudeSessionParser;
@@ -595,7 +596,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   private readonly pollIntervalMs: number;
   private readonly historyPins = new WeakMap<
     SessionDescriptor,
-    { path: string; dev: number; ino: number }
+    { path: string; dev: number; ino: number; observedByteLength: number }
   >();
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, ClaudeHistoryHandoff>();
 
@@ -695,14 +696,17 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       }
     }
 
+    const observedByteLength = Math.max(stat.size, raw.length);
     this.historyPins.set(session, {
       path: session.sourceLocation,
       dev: stat.dev,
       ino: stat.ino,
+      observedByteLength,
     });
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
+      observedByteLength,
       dev: stat.dev,
       ino: stat.ino,
       parser,
@@ -756,12 +760,27 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       this.historyHandoffs.delete(session);
     }
 
+    const historyPinMatchesEffectivePin =
+      matchingHistoryPin !== undefined &&
+      pinnedDev === matchingHistoryPin.dev &&
+      pinnedIno === matchingHistoryPin.ino;
+    let observedByteLength =
+      handoff !== undefined
+        ? Math.max(
+            handoff.observedByteLength,
+            historyPinMatchesEffectivePin ? matchingHistoryPin.observedByteLength : 0,
+          )
+        : historyPinMatchesEffectivePin
+          ? matchingHistoryPin.observedByteLength
+          : undefined;
+
     let tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev,
       pinnedIno,
       startOffset: handoff !== undefined ? handoff.offset : session.startOffset,
+      observedByteLength,
     });
     if (
       handoff !== undefined &&
@@ -772,6 +791,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       tailer.stop();
       this.historyHandoffs.delete(session);
       handoff = undefined;
+      observedByteLength = undefined;
       tailer = new JsonlFileTailer(session.sourceLocation, {
         startFrom: "end",
         pollIntervalMs: this.pollIntervalMs,
@@ -801,7 +821,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
         },
         (err) => {
           if (stopped) return;
-          if (starting && strictPin) {
+          if (starting && (strictPin || err instanceof SourceLostError)) {
             stopped = true;
             tailer.stop();
             startupError = err;
@@ -822,6 +842,10 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     }
 
     const drainedOffset = Math.max(0, tailer.byteOffset - tailer.pendingByteLength);
+    const checkpointObservedByteLength = Math.max(
+      observedByteLength ?? 0,
+      tailer.observedByteLength,
+    );
     const checkpointDev = tailer.openedDev ?? pinnedDev;
     const checkpointIno = tailer.openedIno ?? pinnedIno;
     const saveRetryCheckpoint = (fromIndex: number) => {
@@ -831,6 +855,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       this.historyHandoffs.set(session, {
         sourceLocation: session.sourceLocation,
         offset: drainedOffset,
+        observedByteLength: checkpointObservedByteLength,
         dev: checkpointDev,
         ino: checkpointIno,
         parser,
@@ -860,6 +885,12 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     // validated the file identity, and delivered all buffered startup events.
     if (pendingHandoff !== undefined) {
       this.historyHandoffs.delete(session);
+    }
+    if (historyPinMatchesEffectivePin && matchingHistoryPin !== undefined) {
+      this.historyPins.set(session, {
+        ...matchingHistoryPin,
+        observedByteLength: checkpointObservedByteLength,
+      });
     }
     return () => {
       stopped = true;

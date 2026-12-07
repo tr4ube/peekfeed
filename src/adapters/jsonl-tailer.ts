@@ -131,7 +131,9 @@ export interface JsonlTailerOptions {
   pinnedIno?: number;
   /** Explicit starting byte offset (overrides startFrom when provided). */
   startOffset?: number;
-  /** Stop with SourceLostError if file shrinks below current offset (default: true). */
+  /** Minimum byte length already observed on this inode (e.g., from readHistory()). */
+  observedByteLength?: number;
+  /** Stop with SourceLostError if file shrinks below current offset or observedByteLength (default: true). */
   failOnShrink?: boolean;
 }
 
@@ -148,6 +150,7 @@ export class JsonlFileTailer {
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
   private offset = 0;
+  private observedSize: number;
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
   private fd?: number;
@@ -162,6 +165,7 @@ export class JsonlFileTailer {
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
     this.startFrom = options.startFrom ?? "end";
     this.explicitStartOffset = options.startOffset;
+    this.observedSize = Math.max(0, options.observedByteLength ?? 0, options.startOffset ?? 0);
     this.failOnShrink = options.failOnShrink ?? true;
     this.pinnedDev = options.pinnedDev;
     this.pinnedIno = options.pinnedIno;
@@ -174,6 +178,9 @@ export class JsonlFileTailer {
         if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
           throw new SourceLostError("Source file disappeared before live tailing");
         }
+        throw err;
+      }
+      if (err instanceof SourceLostError) {
         throw err;
       }
       // Allow deferred open when tailing a not-yet-created file without an explicit pin.
@@ -193,6 +200,10 @@ export class JsonlFileTailer {
 
   get pendingByteLength(): number {
     return this.pendingBytes;
+  }
+
+  get observedByteLength(): number {
+    return this.observedSize;
   }
 
   get openedDev(): number | undefined {
@@ -226,17 +237,23 @@ export class JsonlFileTailer {
       if (fdStat.nlink === 0) {
         throw new SourceLostError("Source file has been unlinked");
       }
-      this.pinnedDev = fdStat.dev;
-      this.pinnedIno = fdStat.ino;
-      this.fd = fd;
+      let nextOffset: number;
       if (this.explicitStartOffset !== undefined) {
         if (this.explicitStartOffset > fdStat.size) {
           throw new SourceLostError("Source file shrunk before live tailing started");
         }
-        this.offset = Math.max(0, this.explicitStartOffset);
+        nextOffset = Math.max(0, this.explicitStartOffset);
       } else {
-        this.offset = this.startFrom === "start" ? 0 : fdStat.size;
+        nextOffset = this.startFrom === "start" ? 0 : fdStat.size;
       }
+      if (this.failOnShrink && fdStat.size < this.observedSize) {
+        throw new SourceLostError("Source file shrunk before live tailing started");
+      }
+      this.pinnedDev = fdStat.dev;
+      this.pinnedIno = fdStat.ino;
+      this.fd = fd;
+      this.offset = nextOffset;
+      this.observedSize = Math.max(this.observedSize, fdStat.size, nextOffset);
     } catch (err) {
       try {
         closeSync(fd);
@@ -307,14 +324,18 @@ export class JsonlFileTailer {
           return;
         }
 
-        if (fdStat.size < this.offset) {
+        const expectedMinSize = Math.max(this.offset, this.observedSize);
+        if (fdStat.size < expectedMinSize) {
           if (this.failOnShrink) {
             failLost("Source file shrunk or rotated during live tailing");
             return;
           }
           this.offset = 0;
+          this.observedSize = fdStat.size;
           this.pendingChunks = [];
           this.pendingBytes = 0;
+        } else if (fdStat.size > this.observedSize) {
+          this.observedSize = fdStat.size;
         }
         if (fdStat.size === this.offset) {
           return;
@@ -323,10 +344,20 @@ export class JsonlFileTailer {
         const bytesToRead = fdStat.size - this.offset;
         const buffer = Buffer.alloc(bytesToRead);
         const bytesRead = readSync(this.fd!, buffer, 0, bytesToRead, this.offset);
+        if (bytesRead < bytesToRead && this.failOnShrink) {
+          const afterReadStat = fstatSync(this.fd!);
+          if (afterReadStat.size < Math.max(this.offset, this.observedSize)) {
+            failLost("Source file shrunk or rotated during live tailing");
+            return;
+          }
+        }
         if (bytesRead <= 0) {
           return;
         }
         this.offset += bytesRead;
+        if (this.offset > this.observedSize) {
+          this.observedSize = this.offset;
+        }
 
         const incoming = buffer.subarray(0, bytesRead);
         const lines: string[] = [];
