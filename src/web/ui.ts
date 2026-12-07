@@ -899,6 +899,13 @@ const SHARED_VIEWER_JS = String.raw`
         }
       }
     }
+    const VALID_WIRE_EVENT_KINDS = new Set([
+      "goal_update",
+      "activity",
+      "file_change",
+      "chat",
+      "subagent_summary",
+    ]);
     function isPlainRecordObject(value) {
       return (
         Boolean(value) &&
@@ -906,6 +913,107 @@ const SHARED_VIEWER_JS = String.raw`
         !Array.isArray(value) &&
         Object.prototype.toString.call(value) === "[object Object]"
       );
+    }
+    function isOptionalString(value) {
+      return value === undefined || typeof value === "string";
+    }
+    function isOptionalBoolean(value) {
+      return value === undefined || typeof value === "boolean";
+    }
+    function isOptionalStringArray(value) {
+      if (value === undefined) return true;
+      if (!Array.isArray(value)) return false;
+      for (let i = 0; i < value.length; i += 1) {
+        if (typeof value[i] !== "string") return false;
+      }
+      return true;
+    }
+    function isValidWireAttachment(att) {
+      if (!isPlainRecordObject(att)) return false;
+      return (
+        isOptionalString(att.id) &&
+        isOptionalString(att.name) &&
+        isOptionalString(att.mimeType) &&
+        isOptionalString(att.kind) &&
+        isOptionalString(att.summary) &&
+        isOptionalBoolean(att.shared) &&
+        isOptionalString(att.url)
+      );
+    }
+    function isValidWireEventPayload(ev) {
+      if (!isPlainRecordObject(ev)) return false;
+      if (typeof ev.kind !== "string" || !VALID_WIRE_EVENT_KINDS.has(ev.kind)) return false;
+      if (ev.id !== undefined && ev.id !== null && typeof ev.id !== "string" && typeof ev.id !== "number") {
+        return false;
+      }
+      if (ev.ts !== undefined && (typeof ev.ts !== "number" || !Number.isFinite(ev.ts))) {
+        return false;
+      }
+      if (!isPlainRecordObject(ev.payload)) return false;
+      const p = ev.payload;
+      if (ev.kind === "chat") {
+        if (!isOptionalString(p.role) || !isOptionalString(p.text)) return false;
+        if (p.speaker !== undefined) {
+          if (
+            !isPlainRecordObject(p.speaker) ||
+            !isOptionalString(p.speaker.name) ||
+            !isOptionalString(p.speaker.kind) ||
+            !isOptionalString(p.speaker.id)
+          ) {
+            return false;
+          }
+        }
+        if (p.attachments !== undefined) {
+          if (!Array.isArray(p.attachments)) return false;
+          for (let i = 0; i < p.attachments.length; i += 1) {
+            if (!isValidWireAttachment(p.attachments[i])) return false;
+          }
+        }
+        return true;
+      }
+      if (ev.kind === "activity") {
+        return (
+          isOptionalString(p.toolName) &&
+          isOptionalString(p.summary) &&
+          isOptionalString(p.filePath) &&
+          isOptionalString(p.command) &&
+          isOptionalString(p.diffSummary) &&
+          isOptionalString(p.diffPatch) &&
+          isOptionalString(p.rawStdout) &&
+          isOptionalString(p.rawFileContent) &&
+          isOptionalString(p.rawOutput) &&
+          isOptionalStringArray(p.suppressedFields)
+        );
+      }
+      if (ev.kind === "file_change") {
+        return (
+          isOptionalString(p.filePath) &&
+          isOptionalString(p.changeType) &&
+          isOptionalString(p.diffSummary) &&
+          isOptionalString(p.diffPatch) &&
+          isOptionalString(p.rawFileContent) &&
+          isOptionalString(p.rawOutput) &&
+          isOptionalStringArray(p.suppressedFields)
+        );
+      }
+      if (ev.kind === "subagent_summary") {
+        return (
+          isOptionalString(p.parentEventId) &&
+          isOptionalString(p.parentChildId) &&
+          isOptionalString(p.childId) &&
+          isOptionalString(p.title) &&
+          isOptionalString(p.status) &&
+          isOptionalStringArray(p.touchedFiles) &&
+          isOptionalString(p.summary) &&
+          isOptionalBoolean(p.logsHidden) &&
+          isOptionalString(p.transcript) &&
+          isOptionalString(p.toolLog)
+        );
+      }
+      if (ev.kind === "goal_update") {
+        return isOptionalString(p.goal);
+      }
+      return false;
     }
     function hasClientOnlySeqFields(ev) {
       if (!ev || typeof ev !== "object") return false;
@@ -924,6 +1032,7 @@ const SHARED_VIEWER_JS = String.raw`
           return null;
         }
       }
+      if (!isValidWireEventPayload(ev)) return null;
       if (!hasClientOnlySeqFields(ev)) return ev;
       const copy = Object.assign({}, ev);
       delete copy.firstSeq;
@@ -1082,7 +1191,7 @@ const SHARED_VIEWER_JS = String.raw`
       return s;
     }
     function humanizeToolEvent(ev) {
-      const p = (ev && ev.payload) || {};
+      const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
       const rawTool = String(p.toolName || "").trim();
       const rawSummary = String(p.summary || "").trim();
       const rawCmd = String(p.command || "").trim();
@@ -1215,7 +1324,7 @@ const SHARED_VIEWER_JS = String.raw`
       };
     }
     function renderFileChangeCard(ev, expandedDiffs) {
-      const p = ev.payload || {};
+      const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
       const chg = String(p.changeType || "modify").toLowerCase();
       const chgClass = chg === "create" || chg === "modify" || chg === "delete" || chg === "rename" ? "chg-" + chg : "chg-modify";
       const chgVerb = chg === "create" ? "Created" : chg === "delete" ? "Deleted" : chg === "rename" ? "Renamed" : "Edited";
@@ -1243,7 +1352,7 @@ const SHARED_VIEWER_JS = String.raw`
       '</div>';
     }
     function renderActivityCard(ev, expandedDiffs) {
-      const p = ev.payload || {};
+      const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
       const info = humanizeToolEvent(ev);
       const stableSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
       const diffKey = "diff:" + String(stableSeq != null ? stableSeq : ev.id || p.toolName);
@@ -1280,14 +1389,16 @@ const SHARED_VIEWER_JS = String.raw`
       '</div>';
     }
     function renderSubagentCard(ev, expandedSubagents, opts) {
-      const p = ev.payload || {};
+      const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
       const status = p.status === "done" || p.status === "failed" ? p.status : "running";
       const cardMod = status === "done" ? " sub-done" : status === "failed" ? " sub-failed" : "";
       const stableSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
       const subKey = "sub:" + String(p.childId || (stableSeq != null ? stableSeq : ev.id));
       const subOpen = expandedSubagents && expandedSubagents.has(subKey) ? " open" : "";
       const clickableFiles = Boolean(opts && opts.clickableFiles);
-      const touched = Array.isArray(p.touchedFiles) ? p.touchedFiles : [];
+      const touched = Array.isArray(p.touchedFiles)
+        ? p.touchedFiles.filter((f) => typeof f === "string")
+        : [];
       const filesHtml = touched.length
         ? '<div class="sub-files">' + touched.map((f) => {
             const base = splitFilePath(f).base || f;
@@ -1326,7 +1437,7 @@ const SHARED_VIEWER_JS = String.raw`
       const editedFileSet = new Set();
       for (let i = 0; i < block.items.length; i += 1) {
         const ev = block.items[i].ev;
-        const p = ev.payload || {};
+        const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
         if (ev.kind === "file_change") {
           fileCount += 1;
           if (p.filePath) editedFileSet.add(p.filePath);
@@ -1376,12 +1487,15 @@ const SHARED_VIEWER_JS = String.raw`
       '</div>';
     }
     function renderChatCard(ev, idx, mode) {
-      const p = ev.payload || {};
+      const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
       const isUser = p.role === "user";
-      const rawSpeaker = (p.speaker && p.speaker.name) ? String(p.speaker.name).trim() : "";
-      const timeStr = fmtTime(ev.ts);
+      const rawSpeaker = (isPlainRecordObject(p.speaker) && typeof p.speaker.name === "string")
+        ? p.speaker.name.trim()
+        : "";
+      const timeStr = fmtTime(ev && ev.ts);
       const attachments = Array.isArray(p.attachments) ? p.attachments : [];
       const attHtml = attachments.map((a, aIdx) => {
+        if (!isPlainRecordObject(a)) return "";
         if (mode === "host") {
           const imgSlot = (a.shared && a.kind === "image")
             ? '<div data-host-img-slot="' + idx + ':' + aIdx + '" style="margin-top:8px;"></div>'
@@ -2127,8 +2241,10 @@ ${SHARED_VIEWER_JS}
       box.querySelectorAll("[data-host-img-slot]").forEach((slot) => {
         const parts = String(slot.getAttribute("data-host-img-slot") || "").split(":");
         const ev = latestVisibleEvents[Number(parts[0])];
-        const att = ev && ev.payload && ev.payload.attachments ? ev.payload.attachments[Number(parts[1])] : null;
-        if (!att || !att.id) return;
+        const att = ev && isPlainRecordObject(ev.payload) && Array.isArray(ev.payload.attachments)
+          ? ev.payload.attachments[Number(parts[1])]
+          : null;
+        if (!isPlainRecordObject(att) || !att.id) return;
         const img = document.createElement("img");
         img.alt = String(att.summary || att.name || "");
         img.style.maxWidth = "100%";
@@ -2165,9 +2281,9 @@ ${SHARED_VIEWER_JS}
     function computeFeedSignature(events, level, disclosureRevision) {
       const revPart = typeof disclosureRevision === "number" ? ":" + String(disclosureRevision) : "";
       return level + revPart + "|" + events.map((ev) => {
-        const p = ev.payload || {};
+        const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
         const attSig = Array.isArray(p.attachments)
-          ? p.attachments.map((a) => String(a.id) + ":" + (a.shared ? "1" : "0")).join(",")
+          ? p.attachments.map((a) => isPlainRecordObject(a) ? String(a.id) + ":" + (a.shared ? "1" : "0") : "").join(",")
           : "";
         const discSig =
           (p.logsHidden ? "1" : "0") +
@@ -3699,7 +3815,7 @@ ${SHARED_VIEWER_JS}
 
     function eventMatchesFile(ev, targetFile) {
       if (!targetFile) return true;
-      const p = ev.payload || {};
+      const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
       if (p.filePath === targetFile) return true;
       if (Array.isArray(p.touchedFiles) && p.touchedFiles.includes(targetFile)) return true;
       const base = splitFilePath(targetFile).base;
@@ -3710,12 +3826,14 @@ ${SHARED_VIEWER_JS}
 
     function eventMatchesQuery(ev, qLower) {
       if (!qLower) return true;
-      const p = ev.payload || {};
+      const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
       const parts = [];
       if (ev.kind === "chat") {
-        parts.push(p.text, p.role, p.speaker && p.speaker.name);
+        parts.push(p.text, p.role, isPlainRecordObject(p.speaker) ? p.speaker.name : "");
         if (Array.isArray(p.attachments)) {
-          p.attachments.forEach((a) => parts.push(a.name, a.summary));
+          p.attachments.forEach((a) => {
+            if (isPlainRecordObject(a)) parts.push(a.name, a.summary);
+          });
         }
       } else if (ev.kind === "activity") {
         const info = humanizeToolEvent(ev);
@@ -3724,7 +3842,9 @@ ${SHARED_VIEWER_JS}
         parts.push(p.filePath, p.changeType, p.diffSummary, p.diffPatch);
       } else if (ev.kind === "subagent_summary") {
         parts.push(p.title, p.summary, p.status);
-        if (Array.isArray(p.touchedFiles)) parts.push(p.touchedFiles.join(" "));
+        if (Array.isArray(p.touchedFiles)) {
+          parts.push(p.touchedFiles.filter((f) => typeof f === "string").join(" "));
+        }
       }
       return parts.filter(Boolean).join(" ").toLowerCase().indexOf(qLower) !== -1;
     }
@@ -3866,7 +3986,7 @@ ${SHARED_VIEWER_JS}
     }
 
     function sanitizeEventForClientDisclosure(ev, level, opts) {
-      if (!ev || !ev.payload) return ev;
+      if (!ev || !isPlainRecordObject(ev.payload)) return ev;
       const stripRevocable = typeof opts === "boolean" ? opts : Boolean(opts && opts.stripRevocable);
       const cfg =
         opts && typeof opts === "object" && opts.config !== undefined
@@ -3939,7 +4059,7 @@ ${SHARED_VIEWER_JS}
       } else if (ev.kind === "chat" && disallowAttachments && Array.isArray(ev.payload.attachments)) {
         let changedAtt = false;
         const safeAtts = ev.payload.attachments.map((att) => {
-          if (!att || typeof att !== "object" || (!att.shared && att.url === undefined)) return att;
+          if (!isPlainRecordObject(att) || (!att.shared && att.url === undefined)) return att;
           changedAtt = true;
           const copy = Object.assign({}, att, { shared: false });
           delete copy.url;
@@ -4450,6 +4570,9 @@ ${SHARED_VIEWER_JS}
           return false;
         }
         if (typeof ev.seq !== "number" || !Number.isSafeInteger(ev.seq) || ev.seq <= prevSeq) {
+          return false;
+        }
+        if (!isValidWireEventPayload(ev)) {
           return false;
         }
         prevSeq = ev.seq;
@@ -5924,8 +6047,10 @@ ${SHARED_VIEWER_JS}
       box.querySelectorAll("[data-img-slot]").forEach((slot) => {
         const parts = String(slot.getAttribute("data-img-slot") || "").split(":");
         const ev = received[Number(parts[0])];
-        const att = ev && ev.payload && ev.payload.attachments ? ev.payload.attachments[Number(parts[1])] : null;
-        if (!att || !att.url) return;
+        const att = ev && isPlainRecordObject(ev.payload) && Array.isArray(ev.payload.attachments)
+          ? ev.payload.attachments[Number(parts[1])]
+          : null;
+        if (!isPlainRecordObject(att) || !att.url) return;
         const img = document.createElement("img");
         img.src = att.url + "?token=" + encodeURIComponent(guestToken || "");
         img.alt = String(att.summary || att.name || "");

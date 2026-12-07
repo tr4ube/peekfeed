@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import type { SubagentStatus } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
-import { SubagentTracker } from "../src/core/subagent.ts";
+import { MAX_SUBAGENT_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 import { renderSafeMarkdown } from "../src/web/markdown.ts";
@@ -417,6 +417,8 @@ function createGuestHarness(opts: GuestHarnessOptions) {
       pruneClientStateForDisclosure,
       addEventDedup,
       upsertEventRecord,
+      renderChatCard,
+      renderFeed,
       enterLive,
       setGuestAuth: (id, tok) => { guestId = id; guestToken = tok; },
       setSseErrored: (v) => { sseErrored = v; },
@@ -480,7 +482,14 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     fetchAuthorizedBacklog: (
       epoch: number,
       opts?: { replaceSameSeq?: boolean; rebuildSnapshot?: boolean },
-    ) => Promise<{ aborted: boolean; complete?: boolean; failed?: boolean; status?: number; totalAdded: number }>;
+    ) => Promise<{
+      aborted: boolean;
+      complete?: boolean;
+      failed?: boolean;
+      invalidPage?: boolean;
+      status?: number;
+      totalAdded: number;
+    }>;
     pruneClientStateForDisclosure: (level: string, opts?: { stripRevocable?: boolean }) => void;
     addEventDedup: (ev: unknown, outcome?: unknown, opts?: { replaceSameSeq?: boolean }) => boolean;
     upsertEventRecord: (
@@ -490,6 +499,8 @@ function createGuestHarness(opts: GuestHarnessOptions) {
       ev: unknown,
       opts?: { replaceSameSeq?: boolean },
     ) => { changed: boolean; isNew: boolean; latestSeq: number | null };
+    renderChatCard: (ev: unknown, idx: number, mode: "guest" | "host") => string;
+    renderFeed: () => void;
     enterLive: () => void;
     setGuestAuth: (id: string, tok: string) => void;
     setSseErrored: (v: boolean) => void;
@@ -5484,15 +5495,23 @@ describe("Web UI Hardening regressions", () => {
       const elapsedMs = performance.now() - startMs;
 
       expect(tree).toHaveLength(1);
-      let cursor = tree[0]!;
-      let count = 1;
-      while (cursor.children.length > 0) {
-        expect(cursor.children).toHaveLength(1);
-        cursor = cursor.children[0]!;
-        count += 1;
+      expect(() => JSON.stringify({ subagents: tree })).not.toThrow();
+
+      let maxObservedDepth = 0;
+      const flat: Array<{ childId: string; parentChildId?: string }> = [];
+      const stack: Array<{ node: (typeof tree)[number]; level: number }> = [{ node: tree[0]!, level: 1 }];
+      while (stack.length > 0) {
+        const { node, level } = stack.pop()!;
+        if (level > maxObservedDepth) maxObservedDepth = level;
+        flat.push({ childId: node.childId, parentChildId: node.parentChildId });
+        for (let i = node.children.length - 1; i >= 0; i -= 1) {
+          stack.push({ node: node.children[i]!, level: level + 1 });
+        }
       }
-      expect(count).toBe(depth);
-      expect(cursor.childId).toBe(`chain-${depth - 1}`);
+      expect(maxObservedDepth).toBeLessThanOrEqual(MAX_SUBAGENT_TREE_DEPTH);
+      expect(flat).toHaveLength(depth);
+      expect(flat[0]).toEqual({ childId: "chain-0", parentChildId: undefined });
+      expect(flat[depth - 1]).toEqual({ childId: `chain-${depth - 1}`, parentChildId: `chain-${depth - 2}` });
       expect(elapsedMs).toBeLessThan(1000);
     }
   });
@@ -7787,6 +7806,415 @@ describe("Web UI Hardening regressions", () => {
       expect(stored5?.seq).toBe(5);
       expect(stored5?.firstSeq).toBe(5);
       expect(stored5?.latestSeq).toBe(5);
+    }
+  });
+
+  test("Astra R13-1: malformed chat attachment and wire event payloads are rejected before advancing cursor across polling, backlog, and SSE, and renderChatCard guards non-object entries", async () => {
+    const disclosureMeta = {
+      disclosureLevel: "activity_plus_chat",
+      disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    };
+
+    const validChat = (seq: number) => ({
+      id: `r13_chat_${seq}`,
+      seq,
+      kind: "chat",
+      ts: 50_000 + seq,
+      payload: {
+        role: "assistant",
+        speaker: { name: "Assistant", kind: "agent" },
+        text: `Clean chat ${seq}`,
+        attachments: [
+          {
+            id: `att_${seq}`,
+            name: `shot_${seq}.png`,
+            mimeType: "image/png",
+            kind: "image",
+            summary: `Summary ${seq}`,
+            shared: false,
+          },
+        ],
+      },
+      redactions: { count: 0, categories: [] },
+    });
+
+    const malformedCases: Array<{ label: string; badRow: Record<string, unknown> }> = [
+      {
+        label: "chat row with attachments: [null] (exact Astra repro)",
+        badRow: {
+          id: "r13_bad_null_att",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            speaker: { name: "Assistant", kind: "agent" },
+            text: "Broken attachment",
+            attachments: [null],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with non-object attachment primitive",
+        badRow: {
+          id: "r13_bad_prim_att",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            text: "Broken primitive attachment",
+            attachments: ["not-an-object"],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with non-array attachments",
+        badRow: {
+          id: "r13_bad_str_atts",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            text: "Broken attachments field",
+            attachments: "not-an-array",
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with malformed attachment field types",
+        badRow: {
+          id: "r13_bad_att_field",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            text: "Broken attachment field",
+            attachments: [{ id: "att_2", name: "a.png", shared: "yes" }],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with non-object speaker",
+        badRow: {
+          id: "r13_bad_speaker",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            speaker: "Assistant",
+            text: "Broken speaker",
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary row with non-string touchedFiles entry",
+        badRow: {
+          id: "r13_bad_sub",
+          seq: 2,
+          kind: "subagent_summary",
+          ts: 50_002,
+          payload: {
+            childId: "sub_2",
+            parentEventId: "ev_1",
+            title: "Sub",
+            status: "done",
+            touchedFiles: [null],
+            logsHidden: true,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "wire row with null payload",
+        badRow: {
+          id: "r13_null_payload",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: null,
+          redactions: { count: 0, categories: [] },
+        },
+      },
+    ];
+
+    // Part A: Polling rejects malformed pages without advancing maxSeenSeq or polluting feed,
+    // and recovers cleanly from the original cursor on retry.
+    for (const tc of malformedCases) {
+      let serveMalformed = true;
+      const requestedAfterSeqs: number[] = [];
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: disclosureMeta.disclosure,
+                disclosureRevision: disclosureMeta.disclosureRevision,
+                allowedGuestViews: disclosureMeta.allowedGuestViews,
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const m = /afterSeq=(\d+)/.exec(url);
+            const afterSeq = m ? Number(m[1]) : 0;
+            requestedAfterSeqs.push(afterSeq);
+            if (afterSeq === 0) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: [validChat(1)],
+                  nextCursor: 1,
+                  ...disclosureMeta,
+                }),
+              };
+            }
+            if (serveMalformed) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: [tc.badRow],
+                  nextCursor: 2,
+                  ...disclosureMeta,
+                }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [validChat(2), validChat(3)],
+                nextCursor: 3,
+                ...disclosureMeta,
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r13_poll", "tok_r13_poll");
+      h.api.setDisclosureLevel("activity_plus_chat");
+      h.api.setSseErrored(true);
+
+      // Initial poll ingests seq 1 cleanly
+      await h.api.pollIncrementalEvents({ waitMs: 20000 });
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(1);
+      expect(h.api.getState().received.map((e) => e.seq), tc.label).toEqual([1]);
+
+      requestedAfterSeqs.length = 0;
+      h.scheduledTimeouts.length = 0;
+
+      // Poll #2 gets malformed seq 2 -> MUST reject without advancing maxSeenSeq, polluting feed, or throwing
+      await h.api.pollIncrementalEvents({ waitMs: 20000 });
+      expect(requestedAfterSeqs, tc.label).toEqual([1]);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(1);
+      expect(h.api.getState().received.map((e) => e.seq), tc.label).toEqual([1]);
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 50).length, tc.label).toBe(0);
+      expect(() => h.api.renderFeed(), tc.label).not.toThrow();
+
+      // Poll #3 retries from original cursor 1 with corrected page and renders cleanly
+      serveMalformed = false;
+      await h.api.pollIncrementalEvents({ waitMs: 20000 });
+      expect(requestedAfterSeqs, tc.label).toEqual([1, 1]);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(3);
+      expect(h.api.getState().received.map((e) => e.seq), tc.label).toEqual([1, 2, 3]);
+      expect(h.getEl("g-feed").innerHTML, tc.label).toContain("Clean chat 2");
+      expect(h.getEl("g-feed").innerHTML, tc.label).toContain("shot_2.png");
+    }
+
+    // Part B: fetchAuthorizedBacklog (snapshot mode) rejects malformed chat row without advancing cursor
+    {
+      let serveMalformed = true;
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url.startsWith("/api/stream/events")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: serveMalformed ? [validChat(1), malformedCases[0]!.badRow] : [validChat(1), validChat(2)],
+                nextCursor: 2,
+                hasMore: false,
+                ...disclosureMeta,
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+      h.api.setGuestAuth("g_r13_backlog", "tok_r13_backlog");
+      h.api.setDisclosureLevel("activity_plus_chat");
+
+      const badSnap = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch, {
+        rebuildSnapshot: true,
+        replaceSameSeq: true,
+      });
+      expect(badSnap.complete).toBe(false);
+      expect(badSnap.failed).toBe(true);
+      expect(badSnap.invalidPage).toBe(true);
+      expect(h.api.getState().maxSeenSeq).toBe(0);
+      expect(h.api.getState().received.length).toBe(0);
+
+      serveMalformed = false;
+      const okSnap = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch, {
+        rebuildSnapshot: true,
+        replaceSameSeq: true,
+      });
+      expect(okSnap.complete).toBe(true);
+      expect(h.api.getState().maxSeenSeq).toBe(2);
+      expect(h.api.getState().received.map((e) => e.seq)).toEqual([1, 2]);
+    }
+
+    // Part C: SSE stream_event (live and buffered during disclosure resync) rejects malformed chat rows
+    // without advancing maxSeenSeq, polluting feed/buffer, or throwing; plus renderChatCard defensive guard.
+    {
+      let releaseResyncPage!: () => void;
+      let holdResyncPage = false;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: disclosureMeta.disclosure,
+                disclosureRevision: disclosureMeta.disclosureRevision,
+                allowedGuestViews: disclosureMeta.allowedGuestViews,
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (holdResyncPage) {
+              await new Promise<void>((resolve) => {
+                releaseResyncPage = resolve;
+              });
+              holdResyncPage = false;
+            }
+            const m = /afterSeq=(\d+)/.exec(url);
+            const afterSeq = m ? Number(m[1]) : 0;
+            const slice = afterSeq === 0 ? [validChat(1)] : [];
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: slice,
+                nextCursor: slice.length > 0 ? slice[slice.length - 1]!.seq : afterSeq,
+                ...disclosureMeta,
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r13_sse", "tok_r13_sse");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      emitSse("disclosure", {
+        level: disclosureMeta.disclosureLevel,
+        allowedGuestViews: disclosureMeta.allowedGuestViews,
+        disclosureRevision: disclosureMeta.disclosureRevision,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(h.api.getState().maxSeenSeq).toBe(1);
+
+      // Live malformed SSE frames must be rejected cleanly without advancing maxSeenSeq or throwing
+      for (const tc of malformedCases) {
+        expect(() => emitSse("stream_event", tc.badRow), tc.label).not.toThrow();
+      }
+      expect(h.api.getState().maxSeenSeq).toBe(1);
+      expect(h.api.getState().received.map((e) => e.seq)).toEqual([1]);
+
+      // Subsequent valid SSE chat row seq 2 is accepted and rendered
+      emitSse("stream_event", validChat(2));
+      expect(h.api.getState().maxSeenSeq).toBe(2);
+      expect(h.api.getState().received.map((e) => e.seq)).toEqual([1, 2]);
+      expect(h.getEl("g-feed").innerHTML).toContain("Clean chat 2");
+
+      // Buffered SSE frame with attachments: [null] during resync is rejected
+      holdResyncPage = true;
+      const resyncPromise = h.api.resyncAfterDisclosureChange();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(h.api.getState().disclosureResyncPending).toBe(true);
+      emitSse("stream_event", {
+        ...malformedCases[0]!.badRow,
+        seq: 3,
+      });
+      expect(h.api.getState().activeResyncLiveBuffer.length).toBe(0);
+      emitSse("stream_event", validChat(3));
+      expect(h.api.getState().activeResyncLiveBuffer.length).toBe(1);
+      releaseResyncPage();
+      await resyncPromise;
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(h.api.getState().maxSeenSeq).toBe(3);
+      expect(h.api.getState().received.map((e) => e.seq)).toEqual([1, 3]);
+
+      // Direct addEventDedup rejects malformed attachment row
+      expect(h.api.addEventDedup(malformedCases[0]!.badRow)).toBe(false);
+      expect(h.api.getState().maxSeenSeq).toBe(3);
+
+      // Direct renderChatCard defensive guard handles null/non-object attachment entries without throwing
+      const guestHtml = h.api.renderChatCard(
+        {
+          id: "defensive_chat",
+          seq: 99,
+          kind: "chat",
+          ts: 50_099,
+          payload: {
+            role: "assistant",
+            text: "Fallback render",
+            attachments: [null, 42, { id: "att_ok", name: "ok.png", kind: "image", shared: false }],
+          },
+        },
+        0,
+        "guest",
+      );
+      expect(guestHtml).toContain("Fallback render");
+      expect(guestHtml).toContain("ok.png");
+      const hostHtml = h.api.renderChatCard(
+        {
+          id: "defensive_chat_host",
+          seq: 100,
+          kind: "chat",
+          ts: 50_100,
+          payload: {
+            role: "assistant",
+            text: "Host fallback render",
+            attachments: [null, { id: "att_ok", name: "ok.png", kind: "image", shared: false }],
+          },
+        },
+        0,
+        "host",
+      );
+      expect(hostHtml).toContain("Host fallback render");
+      expect(hostHtml).toContain("ok.png");
     }
   });
 });

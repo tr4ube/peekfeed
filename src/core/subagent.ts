@@ -21,6 +21,8 @@ interface MutableSubagentNode {
   updatedAt: number;
 }
 
+export const MAX_SUBAGENT_TREE_DEPTH = 64;
+
 export class SubagentTracker {
   private readonly nodes = new Map<string, MutableSubagentNode>();
   private readonly parentEventIdToRaw = new Map<string, string>();
@@ -237,7 +239,9 @@ export class SubagentTracker {
       .map((node) => this.toSnapshot(node, []));
   }
 
-  getTree(): SubagentTrack[] {
+  getTree(maxDepth = MAX_SUBAGENT_TREE_DEPTH): SubagentTrack[] {
+    const effectiveMaxDepth =
+      Number.isFinite(maxDepth) && maxDepth >= 1 ? Math.floor(maxDepth) : MAX_SUBAGENT_TREE_DEPTH;
     const compareNodes = (a: MutableSubagentNode, b: MutableSubagentNode): number =>
       a.startedAt - b.startedAt || (a.childId < b.childId ? -1 : a.childId > b.childId ? 1 : 0);
 
@@ -261,15 +265,43 @@ export class SubagentTracker {
     const visited = new Set<string>();
     const ancestors = new Set<string>();
 
-    const build = (root: MutableSubagentNode): SubagentTrack => {
+    const flattenSubtreeInto = (
+      startNode: MutableSubagentNode,
+      targetChildren: SubagentTrack[],
+    ): void => {
+      const flatStack: MutableSubagentNode[] = [startNode];
+      while (flatStack.length > 0) {
+        const cur = flatStack.pop()!;
+        if (visited.has(cur.childId)) {
+          continue;
+        }
+        visited.add(cur.childId);
+        targetChildren.push(this.toSnapshot(cur, []));
+        const nextChildren = (childrenByParent.get(cur.childId) ?? [])
+          .filter((child) => !visited.has(child.childId))
+          .sort(compareNodes);
+        for (let i = nextChildren.length - 1; i >= 0; i -= 1) {
+          flatStack.push(nextChildren[i]!);
+        }
+      }
+    };
+
+    const build = (root: MutableSubagentNode): SubagentTrack[] => {
+      if (effectiveMaxDepth <= 1) {
+        const flat: SubagentTrack[] = [];
+        flattenSubtreeInto(root, flat);
+        return flat;
+      }
+
       interface BuildFrame {
         node: MutableSubagentNode;
+        depth: number;
         childNodes: MutableSubagentNode[];
         nextChildIndex: number;
         builtChildren: SubagentTrack[];
       }
 
-      const makeFrame = (node: MutableSubagentNode): BuildFrame => {
+      const makeFrame = (node: MutableSubagentNode, depth: number): BuildFrame => {
         visited.add(node.childId);
         ancestors.add(node.childId);
         const childNodes = (childrenByParent.get(node.childId) ?? [])
@@ -277,6 +309,7 @@ export class SubagentTracker {
           .sort(compareNodes);
         return {
           node,
+          depth,
           childNodes,
           nextChildIndex: 0,
           builtChildren: [],
@@ -285,7 +318,7 @@ export class SubagentTracker {
 
       const stack: BuildFrame[] = [];
       try {
-        stack.push(makeFrame(root));
+        stack.push(makeFrame(root, 1));
         while (stack.length > 0) {
           const top = stack[stack.length - 1]!;
           if (top.nextChildIndex < top.childNodes.length) {
@@ -294,27 +327,32 @@ export class SubagentTracker {
             if (ancestors.has(nextChild.childId) || visited.has(nextChild.childId)) {
               continue;
             }
-            stack.push(makeFrame(nextChild));
+            const childDepth = top.depth + 1;
+            if (childDepth >= effectiveMaxDepth) {
+              flattenSubtreeInto(nextChild, top.builtChildren);
+            } else {
+              stack.push(makeFrame(nextChild, childDepth));
+            }
             continue;
           }
           stack.pop();
           ancestors.delete(top.node.childId);
           const snapshot = this.toSnapshot(top.node, top.builtChildren);
           if (stack.length === 0) {
-            return snapshot;
+            return [snapshot];
           }
           stack[stack.length - 1]!.builtChildren.push(snapshot);
         }
-        return this.toSnapshot(root, []);
+        return [this.toSnapshot(root, [])];
       } finally {
         ancestors.clear();
       }
     };
 
-    const topLevel: Array<{ node: MutableSubagentNode; track: SubagentTrack }> = [];
+    const topLevel: Array<{ node: MutableSubagentNode; tracks: SubagentTrack[] }> = [];
     for (const root of roots.sort(compareNodes)) {
       if (!visited.has(root.childId)) {
-        topLevel.push({ node: root, track: build(root) });
+        topLevel.push({ node: root, tracks: build(root) });
       }
     }
 
@@ -350,13 +388,13 @@ export class SubagentTracker {
         }
 
         if (!visited.has(cycleRoot.childId)) {
-          topLevel.push({ node: cycleRoot, track: build(cycleRoot) });
+          topLevel.push({ node: cycleRoot, tracks: build(cycleRoot) });
         }
       }
     }
 
     topLevel.sort((a, b) => compareNodes(a.node, b.node));
-    return topLevel.map((entry) => entry.track);
+    return topLevel.flatMap((entry) => entry.tracks);
   }
 
   private toSnapshot(node: MutableSubagentNode, children: SubagentTrack[]): SubagentTrack {
