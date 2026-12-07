@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync,
-  openSync, readlinkSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, constants, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync,
+  openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
   type BigIntStats,
 } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -75,15 +75,36 @@ export interface DirectoryConsentSnapshot {
   checkConsentStatus(agent: "antigravity", dir: string): ConsentCheckStatus;
 }
 
+export interface LockIncarnationReader {
+  getBootId(): string | undefined;
+  /**
+   * Returns:
+   * - `string`: decimal process start time ticks for `pid`
+   * - `null`: incarnation lookup is supported on this host, and `pid` does not exist (`ENOENT`/`ESRCH`)
+   * - `undefined`: incarnation lookup is unavailable or inaccessible (`EACCES`/`EPERM`, unsupported platform, procfs unavailable)
+   */
+  getProcessStartTicks(pid: number): string | null | undefined;
+  isProcessAlive?(pid: number): boolean;
+  now?(): number;
+}
+
 export interface ConsentStoreOptions {
   configDir?: string;
   homeDir?: string;
   lockTimeoutMs?: number;
+  staleLockMs?: number;
+  /** @deprecated Retained for API compatibility; live-PID locks are never reclaimed by age. */
+  maxLockAgeMs?: number;
   lookupGroupMembers?: GroupMemberLookup;
   checkNoExtendedAcl?: ExtendedAclChecker;
   platform?: NodeJS.Platform;
   checkDarwinAcl?: DarwinAclChecker;
   getProcessNamespace?: ProcessNamespaceProvider;
+  incarnationReader?: LockIncarnationReader;
+  /** Optional seam for testing atomic hardlink failures (EPERM/EXDEV/ENOTSUP/ENOSYS). */
+  linkLockFile?: (existingPath: string, newPath: string) => void;
+  /** Optional seam invoked right after pre-write lock verification and before atomic renameSync. */
+  beforeCommit?: () => void;
 }
 
 class BoundedReadSizeError extends Error {
@@ -97,9 +118,11 @@ interface LockMetadata {
   pid: number;
   token: string;
   createdAt: number;
+  acquiredAtMs?: number;
   bootId?: string;
   pidNs?: string;
   hostId?: string;
+  processStartTicks?: string;
 }
 
 interface AcquiredLock {
@@ -110,6 +133,7 @@ interface AcquiredLock {
   bootId?: string;
   pidNs?: string;
   hostId?: string;
+  processStartTicks?: string;
   fd?: number;
   ownershipLost: boolean;
 }
@@ -1047,9 +1071,63 @@ function safeUnlinkVerifiedRegularFile(
   }
 }
 
+export function parseLinuxProcStatStartTicks(raw: string): string | undefined {
+  const rparen = raw.lastIndexOf(")");
+  if (rparen === -1) return undefined;
+  const fields = raw.slice(rparen + 1).trim().split(/\s+/);
+  // Field 1 is pid, field 2 is (comm), field 3 is state (fields[0]), so field 22 (starttime) is fields[19].
+  const startTicks = fields[19];
+  return startTicks && /^\d+$/.test(startTicks) ? startTicks : undefined;
+}
+
+export function readLinuxProcessStartTicks(
+  pid: number,
+  options?: {
+    platform?: NodeJS.Platform;
+    readFile?: (path: string, encoding: BufferEncoding) => string;
+    pathExists?: (path: string) => boolean;
+  },
+): string | null | undefined {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "linux") return undefined;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const read = options?.readFile ?? readFileSync;
+  const checkExists = options?.pathExists ?? existsSync;
+  try {
+    const raw = read(`/proc/${pid}/stat`, "utf8");
+    return parseLinuxProcStatStartTicks(raw);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ESRCH") {
+      // Distinguish "process exited" from "procfs not mounted".
+      return checkExists("/proc/self/stat") ? null : undefined;
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      // Permission denial establishes only that this reader lacks access to /proc/<pid>/stat,
+      // not that the process exited or its PID was reused.
+      return undefined;
+    }
+    return undefined;
+  }
+}
+
+function isUnsupportedHardlinkError(error: unknown): NodeJS.ErrnoException | undefined {
+  const err = error as NodeJS.ErrnoException | undefined;
+  if (err && (err.code === "EPERM" || err.code === "EXDEV" || err.code === "ENOTSUP" || err.code === "ENOSYS")) {
+    return err;
+  }
+  return undefined;
+}
+
 function parseLockMetadata(raw: string): LockMetadata | undefined {
   try {
     const parsed = JSON.parse(raw) as Partial<LockMetadata>;
+    const createdAt =
+      typeof parsed?.createdAt === "number" && Number.isFinite(parsed.createdAt)
+        ? parsed.createdAt
+        : typeof parsed?.acquiredAtMs === "number" && Number.isFinite(parsed.acquiredAtMs)
+          ? parsed.acquiredAtMs
+          : undefined;
     if (
       parsed &&
       typeof parsed === "object" &&
@@ -1058,12 +1136,12 @@ function parseLockMetadata(raw: string): LockMetadata | undefined {
       parsed.pid > 0 &&
       typeof parsed.token === "string" &&
       parsed.token.length > 0 &&
-      typeof parsed.createdAt === "number" &&
-      Number.isFinite(parsed.createdAt)
+      createdAt !== undefined
     ) {
       let bootId: string | undefined;
       let pidNs: string | undefined;
       let hostId: string | undefined;
+      let processStartTicks: string | undefined;
       if (parsed.bootId !== undefined) {
         if (typeof parsed.bootId !== "string" || parsed.bootId.trim().length === 0) return undefined;
         bootId = parsed.bootId.trim();
@@ -1076,13 +1154,21 @@ function parseLockMetadata(raw: string): LockMetadata | undefined {
         if (typeof parsed.hostId !== "string" || parsed.hostId.trim().length === 0) return undefined;
         hostId = parsed.hostId.trim();
       }
+      if (parsed.processStartTicks !== undefined) {
+        if (typeof parsed.processStartTicks !== "string" || !/^\d+$/.test(parsed.processStartTicks)) {
+          return undefined;
+        }
+        processStartTicks = parsed.processStartTicks;
+      }
       return {
         pid: parsed.pid,
         token: parsed.token,
-        createdAt: parsed.createdAt,
+        createdAt,
+        ...(parsed.acquiredAtMs !== undefined ? { acquiredAtMs: parsed.acquiredAtMs } : {}),
         ...(bootId !== undefined ? { bootId } : {}),
         ...(pidNs !== undefined ? { pidNs } : {}),
         ...(hostId !== undefined ? { hostId } : {}),
+        ...(processStartTicks !== undefined ? { processStartTicks } : {}),
       };
     }
   } catch {
@@ -1118,7 +1204,8 @@ function sameStaleLockIdentity(expected: LockInspection, current: LockInspection
       current.meta.token === expected.meta.token &&
       current.meta.bootId === expected.meta.bootId &&
       current.meta.pidNs === expected.meta.pidNs &&
-      current.meta.hostId === expected.meta.hostId
+      current.meta.hostId === expected.meta.hostId &&
+      current.meta.processStartTicks === expected.meta.processStartTicks
     );
   }
   return current.meta === undefined;
@@ -1136,6 +1223,7 @@ function safeUnlinkVerifiedStaleTombstone(
   checkNoExtendedAcl: ExtendedAclChecker,
   platform: NodeJS.Platform,
   checkDarwinAcl: DarwinAclChecker,
+  incarnationReader?: LockIncarnationReader,
 ): void {
   if (expected.status !== "stale" || !expected.stat) return;
   try {
@@ -1148,7 +1236,7 @@ function safeUnlinkVerifiedStaleTombstone(
       checkDarwinAcl,
     );
     if (!currentDir || !sameIdentity(currentDir, expectedConfig)) return;
-    const recheck = inspectLockFile(tombstonePath, corruptGraceMs, uid, localNs);
+    const recheck = inspectLockFile(tombstonePath, corruptGraceMs, uid, localNs, incarnationReader);
     if (recheck.status !== "stale" || !sameStaleLockIdentity(expected, recheck)) return;
     unlinkSync(tombstonePath);
   } catch {
@@ -1161,6 +1249,7 @@ function inspectLockFile(
   corruptGraceMs: number,
   uid: bigint | undefined,
   localNs: ProcessNamespaceIdentity | undefined,
+  incarnationReader?: LockIncarnationReader,
 ): LockInspection {
   let stat: BigIntStats | undefined;
   try {
@@ -1219,7 +1308,7 @@ function inspectLockFile(
       }
     }
 
-    const now = Date.now();
+    const now = incarnationReader?.now ? incarnationReader.now() : Date.now();
     const mtimeAgeMs = now - Number(opened.mtimeMs);
     if (!oversized) {
       const meta = parseLockMetadata(raw);
@@ -1230,8 +1319,30 @@ function inspectLockFile(
         // verified namespace metadata cannot prove the owner is dead, so treat them as undetermined
         // and fail closed without reclaiming the lock.
         if (isSameProcessNamespace(localNs, meta)) {
+          const dead = incarnationReader?.isProcessAlive
+            ? !incarnationReader.isProcessAlive(meta.pid)
+            : isProcessConfirmedDead(meta.pid);
+          if (dead) {
+            return {
+              status: "stale",
+              stat: opened,
+              meta,
+            };
+          }
+          if (meta.processStartTicks !== undefined) {
+            const currentTicks = incarnationReader
+              ? incarnationReader.getProcessStartTicks(meta.pid)
+              : readLinuxProcessStartTicks(meta.pid);
+            if (currentTicks === null || (typeof currentTicks === "string" && currentTicks !== meta.processStartTicks)) {
+              return {
+                status: "stale",
+                stat: opened,
+                meta,
+              };
+            }
+          }
           return {
-            status: isProcessConfirmedDead(meta.pid) ? "stale" : "live",
+            status: "live",
             stat: opened,
             meta,
           };
@@ -1368,11 +1479,15 @@ export class DirectoryConsentStore {
   private readonly filePath: string;
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
+  private readonly corruptGraceMs: number;
   private readonly lookupGroupMembers: GroupMemberLookup;
   private readonly checkNoExtendedAcl: ExtendedAclChecker;
   private readonly platform: NodeJS.Platform;
   private readonly checkDarwinAcl: DarwinAclChecker;
   private readonly getProcessNamespace: ProcessNamespaceProvider;
+  private readonly incarnationReader: LockIncarnationReader | undefined;
+  private readonly linkLockFile: (existingPath: string, newPath: string) => void;
+  private readonly beforeCommit: (() => void) | undefined;
   private lastReadMeta: ConsentStoreReadMeta | undefined;
 
   constructor(options: ConsentStoreOptions = {}) {
@@ -1403,11 +1518,21 @@ export class DirectoryConsentStore {
       options.lockTimeoutMs >= 0
         ? Math.floor(options.lockTimeoutMs)
         : LOCK_TIMEOUT_MS;
+    this.corruptGraceMs =
+      options.staleLockMs !== undefined &&
+      typeof options.staleLockMs === "number" &&
+      Number.isFinite(options.staleLockMs) &&
+      options.staleLockMs >= 0
+        ? Math.floor(options.staleLockMs)
+        : LOCK_CORRUPT_GRACE_MS;
     this.lookupGroupMembers = options.lookupGroupMembers ?? lookupPosixGroupMembers;
     this.checkNoExtendedAcl = options.checkNoExtendedAcl ?? checkPosixNoExtendedAcl;
     this.platform = options.platform ?? process.platform;
     this.checkDarwinAcl = options.checkDarwinAcl ?? checkDarwinAclSafe;
+    this.incarnationReader = options.incarnationReader;
     this.getProcessNamespace = options.getProcessNamespace ?? getCurrentProcessNamespaceIdentity;
+    this.linkLockFile = options.linkLockFile ?? linkSync;
+    this.beforeCommit = options.beforeCommit;
   }
 
   private checkedDir(create: boolean): BigIntStats | undefined {
@@ -1470,7 +1595,7 @@ export class DirectoryConsentStore {
 
   private readStoreWithRecovery(
     expectedConfig?: BigIntStats,
-  ): { grants: DirectoryConsent[]; discardedLegacyCount: number } {
+  ): { grants: DirectoryConsent[]; legacyGrants: DirectoryConsent[]; discardedLegacyCount: number } {
     this.assertSafeConfigLocation();
     const config = this.checkedDir(false);
     if (!config) {
@@ -1479,7 +1604,7 @@ export class DirectoryConsentStore {
       }
       const empty: DirectoryConsent[] = [];
       this.lastReadMeta = { grants: empty, configStat: undefined, fileStat: undefined };
-      return { grants: empty, discardedLegacyCount: 0 };
+      return { grants: empty, legacyGrants: [], discardedLegacyCount: 0 };
     }
     if (expectedConfig && !sameIdentity(config, expectedConfig)) {
       throw new Error("Consent store changed during verification");
@@ -1494,7 +1619,7 @@ export class DirectoryConsentStore {
       if (missing(error)) {
         const empty: DirectoryConsent[] = [];
         this.lastReadMeta = { grants: empty, configStat: config, fileStat: undefined };
-        return { grants: empty, discardedLegacyCount: 0 };
+        return { grants: empty, legacyGrants: [], discardedLegacyCount: 0 };
       }
       throw error;
     }
@@ -1539,18 +1664,20 @@ export class DirectoryConsentStore {
         throw new Error("Invalid consent store");
       }
       const validGrants: DirectoryConsent[] = [];
+      const legacyGrants: DirectoryConsent[] = [];
       let discardedLegacyCount = 0;
       for (const entry of parsed) {
         if (isDirectoryConsent(entry)) {
           validGrants.push(entry);
         } else if (isLegacyUnsafeNumericConsent(entry)) {
+          legacyGrants.push(entry as DirectoryConsent);
           discardedLegacyCount++;
         } else {
           throw new Error("Invalid consent store");
         }
       }
       this.lastReadMeta = { grants: validGrants, configStat: current, fileStat: opened };
-      return { grants: validGrants, discardedLegacyCount };
+      return { grants: validGrants, legacyGrants, discardedLegacyCount };
     } finally {
       closeSync(fd);
     }
@@ -1625,7 +1752,14 @@ export class DirectoryConsentStore {
 
   private currentNamespace(): ProcessNamespaceIdentity | undefined {
     try {
-      return normalizeProcessNamespace(this.getProcessNamespace());
+      const base = normalizeProcessNamespace(this.getProcessNamespace());
+      if (this.incarnationReader) {
+        const customBootId = this.incarnationReader.getBootId();
+        if (customBootId !== undefined && customBootId.trim().length > 0 && base) {
+          return { ...base, bootId: customBootId.trim() };
+        }
+      }
+      return base;
     } catch {
       return undefined;
     }
@@ -1636,11 +1770,18 @@ export class DirectoryConsentStore {
     uid: bigint | undefined,
   ): StagedLockFile {
     const ns = this.currentNamespace();
+    const now = this.incarnationReader?.now ? this.incarnationReader.now() : Date.now();
+    const rawTicks = this.incarnationReader
+      ? this.incarnationReader.getProcessStartTicks(process.pid)
+      : readLinuxProcessStartTicks(process.pid, { platform: this.platform });
+    const processStartTicks = typeof rawTicks === "string" && /^\d+$/.test(rawTicks) ? rawTicks : undefined;
     const meta: LockMetadata = {
       pid: process.pid,
       token: randomUUID(),
-      createdAt: Date.now(),
+      createdAt: now,
+      acquiredAtMs: now,
       ...(ns ? { bootId: ns.bootId, pidNs: ns.pidNs, ...(ns.hostId !== undefined ? { hostId: ns.hostId } : {}) } : {}),
+      ...(processStartTicks !== undefined ? { processStartTicks } : {}),
     };
     const stagingPath = join(this.configDir, `.consents-lock-${process.pid}-${randomUUID()}.tmp`);
     const fd = openSync(
@@ -1746,7 +1887,8 @@ export class DirectoryConsentStore {
         meta.token !== lock.token ||
         meta.bootId !== lock.bootId ||
         meta.pidNs !== lock.pidNs ||
-        meta.hostId !== lock.hostId
+        meta.hostId !== lock.hostId ||
+        meta.processStartTicks !== lock.processStartTicks
       ) {
         this.failLockOwnership(lock);
       }
@@ -1812,7 +1954,8 @@ export class DirectoryConsentStore {
               meta.token !== lock.token ||
               meta.bootId !== lock.bootId ||
               meta.pidNs !== lock.pidNs ||
-              meta.hostId !== lock.hostId
+              meta.hostId !== lock.hostId ||
+              meta.processStartTicks !== lock.processStartTicks
             ) {
               return;
             }
@@ -1855,7 +1998,7 @@ export class DirectoryConsentStore {
       throw new Error("Consent config directory changed while acquiring lock");
     }
 
-    const inspection = inspectLockFile(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid, localNs);
+    const inspection = inspectLockFile(this.lockPath, this.corruptGraceMs, uid, localNs, this.incarnationReader);
     if (inspection.status === "missing") return true; // Disappeared between EEXIST and inspect; retry immediately.
     if (inspection.status !== "stale" || !inspection.stat) return false;
 
@@ -1881,7 +2024,7 @@ export class DirectoryConsentStore {
         }
         const candidatePath = reclaimPathFor(gen);
         try {
-          linkSync(staged.stagingPath, candidatePath);
+          this.linkLockFile(staged.stagingPath, candidatePath);
           acquiredGen = gen;
           reclaimLock = {
             configStat,
@@ -1891,17 +2034,22 @@ export class DirectoryConsentStore {
             bootId: staged.meta.bootId,
             pidNs: staged.meta.pidNs,
             hostId: staged.meta.hostId,
+            processStartTicks: staged.meta.processStartTicks,
             fd: staged.fd,
             ownershipLost: false,
           };
           break;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+            const unsupported = isUnsupportedHardlinkError(error);
+            if (unsupported) {
+              throw new Error(`Consent store lock requires atomic hardlink support (${unsupported.code})`);
+            }
             throw error;
           }
           // NEVER unlink a dead generation-g reclaim lock in place; leave it as a tombstone
           // and atomically compete via linkSync for generation g + 1.
-          const reclaimCheck = inspectLockFile(candidatePath, LOCK_CORRUPT_GRACE_MS, uid, localNs);
+          const reclaimCheck = inspectLockFile(candidatePath, this.corruptGraceMs, uid, localNs, this.incarnationReader);
           if (reclaimCheck.status === "missing") {
             const mainCheck = lstatSync(this.lockPath, { bigint: true, throwIfNoEntry: false });
             return !mainCheck;
@@ -1943,7 +2091,7 @@ export class DirectoryConsentStore {
         supersededByNextGen = true;
         return false;
       }
-      const recheck = inspectLockFile(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid, localNs);
+      const recheck = inspectLockFile(this.lockPath, this.corruptGraceMs, uid, localNs, this.incarnationReader);
       if (recheck.status === "missing") {
         targetLockGone = true;
         return true;
@@ -1978,13 +2126,14 @@ export class DirectoryConsentStore {
             configStat,
             tombstone.path,
             tombstone.inspection,
-            LOCK_CORRUPT_GRACE_MS,
+            this.corruptGraceMs,
             uid,
             localNs,
             this.lookupGroupMembers,
             this.checkNoExtendedAcl,
             this.platform,
             this.checkDarwinAcl,
+            this.incarnationReader,
           );
         }
       }
@@ -2029,9 +2178,13 @@ export class DirectoryConsentStore {
         }
 
         try {
-          linkSync(staged.stagingPath, this.lockPath);
+          this.linkLockFile(staged.stagingPath, this.lockPath);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+            const unsupported = isUnsupportedHardlinkError(error);
+            if (unsupported) {
+              throw new Error(`Consent store lock requires atomic hardlink support (${unsupported.code})`);
+            }
             throw error;
           }
           if (this.tryReclaimStaleLock(configStat)) {
@@ -2054,6 +2207,7 @@ export class DirectoryConsentStore {
           bootId: staged.meta.bootId,
           pidNs: staged.meta.pidNs,
           hostId: staged.meta.hostId,
+          processStartTicks: staged.meta.processStartTicks,
           fd: staged.fd,
           ownershipLost: false,
         };
@@ -2135,12 +2289,18 @@ export class DirectoryConsentStore {
     const existingDir = this.checkedDir(false);
     if (!existingDir) return undefined;
     return this.withWriteLock((lock) => {
-      const { grants } = this.readStoreWithRecovery(lock.configStat);
+      const { grants, legacyGrants } = this.readStoreWithRecovery(lock.configStat);
       const revoked = grants.find((grant) => grant.id === id);
       if (revoked) {
         this.persistUnlocked(grants.filter((grant) => grant.id !== id), lock);
+        return revoked;
       }
-      return revoked;
+      const revokedLegacy = legacyGrants.find((grant) => grant.id === id);
+      if (revokedLegacy) {
+        this.persistUnlocked(grants, lock);
+        return revokedLegacy;
+      }
+      return undefined;
     });
   }
 
@@ -2248,6 +2408,7 @@ export class DirectoryConsentStore {
       if (destination && this.platform === "darwin") {
         assertSafeDarwinAcl(this.filePath, destination, false, this.checkDarwinAcl, "Consent store", false);
       }
+      this.beforeCommit?.();
       renameSync(temporaryFile, this.filePath);
       published = true;
     } finally {

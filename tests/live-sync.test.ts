@@ -261,11 +261,23 @@ describe("T3 page reduction", () => {
     expect(initial.nextCursor.afterPosition).toBe(3);
     expect(initial.truncatedItemIds).toEqual(["item-8"]);
     expect(initial.runningItemIds).toEqual(["item-8", "item-4"]);
+    const stillTruncated = reduceT3ThreadPage({
+      ...page,
+      items: items.map((item) => ({
+        ...item,
+        status: "completed",
+        updatedAt: "2026-01-02T00:00:00Z",
+        text: item.position === 8 ? "Partial output" : item.text,
+      })),
+    }, initial.nextCursor);
+    expect(stillTruncated.nextCursor.afterPosition).toBe(7);
+
     const complete = reduceT3ThreadPage({
       ...page,
       items: items.map((item) => ({
         ...item,
         status: "completed",
+        textTruncated: false,
         updatedAt: "2026-01-02T00:00:00Z",
         text: item.position === 8 ? "Final output" : item.text,
       })),
@@ -327,8 +339,8 @@ describe("T3 page reduction", () => {
       hasMore: false,
       nextPosition: 1,
     });
-    expect(tA.updates[0]?.id).toBe("thread:A::shared-id");
-    expect(tB.updates[0]?.id).toBe("thread:B::shared-id");
+    expect(tA.updates[0]?.id).toBe("8:thread:A:shared-id");
+    expect(tB.updates[0]?.id).toBe("8:thread:B:shared-id");
   });
 
   test("reconsiders an item when it transitions from missing or invalid timestamp to a valid timestamp while deduplicating identical retries", () => {
