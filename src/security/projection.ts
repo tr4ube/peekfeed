@@ -9,6 +9,7 @@ import {
   type RedactionCategory,
   type RedactionReport,
 } from "../core/model.ts";
+import { MAX_ATTACHMENTS_PER_EVENT } from "../core/scope.ts";
 import { PathSourceBlocklist, type BlocklistOptions } from "./blocklist.ts";
 import { EnvLiteralMasker } from "./env-masker.ts";
 import { scrubLocalPaths, scrubSecretsAndPii } from "./scrubber.ts";
@@ -56,7 +57,6 @@ class RedactionAccumulator {
   }
 }
 
-const MAX_ATTACHMENTS_PER_EVENT = 16;
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const FALLBACK_MIME_TYPE = "application/octet-stream";
 const RFC6838_MIME_RE =

@@ -1,9 +1,22 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
-import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
-import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent, type RawMessageEvent, type StreamScope } from "../src/core/model.ts";
-import { evaluateScope, sliceEventsForScope } from "../src/core/scope.ts";
+import {
+  ATTACHMENTS_OVERFLOW_OFFENDING_PATH,
+  verifyEventWorkspaceContainment,
+} from "../src/adapters/drift-guard.ts";
+import {
+  DEFAULT_DISCLOSURE_CONFIG,
+  type RawAgentEvent,
+  type RawAttachment,
+  type RawMessageEvent,
+  type StreamScope,
+} from "../src/core/model.ts";
+import {
+  evaluateScope,
+  MAX_ATTACHMENTS_PER_EVENT,
+  sliceEventsForScope,
+} from "../src/core/scope.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 
 const tempDirs: string[] = [];
@@ -348,6 +361,81 @@ describe("scope evaluation attachment sourcePath and non-finite cutoff hardening
     ).toEqual({ allowed: true });
   });
 
+  test("evaluateScope rejects oversized attachment lists before accessing any element or path", () => {
+    const scope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "/work/app" },
+    };
+
+    // Exactly MAX_ATTACHMENTS_PER_EVENT valid attachments pass.
+    const atLimit: RawAttachment[] = Array.from({ length: MAX_ATTACHMENTS_PER_EVENT }, (_, idx) => ({
+      id: `a-${idx}`,
+      name: `img-${idx}.png`,
+      mimeType: "image/png",
+      kind: "image",
+      sourcePath: `assets/img-${idx}.png`,
+    }));
+    expect(
+      evaluateScope(
+        {
+          id: "m-limit",
+          ts: 100,
+          kind: "message",
+          role: "assistant",
+          text: "At limit",
+          context: { repoPath: "/work/app" },
+          attachments: atLimit,
+        },
+        scope,
+      ),
+    ).toEqual({ allowed: true });
+
+    // One over MAX_ATTACHMENTS_PER_EVENT fails closed before iterating or reading any element.
+    let elementAccesses = 0;
+    const trapTarget: RawAttachment[] = Array.from({ length: MAX_ATTACHMENTS_PER_EVENT + 1 }, (_, idx) => {
+      const att = {
+        id: `a-${idx}`,
+        name: `img-${idx}.png`,
+        mimeType: "image/png",
+        kind: "image" as const,
+      };
+      Object.defineProperty(att, "sourcePath", {
+        enumerable: true,
+        get() {
+          elementAccesses += 1;
+          throw new Error("sourcePath getter must not be accessed for oversized attachments");
+        },
+      });
+      return att;
+    });
+    const guardedAttachments = new Proxy(trapTarget, {
+      get(target, prop, receiver) {
+        if (prop === "length") {
+          return target.length;
+        }
+        elementAccesses += 1;
+        throw new Error(`Unexpected attachment array access: ${String(prop)}`);
+      },
+    });
+
+    expect(
+      evaluateScope(
+        {
+          id: "m-over",
+          ts: 100,
+          kind: "message",
+          role: "assistant",
+          text: "Too many",
+          context: { repoPath: "/work/app" },
+          attachments: guardedAttachments,
+        },
+        scope,
+      ),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+    expect(elementAccesses).toBe(0);
+  });
+
   test("from_now and time_window cutoffs fail closed on NaN and non-finite timestamps or bounds", () => {
     const goal = (ts: number): RawAgentEvent => ({
       id: "g1",
@@ -603,5 +691,188 @@ describe("verifyEventWorkspaceContainment hardening", () => {
         offendingPath: badPath,
       });
     }
+  });
+
+  test("resolves relative attachment sourcePaths against nested event repoPath and catches repo-local symlink escapes", () => {
+    const root = createFixtureDir();
+    const workspace = join(root, "repo");
+    const outside = join(root, "outside");
+    const subRepo = join(workspace, "packages", "sub");
+    const realSub = join(workspace, "packages", "real-sub");
+    const nestedDir = join(workspace, "packages", "nested");
+    mkdirSync(join(workspace, "escape"), { recursive: true });
+    mkdirSync(join(subRepo, "assets"), { recursive: true });
+    mkdirSync(realSub, { recursive: true });
+    mkdirSync(nestedDir, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    // A harmless file exists at workspace/escape/secret.png so resolving "escape/secret.png"
+    // against canonicalWorkspaceRoot would miss the outward symlink inside the nested repo.
+    writeFileSync(join(workspace, "escape", "secret.png"), "");
+    writeFileSync(join(subRepo, "assets", "ok.png"), "");
+    writeFileSync(join(outside, "secret.png"), "");
+    symlinkSync(outside, join(subRepo, "escape"), "dir");
+    symlinkSync(outside, join(realSub, "escape"), "dir");
+    symlinkSync(outside, join(workspace, "packages", "escape"), "dir");
+    symlinkSync(realSub, join(workspace, "packages", "link-sub"), "dir");
+
+    const makeSubMsg = (
+      sourcePath: string,
+      repoPath?: string,
+    ): RawMessageEvent => ({
+      id: "m-sub",
+      ts: 1,
+      kind: "message",
+      role: "assistant",
+      text: "Nested attachment",
+      context: repoPath === undefined ? undefined : { repoPath },
+      attachments: [{ id: "a1", name: "att.png", mimeType: "image/png", kind: "image", sourcePath }],
+    });
+
+    // Lexical scope check alone allows "escape/secret.png" under the nested repo...
+    expect(
+      evaluateScope(makeSubMsg("escape/secret.png", subRepo), {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: workspace },
+      }),
+    ).toEqual({ allowed: true });
+
+    // ...so drift-guard MUST resolve against event.context.repoPath and catch the outward symlink.
+    expect(verifyEventWorkspaceContainment(makeSubMsg("escape/secret.png", subRepo), workspace)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "escape/secret.png",
+    });
+
+    // Legitimate relative attachment inside the nested repo passes.
+    expect(verifyEventWorkspaceContainment(makeSubMsg("assets/ok.png", subRepo), workspace)).toEqual({
+      allowed: true,
+    });
+
+    // Relative event.context.repoPath (including symlinks and dot segments) resolves relative to workspace.
+    for (const relRepoPath of [
+      join("packages", "sub"),
+      join("packages", "link-sub"),
+      join("packages", "nested", ".."),
+    ]) {
+      expect(verifyEventWorkspaceContainment(makeSubMsg("escape/secret.png", relRepoPath), workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "escape/secret.png",
+      });
+    }
+
+    // Relative attachment paths escaping past the base or canonicalWorkspaceRoot fail closed.
+    for (const escapingPath of [
+      "../escape/secret.png",
+      "../../outside/secret.png",
+      "../../../repo/escape/secret.png",
+    ]) {
+      expect(verifyEventWorkspaceContainment(makeSubMsg(escapingPath, subRepo), workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: escapingPath,
+      });
+    }
+
+    // Without event.context.repoPath, relative attachments fall back to canonicalWorkspaceRoot.
+    expect(verifyEventWorkspaceContainment(makeSubMsg("escape/secret.png", undefined), workspace)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeSubMsg("../repo/escape/secret.png", undefined), workspace)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "../repo/escape/secret.png",
+    });
+  });
+
+  test("verifyEventWorkspaceContainment rejects oversized attachment lists before any element or path lookup", () => {
+    const root = createFixtureDir();
+    const workspace = join(root, "repo");
+    mkdirSync(join(workspace, "assets"), { recursive: true });
+    writeFileSync(join(workspace, "assets", "ok.png"), "");
+
+    // Exactly MAX_ATTACHMENTS_PER_EVENT valid attachments pass.
+    const atLimit: RawAttachment[] = Array.from({ length: MAX_ATTACHMENTS_PER_EVENT }, (_, idx) => ({
+      id: `a-${idx}`,
+      name: `ok-${idx}.png`,
+      mimeType: "image/png",
+      kind: "image",
+      sourcePath: "assets/ok.png",
+    }));
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "m-limit",
+          ts: 1,
+          kind: "message",
+          role: "assistant",
+          text: "At limit",
+          context: { repoPath: workspace },
+          attachments: atLimit,
+        },
+        workspace,
+      ),
+    ).toEqual({ allowed: true });
+
+    // One over MAX_ATTACHMENTS_PER_EVENT fails closed before reading any attachment or context path.
+    let elementAccesses = 0;
+    const trapTarget: RawAttachment[] = Array.from({ length: MAX_ATTACHMENTS_PER_EVENT + 1 }, (_, idx) => {
+      const att = {
+        id: `a-${idx}`,
+        name: `img-${idx}.png`,
+        mimeType: "image/png",
+        kind: "image" as const,
+      };
+      Object.defineProperty(att, "sourcePath", {
+        enumerable: true,
+        get() {
+          elementAccesses += 1;
+          throw new Error("sourcePath getter must not be accessed for oversized attachments");
+        },
+      });
+      return att;
+    });
+    const guardedAttachments = new Proxy(trapTarget, {
+      get(target, prop, receiver) {
+        if (prop === "length") {
+          return target.length;
+        }
+        elementAccesses += 1;
+        throw new Error(`Unexpected attachment array access: ${String(prop)}`);
+      },
+    });
+
+    let repoPathAccesses = 0;
+    const context = {};
+    Object.defineProperty(context, "repoPath", {
+      enumerable: true,
+      get() {
+        repoPathAccesses += 1;
+        throw new Error("repoPath must not be looked up when attachment list overflows");
+      },
+    });
+
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "m-over",
+          ts: 1,
+          kind: "message",
+          role: "assistant",
+          text: "Too many",
+          context,
+          attachments: guardedAttachments,
+        },
+        workspace,
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: ATTACHMENTS_OVERFLOW_OFFENDING_PATH,
+    });
+    expect(elementAccesses).toBe(0);
+    expect(repoPathAccesses).toBe(0);
   });
 });
