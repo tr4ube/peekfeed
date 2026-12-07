@@ -9636,4 +9636,650 @@ describe("Antigravity transcript adapter hardening", () => {
     ]);
     expect(rejected).toEqual([]);
   });
+
+  test("T3IngestState accepts newer truncated revisions after an earlier completion while suppressing stale/older retries", () => {
+    const ingest = new T3IngestState();
+    const thread = { threadId: "synthetic-newer-revision-after-complete" };
+    const t0 = "2026-12-07T08:00:00.000Z";
+    const t1 = "2026-12-07T08:01:00.000Z";
+    const t2 = "2026-12-07T08:02:00.000Z";
+
+    // Page 1: completes item X at position 5 with v1 (plus a later item at position 6 so cursor advances past 5).
+    const page1 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "v1 completed answer",
+            updatedAt: t1,
+          }),
+          threadItem(6, {
+            itemId: "item-after",
+            type: "assistant_message",
+            status: "completed",
+            text: "Later settled message",
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 6,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page1.updates).toHaveLength(2);
+    expect(page1.truncatedItemIds).toEqual([]);
+    expect(page1.nextAfterPosition).toBe(6);
+
+    // Stale/older retry controls BEFORE the newer revision must stay suppressed without rewinding cursor.
+    const olderTruncated = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "v0 older truncated",
+            textTruncated: true,
+            nextTextOffset: 18,
+            updatedAt: t0,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(olderTruncated.updates).toEqual([]);
+    expect(olderTruncated.truncatedItemIds).toEqual([]);
+    expect(olderTruncated.skipped).toBe(1);
+    expect(olderTruncated.nextAfterPosition).toBe(6);
+
+    const sameTsTruncatedPrefix = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "v1 compl",
+            textTruncated: true,
+            nextTextOffset: 8,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(sameTsTruncatedPrefix.updates).toEqual([]);
+    expect(sameTsTruncatedPrefix.truncatedItemIds).toEqual([]);
+    expect(sameTsTruncatedPrefix.skipped).toBe(1);
+    expect(sameTsTruncatedPrefix.nextAfterPosition).toBe(6);
+
+    // Page 2 (Astra exact scenario): same item X at position 5 arrives with later updatedAt,
+    // changed text, status="completed", and textTruncated=true. Must be accepted, reported in
+    // truncatedItemIds, and pin nextAfterPosition before position 5!
+    const page2 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "v2 edited answer prefix",
+            textTruncated: true,
+            nextTextOffset: 23,
+            updatedAt: t2,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page2.updates).toMatchObject([
+      { id: "item-x", kind: "message", text: "v2 edited answer prefix" },
+    ]);
+    expect(page2.truncatedItemIds).toEqual(["item-x"]);
+    expect(page2.skipped).toBe(0);
+    expect(page2.nextAfterPosition).toBe(4);
+
+    // A stale replay of v1 (t1 < t2) while v2 is active/truncated must be suppressed and keep cursor pinned.
+    const staleV1DuringV2 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "v1 completed answer",
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(staleV1DuringV2.updates).toEqual([]);
+    expect(staleV1DuringV2.skipped).toBe(1);
+    expect(staleV1DuringV2.nextAfterPosition).toBe(4);
+
+    // Page 3: hydrated full v2 completes item X -> emits full text, clears truncation, advances cursor to 6.
+    const page3 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "v2 edited answer prefix + full suffix",
+            textTruncated: false,
+            nextTextOffset: null,
+            updatedAt: t2,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page3.updates).toMatchObject([
+      { id: "item-x", kind: "message", text: "v2 edited answer prefix + full suffix" },
+    ]);
+    expect(page3.truncatedItemIds).toEqual([]);
+    expect(page3.nextAfterPosition).toBe(6);
+
+    // Replaying the stale truncated v2 snapshot AFTER full v2 completed must stay suppressed.
+    const staleV2Truncated = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "v2 edited answer prefix",
+            textTruncated: true,
+            nextTextOffset: 23,
+            updatedAt: t2,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(staleV2Truncated.updates).toEqual([]);
+    expect(staleV2Truncated.truncatedItemIds).toEqual([]);
+    expect(staleV2Truncated.skipped).toBe(1);
+    expect(staleV2Truncated.nextAfterPosition).toBe(6);
+  });
+
+  test("retrying watch() with explicit startOffset does not duplicate accepted events and discards checkpoint when startOffset or file identity changes", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    mkdirSync(workspaceDir, { recursive: true });
+
+    // 1. CodexCliAdapter
+    {
+      const rolloutPath = join(fixture, "codex-explicit-offset-retry.jsonl");
+      const metaLine = JSON.stringify({
+        timestamp: "2026-12-07T09:00:00.000Z",
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+      const rec1Line = JSON.stringify({
+        timestamp: "2026-12-07T09:00:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call_exp_1",
+          name: "exec_command",
+          arguments: JSON.stringify({ cmd: "echo codex-exp", workdir: workspaceDir }),
+        },
+      });
+      const rec2Line = JSON.stringify({
+        timestamp: "2026-12-07T09:00:02.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Second codex explicit-offset record" },
+      });
+      writeFileSync(rolloutPath, `${[metaLine, rec1Line, rec2Line].join("\n")}\n`, "utf8");
+      const st = statSync(rolloutPath);
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: POLL_MS });
+      const desc = {
+        ...CodexCliAdapter.descriptorForFile(rolloutPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: 0,
+      };
+
+      const firstAccepted: RawAgentEvent[] = [];
+      let attempts = 0;
+      await expect(
+        adapter.watch(desc, (ev) => {
+          attempts += 1;
+          if (attempts === 2) throw new Error("Codex explicit-offset fail on #2");
+          firstAccepted.push(ev);
+        }),
+      ).rejects.toThrow("Codex explicit-offset fail on #2");
+      expect(firstAccepted).toHaveLength(1);
+      expect(firstAccepted[0]).toMatchObject({ kind: "tool_call", command: "echo codex-exp" });
+
+      // Retry with SAME explicit startOffset=0 must deliver ONLY record #2 (no duplicate of record #1).
+      const retryDelivered: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await adapter.watch(
+        desc,
+        (ev) => retryDelivered.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        expect(retryDelivered).toHaveLength(1);
+        expect(retryDelivered[0]).toMatchObject({
+          kind: "message",
+          text: "Second codex explicit-offset record",
+        });
+
+        // Subsequent live output still correlates call_exp_1 from checkpointed parser state.
+        appendFileSync(
+          rolloutPath,
+          `${JSON.stringify({
+            timestamp: "2026-12-07T09:00:03.000Z",
+            type: "response_item",
+            payload: {
+              type: "function_call_output",
+              call_id: "call_exp_1",
+              output: "codex-exp-ok",
+            },
+          })}\n`,
+          "utf8",
+        );
+        await until(() => retryDelivered.length >= 2);
+        expect(errors).toEqual([]);
+        expect(retryDelivered[1]).toMatchObject({
+          kind: "tool_call",
+          command: "echo codex-exp",
+          rawStdout: "codex-exp-ok",
+        });
+      } finally {
+        stop();
+      }
+
+      // Now verify changing explicit startOffset discards the checkpoint and starts a fresh replay.
+      const rec1Offset = Buffer.byteLength(`${metaLine}\n`, "utf8");
+      const descFresh = {
+        ...CodexCliAdapter.descriptorForFile(rolloutPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: rec1Offset,
+      };
+      let freshAttempt = 0;
+      await expect(
+        adapter.watch(descFresh, () => {
+          freshAttempt += 1;
+          if (freshAttempt === 2) throw new Error("Codex fail before offset change");
+        }),
+      ).rejects.toThrow("Codex fail before offset change");
+
+      descFresh.startOffset = 0;
+      const replayed: RawAgentEvent[] = [];
+      const stopReplay = await adapter.watch(descFresh, (ev) => replayed.push(ev));
+      try {
+        expect(replayed).toHaveLength(3);
+        expect(replayed[0]).toMatchObject({ kind: "tool_call", command: "echo codex-exp" });
+        expect(replayed[1]).toMatchObject({ kind: "message", text: "Second codex explicit-offset record" });
+        expect(replayed[2]).toMatchObject({ kind: "tool_call", rawStdout: "codex-exp-ok" });
+      } finally {
+        stopReplay();
+      }
+    }
+
+    // 2. ClaudeCodeAdapter
+    {
+      const transcriptPath = join(fixture, "claude-explicit-offset-retry.jsonl");
+      const rec1Line = JSON.stringify({
+        type: "assistant",
+        uuid: "claude-exp-1",
+        timestamp: "2026-12-07T09:10:01.000Z",
+        cwd: workspaceDir,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_exp_1",
+              name: "Bash",
+              input: { command: "echo claude-exp" },
+            },
+          ],
+        },
+      });
+      const rec2Line = JSON.stringify({
+        type: "assistant",
+        uuid: "claude-exp-2",
+        timestamp: "2026-12-07T09:10:02.000Z",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: "Second claude explicit-offset record" },
+      });
+      writeFileSync(transcriptPath, `${[rec1Line, rec2Line].join("\n")}\n`, "utf8");
+      const st = statSync(transcriptPath);
+
+      const adapter = new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS });
+      const desc = {
+        ...ClaudeCodeAdapter.descriptorForFile(transcriptPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: 0,
+      };
+
+      const firstAccepted: RawAgentEvent[] = [];
+      let attempts = 0;
+      await expect(
+        adapter.watch(desc, (ev) => {
+          attempts += 1;
+          if (attempts === 2) throw new Error("Claude explicit-offset fail on #2");
+          firstAccepted.push(ev);
+        }),
+      ).rejects.toThrow("Claude explicit-offset fail on #2");
+      expect(firstAccepted).toHaveLength(1);
+      expect(firstAccepted[0]).toMatchObject({
+        id: "claude-exp-1:tool:1",
+        kind: "tool_call",
+        command: "echo claude-exp",
+      });
+
+      const retryDelivered: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await adapter.watch(
+        desc,
+        (ev) => retryDelivered.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        expect(retryDelivered).toHaveLength(1);
+        expect(retryDelivered[0]).toMatchObject({
+          id: "claude-exp-2:asst",
+          kind: "message",
+          text: "Second claude explicit-offset record",
+        });
+
+        appendFileSync(
+          transcriptPath,
+          `${JSON.stringify({
+            type: "user",
+            uuid: "claude-exp-3",
+            timestamp: "2026-12-07T09:10:03.000Z",
+            cwd: workspaceDir,
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "toolu_exp_1", content: "claude-exp-ok" }],
+            },
+          })}\n`,
+          "utf8",
+        );
+        await until(() => retryDelivered.length >= 2);
+        expect(errors).toEqual([]);
+        expect(retryDelivered[1]).toMatchObject({
+          id: "claude-exp-3:res:1",
+          kind: "tool_call",
+          command: "echo claude-exp",
+          rawStdout: "claude-exp-ok",
+        });
+      } finally {
+        stop();
+      }
+
+      // Different explicit startOffset discards checkpoint and starts a fresh replay.
+      appendFileSync(
+        transcriptPath,
+        `${JSON.stringify({
+          type: "assistant",
+          uuid: "claude-exp-4",
+          timestamp: "2026-12-07T09:10:04.000Z",
+          cwd: workspaceDir,
+          message: { role: "assistant", content: "Fourth claude explicit-offset record" },
+        })}\n`,
+        "utf8",
+      );
+      const rec2Offset = Buffer.byteLength(`${rec1Line}\n`, "utf8");
+      const descFresh = {
+        ...ClaudeCodeAdapter.descriptorForFile(transcriptPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: rec2Offset,
+      };
+      let freshAttempt = 0;
+      await expect(
+        adapter.watch(descFresh, () => {
+          freshAttempt += 1;
+          if (freshAttempt === 2) throw new Error("Claude fail before offset change");
+        }),
+      ).rejects.toThrow("Claude fail before offset change");
+
+      descFresh.startOffset = 0;
+      const replayed: RawAgentEvent[] = [];
+      const stopReplay = await adapter.watch(descFresh, (ev) => replayed.push(ev));
+      try {
+        expect(replayed.map((e) => e.id)).toEqual([
+          "claude-exp-1:tool:1",
+          "claude-exp-2:asst",
+          "claude-exp-3:res:1",
+          "claude-exp-4:asst",
+        ]);
+      } finally {
+        stopReplay();
+      }
+    }
+
+    // 3. GenericJsonlAdapter
+    {
+      const genericPath = join(fixture, "generic-explicit-offset-retry.jsonl");
+      const rec1Line = JSON.stringify({
+        ts: 1_700_000_020_000,
+        kind: "message",
+        role: "assistant",
+        text: "First generic explicit-offset record",
+      });
+      const rec2Line = JSON.stringify({
+        ts: 1_700_000_021_000,
+        kind: "message",
+        role: "assistant",
+        text: "Second generic explicit-offset record",
+      });
+      writeFileSync(genericPath, `${[rec1Line, rec2Line].join("\n")}\n`, "utf8");
+      const st = statSync(genericPath);
+
+      const adapter = new GenericJsonlAdapter({ filePath: genericPath, pollIntervalMs: POLL_MS });
+      const desc = {
+        ...GenericJsonlAdapter.descriptorForFile(genericPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: 0,
+      };
+
+      const firstAccepted: RawAgentEvent[] = [];
+      let attempts = 0;
+      await expect(
+        adapter.watch(desc, (ev) => {
+          attempts += 1;
+          if (attempts === 2) throw new Error("Generic explicit-offset fail on #2");
+          firstAccepted.push(ev);
+        }),
+      ).rejects.toThrow("Generic explicit-offset fail on #2");
+      expect(firstAccepted).toHaveLength(1);
+      expect(firstAccepted[0]).toMatchObject({
+        id: "generic-1",
+        text: "First generic explicit-offset record",
+      });
+
+      const retryDelivered: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await adapter.watch(
+        desc,
+        (ev) => retryDelivered.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        expect(retryDelivered).toHaveLength(1);
+        expect(retryDelivered[0]).toMatchObject({
+          id: "generic-2",
+          text: "Second generic explicit-offset record",
+        });
+
+        appendFileSync(
+          genericPath,
+          `${JSON.stringify({
+            ts: 1_700_000_022_000,
+            kind: "message",
+            role: "assistant",
+            text: "Third generic explicit-offset live record",
+          })}\n`,
+          "utf8",
+        );
+        await until(() => retryDelivered.length >= 2);
+        expect(errors).toEqual([]);
+        expect(retryDelivered[1]).toMatchObject({
+          id: "generic-3",
+          text: "Third generic explicit-offset live record",
+        });
+      } finally {
+        stop();
+      }
+
+      // Different explicit startOffset discards checkpoint and starts a fresh replay.
+      const rec2Offset = Buffer.byteLength(`${rec1Line}\n`, "utf8");
+      const descFresh = {
+        ...GenericJsonlAdapter.descriptorForFile(genericPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: rec2Offset,
+      };
+      let freshAttempt = 0;
+      await expect(
+        adapter.watch(descFresh, () => {
+          freshAttempt += 1;
+          if (freshAttempt === 2) throw new Error("Generic fail before offset change");
+        }),
+      ).rejects.toThrow("Generic fail before offset change");
+
+      descFresh.startOffset = 0;
+      const replayed: RawAgentEvent[] = [];
+      const stopReplay = await adapter.watch(descFresh, (ev) => replayed.push(ev));
+      try {
+        expect(replayed).toMatchObject([
+          { id: "generic-1", text: "First generic explicit-offset record" },
+          { id: "generic-2", text: "Second generic explicit-offset record" },
+          { id: "generic-3", text: "Third generic explicit-offset live record" },
+        ]);
+      } finally {
+        stopReplay();
+      }
+
+      // Changed file identity (repinned to a replacement inode) with same startOffset=0 also discards checkpoint.
+      const descRepin = {
+        ...GenericJsonlAdapter.descriptorForFile(genericPath),
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: 0,
+      };
+      let repinAttempt = 0;
+      await expect(
+        adapter.watch(descRepin, () => {
+          repinAttempt += 1;
+          if (repinAttempt === 2) throw new Error("Generic fail before repin");
+        }),
+      ).rejects.toThrow("Generic fail before repin");
+
+      const replacementPath = join(fixture, "generic-explicit-replacement.jsonl");
+      writeFileSync(
+        replacementPath,
+        `${JSON.stringify({
+          id: "rep-1",
+          ts: 1_700_000_030_000,
+          kind: "message",
+          role: "assistant",
+          text: "Replacement file record 1",
+        })}\n`,
+        "utf8",
+      );
+      renameSync(replacementPath, genericPath);
+      const repStat = statSync(genericPath);
+      descRepin.pinnedDev = repStat.dev;
+      descRepin.pinnedIno = repStat.ino;
+
+      const repDelivered: RawAgentEvent[] = [];
+      const stopRepin = await adapter.watch(descRepin, (ev) => repDelivered.push(ev));
+      try {
+        expect(repDelivered).toMatchObject([
+          { id: "rep-1", text: "Replacement file record 1" },
+        ]);
+      } finally {
+        stopRepin();
+      }
+    }
+  });
+
+  test("mode-only git diff --no-prefix preserves literal boundary spaces in filenames while enforcing blocklist controls", () => {
+    const modeOnlyDiff = (path: string, lineEnding = "\n") =>
+      [`diff --git ${path} ${path}`, "old mode 100644", "new mode 100755"].join(lineEnding);
+
+    const allowed = parseT3ThreadItems([
+      threadItem(980, { type: "file_change", text: modeOnlyDiff("file.ts ") }),
+      threadItem(981, { type: "file_change", text: modeOnlyDiff("file name.ts ") }),
+      threadItem(982, { type: "file_change", text: modeOnlyDiff(" leading.ts") }),
+      threadItem(983, { type: "file_change", text: modeOnlyDiff(" both .ts ") }),
+      threadItem(984, { type: "file_change", text: modeOnlyDiff("file name.ts ", "\r\n") }),
+      threadItem(985, {
+        type: "file_change",
+        text: ["diff --git a/file.ts  b/file.ts ", "old mode 100644", "new mode 100755"].join("\n"),
+      }),
+      threadItem(986, {
+        type: "file_change",
+        text: ["diff --git  leading.ts  leading.ts", "new file mode 100644"].join("\n"),
+      }),
+    ]);
+
+    expect(allowed).toMatchObject([
+      { kind: "file_change", filePath: "file.ts ", changeType: "modify" },
+      { kind: "file_change", filePath: "file name.ts ", changeType: "modify" },
+      { kind: "file_change", filePath: " leading.ts", changeType: "modify" },
+      { kind: "file_change", filePath: " both .ts ", changeType: "modify" },
+      { kind: "file_change", filePath: "file name.ts ", changeType: "modify" },
+      { kind: "file_change", filePath: "file.ts ", changeType: "modify" },
+      { kind: "file_change", filePath: " leading.ts", changeType: "create" },
+    ]);
+
+    const rejected = parseT3ThreadItems([
+      threadItem(990, { type: "file_change", text: modeOnlyDiff(".env ") }),
+      threadItem(991, { type: "file_change", text: modeOnlyDiff(" .env") }),
+      threadItem(992, { type: "file_change", text: modeOnlyDiff(" .env ") }),
+      threadItem(993, { type: "file_change", text: modeOnlyDiff("dir .env ") }),
+      threadItem(994, { type: "file_change", text: modeOnlyDiff("sub/ .env") }),
+      threadItem(995, { type: "file_change", text: modeOnlyDiff(" .ssh/id_rsa ") }),
+      threadItem(996, { type: "file_change", text: modeOnlyDiff("a/sub b/.env ") }),
+      threadItem(997, {
+        type: "file_change",
+        text: [
+          "diff --git a/src/ok.ts b/src/ok.ts",
+          "old mode 100644",
+          "new mode 100755",
+          "diff --git a/sub/ .env b/sub/ .env",
+          "old mode 100644",
+          "new mode 100755",
+        ].join("\n"),
+      }),
+    ]);
+    expect(rejected).toEqual([]);
+  });
 });

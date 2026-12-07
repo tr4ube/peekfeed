@@ -195,6 +195,14 @@ export class JsonlFileTailer {
     return this.pendingBytes;
   }
 
+  get openedDev(): number | undefined {
+    return this.pinnedDev;
+  }
+
+  get openedIno(): number | undefined {
+    return this.pinnedIno;
+  }
+
   private openPinnedFd(): void {
     const pathStat = lstatSync(this.filePath);
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {

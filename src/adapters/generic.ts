@@ -39,6 +39,7 @@ interface GenericHistoryHandoff {
   ino: number;
   seq: number;
   pendingEvents?: RawAgentEvent[];
+  requestedStartOffset?: number;
 }
 
 export class GenericJsonlAdapter implements PublisherAdapter {
@@ -168,28 +169,65 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       pendingHandoff !== undefined && pendingHandoff.sourceLocation === session.sourceLocation
         ? pendingHandoff
         : undefined;
-    const pinnedDev =
-      session.pinnedDev ?? matchingPinHandoff?.dev ?? matchingHistoryPin?.dev;
-    const pinnedIno =
-      session.pinnedIno ?? matchingPinHandoff?.ino ?? matchingHistoryPin?.ino;
+    const pinnedDev = session.pinnedDev ?? matchingHistoryPin?.dev;
+    const pinnedIno = session.pinnedIno ?? matchingHistoryPin?.ino;
     const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
 
-    const handoff =
-      session.startOffset === undefined &&
+    let currentDev = pinnedDev;
+    let currentIno = pinnedIno;
+    if (
       matchingPinHandoff !== undefined &&
-      pinnedDev === matchingPinHandoff.dev &&
-      pinnedIno === matchingPinHandoff.ino
-        ? matchingPinHandoff
-        : undefined;
+      matchingPinHandoff.requestedStartOffset === session.startOffset &&
+      (currentDev === undefined || currentIno === undefined)
+    ) {
+      try {
+        const st = lstatSync(session.sourceLocation);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          if (currentDev === undefined) currentDev = st.dev;
+          if (currentIno === undefined) currentIno = st.ino;
+        }
+      } catch {
+        // Leave undefined so the retry checkpoint will not match.
+      }
+    }
 
-    let seq = handoff?.seq ?? 0;
-    const tailer = new JsonlFileTailer(session.sourceLocation, {
+    const handoffMatches =
+      matchingPinHandoff !== undefined &&
+      matchingPinHandoff.requestedStartOffset === session.startOffset &&
+      currentDev !== undefined &&
+      currentIno !== undefined &&
+      currentDev === matchingPinHandoff.dev &&
+      currentIno === matchingPinHandoff.ino;
+    let handoff = handoffMatches ? matchingPinHandoff : undefined;
+    if (pendingHandoff !== undefined && !handoffMatches) {
+      this.historyHandoffs.delete(session);
+    }
+
+    let tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev,
       pinnedIno,
-      startOffset: session.startOffset ?? handoff?.offset,
+      startOffset: handoff !== undefined ? handoff.offset : session.startOffset,
     });
+    if (
+      handoff !== undefined &&
+      !strictPin &&
+      tailer.isOpen &&
+      (tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino)
+    ) {
+      tailer.stop();
+      this.historyHandoffs.delete(session);
+      handoff = undefined;
+      tailer = new JsonlFileTailer(session.sourceLocation, {
+        startFrom: "end",
+        pollIntervalMs: this.pollIntervalMs,
+        pinnedDev,
+        pinnedIno,
+        startOffset: session.startOffset,
+      });
+    }
+    let seq = handoff?.seq ?? 0;
     let starting = true;
     let stopped = false;
     let startupError: Error | undefined;
@@ -232,17 +270,20 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     }
 
     const drainedOffset = Math.max(0, tailer.byteOffset - tailer.pendingByteLength);
+    const checkpointDev = tailer.openedDev ?? pinnedDev;
+    const checkpointIno = tailer.openedIno ?? pinnedIno;
     const saveRetryCheckpoint = (fromIndex: number) => {
-      if (session.startOffset !== undefined || pinnedDev === undefined || pinnedIno === undefined) {
+      if (checkpointDev === undefined || checkpointIno === undefined) {
         return;
       }
       this.historyHandoffs.set(session, {
         sourceLocation: session.sourceLocation,
         offset: drainedOffset,
-        dev: pinnedDev,
-        ino: pinnedIno,
+        dev: checkpointDev,
+        ino: checkpointIno,
         seq,
         pendingEvents: initialEvents.slice(fromIndex),
+        requestedStartOffset: session.startOffset,
       });
     };
 

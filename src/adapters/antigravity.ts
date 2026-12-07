@@ -286,6 +286,7 @@ interface AntigravityHistoryHandoff {
   offset: number;
   parser: AntigravitySessionParser;
   pendingEvents?: RawAgentEvent[];
+  requestedStartOffset?: number;
 }
 
 function checkedSource(filePath: string, root?: string): { path: string; stat: Stats } {
@@ -548,9 +549,11 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       const cachedPinMatchesFile =
         cachedPin.path === path && stat.dev === cachedPin.dev && stat.ino === cachedPin.ino;
       if (cachedPinMatchesFile) {
-        if (startOffset === undefined && candidate) {
+        if (candidate && candidate.requestedStartOffset === session.startOffset) {
           handoff = candidate;
           startOffset = candidate.offset;
+        } else if (candidate) {
+          this.historyHandoffs.delete(session);
         }
       } else {
         const devChanged = stat.dev !== cachedPin.dev;
@@ -567,6 +570,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         }
         // Caller explicitly refreshed the descriptor pins to a replacement file after rotation;
         // discard any stale handoff and start fresh from byte 0 unless an explicit startOffset was supplied.
+        if (candidate) {
+          this.historyHandoffs.delete(session);
+        }
         startOffset ??= 0;
       }
     }
@@ -673,9 +679,6 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const drainedOffset = Math.max(0, tailer.byteOffset - tailer.pendingByteLength);
 
     const saveRetryCheckpoint = (fromIndex: number) => {
-      if (session.startOffset !== undefined) {
-        return;
-      }
       this.historyHandoffs.set(session, {
         path,
         dev: pinnedDev,
@@ -683,6 +686,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         offset: drainedOffset,
         parser,
         pendingEvents: initialEvents.slice(fromIndex),
+        requestedStartOffset: session.startOffset,
       });
     };
 

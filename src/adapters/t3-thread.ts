@@ -101,11 +101,11 @@ function isDelegatedChildThreadId(threadId: unknown): boolean {
 }
 
 function unquoteDiffPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) {
-    return trimmed;
+  const withoutCr = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+  if (withoutCr.length < 2 || !withoutCr.startsWith('"') || !withoutCr.endsWith('"')) {
+    return withoutCr;
   }
-  const inner = trimmed.slice(1, -1);
+  const inner = withoutCr.slice(1, -1);
   const chunks: Buffer[] = [];
   let literalStart = 0;
 
@@ -152,11 +152,11 @@ function unquoteDiffPath(raw: string): string {
 
 function normalizeDiffHeaderPaths(raw: string): string[] {
   const unquoted = unquoteDiffPath(raw);
-  if (!unquoted || unquoted === "/dev/null") return [];
+  if (!unquoted.trim() || unquoted === "/dev/null") return [];
   const candidates = [unquoted];
   if (/^[ab]\//.test(unquoted)) {
     const stripped = unquoted.slice(2);
-    if (stripped && stripped !== "/dev/null") {
+    if (stripped.trim() && stripped !== "/dev/null") {
       candidates.push(stripped);
     }
   }
@@ -167,14 +167,14 @@ function normalizeUnquotedSectionPath(
   unquoted: string,
   side: "old" | "new" | "none",
 ): string | undefined {
-  if (!unquoted || unquoted === "/dev/null") return undefined;
+  if (!unquoted.trim() || unquoted === "/dev/null") return undefined;
   if (side === "old" && unquoted.startsWith("a/")) {
     const stripped = unquoted.slice(2);
-    return stripped && stripped !== "/dev/null" ? stripped : undefined;
+    return stripped.trim() && stripped !== "/dev/null" ? stripped : undefined;
   }
   if (side === "new" && unquoted.startsWith("b/")) {
     const stripped = unquoted.slice(2);
-    return stripped && stripped !== "/dev/null" ? stripped : undefined;
+    return stripped.trim() && stripped !== "/dev/null" ? stripped : undefined;
   }
   return unquoted;
 }
@@ -403,7 +403,10 @@ function recordDiffPaths(
 ): boolean {
   for (const path of paths) {
     if (!path) continue;
-    if (SHARED_BLOCKLIST.isBlockedPath(path)) {
+    if (
+      SHARED_BLOCKLIST.isBlockedPath(path) ||
+      SHARED_BLOCKLIST.containsBlockedPathReference(path)
+    ) {
       return true;
     }
     if (!observedPaths.has(path)) {
@@ -426,13 +429,13 @@ function inspectDiffGitHeader(
   if (rest.length > MAX_DIFF_HEADER_LENGTH) {
     return true;
   }
-  const trimmed = rest.trim();
-  if (!trimmed) return false;
+  const raw = rest.endsWith("\r") ? rest.slice(0, -1) : rest;
+  if (!raw.trim()) return false;
 
-  if (trimmed.includes('"')) {
+  if (raw.includes('"')) {
     const tokens: string[] = [];
     const tokenRe = /"(?:\\.|[^"\\])*"|\S+/g;
-    for (const match of trimmed.matchAll(tokenRe)) {
+    for (const match of raw.matchAll(tokenRe)) {
       if (tokens.length >= MAX_DIFF_GIT_TOKENS) {
         return true;
       }
@@ -474,18 +477,18 @@ function inspectDiffGitHeader(
   }
 
   let symmetricHalf: string | undefined;
-  if (trimmed.length >= 3 && trimmed.length % 2 === 1) {
-    const mid = (trimmed.length - 1) / 2;
-    if (trimmed[mid] === " ") {
-      const half = trimmed.slice(0, mid);
-      if (half.includes(" ") && half === trimmed.slice(mid + 1)) {
+  if (raw.length >= 3 && raw.length % 2 === 1) {
+    const mid = (raw.length - 1) / 2;
+    if (raw[mid] === " ") {
+      const half = raw.slice(0, mid);
+      if (half.includes(" ") && half === raw.slice(mid + 1)) {
         symmetricHalf = half;
       }
     }
   }
 
-  if (trimmed.startsWith("a/")) {
-    const firstIdx = trimmed.indexOf(" b/", 2);
+  if (raw.startsWith("a/")) {
+    const firstIdx = raw.indexOf(" b/", 2);
     if (firstIdx !== -1) {
       const splitIndices: number[] = [];
       let idx = firstIdx;
@@ -494,12 +497,12 @@ function inspectDiffGitHeader(
         if (splitIndices.length > MAX_DIFF_GIT_SPLIT_CANDIDATES) {
           return true;
         }
-        idx = trimmed.indexOf(" b/", idx + 3);
+        idx = raw.indexOf(" b/", idx + 3);
       }
       const sectionPairs: Array<[string | undefined, string | undefined]> = [];
       for (const splitIdx of splitIndices) {
-        const oldRaw = trimmed.slice(0, splitIdx);
-        const newRaw = trimmed.slice(splitIdx + 1);
+        const oldRaw = raw.slice(0, splitIdx);
+        const newRaw = raw.slice(splitIdx + 1);
         if (recordDiffPaths(normalizeDiffHeaderPaths(oldRaw), observedPaths, state)) {
           return true;
         }
@@ -548,7 +551,7 @@ function inspectDiffGitHeader(
   section.noPrefix = true;
   let tokenCount = 0;
   const rawTokens: string[] = [];
-  for (const match of trimmed.matchAll(/\S+/g)) {
+  for (const match of raw.matchAll(/\S+/g)) {
     tokenCount += 1;
     if (tokenCount > MAX_DIFF_GIT_TOKENS) {
       return true;
@@ -658,20 +661,20 @@ function inspectDiffHeaders(text: string, targetFilePath?: string): DiffHeaderIn
           ? startNewSection()
           : currentSection;
       section.hasMetadata = true;
-      const rawPath = line.slice(4).split("\t", 1)[0]?.trim() ?? "";
+      const rawPath = line.slice(4).split("\t", 1)[0] ?? "";
       const unquoted = unquoteDiffPath(rawPath);
       if (isOld) {
         section.oldHeaderSeen = true;
         if (unquoted === "/dev/null") {
           section.oldHeaderNull = true;
-        } else if (unquoted) {
+        } else if (unquoted.trim()) {
           section.oldHeaderUnquoted = unquoted;
         }
       } else {
         section.newHeaderSeen = true;
         if (unquoted === "/dev/null") {
           section.newHeaderNull = true;
-        } else if (unquoted) {
+        } else if (unquoted.trim()) {
           section.newHeaderUnquoted = unquoted;
         }
       }
@@ -695,7 +698,7 @@ function inspectDiffHeaders(text: string, targetFilePath?: string): DiffHeaderIn
       } else {
         section.renameTo = true;
       }
-      const rawPath = line.slice(line.indexOf(" ", 7) + 1).trim();
+      const rawPath = line.slice(isFrom ? "rename from ".length : "rename to ".length);
       if (recordDiffPaths(normalizeDiffHeaderPaths(rawPath), observedPaths, state)) {
         return { blocked: true, paths: [], overflowed: false, changeType: "modify" };
       }
@@ -715,7 +718,7 @@ function inspectDiffHeaders(text: string, targetFilePath?: string): DiffHeaderIn
       const isTo = line.startsWith("copy to ");
       const section = currentSection?.sawHunk ? startNewSection() : ensureSection();
       section.hasMetadata = true;
-      const rawPath = line.slice(line.indexOf(" ", 5) + 1).trim();
+      const rawPath = line.slice(isTo ? "copy to ".length : "copy from ".length);
       if (recordDiffPaths(normalizeDiffHeaderPaths(rawPath), observedPaths, state)) {
         return { blocked: true, paths: [], overflowed: false, changeType: "modify" };
       }
@@ -1635,14 +1638,80 @@ function recordOverflowPosition(tracker: OverflowPollTracker, pos: number): void
   }
 }
 
+const COMPLETED_TEXT_PREFIX_SAMPLE_CHARS = 256;
+
+interface ParsedItemTimestamp {
+  ms: number;
+  subMsFraction: string;
+}
+
+interface T3CompletedItemState {
+  position: number;
+  timestamp?: ParsedItemTimestamp;
+  textLength: number;
+  textHash: string;
+  textPrefixSample: string;
+}
+
+function parseTimestampString(raw: unknown): ParsedItemTimestamp | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return undefined;
+  const fracMatch = /\.(\d+)(?:Z|[+-]\d{2}:?\d{2})?$/i.exec(trimmed);
+  const subMsFraction =
+    fracMatch && fracMatch[1]!.length > 3 ? fracMatch[1]!.slice(3).replace(/0+$/, "") : "";
+  return { ms, subMsFraction };
+}
+
+function parseItemTimestamp(item: T3ThreadItem): ParsedItemTimestamp | undefined {
+  return parseTimestampString(item.updatedAt) ?? parseTimestampString(item.createdAt);
+}
+
+function compareItemTimestamps(a: ParsedItemTimestamp, b: ParsedItemTimestamp): number {
+  if (a.ms !== b.ms) return a.ms - b.ms;
+  if (a.subMsFraction === b.subMsFraction) return 0;
+  return a.subMsFraction < b.subMsFraction ? -1 : 1;
+}
+
+function createCompletedItemState(item: T3ThreadItem): T3CompletedItemState {
+  const text = typeof item.text === "string" ? item.text : "";
+  return {
+    position: item.position,
+    timestamp: parseItemTimestamp(item),
+    textLength: text.length,
+    textHash: hashText(text),
+    textPrefixSample: text.slice(0, COMPLETED_TEXT_PREFIX_SAMPLE_CHARS),
+  };
+}
+
+function isTruncatedSnapshotOfCompleted(
+  completed: T3CompletedItemState,
+  item: T3ThreadItem,
+): boolean {
+  const incomingText = typeof item.text === "string" ? item.text : "";
+  if (incomingText.length > completed.textLength) {
+    return false;
+  }
+  if (incomingText.length === completed.textLength) {
+    return hashText(incomingText) === completed.textHash;
+  }
+  if (incomingText.length <= completed.textPrefixSample.length) {
+    return completed.textPrefixSample.startsWith(incomingText);
+  }
+  return incomingText.startsWith(completed.textPrefixSample);
+}
+
 function applyPageMutableItems(
   mutablePositions: Map<string, number>,
   items: readonly T3ThreadItem[],
   tracker: OverflowPollTracker,
   pageThreadId: string | undefined,
-  completedPositionsOut?: Map<string, number>,
+  completedItemsOut?: Map<string, T3CompletedItemState>,
   rawItemsForObservation?: readonly T3ThreadItem[],
   options?: { requireNextTextOffset?: boolean },
+  runningTimestampsOut?: Map<string, ParsedItemTimestamp>,
 ): void {
   for (const item of rawItemsForObservation ?? items) {
     if (!getItemSourceThreadId(item).valid) continue;
@@ -1651,19 +1720,20 @@ function applyPageMutableItems(
 
   // Last occurrence per (effectiveThreadId, itemId) wins; process terminal deletions first so
   // freed slots can absorb previously overflowed mutable items in the same page.
-  const latestByKey = new Map<string, { position: number; mutable: boolean }>();
+  const latestByKey = new Map<string, { item: T3ThreadItem; position: number; mutable: boolean }>();
   for (const item of items) {
     const eff = getEffectiveSourceThreadId(item, pageThreadId);
     if (!eff.valid) continue;
     const key = itemTrackingKey(eff.value, item.itemId);
-    latestByKey.set(key, { position: item.position, mutable: isMutableItem(item, options) });
+    latestByKey.set(key, { item, position: item.position, mutable: isMutableItem(item, options) });
   }
 
   for (const [key, entry] of latestByKey) {
     if (!entry.mutable) {
       mutablePositions.delete(key);
-      if (completedPositionsOut) {
-        completedPositionsOut.set(key, entry.position);
+      runningTimestampsOut?.delete(key);
+      if (completedItemsOut) {
+        completedItemsOut.set(key, createCompletedItemState(entry.item));
       }
     }
   }
@@ -1673,7 +1743,17 @@ function applyPageMutableItems(
     if (mutablePositions.has(key) || mutablePositions.size < MAX_TRACKED_ITEMS_PER_THREAD) {
       mutablePositions.delete(key);
       mutablePositions.set(key, entry.position);
+      if (runningTimestampsOut) {
+        const ts = parseItemTimestamp(entry.item);
+        if (ts) {
+          const prev = runningTimestampsOut.get(key);
+          if (!prev || compareItemTimestamps(ts, prev) > 0) {
+            runningTimestampsOut.set(key, ts);
+          }
+        }
+      }
     } else {
+      runningTimestampsOut?.delete(key);
       recordOverflowPosition(tracker, entry.position);
     }
   }
@@ -1883,7 +1963,8 @@ interface T3IngestThread extends UnresolvedOverflowState {
   baseline: Map<string, string>;
   baselinePositions: Map<string, number>;
   runningPositions: Map<string, number>;
-  completedPositions: Map<string, number>;
+  runningTimestamps: Map<string, ParsedItemTimestamp>;
+  completedItems: Map<string, T3CompletedItemState>;
   highWaterMark: number;
   prunedThroughPosition: number;
 }
@@ -1907,13 +1988,15 @@ export class T3IngestState {
       baseline: new Map<string, string>(),
       baselinePositions: new Map<string, number>(),
       runningPositions: new Map<string, number>(),
-      completedPositions: new Map<string, number>(),
+      runningTimestamps: new Map<string, ParsedItemTimestamp>(),
+      completedItems: new Map<string, T3CompletedItemState>(),
       highWaterMark: -1,
       prunedThroughPosition: -1,
     };
 
-    // Validate item thread identity BEFORE mutating per-item state, ignore stale mutable
-    // retries of items already seen completed, and ignore already-settled items behind
+    // Validate item thread identity BEFORE mutating per-item state, ignore stale retries of
+    // items already seen at a newer/completed revision (while accepting demonstrably newer
+    // revisions even if mutable/truncated), and ignore already-settled items behind
     // prunedThroughPosition whose revisions were evicted to keep the settled window bounded.
     let staleSkipped = 0;
     let rawHighWaterMark = Math.max(state.highWaterMark, page.nextPosition ?? -1);
@@ -1927,13 +2010,42 @@ export class T3IngestState {
       }
       validItems.push(item);
       const key = itemTrackingKey(eff.value, item.itemId);
-      if (isMutableItem(item) && state.completedPositions.has(key)) {
+      const incomingTs = parseItemTimestamp(item);
+      const activeRunningTs = state.runningTimestamps.get(key);
+      if (activeRunningTs && incomingTs && compareItemTimestamps(incomingTs, activeRunningTs) < 0) {
         staleSkipped += 1;
         continue;
       }
+      const completed = state.completedItems.get(key);
+      if (completed) {
+        const tsCmp =
+          incomingTs && completed.timestamp
+            ? compareItemTimestamps(incomingTs, completed.timestamp)
+            : undefined;
+        if (tsCmp !== undefined && tsCmp < 0) {
+          staleSkipped += 1;
+          continue;
+        }
+        if (isMutableItem(item)) {
+          if (tsCmp !== undefined && tsCmp > 0) {
+            // Demonstrably newer revision (strictly later timestamp): accept and pin cursor.
+          } else if (isRunningItem(item)) {
+            // Stale running replay of an already-completed revision.
+            staleSkipped += 1;
+            continue;
+          } else if (
+            (completed.timestamp !== undefined && incomingTs === undefined) ||
+            isTruncatedSnapshotOfCompleted(completed, item)
+          ) {
+            // Stale truncated snapshot of the already-completed revision.
+            staleSkipped += 1;
+            continue;
+          }
+        }
+      }
       if (
         !state.baseline.has(key) &&
-        !state.completedPositions.has(key) &&
+        !state.completedItems.has(key) &&
         item.position <= state.prunedThroughPosition
       ) {
         staleSkipped += 1;
@@ -1971,17 +2083,25 @@ export class T3IngestState {
     }
 
     const nextRunningPositions = new Map(state.runningPositions);
-    const stagedCompletedPositions = new Map<string, number>();
+    const nextRunningTimestamps = new Map(state.runningTimestamps);
+    const stagedCompletedItems = new Map<string, T3CompletedItemState>();
     const overflowTracker = createOverflowPollTracker(nextRunningPositions, state);
     applyPageMutableItems(
       nextRunningPositions,
       filteredItems,
       overflowTracker,
       threadId,
-      stagedCompletedPositions,
+      stagedCompletedItems,
       validItems,
+      undefined,
+      nextRunningTimestamps,
     );
     const overflow = finalizeOverflowPoll(nextRunningPositions, overflowTracker);
+    for (const key of nextRunningTimestamps.keys()) {
+      if (!nextRunningPositions.has(key)) {
+        nextRunningTimestamps.delete(key);
+      }
+    }
 
     let nextAfterPosition = Math.min(nextHighWaterMark, (overflow.unresolvedFloor ?? Infinity) - 1);
     for (const position of nextRunningPositions.values()) {
@@ -2005,25 +2125,25 @@ export class T3IngestState {
     let idsToPrune: Array<{ id: string; pos: number }> = [];
     if (
       state.baseline.size +
-        state.completedPositions.size +
+        state.completedItems.size +
         stagedBaselineUpdates.size +
-        stagedCompletedPositions.size >
+        stagedCompletedItems.size >
       MAX_REPLAY_WINDOW_REVISIONS
     ) {
       let existingTrackedCount = state.baseline.size;
-      for (const id of state.completedPositions.keys()) {
+      for (const id of state.completedItems.keys()) {
         if (!state.baseline.has(id)) existingTrackedCount += 1;
       }
       let newTrackedCount = 0;
       const countedNewKeys = new Set<string>();
       for (const id of stagedBaselineUpdates.keys()) {
-        if (!state.baseline.has(id) && !state.completedPositions.has(id)) {
+        if (!state.baseline.has(id) && !state.completedItems.has(id)) {
           countedNewKeys.add(id);
           newTrackedCount += 1;
         }
       }
-      for (const id of stagedCompletedPositions.keys()) {
-        if (!state.baseline.has(id) && !state.completedPositions.has(id) && !countedNewKeys.has(id)) {
+      for (const id of stagedCompletedItems.keys()) {
+        if (!state.baseline.has(id) && !state.completedItems.has(id) && !countedNewKeys.has(id)) {
           countedNewKeys.add(id);
           newTrackedCount += 1;
         }
@@ -2038,17 +2158,17 @@ export class T3IngestState {
           visited.add(id);
           const pos =
             stagedPositionUpdates.get(id) ??
-            stagedCompletedPositions.get(id) ??
+            stagedCompletedItems.get(id)?.position ??
             state.baselinePositions.get(id) ??
-            state.completedPositions.get(id);
+            state.completedItems.get(id)?.position;
           if (pos !== undefined && pos <= nextAfterPosition && !nextRunningPositions.has(id)) {
             prunable.push({ id, pos });
           }
         };
         for (const id of state.baseline.keys()) consider(id);
-        for (const id of state.completedPositions.keys()) consider(id);
+        for (const id of state.completedItems.keys()) consider(id);
         for (const id of stagedBaselineUpdates.keys()) consider(id);
-        for (const id of stagedCompletedPositions.keys()) consider(id);
+        for (const id of stagedCompletedItems.keys()) consider(id);
         if (prunable.length < excess) {
           throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
         }
@@ -2060,12 +2180,13 @@ export class T3IngestState {
     // Commit atomically after all capacity checks succeed.
     state.highWaterMark = nextHighWaterMark;
     state.runningPositions = nextRunningPositions;
+    state.runningTimestamps = nextRunningTimestamps;
     state.unresolvedFloor = overflow.unresolvedFloor;
     state.unresolvedCeiling = overflow.unresolvedCeiling;
     state.unresolvedPositions = overflow.unresolvedPositions;
-    for (const [id, pos] of stagedCompletedPositions) {
-      state.completedPositions.delete(id);
-      state.completedPositions.set(id, pos);
+    for (const [id, completedMeta] of stagedCompletedItems) {
+      state.completedItems.delete(id);
+      state.completedItems.set(id, completedMeta);
     }
     for (const [id, pos] of stagedPositionUpdates) {
       state.baselinePositions.delete(id);
@@ -2078,7 +2199,7 @@ export class T3IngestState {
     for (const { id, pos } of idsToPrune) {
       state.baseline.delete(id);
       state.baselinePositions.delete(id);
-      state.completedPositions.delete(id);
+      state.completedItems.delete(id);
       state.prunedThroughPosition = Math.max(state.prunedThroughPosition, pos);
     }
 
