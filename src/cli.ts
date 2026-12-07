@@ -12,6 +12,7 @@ import { CodexCliAdapter } from "./adapters/codex.ts";
 import {
   discoverSessionsWithMeta,
   pickBestWorkspaceSession,
+  type DiscoveredAgentKind,
   type DiscoveredSession,
 } from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
@@ -326,6 +327,17 @@ export async function resolveAutoDetectedShareSession(options: {
   genericDirs?: string[];
   includeDefaultAgentDirs?: boolean;
 }): Promise<DiscoveredSession | undefined> {
+  const explicitAgent = options.explicitAgent || undefined;
+  const scopedAgent: DiscoveredAgentKind | undefined =
+    explicitAgent === "claude" ||
+    explicitAgent === "codex" ||
+    explicitAgent === "antigravity" ||
+    explicitAgent === "generic"
+      ? explicitAgent
+      : undefined;
+  if (explicitAgent !== undefined && scopedAgent === undefined) {
+    return undefined;
+  }
   const discovered = await discoverSessionsWithMeta({
     workspaceDir: options.workspaceDir,
     antigravityBrainDir: options.antigravityBrainDir,
@@ -333,17 +345,20 @@ export async function resolveAutoDetectedShareSession(options: {
     codexSessionsDir: options.codexSessionsDir,
     genericDirs: options.genericDirs,
     includeDefaultAgentDirs: options.includeDefaultAgentDirs,
+    ...(scopedAgent !== undefined
+      ? {
+          agents: [scopedAgent],
+          sessionFilter: (session) => session.agent === scopedAgent,
+        }
+      : {}),
   });
-  const candidates = options.explicitAgent
-    ? discovered.sessions.filter((s) => s.agent === options.explicitAgent)
-    : discovered.sessions;
   if (discovered.truncated) {
     throw new Error(
       `Session discovery for workspace "${sanitizeTerminalText(basename(options.workspaceDir))}" was truncated before all sessions could be inspected, so automatic session selection was skipped. Run \`bun run src/cli.ts\` for the Picker, pass --session <path>, or use --workspace-live.`,
     );
   }
-  const best = pickBestWorkspaceSession(candidates, { truncated: discovered.truncated });
-  if (!best && !options.explicitAgent) {
+  const best = pickBestWorkspaceSession(discovered.sessions, { truncated: discovered.truncated });
+  if (!best && !explicitAgent) {
     throw new Error(
       `No active session found for workspace "${sanitizeTerminalText(basename(options.workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
     );

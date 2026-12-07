@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync,
@@ -5611,5 +5611,579 @@ describe("consents.ts hardening", () => {
     });
     expect(mismatchAnalysis.truncated).toBe(false);
     expect(mismatchAnalysis.focusId).toBe(mismatchMeta.sessions[0]!.id);
+  });
+
+  test("rejects preview, start, and nonce-scan on cached explicit-antigravityBrainDir pins after revocation via a second consent store", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-ext-revoke");
+    const brainDir = join(root, "ag-brain-explicit");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const wsFile = join(workspaceDir, "src", "index.ts");
+    mkdirSync(dirname(wsFile), { recursive: true });
+    writeFileSync(wsFile, "export const v = 1;\n");
+
+    const now = Date.now();
+    const ag1Path = join(brainDir, "conv-a", ".system_generated", "logs", "transcript.jsonl");
+    const ag2Path = join(brainDir, "conv-b", ".system_generated", "logs", "transcript.jsonl");
+    writeJsonl(
+      ag1Path,
+      now,
+      { type: "PLANNER_RESPONSE", step_index: 1, content: "Working A", tool_calls: [{ args: { Cwd: workspaceDir, Path: wsFile } }] },
+    );
+    writeJsonl(
+      ag2Path,
+      now - 1_000,
+      { type: "PLANNER_RESPONSE", step_index: 1, content: "Working B", tool_calls: [{ args: { Cwd: workspaceDir, Path: wsFile } }] },
+    );
+
+    const storeA = createConsentStore({ configDir });
+    const storeB = createConsentStore({ configDir });
+    const grant = storeA.grant("antigravity", brainDir);
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      discoverOptions: {
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      },
+      consentStore: storeA,
+      controlFilePath: join(root, "launcher-ext-revoke", "launcher.json"),
+      renderHtml: () => "",
+      tunnelBinaryPath: join(root, "absent-cloudflared"),
+    });
+
+    try {
+      const started = await launcher.start();
+      const bsRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bsRes.status).toBe(200);
+      const { sessionBearer } = (await bsRes.json()) as { sessionBearer: string };
+      const getHeaders = { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" };
+      const postHeaders = {
+        ...getHeaders,
+        "Content-Type": "application/json",
+        Origin: started.localUrl,
+      };
+
+      const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessionsRes.status).toBe(200);
+      const snapshot = (await sessionsRes.json()) as {
+        snapshotId: string;
+        sessions: Array<{ agent: string; pin: string }>;
+        ambiguous: boolean;
+        ambiguousPins: string[];
+        truncated: boolean;
+      };
+      expect(snapshot.truncated).toBe(false);
+      expect(snapshot.ambiguous).toBe(true);
+      expect(snapshot.ambiguousPins).toHaveLength(2);
+      expect(snapshot.sessions.every((s) => s.agent === "antigravity")).toBe(true);
+      const cachedPin = snapshot.sessions[0]!.pin;
+
+      // Positive control before revocation: preview and bind creation succeed.
+      const prePreviewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ pin: cachedPin, disclosure: "activity_plus_chat" }),
+      });
+      expect(prePreviewRes.status).toBe(200);
+      const { previewId } = (await prePreviewRes.json()) as { previewId: string };
+
+      const preBindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ snapshotId: snapshot.snapshotId }),
+      });
+      expect(preBindRes.status).toBe(200);
+      const { nonce } = (await preBindRes.json()) as { nonce: string };
+
+      // Revoke via a second DirectoryConsentStore instance so launcher's local pin/bind caches stay populated.
+      expect(storeB.revoke(grant.id)?.id).toBe(grant.id);
+
+      // 1. Preview with cached pin must reject with 409 consent_revoked.
+      const postPreviewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ pin: cachedPin, disclosure: "activity_plus_chat" }),
+      });
+      expect(postPreviewRes.status).toBe(409);
+      expect(JSON.stringify(await postPreviewRes.json())).toContain("consent_revoked");
+
+      // 2. Start (both from_now and preview-bound shareAll) with cached pin must reject with 409 consent_revoked.
+      for (const startPayload of [
+        { clientRequestId: randomUUID(), target: { kind: "discovered", pin: cachedPin } },
+        { clientRequestId: randomUUID(), target: { kind: "discovered", pin: cachedPin }, shareAll: true, previewId },
+      ]) {
+        const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify(startPayload),
+        });
+        expect(startRes.status).toBe(409);
+        expect(JSON.stringify(await startRes.json())).toContain("consent_revoked");
+      }
+
+      // 3. Nonce-scan on the already-active bind must reject with 409 consent_revoked.
+      const bindPollRes = await fetch(`${started.localUrl}/api/launcher/bind/${encodeURIComponent(nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(bindPollRes.status).toBe(409);
+      expect(await bindPollRes.json()).toEqual({ error: "consent_revoked" });
+
+      // 4. Starting a new bind from the still-cached snapshot must also reject with 409 consent_revoked.
+      const postBindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ snapshotId: snapshot.snapshotId }),
+      });
+      expect(postBindRes.status).toBe(409);
+      expect(JSON.stringify(await postBindRes.json())).toContain("consent_revoked");
+
+      // 5. Fresh discovery after revocation exposes zero Antigravity sessions.
+      const afterSessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(afterSessionsRes.status).toBe(200);
+      const afterSnapshot = (await afterSessionsRes.json()) as { sessions: unknown[]; truncated: boolean };
+      expect(afterSnapshot.truncated).toBe(false);
+      expect(afterSnapshot.sessions).toHaveLength(0);
+    } finally {
+      await launcher.close();
+    }
+  });
+
+  test("marks discovery truncated and fails bind closed when Codex, Claude, or Antigravity metadata exceeds its read window before workspace resolution", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-oversized-meta");
+    const codexDir = join(root, "codex-sessions");
+    const claudeDir = join(root, "claude-projects");
+    const brainDir = join(root, "ag-brain");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(codexDir, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const now = Date.now();
+    const codexNonce = generateBindNonce();
+
+    // 1. Codex: first session_meta line crosses the 64 KiB boundary so cwd cannot be established within METADATA_BYTES.
+    const oversizedCodex = writeJsonl(
+      join(codexDir, "2026", "oversized-meta.jsonl"),
+      now,
+      {
+        type: "session_meta",
+        payload: {
+          instructions: "x".repeat(70 * 1024),
+          cwd: workspaceDir,
+          git: { branch: "main" },
+        },
+      },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "codex-oversized-1",
+          name: "exec_command",
+          arguments: JSON.stringify({ cmd: `echo ${codexNonce}` }),
+        },
+      },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "codex-oversized-1",
+          output: `${codexNonce}\n`,
+        },
+      },
+    );
+    const normalCodex = writeJsonl(
+      join(codexDir, "2026", "normal-meta.jsonl"),
+      now - 1_000,
+      { type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "codex-normal-1",
+          name: "exec_command",
+          arguments: JSON.stringify({ cmd: `echo ${codexNonce}` }),
+        },
+      },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "codex-normal-1",
+          output: `${codexNonce}\n`,
+        },
+      },
+    );
+
+    const codexMeta = await discoverSessionsWithMeta({
+      workspaceDir,
+      codexSessionsDir: codexDir,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(codexMeta.truncated).toBe(true);
+    expect(pickBestWorkspaceSession(codexMeta.sessions, { truncated: codexMeta.truncated })).toBeUndefined();
+    expect(analyzeDiscoveredSessions(codexMeta.sessions, undefined, { truncated: codexMeta.truncated }).focusId).toBeNull();
+
+    // Bind MUST fail closed with IncompleteBindScanError instead of reporting normalCodex as a unique match.
+    try {
+      await findSessionByBindNonce(codexNonce, {
+        workspaceDir,
+        codexSessionsDir: codexDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      throw new Error("Expected IncompleteBindScanError for oversized Codex session_meta");
+    } catch (err) {
+      expect(err).toBeInstanceOf(IncompleteBindScanError);
+      expect((err as IncompleteBindScanError).discoveryTruncated).toBe(true);
+    }
+
+    // Positive control for Codex: a large (>64 KiB) transcript whose session_meta fits within 64 KiB is NOT truncated.
+    writeJsonl(
+      oversizedCodex,
+      now,
+      { type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+      { type: "event_msg", payload: { type: "agent_message", message: "y".repeat(70 * 1024) } },
+    );
+    const codexHealthy = await discoverSessionsWithMeta({
+      workspaceDir,
+      codexSessionsDir: codexDir,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(codexHealthy.truncated).toBe(false);
+    const boundNormalCodex = await findSessionByBindNonce(codexNonce, {
+      workspaceDir,
+      codexSessionsDir: codexDir,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(boundNormalCodex?.sourceLocation).toBe(normalCodex);
+
+    // 2. Claude: an oversized (>64 KiB) opening record without cwd before a later cwd record also marks discovery truncated.
+    const claudeNonce = generateBindNonce();
+    writeJsonl(
+      join(claudeDir, "proj", "oversized-head.jsonl"),
+      now,
+      { type: "summary", summary: "s".repeat(70 * 1024) },
+      {
+        type: "assistant",
+        uuid: "c-ov-1",
+        cwd: workspaceDir,
+        message: { content: [{ type: "tool_use", id: "cl-ov-1", name: "Bash", input: { command: `echo ${claudeNonce}` } }] },
+      },
+      {
+        type: "user",
+        uuid: "c-ov-2",
+        cwd: workspaceDir,
+        message: { content: [{ type: "tool_result", tool_use_id: "cl-ov-1", content: `${claudeNonce}\n` }] },
+      },
+    );
+    writeJsonl(
+      join(claudeDir, "proj", "normal-head.jsonl"),
+      now - 1_000,
+      {
+        type: "assistant",
+        uuid: "c-norm-1",
+        cwd: workspaceDir,
+        message: { content: [{ type: "tool_use", id: "cl-norm-1", name: "Bash", input: { command: `echo ${claudeNonce}` } }] },
+      },
+      {
+        type: "user",
+        uuid: "c-norm-2",
+        cwd: workspaceDir,
+        message: { content: [{ type: "tool_result", tool_use_id: "cl-norm-1", content: `${claudeNonce}\n` }] },
+      },
+    );
+
+    const claudeMeta = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(claudeMeta.truncated).toBe(true);
+    await expect(
+      findSessionByBindNonce(claudeNonce, {
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      }),
+    ).rejects.toThrow(IncompleteBindScanError);
+
+    // 3. Antigravity: >1 MiB transcript whose tool-call workspace metadata fell before the 1 MiB tail window marks truncated.
+    const agNonce = generateBindNonce();
+    const consentStore = createConsentStore({ configDir });
+    consentStore.grant("antigravity", brainDir);
+    const agOversizedPath = join(brainDir, "conv-pre-tail", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(agOversizedPath), { recursive: true });
+    writeFileSync(
+      agOversizedPath,
+      planner({ Cwd: workspaceDir }) +
+        JSON.stringify({ type: "NOTE", pad: "z".repeat(1024 * 1024 + 4096) }) +
+        "\n",
+    );
+    const agNormalPath = join(brainDir, "conv-normal", ".system_generated", "logs", "transcript.jsonl");
+    writeJsonl(
+      agNormalPath,
+      now - 1_000,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          {
+            id: "ag-n-1",
+            name: "run_command",
+            args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(`echo ${agNonce}`) },
+          },
+        ],
+      },
+      { type: "TOOL_RESPONSE", step_index: 2, tool_call_id: "ag-n-1", name: "run_command", output: `${agNonce}\n` },
+    );
+
+    const agMeta = await discoverSessionsWithMeta({
+      workspaceDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(agMeta.truncated).toBe(true);
+    await expect(
+      findSessionByBindNonce(agNonce, {
+        workspaceDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      }),
+    ).rejects.toThrow(IncompleteBindScanError);
+  });
+
+  test("invokes the bind sessionFilter predicate strictly once per candidate even when stateful", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-stateful-filter");
+    const claudeDir = join(root, "claude-projects");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+
+    const now = Date.now();
+    const nonce = generateBindNonce();
+    writeJsonl(
+      join(claudeDir, "proj", "idle.jsonl"),
+      now,
+      { type: "assistant", uuid: "idle-1", cwd: workspaceDir, message: { content: "idle" } },
+    );
+    const targetPath = writeJsonl(
+      join(claudeDir, "proj", "target.jsonl"),
+      now - 1_000,
+      {
+        type: "assistant",
+        uuid: "t-1",
+        cwd: workspaceDir,
+        message: { content: [{ type: "tool_use", id: "tool-stateful", name: "Bash", input: { command: `echo ${nonce}` } }] },
+      },
+      {
+        type: "user",
+        uuid: "t-2",
+        cwd: workspaceDir,
+        message: { content: [{ type: "tool_result", tool_use_id: "tool-stateful", content: `${nonce}\n` }] },
+      },
+    );
+
+    // A stateful single-use predicate accepts each distinct session ID once and rejects it on any second call.
+    const seenIds = new Set<string>();
+    const callCounts = new Map<string, number>();
+    const singleUseFilter = (session: DiscoveredSession): boolean => {
+      callCounts.set(session.id, (callCounts.get(session.id) ?? 0) + 1);
+      if (seenIds.has(session.id)) return false;
+      seenIds.add(session.id);
+      return true;
+    };
+
+    const found = await findSessionByBindNonce(nonce, {
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+      sessionFilter: singleUseFilter,
+    });
+    expect(found?.sourceLocation).toBe(targetPath);
+    expect(callCounts.size).toBe(2);
+    for (const count of callCounts.values()) {
+      expect(count).toBe(1);
+    }
+  });
+
+  test("fails fast with IncompleteBindScanError in waitForBindNonce on exact one-candidate limit overflow when the match is in the dropped session", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-limit-overflow");
+    const claudeDir = join(root, "claude-projects");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+
+    const now = Date.now();
+    const nonce = generateBindNonce();
+    // Session 1 (newer) has NO match; Session 2 (older) has the match and is dropped by limit: 1.
+    writeJsonl(
+      join(claudeDir, "proj", "newer-no-match.jsonl"),
+      now,
+      { type: "assistant", uuid: "n-1", cwd: workspaceDir, message: { content: "no bind here" } },
+    );
+    writeJsonl(
+      join(claudeDir, "proj", "older-has-match.jsonl"),
+      now - 1_000,
+      {
+        type: "assistant",
+        uuid: "o-1",
+        cwd: workspaceDir,
+        message: { content: [{ type: "tool_use", id: "tool-overflow", name: "Bash", input: { command: `echo ${nonce}` } }] },
+      },
+      {
+        type: "user",
+        uuid: "o-2",
+        cwd: workspaceDir,
+        message: { content: [{ type: "tool_result", tool_use_id: "tool-overflow", content: `${nonce}\n` }] },
+      },
+    );
+
+    // Direct findSessionByBindNonce must throw IncompleteBindScanError with discoveryTruncated: true.
+    try {
+      await findSessionByBindNonce(nonce, {
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+        limit: 1,
+      });
+      throw new Error("Expected IncompleteBindScanError on exact one-candidate overflow");
+    } catch (err) {
+      expect(err).toBeInstanceOf(IncompleteBindScanError);
+      const scanErr = err as IncompleteBindScanError;
+      expect(scanErr.discoveryTruncated).toBe(true);
+      expect(scanErr.scannedCandidates).toBe(1);
+    }
+
+    // waitForBindNonce must fail fast on the first poll rather than polling until timeoutMs.
+    let polls = 0;
+    const startedAt = Date.now();
+    await expect(
+      waitForBindNonce(nonce, {
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+        limit: 1,
+        pollIntervalMs: 50,
+        timeoutMs: 30_000,
+        onCandidatesDiscovered: () => {
+          polls += 1;
+        },
+      }),
+    ).rejects.toBeInstanceOf(IncompleteBindScanError);
+    expect(polls).toBe(1);
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+  });
+
+  test("scopes CLI auto-detection by --agent before bounded collection so unrelated Codex sessions cannot trigger truncation for --agent claude", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-scoped-agent");
+    const claudeDir = join(root, "claude-projects");
+    const codexDir = join(root, "codex-sessions");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(codexDir, { recursive: true });
+
+    const baseTime = Date.now();
+    const claudeSession = writeJsonl(
+      join(claudeDir, "proj", "only-claude.jsonl"),
+      baseTime,
+      { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+    );
+    // 30 older workspace Codex sessions fill the default limit (30) when unscoped.
+    for (let i = 0; i < 30; i++) {
+      writeJsonl(
+        join(codexDir, "2026", `older-codex-${String(i).padStart(2, "0")}.jsonl`),
+        baseTime - (i + 1) * 1_000,
+        { type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+      );
+    }
+
+    // Explicitly scoped to Claude: succeeds and selects the single workspace Claude session.
+    const scopedBest = await resolveAutoDetectedShareSession({
+      workspaceDir,
+      explicitAgent: "claude",
+      claudeProjectsDir: claudeDir,
+      codexSessionsDir: codexDir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(scopedBest?.agent).toBe("claude");
+    expect(scopedBest?.sourceLocation).toBe(claudeSession);
+
+    // Unscoped discovery across all agents still sees 31 workspace sessions (> default limit 30) and fails closed.
+    await expect(
+      resolveAutoDetectedShareSession({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: codexDir,
+        includeDefaultAgentDirs: false,
+      }),
+    ).rejects.toThrow(/truncated/i);
+
+    // Default-dirs discovery with agents: ["claude"] also skips 30 older Codex sessions under ~/.codex/sessions.
+    const defaultClaudeSession = writeJsonl(
+      join(syntheticTestHome, ".claude", "projects", "proj", "home-claude.jsonl"),
+      baseTime,
+      { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+    );
+    for (let i = 0; i < 30; i++) {
+      writeJsonl(
+        join(syntheticTestHome, ".codex", "sessions", "2026", `home-codex-${String(i).padStart(2, "0")}.jsonl`),
+        baseTime - (i + 1) * 1_000,
+        { type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+      );
+    }
+    const defaultScopedMeta = await discoverSessionsWithMeta({
+      workspaceDir,
+      homeDir: syntheticTestHome,
+      agents: ["claude"],
+      includeDefaultAgentDirs: true,
+    });
+    expect(defaultScopedMeta.truncated).toBe(false);
+    expect(defaultScopedMeta.sessions.map((s) => s.sourceLocation)).toEqual([defaultClaudeSession]);
+
+    // Genuinely truncated requested agent (31 workspace Claude sessions) still fails closed under explicitAgent: "claude".
+    const crowdedClaudeDir = join(root, "crowded-claude-projects");
+    for (let i = 0; i < 31; i++) {
+      writeJsonl(
+        join(crowdedClaudeDir, "proj", `claude-${String(i).padStart(2, "0")}.jsonl`),
+        baseTime - i * 1_000,
+        { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+      );
+    }
+    await expect(
+      resolveAutoDetectedShareSession({
+        workspaceDir,
+        explicitAgent: "claude",
+        claudeProjectsDir: crowdedClaudeDir,
+        codexSessionsDir: codexDir,
+        includeDefaultAgentDirs: false,
+      }),
+    ).rejects.toThrow(/truncated/i);
   });
 });

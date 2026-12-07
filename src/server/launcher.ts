@@ -917,18 +917,17 @@ export class PeekfeedLauncherServer {
   }
 
   private isAntigravitySourceAuthorized(sourceLocation: string): boolean {
-    const explicitBrainDir = this.options.discoverOptions?.antigravityBrainDir;
-    if (explicitBrainDir) {
-      const canonicalBrain = canonicalDir(explicitBrainDir);
-      if (isWithin(canonicalBrain, sourceLocation)) return true;
+    try {
+      const snapshot = this.consentStore.snapshot();
+      return snapshot.grants.some(
+        (grant) =>
+          grant.agent === "antigravity" &&
+          isWithin(grant.realpath, sourceLocation) &&
+          snapshot.hasValidConsent("antigravity", grant.realpath),
+      );
+    } catch {
+      return false;
     }
-    const snapshot = this.consentStore.snapshot();
-    return snapshot.grants.some(
-      (grant) =>
-        grant.agent === "antigravity" &&
-        isWithin(grant.realpath, sourceLocation) &&
-        snapshot.hasValidConsent("antigravity", grant.realpath),
-    );
   }
 
   /**
@@ -1989,6 +1988,11 @@ export class PeekfeedLauncherServer {
           .filter((c): c is PinnedCandidate => Boolean(c));
         if (candidates.length < 2) {
           throw new HttpError(409, "stale_selection", "stale_selection");
+        }
+        for (const c of candidates) {
+          if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
         }
         const nonce = generateBindNonce();
         const command = formatBindCommand(nonce);

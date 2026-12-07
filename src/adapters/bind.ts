@@ -1965,9 +1965,9 @@ export function scanCandidatesForBindNonce<
 /**
  * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did,
  * throws {@link AmbiguousBindNonceError} when several did, and throws
- * {@link IncompleteBindScanError} when discovery was truncated or a match is found while eligible
- * candidates were omitted (by `maxCandidates` or discovery `limit`) or unreadable/changed identity
- * so uniqueness cannot be proven (fail closed — never guess).
+ * {@link IncompleteBindScanError} when discovery was truncated (including by `limit`) or a match
+ * is found while eligible candidates were omitted (by `maxCandidates`) or unreadable/changed
+ * identity so uniqueness cannot be proven (fail closed — never guess).
  */
 export async function findSessionByBindNonce(
   nonce: string,
@@ -2007,17 +2007,11 @@ export async function findSessionByBindNonce(
 
   const discoveryOverflow = Number.isFinite(requestedLimit) && rawSessions.length > requestedLimit;
   const sessions = discoveryOverflow ? rawSessions.slice(0, requestedLimit) : rawSessions;
-  // Because discoverSessions orders matchesWorkspace=true before matchesWorkspace=false, an
-  // overflow when allowAnyWorkspace is false omits an eligible session iff the first dropped
-  // entry still matches the workspace. When allowAnyWorkspace is true, non-workspace sessions
-  // are ordered by updatedAt regardless of resolvedWorkspaceDir, so any overflow may have
-  // omitted an eligible session.
-  const limitTruncated =
-    discoveryOverflow && (allowAnyWorkspace || Boolean(rawSessions[requestedLimit]?.matchesWorkspace));
+  // Because discoverSessionsWithMeta already filtered candidates with isEligibleForBind,
+  // every entry in rawSessions is eligible; any overflow therefore omitted an eligible session.
+  const limitTruncated = discoveryOverflow;
 
-  const eligible = sessions
-    .filter(isEligibleForBind)
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const eligible = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
 
   const candidates = eligible.slice(0, candidateCap);
   const omittedCandidates = eligible.length - candidates.length;
@@ -2048,8 +2042,8 @@ export async function findSessionByBindNonce(
   if (matches.size > 1) throw new AmbiguousBindNonceError();
   const discoveryTruncated = truncated || limitTruncated;
   if (
-    truncated ||
-    (matches.size === 1 && (omittedCandidates > 0 || discoveryTruncated || unreadableCandidates > 0))
+    discoveryTruncated ||
+    (matches.size === 1 && (omittedCandidates > 0 || unreadableCandidates > 0))
   ) {
     throw new IncompleteBindScanError({
       scannedCandidates: candidates.length,

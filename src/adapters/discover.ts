@@ -43,6 +43,8 @@ export interface DiscoverSessionsOptions {
   genericDirs?: string[];
   includeDefaultAgentDirs?: boolean;
   limit?: number;
+  /** Optional list of agents to scan; when supplied, unrelated agent directories are skipped before scanning. */
+  agents?: readonly DiscoveredAgentKind[];
   /** Optional predicate applied before bounded result collection so ineligible sessions do not evict eligible ones. */
   sessionFilter?: (session: DiscoveredSession) => boolean;
 }
@@ -418,7 +420,7 @@ function metadataForFile(
   fd: number,
   size: number,
   agent: "claude" | "codex",
-): { cwd?: string; branch?: string } {
+): { cwd?: string; branch?: string; indeterminate?: boolean } {
   const targetBytes = Math.min(size, METADATA_BYTES);
   if (targetBytes <= 0) return {};
   const hasFollowingByte = targetBytes < size;
@@ -447,7 +449,8 @@ function metadataForFile(
       // Skip malformed lines.
     }
   }
-  return { cwd, branch };
+  const indeterminate = cwd === undefined && hasFollowingByte;
+  return { cwd, branch, indeterminate };
 }
 
 function canonicalDirectory(path: string): VerifiedPath | undefined {
@@ -500,7 +503,7 @@ function metadataForAntigravity(
   size: number,
   workspace: VerifiedPath | undefined,
   homeDir = homedir(),
-): { root?: VerifiedPath; allPathsInWorkspace: boolean } {
+): { root?: VerifiedPath; allPathsInWorkspace: boolean; indeterminate?: boolean } {
   const length = Math.min(size, ANTIGRAVITY_METADATA_BYTES);
   if (length <= 0) return { allPathsInWorkspace: false };
   const start = size - length;
@@ -530,7 +533,7 @@ function metadataForAntigravity(
       // Skip malformed lines.
     }
   }
-  if (extracted.size === 0) return { allPathsInWorkspace: false };
+  if (extracted.size === 0) return { allPathsInWorkspace: false, indeterminate: hasPrecedingByte };
 
   try {
     const paths = [...extracted].map(canonicalizePath);
@@ -898,6 +901,15 @@ export async function discoverSessionsWithMeta(
   const limit = normalizeLimit(options.limit);
   if (limit <= 0) return { sessions: [], truncated: false };
 
+  const allowedAgents = options.agents !== undefined ? new Set(options.agents) : undefined;
+  if (allowedAgents !== undefined && allowedAgents.size === 0) {
+    return { sessions: [], truncated: false };
+  }
+  const includeClaude = allowedAgents === undefined || allowedAgents.has("claude");
+  const includeCodex = allowedAgents === undefined || allowedAgents.has("codex");
+  const includeAntigravity = allowedAgents === undefined || allowedAgents.has("antigravity");
+  const includeGeneric = allowedAgents === undefined || allowedAgents.has("generic");
+
   const workspaceDir = resolve(options.workspaceDir ?? process.cwd());
   const homeDir = options.homeDir !== undefined ? resolve(options.homeDir) : homedir();
   const workspaceStreamDir = join(workspaceDir, ".peekfeed");
@@ -916,15 +928,19 @@ export async function discoverSessionsWithMeta(
     options.codexSessionsDir === undefined &&
     options.genericDirs === undefined
   );
-  const claudeDir = options.claudeProjectsDir ?? (useDefaults ? join(homeDir, ".claude", "projects") : undefined);
-  const codexDir = options.codexSessionsDir ?? (useDefaults ? join(homeDir, ".codex", "sessions") : undefined);
+  const claudeDir = includeClaude
+    ? (options.claudeProjectsDir ?? (useDefaults ? join(homeDir, ".claude", "projects") : undefined))
+    : undefined;
+  const codexDir = includeCodex
+    ? (options.codexSessionsDir ?? (useDefaults ? join(homeDir, ".codex", "sessions") : undefined))
+    : undefined;
 
   const claudeRoot = claudeDir === undefined ? undefined : resolveRootDirectory(claudeDir);
   const codexRoot = codexDir === undefined ? undefined : resolveRootDirectory(codexDir);
 
   let consentSnapshot: DirectoryConsentSnapshot | undefined;
   let consentSnapshotErrored = false;
-  if (options.consentStore) {
+  if (includeAntigravity && options.consentStore) {
     const initialConsent = safeConsentSnapshot(options.consentStore);
     consentSnapshot = initialConsent.snapshot;
     consentSnapshotErrored = initialConsent.errored;
@@ -933,66 +949,72 @@ export async function discoverSessionsWithMeta(
   const seenAntigravityRoots = new Set<string>();
   let consentRootsTruncated = false;
 
-  if (options.antigravityBrainDir === undefined) {
-    const grants = consentSnapshot?.grants ?? [];
-    let inspectedGrants = 0;
-    for (const grant of grants) {
-      if (inspectedGrants >= MAX_CONSENT_ROOTS) {
-        consentRootsTruncated = true;
-        break;
-      }
-      inspectedGrants++;
-      const root = resolveRootDirectory(grant.realpath);
-      if (!root || seenAntigravityRoots.has(root.path)) continue;
-      if (consentSnapshot) {
-        const consentStatus = checkSnapshotConsent(consentSnapshot, "antigravity", grant.realpath);
-        if (consentStatus === "io_error") {
-          consentSnapshotErrored = true;
-          continue;
+  if (includeAntigravity) {
+    if (options.antigravityBrainDir === undefined) {
+      const grants = consentSnapshot?.grants ?? [];
+      let inspectedGrants = 0;
+      for (const grant of grants) {
+        if (inspectedGrants >= MAX_CONSENT_ROOTS) {
+          consentRootsTruncated = true;
+          break;
         }
-        if (consentStatus !== "valid") continue;
-      }
-      seenAntigravityRoots.add(root.path);
-      antigravityRoots.push(root);
-    }
-  } else {
-    const root = resolveRootDirectory(options.antigravityBrainDir);
-    if (root) {
-      if (!consentSnapshot) {
+        inspectedGrants++;
+        const root = resolveRootDirectory(grant.realpath);
+        if (!root || seenAntigravityRoots.has(root.path)) continue;
+        if (consentSnapshot) {
+          const consentStatus = checkSnapshotConsent(consentSnapshot, "antigravity", grant.realpath);
+          if (consentStatus === "io_error") {
+            consentSnapshotErrored = true;
+            continue;
+          }
+          if (consentStatus !== "valid") continue;
+        }
         seenAntigravityRoots.add(root.path);
         antigravityRoots.push(root);
-      } else {
-        const consentStatus = checkSnapshotConsent(consentSnapshot, "antigravity", options.antigravityBrainDir);
-        if (consentStatus === "io_error") {
-          consentSnapshotErrored = true;
-        } else if (consentStatus === "valid") {
+      }
+    } else {
+      const root = resolveRootDirectory(options.antigravityBrainDir);
+      if (root) {
+        if (!consentSnapshot) {
           seenAntigravityRoots.add(root.path);
           antigravityRoots.push(root);
+        } else {
+          const consentStatus = checkSnapshotConsent(consentSnapshot, "antigravity", options.antigravityBrainDir);
+          if (consentStatus === "io_error") {
+            consentSnapshotErrored = true;
+          } else if (consentStatus === "valid") {
+            seenAntigravityRoots.add(root.path);
+            antigravityRoots.push(root);
+          }
         }
       }
     }
   }
 
-  const workspaceGenericRoot = (() => {
-    const root = resolveRootDirectory(workspaceStreamDir);
-    if (!root || !realWorkspace || root.path !== join(realWorkspace.path, ".peekfeed")) return undefined;
-    return root;
-  })();
+  const workspaceGenericRoot = includeGeneric
+    ? (() => {
+        const root = resolveRootDirectory(workspaceStreamDir);
+        if (!root || !realWorkspace || root.path !== join(realWorkspace.path, ".peekfeed")) return undefined;
+        return root;
+      })()
+    : undefined;
 
   const extraGenericRoots: VerifiedPath[] = [];
   const seenGenericRoots = new Set<string>(workspaceGenericRoot ? [workspaceGenericRoot.path] : []);
   let extraGenericRootsTruncated = false;
   let inspectedGenericDirs = 0;
-  for (const dir of new Set((options.genericDirs ?? []).map((path) => resolve(path)))) {
-    if (inspectedGenericDirs >= MAX_GENERIC_ROOTS) {
-      extraGenericRootsTruncated = true;
-      break;
+  if (includeGeneric) {
+    for (const dir of new Set((options.genericDirs ?? []).map((path) => resolve(path)))) {
+      if (inspectedGenericDirs >= MAX_GENERIC_ROOTS) {
+        extraGenericRootsTruncated = true;
+        break;
+      }
+      inspectedGenericDirs++;
+      const root = resolveRootDirectory(dir);
+      if (!root || seenGenericRoots.has(root.path)) continue;
+      seenGenericRoots.add(root.path);
+      extraGenericRoots.push(root);
     }
-    inspectedGenericDirs++;
-    const root = resolveRootDirectory(dir);
-    if (!root || seenGenericRoots.has(root.path)) continue;
-    seenGenericRoots.add(root.path);
-    extraGenericRoots.push(root);
   }
 
   const sourceCount =
@@ -1070,6 +1092,7 @@ export async function discoverSessionsWithMeta(
   let stoppedWithUnexaminedCandidates = false;
   let metadataBudgetExhausted = false;
   let metadataReadErrored = false;
+  let metadataWindowTruncated = false;
 
   // Verify workspace-local generic candidates first (no file-content metadata reads required).
   for (const candidate of workspaceCandidates) {
@@ -1137,7 +1160,14 @@ export async function discoverSessionsWithMeta(
     try {
       if (candidate.agent === "claude" || candidate.agent === "codex") {
         collect(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
-          const { cwd, branch } = metadataForFile(fd, source.stat.size, candidate.agent as "claude" | "codex");
+          const { cwd, branch, indeterminate } = metadataForFile(
+            fd,
+            source.stat.size,
+            candidate.agent as "claude" | "codex",
+          );
+          if (indeterminate) {
+            metadataWindowTruncated = true;
+          }
           const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
           const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace.path, realCwd.path));
           const workspaceHint = realCwd ? basename(realCwd.path) : cwd ? basename(cwd) : undefined;
@@ -1153,12 +1183,15 @@ export async function discoverSessionsWithMeta(
         }));
       } else {
         collect(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
-          const { root: project, allPathsInWorkspace } = metadataForAntigravity(
+          const { root: project, allPathsInWorkspace, indeterminate } = metadataForAntigravity(
             fd,
             source.stat.size,
             realWorkspace,
             homeDir,
           );
+          if (indeterminate) {
+            metadataWindowTruncated = true;
+          }
           const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
           return describeSession(candidate.descriptor, "antigravity", source, matchesWorkspace, project);
         }));
@@ -1181,6 +1214,7 @@ export async function discoverSessionsWithMeta(
     generalPool.wasTruncated() ||
     metadataBudgetExhausted ||
     metadataReadErrored ||
+    metadataWindowTruncated ||
     stoppedWithUnexaminedCandidates ||
     collector.wasTruncated();
 
