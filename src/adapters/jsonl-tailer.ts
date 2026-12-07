@@ -9,6 +9,15 @@ export class SourceLostError extends Error {
   }
 }
 
+export class JsonlLineTooLongError extends Error {
+  readonly code = "line_too_long" as const;
+
+  constructor(maxLineBytes: number) {
+    super(`JSONL line exceeded maxLineBytes (${maxLineBytes})`);
+    this.name = "JsonlLineTooLongError";
+  }
+}
+
 export interface StreamJsonlOptions {
   /** Snapshot byte upper bound (e.g. initial `fstatSync(fd).size`). Reads strictly at most `maxBytes`. */
   maxBytes: number;
@@ -83,7 +92,7 @@ export function streamCompleteJsonlLinesFromFd(
       if (pendingChunks.length > 0) {
         const segment = incoming.subarray(cursor, nlIdx);
         if (maxLineBytes !== undefined && pendingBytes + segment.length > maxLineBytes) {
-          throw new Error(`JSONL line exceeded maxLineBytes (${maxLineBytes})`);
+          throw new JsonlLineTooLongError(maxLineBytes);
         }
         if (segment.length > 0) {
           pendingChunks.push(segment);
@@ -98,7 +107,7 @@ export function streamCompleteJsonlLinesFromFd(
       } else {
         lineBuf = incoming.subarray(cursor, nlIdx);
         if (maxLineBytes !== undefined && lineBuf.length > maxLineBytes) {
-          throw new Error(`JSONL line exceeded maxLineBytes (${maxLineBytes})`);
+          throw new JsonlLineTooLongError(maxLineBytes);
         }
       }
 
@@ -119,7 +128,7 @@ export function streamCompleteJsonlLinesFromFd(
     if (cursor < incoming.length) {
       const tailLen = incoming.length - cursor;
       if (maxLineBytes !== undefined && pendingBytes + tailLen > maxLineBytes) {
-        throw new Error(`JSONL line exceeded maxLineBytes (${maxLineBytes})`);
+        throw new JsonlLineTooLongError(maxLineBytes);
       }
       // Copy out of reused readBuf before the next readSync overwrites it.
       pendingChunks.push(Buffer.from(incoming.subarray(cursor)));

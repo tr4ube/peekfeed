@@ -827,7 +827,8 @@ describe("launcher shared history + live parser state", () => {
     await launcher!.close();
     launcher = undefined;
 
-    // Now test exceeding maxPrimeBytes -> fails closed (paused on start, no live delivery).
+    // Now test exceeding maxPrimeBytes -> rejects cleanly with 413 transcript_too_large (not workspace_drift)
+    // and commits no share.
     const cappedStarted = await createLauncher({
       maxPrimeBytes: 4096,
       discoverOptions: {
@@ -853,24 +854,17 @@ describe("launcher shared history + live parser state", () => {
         shareAll: false,
       }),
     });
-    expect(cappedStartRes.status).toBe(200);
-    const cappedShare = (await cappedStartRes.json()) as ActiveShareSummary;
-    expect(cappedShare.paused).toBe(true);
-    expect(cappedShare.pauseReason).toBe("workspace_drift");
-    const cappedGuest = await knockGuest(cappedShare.localUrl);
+    expect(cappedStartRes.status).toBe(413);
+    const cappedBody = (await cappedStartRes.json()) as { error: string; code?: string };
+    expect(cappedBody.code).toBe("transcript_too_large");
+    expect(cappedBody.code).not.toBe("workspace_drift");
+    expect(cappedBody.error).not.toContain("workspace_drift");
 
-    // Even appending an in-workspace live event must never publish while paused fail-closed
-    appendFileSync(
-      rolloutPath,
-      JSON.stringify({
-        timestamp: Date.now() + 300,
-        type: "response_item",
-        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Should stay paused" }] },
-      }) + "\n",
-      "utf8",
-    );
-    await new Promise((r) => setTimeout(r, 180));
-    expect(await fetchGuestEvents(cappedShare.localUrl, cappedGuest)).toHaveLength(0);
+    const cappedActive = (await (
+      await fetch(`${cappedStarted.localUrl}/api/launcher/active`, { headers: cappedAuth.getHeaders })
+    ).json()) as { active: boolean; share?: ActiveShareSummary };
+    expect(cappedActive.active).toBe(false);
+    expect(cappedActive.share).toBeUndefined();
   });
 
   test("from_now suppresses a crossing incomplete trailing record while preserving parser state, tracking, and drift containment", async () => {
@@ -3787,5 +3781,236 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     ).json()) as { share: { paused: boolean; pauseReason: string | null } };
     expect(active.share.paused).toBe(true);
     expect(active.share.pauseReason).toBe("source_lost");
+  });
+
+  test("failed from_now replacement priming (maxPrimeBytes, maxPrimeLineBytes, read error, early EOF) rejects before commit and keeps previous active share intact", async () => {
+    const now = Date.now();
+    // Healthy share A: small Claude transcript
+    const healthyPath = writeJsonl(
+      join(claudeDir, "proj-alpha", "claude-healthy-active.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "healthy-pre-1",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "Healthy pre-cutoff line" },
+      },
+    );
+
+    // Oversized transcript B: exceeds maxPrimeBytes (4096)
+    const oversizedRecords: unknown[] = [
+      {
+        timestamp: now - 4_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "feat/prime-reject" } },
+      },
+    ];
+    for (let i = 0; i < 12; i += 1) {
+      oversizedRecords.push({
+        timestamp: now - 3_000 + i,
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: `oversize-pad-${i}-${"p".repeat(512)}` }],
+        },
+      });
+    }
+    const oversizedPath = writeJsonl(
+      join(codexDir, "2026", "12", "06", "rollout-oversized-prime.jsonl"),
+      now - 100,
+      ...oversizedRecords,
+    );
+    expect(statSync(oversizedPath).size).toBeGreaterThan(4096);
+
+    // Single-line-too-long transcript C: total size <= 4096, single line > maxPrimeLineBytes (1024)
+    const longLinePath = writeJsonl(
+      join(codexDir, "2026", "12", "06", "rollout-long-line-prime.jsonl"),
+      now - 200,
+      {
+        timestamp: now - 3_500,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "feat/long-line" } },
+      },
+      {
+        timestamp: now - 3_000,
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "L".repeat(1500) }],
+        },
+      },
+    );
+    expect(statSync(longLinePath).size).toBeLessThanOrEqual(4096);
+    expect(statSync(longLinePath).size).toBeGreaterThan(1024);
+
+    // Normal-sized transcript D for read-error and early-EOF replacement failure tests
+    const flakyPath = writeJsonl(
+      join(codexDir, "2026", "12", "06", "rollout-flaky-prime.jsonl"),
+      now - 300,
+      {
+        timestamp: now - 3_500,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "feat/flaky-prime" } },
+      },
+      {
+        timestamp: now - 3_000,
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Flaky prime record" }],
+        },
+      },
+    );
+
+    let primeMode: "normal" | "throw_io" | "eof_early" = "normal";
+    let stopNotifications = 0;
+    const started = await createLauncher({
+      maxPrimeBytes: 4096,
+      maxPrimeLineBytes: 1024,
+      onShareStopped: () => {
+        stopNotifications += 1;
+      },
+      primeReadChunk: (fd, buffer, offset, length, position) => {
+        if (primeMode === "throw_io") {
+          throw new Error("Synthetic EIO during priming");
+        }
+        if (primeMode === "eof_early") {
+          return 0;
+        }
+        return readSync(fd, buffer, offset, length, position);
+      },
+    }).start();
+
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+
+    const healthySess = sessions.find((s) => s.agent === "claude" && s.title.includes("claude-healthy-active"));
+    const oversizedSess = sessions.find((s) => s.agent === "codex" && s.title.includes("rollout-oversized-prime"));
+    const longLineSess = sessions.find((s) => s.agent === "codex" && s.title.includes("rollout-long-line-prime"));
+    const flakySess = sessions.find((s) => s.agent === "codex" && s.title.includes("rollout-flaky-prime"));
+    expect(healthySess).toBeDefined();
+    expect(oversizedSess).toBeDefined();
+    expect(longLineSess).toBeDefined();
+    expect(flakySess).toBeDefined();
+    void flakyPath;
+
+    // 1. Start healthy active share A
+    const startHealthyRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: healthySess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startHealthyRes.status).toBe(200);
+    const shareA = (await startHealthyRes.json()) as ActiveShareSummary;
+    expect(shareA.paused).toBe(false);
+    expect(shareA.pauseReason).toBeNull();
+    const guestA = await knockGuest(shareA.localUrl);
+
+    // 2. Replacement from_now targeting oversized transcript B (> maxPrimeBytes) -> 413 transcript_too_large
+    const oversizedRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: oversizedSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(oversizedRes.status).toBe(413);
+    const oversizedErr = (await oversizedRes.json()) as { error: string; code?: string };
+    expect(oversizedErr.code).toBe("transcript_too_large");
+    expect(oversizedErr.code).not.toBe("workspace_drift");
+    expect(oversizedErr.error).not.toContain("workspace_drift");
+
+    // 3. Replacement from_now targeting single-line-too-long transcript C (> maxPrimeLineBytes) -> 413 transcript_too_large
+    const longLineRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: longLineSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(longLineRes.status).toBe(413);
+    const longLineErr = (await longLineRes.json()) as { error: string; code?: string };
+    expect(longLineErr.code).toBe("transcript_too_large");
+    expect(longLineErr.code).not.toBe("workspace_drift");
+
+    // 4. Replacement from_now hitting read failure during priming -> 409 source_unreadable
+    primeMode = "throw_io";
+    const ioErrRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: flakySess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(ioErrRes.status).toBe(409);
+    expect(await ioErrRes.json()).toEqual({ error: "stale_selection", code: "source_unreadable" });
+
+    // 5. Replacement from_now hitting early EOF during priming -> 409 source_shrunk
+    primeMode = "eof_early";
+    const eofRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: flakySess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(eofRes.status).toBe(409);
+    expect(await eofRes.json()).toEqual({ error: "stale_selection", code: "source_shrunk" });
+    primeMode = "normal";
+
+    // Previous active share A MUST remain running, unpaused, and undisposed across all rejected replacements
+    expect(stopNotifications).toBe(0);
+    const activeAfter = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { active: boolean; share?: ActiveShareSummary };
+    expect(activeAfter.active).toBe(true);
+    expect(activeAfter.share?.shareId).toBe(shareA.shareId);
+    expect(activeAfter.share?.paused).toBe(false);
+    expect(activeAfter.share?.pauseReason).toBeNull();
+
+    const guestStatusA = await fetchGuestStatus(shareA.localUrl, guestA);
+    expect(guestStatusA.state).toBe("active");
+
+    // Live events appended to share A's transcript MUST continue flowing to guest A
+    appendFileSync(
+      healthyPath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "healthy-live-after-rejected-replacements",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 500,
+        message: { role: "assistant", content: "Share A still streaming live" },
+      }) + "\n",
+      "utf8",
+    );
+    let eventsA: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      eventsA = await fetchGuestEvents(shareA.localUrl, guestA);
+      return eventsA.some((e) => e.kind === "chat" && e.payload.text === "Share A still streaming live");
+    });
+    expect(eventsA.some((e) => e.kind === "chat" && e.payload.text === "Share A still streaming live")).toBe(true);
   });
 });

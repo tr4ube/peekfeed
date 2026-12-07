@@ -26,9 +26,11 @@ import { isWithin, verifyEventWorkspaceContainment } from "../adapters/drift-gua
 import { parseGenericEventLine } from "../adapters/generic.ts";
 import {
   JsonlFileTailer,
+  JsonlLineTooLongError,
   SourceLostError,
   streamCompleteJsonlLinesFromFd,
   type StreamJsonlOptions,
+  type StreamJsonlResult,
 } from "../adapters/jsonl-tailer.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
@@ -115,6 +117,8 @@ export interface LauncherServerOptions {
   maxPreviewBytes?: number;
   /** Optional override for max from_now priming byte cap (default 128 MiB). */
   maxPrimeBytes?: number;
+  /** Optional override for max from_now priming single-line byte cap (default 16 MiB). */
+  maxPrimeLineBytes?: number;
   /** Optional custom fd chunk reader for from_now priming (defaults to `fs.readSync`). */
   primeReadChunk?: StreamJsonlOptions["readChunk"];
   onShareStarted?: (info: ActiveShareSummary) => void;
@@ -1008,6 +1012,7 @@ export class PeekfeedLauncherServer {
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
   private readonly maxPrimeBytes: number;
+  private readonly maxPrimeLineBytes: number;
 
   private server?: Server;
   private boundPort = 0;
@@ -1065,6 +1070,7 @@ export class PeekfeedLauncherServer {
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
     this.maxPrimeBytes = options.maxPrimeBytes ?? MAX_PRIME_BYTES;
+    this.maxPrimeLineBytes = options.maxPrimeLineBytes ?? MAX_PRIME_LINE_BYTES;
     this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
 
@@ -1700,42 +1706,52 @@ export class PeekfeedLauncherServer {
           } else if (verifiedInfo.size > 0) {
             // Stream complete records through the verified snapshot cutoff to prime parser state
             // (session_meta, turn_context, pending calls/subagents, seq counters) without buffering
-            // the full file in memory. Exceeding maxPrimeBytes or failing to reach the verified
-            // cutoff fails closed (pauses publication) rather than starting with stale context.
+            // the full file in memory. Reject cleanly before commit if priming exceeds size limits
+            // or fails to reach the verified cutoff so any existing healthy share stays live.
             if (verifiedInfo.size > this.maxPrimeBytes) {
-              prepared.paused = true;
-              prepared.pauseReason = "workspace_drift";
-            } else {
-              preCutoffTracker = new PreCutoffPendingTracker(discovered.agent);
-              try {
-                const primed = streamCompleteJsonlLinesFromFd(
-                  openFd,
-                  (trimmed) => {
-                    const primedEvents = recordParser(trimmed);
-                    preCutoffTracker!.observePreCutoffRecord(trimmed, primedEvents);
-                  },
-                  {
-                    maxBytes: verifiedInfo.size,
-                    chunkSize: 64 * 1024,
-                    maxLineBytes: MAX_PRIME_LINE_BYTES,
-                    parseCompleteFinalLine: false,
-                    readChunk: this.options.primeReadChunk,
-                  },
-                );
-                if (primed.eofEarly) {
-                  prepared.paused = true;
-                  prepared.pauseReason = "source_lost";
-                } else {
-                  initialOffset = primed.consumedOffset;
-                  minObservedSize = Math.max(verifiedInfo.size, primed.bytesRead);
-                  if (primed.consumedOffset < verifiedInfo.size) {
-                    crossingCutoffOffset = verifiedInfo.size;
-                  }
-                }
-              } catch {
-                prepared.paused = true;
-                prepared.pauseReason = "workspace_drift";
+              throw new HttpError(
+                413,
+                "Transcript exceeds live priming size limit",
+                "transcript_too_large",
+              );
+            }
+            preCutoffTracker = new PreCutoffPendingTracker(discovered.agent);
+            let primed: StreamJsonlResult;
+            try {
+              primed = streamCompleteJsonlLinesFromFd(
+                openFd,
+                (trimmed) => {
+                  const primedEvents = recordParser(trimmed);
+                  preCutoffTracker!.observePreCutoffRecord(trimmed, primedEvents);
+                },
+                {
+                  maxBytes: verifiedInfo.size,
+                  chunkSize: 64 * 1024,
+                  maxLineBytes: this.maxPrimeLineBytes,
+                  parseCompleteFinalLine: false,
+                  readChunk: this.options.primeReadChunk,
+                },
+              );
+            } catch (err) {
+              if (err instanceof HttpError) {
+                throw err;
               }
+              if (err instanceof JsonlLineTooLongError) {
+                throw new HttpError(
+                  413,
+                  "Transcript line exceeds live priming size limit",
+                  "transcript_too_large",
+                );
+              }
+              throw new HttpError(409, "stale_selection", "source_unreadable");
+            }
+            if (primed.eofEarly) {
+              throw new HttpError(409, "stale_selection", "source_shrunk");
+            }
+            initialOffset = primed.consumedOffset;
+            minObservedSize = Math.max(verifiedInfo.size, primed.bytesRead);
+            if (primed.consumedOffset < verifiedInfo.size) {
+              crossingCutoffOffset = verifiedInfo.size;
             }
           }
         } finally {
