@@ -35,6 +35,7 @@ export const DEFAULT_HOST_FILE = ".peekfeed/host.json";
 export const HOST_META_LOCK_FILE = ".peekfeed/host.lock";
 
 const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
+const DEFAULT_ABANDONED_INCOMPLETE_LOCK_MS = 30_000;
 const MAX_LOCK_BACKOFF_MS = 50;
 const MAX_IMMEDIATE_STALE_RECOVERIES = 8;
 const MAX_RECLAIM_DEPTH = 4;
@@ -53,7 +54,13 @@ export interface HostMetadata {
 
 export interface PublishHostMetadataOptions {
   lockTimeoutMs?: number;
-  /** @deprecated Retained for option compatibility; ownerless/empty lockfiles now fail closed instead of age-based reclamation. */
+  /**
+   * Grace window (in ms) before reclaiming an empty, partial, or unparseable lockfile
+   * (e.g. left behind if a writer crashed mid-create on a filesystem without hard-link support).
+   * Defaults to 30000ms so active writers are never raced while abandoned locks cannot wedge starts forever.
+   */
+  abandonedIncompleteLockMs?: number;
+  /** @deprecated Retained for option compatibility; use `abandonedIncompleteLockMs` for incomplete-lock recovery. */
   staleLockMs?: number;
   /** @internal Test hook invoked after detecting a stale lockfile and before per-inode reclamation. */
   onBeforeStaleReclaim?: (staleLock: { dev: number; ino: number }) => void;
@@ -106,6 +113,10 @@ export interface PublishHostMetadataOptions {
   }) => void;
   /** @internal Test hook to override the current lock process identity (e.g. machineId, pidNamespace, bootId). */
   getLockProcessIdentity?: () => LockProcessIdentity;
+  /** @internal Test hook to override live Linux process start-ticks lookup for PID-reuse checks. */
+  readProcessStartTicks?: (pid: number) => string | undefined;
+  /** @internal Test hook to override current timestamp (ms) for abandoned incomplete lock age checks. */
+  now?: () => number;
   /** @internal Test hook to override platform checks (e.g. testing Linux pidNamespace fail-closed behavior). */
   platformOverride?: NodeJS.Platform;
   /** @internal Test hook to override POSIX uid identity for directory safety checks. */
@@ -174,7 +185,11 @@ type DirectoryValidationOptions = Pick<
 
 type LockIdentityOptions = Pick<
   PublishHostMetadataOptions,
-  "getLockProcessIdentity" | "platformOverride"
+  | "getLockProcessIdentity"
+  | "platformOverride"
+  | "readProcessStartTicks"
+  | "abandonedIncompleteLockMs"
+  | "now"
 >;
 
 type LockCreationHooks = Pick<
@@ -238,6 +253,22 @@ function resolveLockTimeoutMs(lockTimeoutMs: number | undefined): number {
     );
   }
   return lockTimeoutMs;
+}
+
+function resolveAbandonedIncompleteLockMs(abandonedIncompleteLockMs: number | undefined): number {
+  if (abandonedIncompleteLockMs === undefined) {
+    return DEFAULT_ABANDONED_INCOMPLETE_LOCK_MS;
+  }
+  if (
+    typeof abandonedIncompleteLockMs !== "number" ||
+    !Number.isFinite(abandonedIncompleteLockMs) ||
+    abandonedIncompleteLockMs <= 0
+  ) {
+    throw new RangeError(
+      `Invalid abandonedIncompleteLockMs: expected a finite positive number (got ${String(abandonedIncompleteLockMs)})`,
+    );
+  }
+  return abandonedIncompleteLockMs;
 }
 
 function sleepSync(ms: number): void {
@@ -871,6 +902,7 @@ function isLockOwnerProvenDead(
   lock: ParsedLockFilePayload,
   current: LockProcessIdentity,
   platform: NodeJS.Platform = process.platform,
+  readProcessStartTicks?: (pid: number) => string | undefined,
 ): boolean {
   // Cannot prove owner death on a different host.
   if (!current.hostname || lock.hostname !== current.hostname) {
@@ -945,7 +977,9 @@ function isLockOwnerProvenDead(
     return true;
   }
   if (pidState === "alive" && platform === "linux") {
-    const liveStartTicks = readLinuxProcessStartTicks(lock.pid);
+    const liveStartTicks = readProcessStartTicks
+      ? readProcessStartTicks(lock.pid)
+      : readLinuxProcessStartTicks(lock.pid);
     if (
       lock.processStartTicks !== undefined &&
       liveStartTicks !== undefined &&
@@ -2329,6 +2363,10 @@ interface InspectedLockFile {
   pid: number | undefined;
   token: string | undefined;
   isStale: boolean;
+  abandonedIncomplete?: {
+    size: number;
+    mtimeMs: number;
+  };
 }
 
 interface OwnedLockHandle {
@@ -2380,22 +2418,41 @@ function inspectLockFile(
       return null;
     }
     assertValidatedDirectory(validatedDir, aclPass);
-    // Fail closed on empty, ownerless, partial, or unparseable lockfiles: only a complete
-    // parsed payload whose owner is proven dead may ever be treated as stale.
+    // Complete lockfiles are stale ONLY when their recorded owner is proven dead.
+    // Empty, partial, or unparseable lockfiles (e.g. from a crash mid-direct-create on
+    // filesystems without hard-link support) stay protected while younger than the grace
+    // window so active writers are never raced, and become safely reclaimable once abandoned
+    // past `abandonedIncompleteLockMs`.
     const parsed = parseCompleteLockPayload(readLockPayloadSync(fd));
-    const isStale =
-      parsed !== null &&
-      isLockOwnerProvenDead(
+    let isStale = false;
+    let abandonedIncomplete: { size: number; mtimeMs: number } | undefined;
+    if (parsed !== null) {
+      isStale = isLockOwnerProvenDead(
         parsed,
         getEffectiveLockProcessIdentity(identityOptions),
         identityOptions?.platformOverride,
+        identityOptions?.readProcessStartTicks,
       );
+    } else {
+      const currentUid = getCurrentUid(validatedDir.validationOptions);
+      const graceMs = resolveAbandonedIncompleteLockMs(identityOptions?.abandonedIncompleteLockMs);
+      const nowMs = identityOptions?.now ? identityOptions.now() : Date.now();
+      if (
+        (currentUid === undefined || fdStat.uid === currentUid) &&
+        Number.isFinite(fdStat.mtimeMs) &&
+        nowMs - fdStat.mtimeMs >= graceMs
+      ) {
+        isStale = true;
+        abandonedIncomplete = { size: fdStat.size, mtimeMs: fdStat.mtimeMs };
+      }
+    }
     return {
       dev: fdStat.dev,
       ino: fdStat.ino,
       pid: parsed?.pid,
       token: parsed?.token,
       isStale,
+      abandonedIncomplete,
     };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
@@ -2453,18 +2510,36 @@ async function inspectLockFileAsync(
     }
     await assertValidatedDirectoryAsync(validatedDir, aclPass);
     const parsed = parseCompleteLockPayload(readLockPayloadSync(fd));
-    const currentIdentity =
-      parsed !== null ? await getEffectiveLockProcessIdentityAsync(identityOptions) : undefined;
-    const isStale =
-      parsed !== null &&
-      currentIdentity !== undefined &&
-      isLockOwnerProvenDead(parsed, currentIdentity, identityOptions?.platformOverride);
+    let isStale = false;
+    let abandonedIncomplete: { size: number; mtimeMs: number } | undefined;
+    if (parsed !== null) {
+      const currentIdentity = await getEffectiveLockProcessIdentityAsync(identityOptions);
+      isStale = isLockOwnerProvenDead(
+        parsed,
+        currentIdentity,
+        identityOptions?.platformOverride,
+        identityOptions?.readProcessStartTicks,
+      );
+    } else {
+      const currentUid = getCurrentUid(validatedDir.validationOptions);
+      const graceMs = resolveAbandonedIncompleteLockMs(identityOptions?.abandonedIncompleteLockMs);
+      const nowMs = identityOptions?.now ? identityOptions.now() : Date.now();
+      if (
+        (currentUid === undefined || fdStat.uid === currentUid) &&
+        Number.isFinite(fdStat.mtimeMs) &&
+        nowMs - fdStat.mtimeMs >= graceMs
+      ) {
+        isStale = true;
+        abandonedIncomplete = { size: fdStat.size, mtimeMs: fdStat.mtimeMs };
+      }
+    }
     return {
       dev: fdStat.dev,
       ino: fdStat.ino,
       pid: parsed?.pid,
       token: parsed?.token,
       isStale,
+      abandonedIncomplete,
     };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
@@ -2736,6 +2811,7 @@ function tryCreateOwnedLockFileDirect(
   assertValidatedDirectory(validatedDir, aclPass);
   const lockToken = randomBytes(16).toString("hex");
   const identity = getEffectiveLockProcessIdentity(hooks);
+  const payload = buildLockPayloadBuffer(lockToken, identity);
   let fd: number | undefined;
   try {
     fd = openSync(
@@ -2770,7 +2846,6 @@ function tryCreateOwnedLockFileDirect(
       hooks.onAfterLockFileCreate({ lockPath, dev: lockDev, ino: lockIno });
       aclPass?.invalidate();
     }
-    const payload = buildLockPayloadBuffer(lockToken, identity);
     writeAllSync(fd, payload, "host metadata lockfile");
     fchmodSync(fd, 0o600);
     written = true;
@@ -2843,6 +2918,7 @@ async function tryCreateOwnedLockFileDirectAsync(
   await assertValidatedDirectoryAsync(validatedDir, aclPass);
   const lockToken = randomBytes(16).toString("hex");
   const identity = await getEffectiveLockProcessIdentityAsync(hooks);
+  const payload = buildLockPayloadBuffer(lockToken, identity);
   assertValidatedDirectoryStatOnly(validatedDir);
   let fd: number | undefined;
   try {
@@ -2878,7 +2954,6 @@ async function tryCreateOwnedLockFileDirectAsync(
       hooks.onAfterLockFileCreate({ lockPath, dev: lockDev, ino: lockIno });
       aclPass?.invalidate();
     }
-    const payload = buildLockPayloadBuffer(lockToken, identity);
     writeAllSync(fd, payload, "host metadata lockfile");
     fchmodSync(fd, 0o600);
     written = true;
@@ -3293,15 +3368,23 @@ async function tryCreateOwnedLockFileAsync(
 }
 
 type ReclaimLockHooks = Pick<
-  LockCreationHooks,
-  "simulateLinkErrorCode" | "getLockProcessIdentity" | "platformOverride"
+  PublishHostMetadataOptions,
+  | "simulateLinkErrorCode"
+  | "getLockProcessIdentity"
+  | "platformOverride"
+  | "readProcessStartTicks"
+  | "abandonedIncompleteLockMs"
+  | "now"
 >;
 
 function extractReclaimHooks(options?: PublishHostMetadataOptions): ReclaimLockHooks | undefined {
   if (
     !options?.simulateLinkErrorCode &&
     !options?.getLockProcessIdentity &&
-    !options?.platformOverride
+    !options?.platformOverride &&
+    !options?.readProcessStartTicks &&
+    options?.abandonedIncompleteLockMs === undefined &&
+    !options?.now
   ) {
     return undefined;
   }
@@ -3309,6 +3392,9 @@ function extractReclaimHooks(options?: PublishHostMetadataOptions): ReclaimLockH
     simulateLinkErrorCode: options.simulateLinkErrorCode,
     getLockProcessIdentity: options.getLockProcessIdentity,
     platformOverride: options.platformOverride,
+    readProcessStartTicks: options.readProcessStartTicks,
+    abandonedIncompleteLockMs: options.abandonedIncompleteLockMs,
+    now: options.now,
   };
 }
 
@@ -3322,9 +3408,14 @@ function tryReclaimStaleLockFile(
   aclPass?: DirectoryAclCheckPass,
 ): boolean {
   assertValidatedDirectory(validatedDir, aclPass);
-  // Never reclaim an empty/ownerless/unparseable lockfile: only a complete parsed payload
-  // whose owner is proven dead may be unlinked.
-  if (!stale.isStale || stale.pid === undefined || stale.token === undefined) {
+  const isCompleteStale =
+    stale.isStale && stale.pid !== undefined && stale.token !== undefined;
+  const isAbandonedIncompleteStale =
+    stale.isStale &&
+    stale.pid === undefined &&
+    stale.token === undefined &&
+    stale.abandonedIncomplete !== undefined;
+  if (!isCompleteStale && !isAbandonedIncompleteStale) {
     return false;
   }
   const reclaimLockPath = `${baseLockPath}.reclaim.${stale.dev}.${stale.ino}`;
@@ -3368,21 +3459,34 @@ function tryReclaimStaleLockFile(
       hooks,
       aclPass,
     );
-    if (
-      !current ||
-      !current.isStale ||
-      current.pid !== stale.pid ||
-      !tokensMatch(current.token, stale.token)
+    if (!current || !current.isStale) {
+      return false;
+    }
+    if (isCompleteStale) {
+      if (current.pid !== stale.pid || !tokensMatch(current.token, stale.token)) {
+        return false;
+      }
+    } else if (
+      current.pid !== undefined ||
+      current.token !== undefined ||
+      !current.abandonedIncomplete ||
+      current.abandonedIncomplete.size !== stale.abandonedIncomplete!.size ||
+      current.abandonedIncomplete.mtimeMs !== stale.abandonedIncomplete!.mtimeMs
     ) {
       return false;
     }
     assertValidatedDirectory(validatedDir, aclPass);
     const reStat = lstatSync(targetLockPath);
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
     if (
       reStat.isSymbolicLink() ||
       !reStat.isFile() ||
       reStat.dev !== stale.dev ||
-      reStat.ino !== stale.ino
+      reStat.ino !== stale.ino ||
+      (isAbandonedIncompleteStale &&
+        ((currentUid !== undefined && reStat.uid !== currentUid) ||
+          reStat.size !== stale.abandonedIncomplete!.size ||
+          reStat.mtimeMs !== stale.abandonedIncomplete!.mtimeMs))
     ) {
       return false;
     }
@@ -3408,7 +3512,14 @@ async function tryReclaimStaleLockFileAsync(
   aclPass?: DirectoryAclCheckPass,
 ): Promise<boolean> {
   await assertValidatedDirectoryAsync(validatedDir, aclPass);
-  if (!stale.isStale || stale.pid === undefined || stale.token === undefined) {
+  const isCompleteStale =
+    stale.isStale && stale.pid !== undefined && stale.token !== undefined;
+  const isAbandonedIncompleteStale =
+    stale.isStale &&
+    stale.pid === undefined &&
+    stale.token === undefined &&
+    stale.abandonedIncomplete !== undefined;
+  if (!isCompleteStale && !isAbandonedIncompleteStale) {
     return false;
   }
   const reclaimLockPath = `${baseLockPath}.reclaim.${stale.dev}.${stale.ino}`;
@@ -3455,22 +3566,35 @@ async function tryReclaimStaleLockFileAsync(
       hooks,
       aclPass,
     );
-    if (
-      !current ||
-      !current.isStale ||
-      current.pid !== stale.pid ||
-      !tokensMatch(current.token, stale.token)
+    if (!current || !current.isStale) {
+      return false;
+    }
+    if (isCompleteStale) {
+      if (current.pid !== stale.pid || !tokensMatch(current.token, stale.token)) {
+        return false;
+      }
+    } else if (
+      current.pid !== undefined ||
+      current.token !== undefined ||
+      !current.abandonedIncomplete ||
+      current.abandonedIncomplete.size !== stale.abandonedIncomplete!.size ||
+      current.abandonedIncomplete.mtimeMs !== stale.abandonedIncomplete!.mtimeMs
     ) {
       return false;
     }
     await assertValidatedDirectoryAsync(validatedDir, aclPass);
     assertValidatedDirectoryStatOnly(validatedDir);
     const reStat = lstatSync(targetLockPath);
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
     if (
       reStat.isSymbolicLink() ||
       !reStat.isFile() ||
       reStat.dev !== stale.dev ||
-      reStat.ino !== stale.ino
+      reStat.ino !== stale.ino ||
+      (isAbandonedIncompleteStale &&
+        ((currentUid !== undefined && reStat.uid !== currentUid) ||
+          reStat.size !== stale.abandonedIncomplete!.size ||
+          reStat.mtimeMs !== stale.abandonedIncomplete!.mtimeMs))
     ) {
       return false;
     }
@@ -3557,6 +3681,7 @@ function acquireHostMetadataLock(
 ): () => void {
   const lockPath = resolve(validatedDir.path, "host.lock");
   const timeoutMs = resolveLockTimeoutMs(options?.lockTimeoutMs);
+  resolveAbandonedIncompleteLockMs(options?.abandonedIncompleteLockMs);
   const startedAt = Date.now();
   let backoffMs = 5;
   let staleRecoveries = 0;
@@ -3599,6 +3724,7 @@ async function acquireHostMetadataLockAsync(
 ): Promise<() => Promise<void>> {
   const lockPath = resolve(validatedDir.path, "host.lock");
   const timeoutMs = resolveLockTimeoutMs(options?.lockTimeoutMs);
+  resolveAbandonedIncompleteLockMs(options?.abandonedIncompleteLockMs);
   const startedAt = Date.now();
   let backoffMs = 5;
   let staleRecoveries = 0;
@@ -3713,6 +3839,7 @@ function stageHostMetadata(
         `Refusing host metadata operation: unsafe staging directory permissions: ${temporaryDirectory}`,
       );
     }
+    stageDirIdentity = { dev: stageDirStat.dev, ino: stageDirStat.ino };
     if (platform === "win32") {
       windowsAcl!.enforcePrivateAcl(temporaryDirectory, { isDirectory: true });
       windowsAcl!.verifyPrivateAcl(temporaryDirectory, { isDirectory: true });
@@ -3728,7 +3855,6 @@ function stageHostMetadata(
         );
       }
     }
-    stageDirIdentity = { dev: stageDirStat.dev, ino: stageDirStat.ino };
     temporaryFile = resolve(temporaryDirectory, "host.json");
     const payload = Buffer.from(`${JSON.stringify(metadata)}\n`, "utf8");
     assertValidatedDirectory(validatedDir, aclPass);
@@ -3862,6 +3988,7 @@ async function stageHostMetadataAsync(
         `Refusing host metadata operation: unsafe staging directory permissions: ${temporaryDirectory}`,
       );
     }
+    stageDirIdentity = { dev: stageDirStat.dev, ino: stageDirStat.ino };
     if (platform === "win32") {
       windowsAcl!.enforcePrivateAcl(temporaryDirectory, { isDirectory: true });
       windowsAcl!.verifyPrivateAcl(temporaryDirectory, { isDirectory: true });
@@ -3877,7 +4004,6 @@ async function stageHostMetadataAsync(
         );
       }
     }
-    stageDirIdentity = { dev: stageDirStat.dev, ino: stageDirStat.ino };
     temporaryFile = resolve(temporaryDirectory, "host.json");
     const payload = Buffer.from(`${JSON.stringify(metadata)}\n`, "utf8");
     await assertValidatedDirectoryAsync(validatedDir, aclPass);

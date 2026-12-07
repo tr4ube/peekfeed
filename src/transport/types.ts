@@ -13,5 +13,5 @@ export interface TransportHandle {
  */
 export interface StreamTransportAdapter {
   readonly mode: TransportMode;
-  start(options: { localPort: number; streamId: string }): Promise<TransportHandle>;
+  start(options: { localPort: number; streamId: string; signal?: AbortSignal }): Promise<TransportHandle>;
 }

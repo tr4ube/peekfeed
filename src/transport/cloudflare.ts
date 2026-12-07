@@ -9,16 +9,19 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
   type Stats,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { normalizeNewlyCreatedPrivateDirectory } from "../server/host-meta.ts";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+const ALLOWED_LEGACY_INSTALL_DIR_MODES = new Set([0o755, 0o750]);
 
 export interface CloudflareTunnelOptions {
   /** Explicit path to cloudflared binary. Falls back to `.peekfeed/bin/cloudflared` and `PATH`. */
@@ -43,16 +46,159 @@ export function getLocalCloudflaredPath(workspaceDir = process.cwd()): string {
   return resolve(workspaceDir, ".peekfeed", "bin", `cloudflared${ext}`);
 }
 
-function resolveCloudflaredBinaryOnPath(): string | undefined {
+interface RejectedWorkspaceBinMatcher {
+  matches(candidatePath: string): boolean;
+}
+
+function normalizePathKey(filePath: string): string {
+  return process.platform === "win32" ? filePath.toLowerCase() : filePath;
+}
+
+function tryRealpath(filePath: string): string | undefined {
+  try {
+    return realpathSync.native(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+function tryLstat(filePath: string): Stats | undefined {
+  try {
+    return lstatSync(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+function tryStat(filePath: string): Stats | undefined {
+  try {
+    return statSync(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+function sameFileId(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/**
+ * Builds a matcher identifying any `PATH` candidate that refers to (or resolves into)
+ * a workspace `.peekfeed/bin/cloudflared` location that failed safety validation, while
+ * still allowing independent legitimate `cloudflared` installations elsewhere on `PATH`.
+ */
+function buildRejectedWorkspaceBinMatcher(
+  workspaceDir: string | undefined,
+  localBin: string,
+): RejectedWorkspaceBinMatcher {
+  const wsDir = resolve(workspaceDir ?? process.cwd());
+  const peekfeedDir = resolve(wsDir, ".peekfeed");
+  const binDir = resolve(peekfeedDir, "bin");
+  const resolvedLocalBin = resolve(localBin);
+  const binName = basename(resolvedLocalBin);
+
+  const rejectedPaths = new Set<string>([normalizePathKey(resolvedLocalBin)]);
+  const canonicalWsDir = tryRealpath(wsDir);
+  if (canonicalWsDir) {
+    rejectedPaths.add(normalizePathKey(resolve(canonicalWsDir, ".peekfeed", "bin", binName)));
+  }
+
+  const peekfeedLstat = tryLstat(peekfeedDir);
+  const binDirLstat = tryLstat(binDir);
+  const localBinLstat = tryLstat(resolvedLocalBin);
+  const peekfeedIsSymlink = peekfeedLstat?.isSymbolicLink() === true;
+  const binDirIsSymlink = binDirLstat?.isSymbolicLink() === true;
+  const localBinIsSymlink = localBinLstat?.isSymbolicLink() === true;
+
+  // Only match by canonical realpath when `.peekfeed` and `.peekfeed/bin` are real directories
+  // (not symlinks pointing at an independent system bin dir such as `/usr/local/bin`).
+  const rejectedBinDirReal =
+    !peekfeedIsSymlink && !binDirIsSymlink ? tryRealpath(binDir) : undefined;
+  const rejectedBinDirRealKey = rejectedBinDirReal ? normalizePathKey(rejectedBinDirReal) : undefined;
+  const rejectedLocalBinReal =
+    !peekfeedIsSymlink && !binDirIsSymlink && !localBinIsSymlink
+      ? tryRealpath(resolvedLocalBin)
+      : undefined;
+  const rejectedLocalBinRealKey = rejectedLocalBinReal
+    ? normalizePathKey(rejectedLocalBinReal)
+    : undefined;
+  const rejectedLocalBinFile =
+    !peekfeedIsSymlink && !binDirIsSymlink && localBinLstat !== undefined
+      ? { stat: localBinLstat, isSymlink: localBinIsSymlink }
+      : undefined;
+
+  return {
+    matches(candidatePath: string): boolean {
+      const resolvedCandidate = resolve(candidatePath);
+      if (rejectedPaths.has(normalizePathKey(resolvedCandidate))) {
+        return true;
+      }
+
+      const candDir = dirname(resolvedCandidate);
+      const candParentDir = dirname(candDir);
+
+      if (binDirLstat) {
+        const candDirLstat = tryLstat(candDir);
+        if (candDirLstat && sameFileId(candDirLstat, binDirLstat)) {
+          return true;
+        }
+      }
+
+      if (peekfeedLstat) {
+        const candParentLstat = tryLstat(candParentDir);
+        if (candParentLstat && sameFileId(candParentLstat, peekfeedLstat)) {
+          return true;
+        }
+      }
+
+      if (rejectedBinDirRealKey) {
+        const candDirReal = tryRealpath(candDir);
+        if (candDirReal && normalizePathKey(candDirReal) === rejectedBinDirRealKey) {
+          return true;
+        }
+      }
+
+      if (rejectedLocalBinRealKey) {
+        const candReal = tryRealpath(resolvedCandidate);
+        if (candReal && normalizePathKey(candReal) === rejectedLocalBinRealKey) {
+          return true;
+        }
+      }
+
+      if (rejectedLocalBinFile) {
+        const candLstat = tryLstat(resolvedCandidate);
+        if (candLstat && sameFileId(candLstat, rejectedLocalBinFile.stat)) {
+          return true;
+        }
+        if (!rejectedLocalBinFile.isSymlink) {
+          const candStat = tryStat(resolvedCandidate);
+          if (candStat && sameFileId(candStat, rejectedLocalBinFile.stat)) {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    },
+  };
+}
+
+function resolveCloudflaredBinaryOnPath(
+  rejectedWorkspaceBin?: RejectedWorkspaceBinMatcher,
+): string | undefined {
   const pathEnv = process.env.PATH ?? "";
   const sep = process.platform === "win32" ? ";" : ":";
   const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
   for (const dir of pathEnv.split(sep)) {
     if (!dir) continue;
     const candidate = join(dir, binName);
-    if (existsSync(candidate)) {
-      return candidate;
+    if (!existsSync(candidate)) {
+      continue;
     }
+    if (rejectedWorkspaceBin?.matches(candidate)) {
+      continue;
+    }
+    return candidate;
   }
   return undefined;
 }
@@ -66,16 +212,19 @@ export function resolveCloudflaredBinary(options: {
   }
 
   const localBin = getLocalCloudflaredPath(options.workspaceDir);
+  let rejectedWorkspaceBin: RejectedWorkspaceBinMatcher | undefined;
   if (hasExistingPathEntryQuiet(localBin)) {
     try {
       validateExistingWorkspaceCloudflaredBinary(options.workspaceDir, localBin);
       return localBin;
     } catch {
-      // Never return an unsafe or symlinked workspace binary; fall back to PATH if available.
+      // Never return an unsafe or symlinked workspace binary, even if `.peekfeed/bin`
+      // is also on PATH; fall back only to an independent installation on PATH.
+      rejectedWorkspaceBin = buildRejectedWorkspaceBinMatcher(options.workspaceDir, localBin);
     }
   }
 
-  return resolveCloudflaredBinaryOnPath();
+  return resolveCloudflaredBinaryOnPath(rejectedWorkspaceBin);
 }
 
 export function getCloudflaredDownloadUrl(
@@ -149,10 +298,11 @@ function assertSafePrivateInstallDirectory(
 }
 
 /**
- * Safely tightens a pre-existing legacy `.peekfeed` / `.peekfeed/bin` directory (e.g. `0755`
- * created by an earlier installer under default umask `022`) to strict `0700` in place via
- * `O_DIRECTORY | O_NOFOLLOW` + `fchmod(fd, 0o700)`. Fails closed without modifying permissions
- * on symlinks, non-directories, foreign ownership, or group/world-writable (`0o022`) directories.
+ * Safely tightens a pre-existing legacy `.peekfeed` / `.peekfeed/bin` directory (strictly exact
+ * `0755` or `0750` created by an earlier installer under default umask `022`/`027`) to strict
+ * `0700` in place via `O_DIRECTORY | O_NOFOLLOW` + `fchmod(fd, 0o700)`. Fails closed without
+ * modifying permissions on symlinks, non-directories, foreign ownership, group/world-writable
+ * (`0o022`) directories, read-only directories (e.g. `0555`/`0500`), or special mode bits.
  */
 function migrateLegacyPrivateInstallDirectory(
   dirPath: string,
@@ -168,13 +318,18 @@ function migrateLegacyPrivateInstallDirectory(
     );
   }
   const initialMode = initialStat.mode & 0o7777;
+  if (initialMode === 0o700) {
+    return initialStat;
+  }
   if ((initialMode & 0o022) !== 0) {
     throw new Error(
       `Refusing to install cloudflared into group- or world-writable directory without strict 0700 permissions (got 0${initialMode.toString(8)}): ${dirPath}. Restrict permissions manually with chmod 0700.`,
     );
   }
-  if (initialMode === 0o700) {
-    return initialStat;
+  if (!ALLOWED_LEGACY_INSTALL_DIR_MODES.has(initialMode)) {
+    throw new Error(
+      `Refusing to install cloudflared into directory without strict 0700 or legacy 0755/0750 permissions (got 0${initialMode.toString(8)}): ${dirPath}`,
+    );
   }
 
   let fd: number | undefined;
@@ -212,8 +367,15 @@ function migrateLegacyPrivateInstallDirectory(
         `Refusing to install cloudflared into group- or world-writable directory without strict 0700 permissions (got 0${fdMode.toString(8)}): ${dirPath}. Restrict permissions manually with chmod 0700.`,
       );
     }
+    if (fdMode !== 0o700 && !ALLOWED_LEGACY_INSTALL_DIR_MODES.has(fdMode)) {
+      throw new Error(
+        `Refusing to install cloudflared into directory without strict 0700 or legacy 0755/0750 permissions (got 0${fdMode.toString(8)}): ${dirPath}`,
+      );
+    }
 
-    fchmodSync(fd, 0o700);
+    if (fdMode !== 0o700) {
+      fchmodSync(fd, 0o700);
+    }
 
     const postFdStat = fstatSync(fd);
     if (
@@ -715,32 +877,53 @@ export function extractTryCloudflareUrl(output: string): string | undefined {
   return match?.[0];
 }
 
+function destroyChildStdio(child: ChildProcess): void {
+  for (const stream of [child.stdout, child.stderr, child.stdin]) {
+    try {
+      stream?.destroy();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function terminateChild(child: ChildProcess): Promise<void> {
   return new Promise((resolveDone) => {
-    if (child.exitCode !== null || child.killed) {
+    let settled = false;
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
+    let killWaitTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      if (forceTimer !== undefined) clearTimeout(forceTimer);
+      if (killWaitTimer !== undefined) clearTimeout(killWaitTimer);
+      destroyChildStdio(child);
       resolveDone();
+    };
+
+    if (child.exitCode !== null || Boolean(child.signalCode)) {
+      done();
       return;
     }
 
-    const forceTimer = setTimeout(() => {
+    child.once("exit", done);
+    child.once("close", done);
+
+    forceTimer = setTimeout(() => {
       try {
         child.kill("SIGKILL");
       } catch {
-        // ignore
+        done();
+        return;
       }
-      resolveDone();
+      killWaitTimer = setTimeout(done, 1000);
     }, 2500);
-
-    child.once("exit", () => {
-      clearTimeout(forceTimer);
-      resolveDone();
-    });
 
     try {
       child.kill("SIGTERM");
     } catch {
-      clearTimeout(forceTimer);
-      resolveDone();
+      done();
     }
   });
 }
@@ -757,7 +940,15 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     this.options = options;
   }
 
-  async start(params: { localPort: number; streamId: string; expectedLocalPort?: number }): Promise<TransportHandle> {
+  async start(params: {
+    localPort: number;
+    streamId: string;
+    expectedLocalPort?: number;
+    signal?: AbortSignal;
+  }): Promise<TransportHandle> {
+    if (params.signal?.aborted) {
+      throw new Error("Cloudflare tunnel startup aborted");
+    }
     const expectedPort = this.options.expectedLocalPort ?? params.expectedLocalPort;
     if (expectedPort !== undefined && params.localPort !== expectedPort) {
       throw new Error(
@@ -789,19 +980,38 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
+    let stopPromise: Promise<void> | undefined;
+    const stopChild = () => (stopPromise ??= terminateChild(child));
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let capturedLogs = "";
 
+      const onAbort = () => {
+        finish(new Error("Cloudflare tunnel startup aborted"));
+      };
+
       const finish = (err: Error | null, url?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        params.signal?.removeEventListener("abort", onAbort);
+        child.stdout?.off("data", onChunk);
+        child.stderr?.off("data", onChunk);
         if (err) {
-          void terminateChild(child);
-          rejectUrl(err);
+          // Await child termination BEFORE rejecting so callers (e.g. SIGTERM shutdown)
+          // never exit while the spawned tunnel process is still running.
+          void stopChild().then(
+            () => rejectUrl(err),
+            () => rejectUrl(err),
+          );
+        } else if (params.signal?.aborted) {
+          const abortErr = new Error("Cloudflare tunnel startup aborted");
+          void stopChild().then(
+            () => rejectUrl(abortErr),
+            () => rejectUrl(abortErr),
+          );
         } else {
           resolveUrl(url!);
         }
@@ -836,17 +1046,20 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           ),
         );
       });
+
+      if (params.signal) {
+        if (params.signal.aborted) {
+          onAbort();
+        } else {
+          params.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
     });
 
-    let closed = false;
     return {
       mode: "local_tunnel",
       publicUrl,
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        await terminateChild(child);
-      },
+      close: () => stopChild(),
     };
   }
 }

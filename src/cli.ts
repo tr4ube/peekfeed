@@ -572,8 +572,9 @@ export async function runShare(
   let expiryWatcher: ReturnType<typeof setInterval> | undefined;
   let shuttingDown = false;
   let shutdownPromise: Promise<void> | undefined;
+  let inFlightTunnelStart: Promise<TransportHandle> | undefined;
   let inFlightPublish: Promise<unknown> | undefined;
-  const publishAbortController = new AbortController();
+  const shutdownAbortController = new AbortController();
 
   const cleanupResources = async () => {
     guestSidecar.stopAndTerminate("stream_stopped");
@@ -591,17 +592,25 @@ export async function runShare(
   const shutdown = () => {
     if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
-    publishAbortController.abort();
+    shutdownAbortController.abort();
     shutdownPromise = (async () => {
       if (expiryWatcher) {
         clearInterval(expiryWatcher);
         expiryWatcher = undefined;
       }
       stopTui?.();
+      // Wait for any in-flight tunnel startup to cancel and terminate its child process
+      // (or capture a handle that just finished starting so cleanupResources closes it).
+      const settledTunnel = await inFlightTunnelStart?.catch(() => undefined);
+      if (settledTunnel && !transportHandle) {
+        transportHandle = settledTunnel;
+      }
       // Wait for any in-flight host.json publication to either abort before rename
       // or finish post-rename lock release & staging cleanup before removing host.json.
       await inFlightPublish?.catch(() => undefined);
       await cleanupResources();
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
       exitFn(0);
     })();
     return shutdownPromise;
@@ -616,28 +625,47 @@ export async function runShare(
   try {
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
-      transportHandle = await adapter.start({ localPort: guestStarted.port, streamId: session.id });
+      const tunnelStartPromise = adapter.start({
+        localPort: guestStarted.port,
+        streamId: session.id,
+        signal: shutdownAbortController.signal,
+      });
+      inFlightTunnelStart = tunnelStartPromise;
+      try {
+        transportHandle = await tunnelStartPromise;
+      } finally {
+        inFlightTunnelStart = undefined;
+      }
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
       // Never auto-execute cloudflared from an untrusted target --workspace directory.
       if (!explicitTunnelBin) {
         const existingBinary = resolveCloudflaredBinary({ workspaceDir: tunnelWorkspaceDir });
-        if (!existingBinary && installTunnel) {
+        if (!existingBinary && installTunnel && !shuttingDown) {
           await ensureCloudflaredBinary({
             workspaceDir: tunnelWorkspaceDir,
             onLog: (m) => console.error(sanitizeTerminalText(m)),
           });
         }
       }
-      const adapter = new CloudflareTunnelAdapter({
-        ...(explicitTunnelBin ? { binaryPath: explicitTunnelBin } : {}),
-        workspaceDir: tunnelWorkspaceDir,
-        expectedLocalPort: guestStarted.port,
-      });
-      transportHandle = await adapter.start({
-        localPort: guestStarted.port,
-        streamId: session.id,
-        expectedLocalPort: guestStarted.port,
-      });
+      if (!shuttingDown) {
+        const adapter = new CloudflareTunnelAdapter({
+          ...(explicitTunnelBin ? { binaryPath: explicitTunnelBin } : {}),
+          workspaceDir: tunnelWorkspaceDir,
+          expectedLocalPort: guestStarted.port,
+        });
+        const tunnelStartPromise = adapter.start({
+          localPort: guestStarted.port,
+          streamId: session.id,
+          expectedLocalPort: guestStarted.port,
+          signal: shutdownAbortController.signal,
+        });
+        inFlightTunnelStart = tunnelStartPromise;
+        try {
+          transportHandle = await tunnelStartPromise;
+        } finally {
+          inFlightTunnelStart = undefined;
+        }
+      }
     } else if (tunnelMode !== "none") {
       throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
     }
@@ -753,7 +781,7 @@ export async function runShare(
       workspaceDir,
       {
         ...extraPublishOpts,
-        signal: publishAbortController.signal,
+        signal: shutdownAbortController.signal,
         assertCanPublishMetadata: () => {
           extraPublishOpts?.assertCanPublishMetadata?.();
           if (shuttingDown) {

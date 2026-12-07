@@ -193,7 +193,14 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     this.options = options;
   }
 
-  async start(params: { localPort: number; streamId: string }): Promise<TransportHandle> {
+  async start(params: {
+    localPort: number;
+    streamId: string;
+    signal?: AbortSignal;
+  }): Promise<TransportHandle> {
+    if (params.signal?.aborted) {
+      throw new Error("Tunnel command startup aborted");
+    }
     const command = this.options.commandTemplate
       .replaceAll("{port}", String(params.localPort))
       .replaceAll("{streamId}", params.streamId);
@@ -222,15 +229,29 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       let settled = false;
       let logs = "";
 
+      const onAbort = () => {
+        finish(new Error("Tunnel command startup aborted"));
+      };
+
       const finish = (err: Error | null, url?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        params.signal?.removeEventListener("abort", onAbort);
+        child.stdout?.off("data", onData);
+        child.stderr?.off("data", onData);
         if (err) {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
           void stopProcess(child, groupKnownGone).then(
             () => rejectUrl(err),
             (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
+          );
+        } else if (params.signal?.aborted) {
+          const abortErr = new Error("Tunnel command startup aborted");
+          void stopProcess(child, groupKnownGone).then(
+            () => rejectUrl(abortErr),
+            (teardownErr) =>
+              rejectUrl(new Error(`${abortErr.message}\n${(teardownErr as Error).message}`)),
           );
         } else {
           resolveUrl(url!);
@@ -256,6 +277,14 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       child.once("exit", (code) => {
         finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
       });
+
+      if (params.signal) {
+        if (params.signal.aborted) {
+          onAbort();
+        } else {
+          params.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
     });
 
     let closePromise: Promise<void> | undefined;
