@@ -1,6 +1,7 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+  accessSync,
   closeSync,
   constants,
   existsSync,
@@ -561,6 +562,22 @@ function buildRejectedWorkspaceBinMatcher(
   };
 }
 
+function isExecutableCandidate(candidatePath: string, platform: NodeJS.Platform): boolean {
+  if (platform === "win32" || process.platform === "win32") {
+    return true;
+  }
+  try {
+    const st = statSync(candidatePath);
+    if (!st.isFile() || (st.mode & 0o111) === 0) {
+      return false;
+    }
+    accessSync(candidatePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveCloudflaredBinaryOnPath(
   rejectedWorkspaceBin?: RejectedWorkspaceBinMatcher,
   platform: NodeJS.Platform = process.platform,
@@ -573,7 +590,11 @@ function resolveCloudflaredBinaryOnPath(
     const rawCandidate = buildRawAbsolutePathCandidate(dir, binName, platform);
     if (!rawCandidate) continue;
     const walked = walkAbsolutePathCandidate(rawCandidate, platform, rejectedWorkspaceBin);
-    if (walked.status === "ok" && walked.resolvedPath) {
+    if (
+      walked.status === "ok" &&
+      walked.resolvedPath &&
+      isExecutableCandidate(walked.resolvedPath, platform)
+    ) {
       return walked.resolvedPath;
     }
   }
@@ -1176,6 +1197,20 @@ function assertSafeExistingWorkspaceBinary(
     throw new Error(
       `Refusing to use workspace cloudflared binary with special mode bits (mode 0${mode.toString(8)}): ${binPath}`,
     );
+  }
+  if (process.platform !== "win32") {
+    if ((mode & 0o111) === 0) {
+      throw new Error(
+        `Refusing to use non-executable workspace cloudflared binary (mode 0${mode.toString(8)}): ${binPath}`,
+      );
+    }
+    try {
+      accessSync(binPath, constants.X_OK);
+    } catch (err) {
+      throw new Error(
+        `Refusing to use non-executable workspace cloudflared binary (${(err as NodeJS.ErrnoException)?.code ?? "EACCES"}): ${binPath}`,
+      );
+    }
   }
   if (platform === "darwin") {
     verifyDarwinCloudflaredPathAcl(

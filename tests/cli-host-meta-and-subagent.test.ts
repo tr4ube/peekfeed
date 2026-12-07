@@ -40,7 +40,7 @@ import {
   type HostMetadata,
   type LockProcessIdentity,
 } from "../src/server/host-meta.ts";
-import { writeLauncherControlFile } from "../src/server/control-file.ts";
+import { verifyWindowsPrivateAcl, writeLauncherControlFile } from "../src/server/control-file.ts";
 import { PeekfeedLauncherServer, type ActiveShareSummary } from "../src/server/launcher.ts";
 import {
   CloudflareTunnelAdapter,
@@ -61,6 +61,14 @@ function makeTempDir(prefix: string): string {
 
 function canonicalLockPath(filePath: string): string {
   return resolve(realpathSync.native(dirname(filePath)), basename(filePath));
+}
+
+function expectPrivateFilePermissions(filePath: string): void {
+  if (process.platform === "win32") {
+    expect(() => verifyWindowsPrivateAcl(filePath, { isDirectory: false })).not.toThrow();
+  } else {
+    expect(statSync(filePath).mode & 0o777).toBe(0o600);
+  }
 }
 
 const SYNTHETIC_LOCK_IDENTITY_BASE: Omit<LockProcessIdentity, "pid"> = {
@@ -316,7 +324,7 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
       expect(resolve(cwdDir, startup.hostMetaPath)).toBe(wsHostFile);
       expect(existsSync(wsHostFile)).toBe(true);
       expect(existsSync(cwdHostFile)).toBe(false);
-      expect(statSync(wsHostFile).mode & 0o777).toBe(0o600);
+      expectPrivateFilePermissions(wsHostFile);
 
       const meta = JSON.parse(readFileSync(resolve(cwdDir, startup.hostMetaPath), "utf8"));
       expect(meta.localUrl).toBe(startup.localUrl);
@@ -767,7 +775,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       const cleanup = publishHostMetadata(sampleMeta("dummy-token-basic"), dir);
       const hostMetaPath = resolve(dir, ".peekfeed/host.json");
       expect(existsSync(hostMetaPath)).toBe(true);
-      expect(statSync(hostMetaPath).mode & 0o777).toBe(0o600);
+      expectPrivateFilePermissions(hostMetaPath);
       expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe("dummy-token-basic");
 
       cleanup();
@@ -1422,7 +1430,9 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
             expect(canonicalLockPath(hookLockPath)).toBe(canonicalLockPath(lockPath));
             expect(existsSync(lockPath)).toBe(false);
             expect(existsSync(stagingPath)).toBe(true);
-            expect(statSync(stagingPath).mode & 0o777).toBe(0o600);
+            if (process.platform !== "win32") {
+              expect(statSync(stagingPath).mode & 0o777).toBe(0o600);
+            }
             const stagedPayload = JSON.parse(readFileSync(stagingPath, "utf8")) as {
               pid?: number;
               token?: string;
@@ -1618,7 +1628,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
           `dummy-token-fallback-${code}`,
         );
-        expect(statSync(hostMetaPath).mode & 0o777).toBe(0o600);
+        expectPrivateFilePermissions(hostMetaPath);
         expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
         cleanup();
         expect(readdirSync(peekfeedDir)).toEqual([]);
@@ -9775,10 +9785,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }
   });
 
-  test("Astra re-review Finding 2 (Windows): CommandTunnelAdapter rejects failed taskkill with TunnelTerminationError without calling child.kill() even if leader would exit", async () => {
-    // 1. Direct terminate() check: taskkill fails while shell leader is alive; child.kill() is
-    //    instrumented to exit the leader if called. Teardown MUST reject with TunnelTerminationError
-    //    and MUST NOT call child.kill(), keeping the leader tree intact for a subsequent retry.
+  test("Astra re-review Finding 2 (Windows): CommandTunnelAdapter uses retained Windows Job Object handle (zero numeric PID targeting) and retries cleanly without child.kill()", async () => {
+    // 1. Direct terminate() check: retained Windows Job Object fails transiently twice; child.kill()
+    //    is instrumented to exit if called. Teardown MUST reject with TunnelTerminationError, MUST NOT
+    //    call child.kill(), and retry succeeds via the retained Job Object handle.
     const child1 = new EventEmitter() as ChildProcess;
     let exitCode1: number | null = null;
     let childKillCalls1 = 0;
@@ -9792,46 +9802,45 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       return true;
     }) as ChildProcess["kill"];
 
-    const taskkillCalls1: number[] = [];
-    let taskkillAttempt1 = 0;
-    const taskkill1 = async (pid: number) => {
-      taskkillCalls1.push(pid);
-      taskkillAttempt1 += 1;
-      if (taskkillAttempt1 === 1) {
-        return { code: 1 };
-      }
-      if (taskkillAttempt1 === 2) {
-        return { code: null, error: new Error("taskkill access denied") };
-      }
-      exitCode1 = 0;
-      child1.emit("exit", 0, null);
-      return { code: 0 };
+    let jobAttempt1 = 0;
+    const windowsJob1 = {
+      terminateJob: async () => {
+        jobAttempt1 += 1;
+        if (jobAttempt1 === 1) {
+          return { terminated: false, error: new Error("active processes remaining") };
+        }
+        if (jobAttempt1 === 2) {
+          return { terminated: false, error: new Error("TerminateJobObject access denied") };
+        }
+        exitCode1 = 0;
+        child1.emit("exit", 0, null);
+        return { terminated: true };
+      },
     };
 
     await expect(
-      terminateCommandTunnel(child1, () => false, { isWindows: true, taskkill: taskkill1 }),
+      terminateCommandTunnel(child1, () => false, { isWindows: true, windowsJob: windowsJob1 }),
     ).rejects.toBeInstanceOf(TunnelTerminationError);
     expect(childKillCalls1).toBe(0);
     expect(exitCode1).toBeNull();
 
     const secondErr = await terminateCommandTunnel(child1, () => false, {
       isWindows: true,
-      taskkill: taskkill1,
+      windowsJob: windowsJob1,
     }).catch((err) => err);
     expect(secondErr).toBeInstanceOf(TunnelTerminationError);
-    expect(((secondErr as Error).cause as Error)?.message).toBe("taskkill access denied");
+    expect(((secondErr as Error).cause as Error)?.message).toBe("TerminateJobObject access denied");
     expect(childKillCalls1).toBe(0);
     expect(exitCode1).toBeNull();
 
-    // Retry once taskkill /T /F succeeds against the still-intact leader PID -> resolves cleanly.
     await expect(
-      terminateCommandTunnel(child1, () => false, { isWindows: true, taskkill: taskkill1 }),
+      terminateCommandTunnel(child1, () => false, { isWindows: true, windowsJob: windowsJob1 }),
     ).resolves.toBeUndefined();
-    expect(taskkillCalls1).toEqual([44101, 44101, 44101]);
+    expect(jobAttempt1).toBe(3);
     expect(childKillCalls1).toBe(0);
 
-    // 2. Leader exits during/after a failed taskkill -> still rejects with TunnelTerminationError
-    //    because descendant termination was NOT confirmed.
+    // 2. Missing Windows Job Object handle with a numeric PID fails closed without invoking child.kill()
+    //    or numeric-PID taskkill.
     const child2 = new EventEmitter() as ChildProcess;
     let exitCode2: number | null = null;
     let childKillCalls2 = 0;
@@ -9844,19 +9853,13 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }) as ChildProcess["kill"];
 
     await expect(
-      terminateCommandTunnel(child2, () => false, {
-        isWindows: true,
-        taskkill: async () => {
-          exitCode2 = 0;
-          child2.emit("exit", 0, null);
-          return { code: 1 };
-        },
-      }),
+      terminateCommandTunnel(child2, () => false, { isWindows: true }),
     ).rejects.toBeInstanceOf(TunnelTerminationError);
     expect(childKillCalls2).toBe(0);
 
-    // 3. End-to-end CommandTunnelAdapter (isWindows: true) close() rejects on failed taskkill
-    //    without calling child.kill(), and retries taskkill /T /F /PID <leaderPid> until success.
+    // 3. End-to-end CommandTunnelAdapter (isWindows: true) close() uses retained Windows Job Object
+    //    even after leader exits, rejects on transient failure without calling child.kill(), and
+    //    retries via the retained Job Object handle until termination is confirmed.
     const child3 = new EventEmitter() as ChildProcess;
     const stdout3 = new PassThrough();
     const stderr3 = new PassThrough();
@@ -9879,32 +9882,130 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       commandTemplate: "synthetic-win-tunnel --port {port}",
       startupTimeoutMs: 5_000,
       isWindows: true,
-      spawnImpl: (() => {
+      windowsJobSpawnImpl: () => {
         setTimeout(() => {
           stdout3.write("https://win-tree-kill.example.test\n");
         }, 10);
-        return child3;
-      }) as unknown as typeof spawn,
-      taskkillImpl: async (pid) => {
-        expect(pid).toBe(44103);
-        winAttempts += 1;
-        if (winAttempts === 1) {
-          return { code: 1 };
-        }
-        exitCode3 = 0;
-        child3.emit("exit", 0, null);
-        return { code: 0 };
+        return {
+          child: child3,
+          job: {
+            terminateJob: async () => {
+              winAttempts += 1;
+              if (winAttempts === 1) {
+                return { terminated: false, error: new Error("transient job termination failure") };
+              }
+              return { terminated: true };
+            },
+          },
+        };
       },
     });
 
     const winHandle = await winAdapter.start({ localPort: 4173, streamId: "win-tree-1" });
+    // Leader exits before close(); retained Job Object handle still terminates descendants safely.
+    exitCode3 = 0;
+    child3.emit("exit", 0, null);
+
     await expect(winHandle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
     expect(childKillCalls3).toBe(0);
-    expect(exitCode3).toBeNull();
 
     await expect(winHandle.close()).resolves.toBeUndefined();
     expect(winAttempts).toBe(2);
     expect(childKillCalls3).toBe(0);
+  });
+
+  test("Astra re-review Finding 3 (exec permission): automatic cloudflared discovery skips mode-0600 workspace and PATH files on POSIX", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("cloudflared-exec-bit");
+    const origPath = process.env.PATH;
+    try {
+      const ws = resolve(dir, "workspace");
+      const peekfeedDir = resolve(ws, ".peekfeed");
+      const wsBinDir = resolve(peekfeedDir, "bin");
+      mkdirSync(wsBinDir, { recursive: true, mode: 0o700 });
+      chmodSync(peekfeedDir, 0o700);
+      chmodSync(wsBinDir, 0o700);
+
+      const wsBin = resolve(wsBinDir, "cloudflared");
+      writeFileSync(wsBin, "#!/bin/sh\necho non-exec-workspace\n", { mode: 0o600 });
+      chmodSync(wsBin, 0o600);
+
+      const pathDirNonExec = resolve(dir, "path-nonexec");
+      const pathDirExec = resolve(dir, "path-exec");
+      mkdirSync(pathDirNonExec, { recursive: true, mode: 0o755 });
+      mkdirSync(pathDirExec, { recursive: true, mode: 0o755 });
+
+      const nonExecPathBin = resolve(pathDirNonExec, "cloudflared");
+      writeFileSync(nonExecPathBin, "#!/bin/sh\necho non-exec-path\n", { mode: 0o600 });
+      chmodSync(nonExecPathBin, 0o600);
+
+      const execPathBin = resolve(pathDirExec, "cloudflared");
+      writeFileSync(execPathBin, "#!/bin/sh\necho exec-path\n", { mode: 0o755 });
+      chmodSync(execPathBin, 0o755);
+
+      // 1. Mode-0600 workspace file alone -> unavailable, and ensureCloudflaredBinary fails closed.
+      process.env.PATH = "";
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: ws,
+          fetchImpl: (async () => {
+            throw new Error("fetch must not run when non-executable workspace binary exists");
+          }) as unknown as typeof fetch,
+        }),
+      ).rejects.toThrow(/non-executable workspace cloudflared binary/i);
+
+      // 2. Mode-0600 workspace file + mode-0600 PATH file only -> still unavailable.
+      process.env.PATH = pathDirNonExec;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBeUndefined();
+
+      // 3. Mode-0600 workspace file + mode-0600 first PATH entry + 0755 second PATH entry -> selects 0755 PATH binary.
+      process.env.PATH = `${pathDirNonExec}:${pathDirExec}`;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBe(execPathBin);
+
+      // 4. Mode-0600 workspace file + 0755 PATH entry -> selects 0755 PATH binary.
+      process.env.PATH = pathDirExec;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBe(execPathBin);
+
+      // 5. Picker launcher advertises tunnelAvailable=false when only a mode-0600 workspace file exists,
+      //    and tunnelAvailable=true once an executable PATH binary is present.
+      process.env.PATH = "";
+      const seenAvailability: boolean[] = [];
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: ws,
+        tunnelWorkspaceDir: ws,
+        discoverOptions: { workspaceDir: ws, includeDefaultAgentDirs: false },
+        consentConfigDir: resolve(dir, "consents"),
+        disableControlFile: true,
+        renderHtml: (opts) => {
+          seenAvailability.push(opts.tunnelAvailable);
+          return `<!doctype html><html><body>tunnel=${String(opts.tunnelAvailable)}</body></html>`;
+        },
+      });
+      try {
+        const started = await launcher.start();
+        const res1 = await fetch(`${started.localUrl}/`, { signal: AbortSignal.timeout(2000) });
+        expect(res1.status).toBe(200);
+        expect(await res1.text()).toContain("tunnel=false");
+
+        process.env.PATH = `${pathDirNonExec}:${pathDirExec}`;
+        const res2 = await fetch(`${started.localUrl}/`, { signal: AbortSignal.timeout(2000) });
+        expect(res2.status).toBe(200);
+        expect(await res2.text()).toContain("tunnel=true");
+        expect(seenAvailability).toEqual([false, true]);
+      } finally {
+        await launcher.close();
+      }
+    } finally {
+      if (origPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = origPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("Astra re-review Finding 3a: CloudflareTunnelAdapter pre-URL abort teardown failure retains retryClose handle across launcher.close() retries", async () => {

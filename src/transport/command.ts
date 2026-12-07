@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { PassThrough } from "node:stream";
 import {
   TunnelTerminationError,
   type StreamTransportAdapter,
@@ -8,6 +10,38 @@ import {
 export { TunnelTerminationError };
 
 const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s"'<>]*)?/i;
+
+export interface WindowsJobTerminationResult {
+  terminated: boolean;
+  error?: Error;
+}
+
+export interface WindowsJobController {
+  /**
+   * Terminates every process bound to the retained Windows Job Object handle
+   * (`TerminateJobObject` + confirming zero active processes + `CloseHandle`)
+   * without ever targeting a numeric PID.
+   */
+  terminateJob(): Promise<WindowsJobTerminationResult>;
+  /**
+   * Returns true once the retained Job Object has been confirmed empty and closed
+   * (either after natural exit of the full process tree or after `terminateJob()`).
+   */
+  isJobGone?(): boolean;
+}
+
+export interface WindowsJobSpawnResult {
+  child: ChildProcess;
+  job: WindowsJobController;
+  stdout?: NodeJS.ReadableStream | null;
+  stderr?: NodeJS.ReadableStream | null;
+}
+
+export interface SpawnWindowsJobOptions {
+  spawnImpl?: typeof spawn;
+  env?: NodeJS.ProcessEnv;
+  termTimeoutMs?: number;
+}
 
 export interface CommandTunnelOptions {
   /**
@@ -24,8 +58,8 @@ export interface CommandTunnelOptions {
   processKillImpl?: typeof process.kill;
   /** @internal Optional platform override (for deterministic cross-platform unit tests). */
   isWindows?: boolean;
-  /** @internal Optional custom Windows `taskkill` implementation (for deterministic unit tests). */
-  taskkillImpl?: (pid: number) => Promise<TaskkillResult>;
+  /** @internal Optional custom Windows Job Object spawner (for deterministic unit tests). */
+  windowsJobSpawnImpl?: (command: string) => WindowsJobSpawnResult;
   /** Optional SIGTERM grace window (ms) before escalating to SIGKILL during teardown. */
   termGraceMs?: number;
   /** Optional post-SIGKILL wait window (ms) before failing teardown. */
@@ -36,6 +70,433 @@ const IS_WINDOWS = process.platform === "win32";
 const TERM_GRACE_MS = 2000;
 const KILL_WAIT_MS = 1000;
 const POLL_MS = 25;
+
+const WINDOWS_JOB_CMD_ENV_VAR = "PEEKFEED_TUNNEL_COMMAND";
+const WINDOWS_JOB_CMD_EXE_ENV_VAR = "PEEKFEED_TUNNEL_CMD_EXE";
+const WINDOWS_JOB_TOKEN_ENV_VAR = "PEEKFEED_JOB_TOKEN";
+
+const WINDOWS_JOB_SUPERVISOR_PS_SCRIPT = [
+  "$ErrorActionPreference = 'Stop';",
+  `$cmd = $env:${WINDOWS_JOB_CMD_ENV_VAR};`,
+  `$cmdExe = $env:${WINDOWS_JOB_CMD_EXE_ENV_VAR};`,
+  `$tok = $env:${WINDOWS_JOB_TOKEN_ENV_VAR};`,
+  `Remove-Item -Path Env:${WINDOWS_JOB_CMD_ENV_VAR} -ErrorAction SilentlyContinue;`,
+  `Remove-Item -Path Env:${WINDOWS_JOB_CMD_EXE_ENV_VAR} -ErrorAction SilentlyContinue;`,
+  `Remove-Item -Path Env:${WINDOWS_JOB_TOKEN_ENV_VAR} -ErrorAction SilentlyContinue;`,
+  "$code = @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "using System.Text;",
+  "using System.Threading;",
+  "public static class PeekfeedWinJob {",
+  "  [StructLayout(LayoutKind.Sequential)]",
+  "  struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; [MarshalAs(UnmanagedType.Bool)] public bool bInheritHandle; }",
+  "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]",
+  "  struct STARTUPINFOW { public int cb; public string lpReserved; public string lpDesktop; public string lpTitle; public int dwX; public int dwY; public int dwXSize; public int dwYSize; public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute; public int dwFlags; public short wShowWindow; public short cbReserved2; public IntPtr lpReserved2; public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError; }",
+  "  [StructLayout(LayoutKind.Sequential)]",
+  "  struct PROCESS_INFORMATION { public IntPtr hProcess; public IntPtr hThread; public uint dwProcessId; public uint dwThreadId; }",
+  "  [StructLayout(LayoutKind.Sequential)]",
+  "  struct JOBOBJECT_BASIC_LIMIT_INFORMATION { public long PerProcessUserTimeLimit; public long PerJobUserTimeLimit; public uint LimitFlags; public UIntPtr MinimumWorkingSetSize; public UIntPtr MaximumWorkingSetSize; public uint ActiveProcessLimit; public UIntPtr Affinity; public uint PriorityClass; public uint SchedulingClass; }",
+  "  [StructLayout(LayoutKind.Sequential)]",
+  "  struct IO_COUNTERS { public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount; public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount; }",
+  "  [StructLayout(LayoutKind.Sequential)]",
+  "  struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION { public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation; public IO_COUNTERS IoInfo; public UIntPtr ProcessMemoryLimit; public UIntPtr JobMemoryLimit; public UIntPtr PeakProcessMemoryUsed; public UIntPtr PeakJobMemoryUsed; }",
+  "  [StructLayout(LayoutKind.Sequential)]",
+  "  struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION { public long TotalUserTime; public long TotalKernelTime; public long ThisPeriodTotalUserTime; public long ThisPeriodTotalKernelTime; public uint TotalPageFaultCount; public uint TotalProcesses; public uint ActiveProcesses; public uint TotalTerminatedProcesses; }",
+  "  [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpInfo, uint cbLength);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION lpInfo, uint cbLength, out uint lpReturnLength);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);",
+  "  [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool CreateProcessW(string lpApplicationName, StringBuilder lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFOW lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern uint ResumeThread(IntPtr hThread);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool CloseHandle(IntPtr hObject);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern IntPtr GetStdHandle(int nStdHandle);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);",
+  "  [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);",
+  "  static bool IsJobEmpty(IntPtr hJob) {",
+  "    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;",
+  "    uint retLen;",
+  "    if (!QueryInformationJobObject(hJob, 1, out acct, (uint)Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), out retLen)) return false;",
+  "    return acct.ActiveProcesses == 0;",
+  "  }",
+  "  static void EmitControl(string tok, string tag) {",
+  "    Console.Error.Write(\"\\n[peekfeed-job:\" + tok + \":\" + tag + \"]\\n\");",
+  "    Console.Error.Flush();",
+  "  }",
+  "  public static int Run(string cmdExe, string command, string tok) {",
+  "    IntPtr hJob = CreateJobObjectW(IntPtr.Zero, null);",
+  "    if (hJob == IntPtr.Zero) { EmitControl(tok, \"ERROR:create_job_\" + Marshal.GetLastWin32Error()); return 101; }",
+  "    var ext = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();",
+  "    ext.BasicLimitInformation.LimitFlags = 0x00002000u;",
+  "    if (!SetInformationJobObject(hJob, 9, ref ext, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)))) {",
+  "      int err = Marshal.GetLastWin32Error(); CloseHandle(hJob); EmitControl(tok, \"ERROR:set_job_limits_\" + err); return 102;",
+  "    }",
+  "    IntPtr hStdin = GetStdHandle(-10);",
+  "    IntPtr hStdout = GetStdHandle(-11);",
+  "    IntPtr hStderr = GetStdHandle(-12);",
+  "    if (hStdin != IntPtr.Zero && hStdin != new IntPtr(-1)) SetHandleInformation(hStdin, 1u, 0u);",
+  "    if (hStdout != IntPtr.Zero && hStdout != new IntPtr(-1)) SetHandleInformation(hStdout, 1u, 1u);",
+  "    if (hStderr != IntPtr.Zero && hStderr != new IntPtr(-1)) SetHandleInformation(hStderr, 1u, 1u);",
+  "    var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), lpSecurityDescriptor = IntPtr.Zero, bInheritHandle = true };",
+  "    IntPtr hNul = CreateFileW(\"NUL\", 0x80000000u, 3u, ref sa, 3u, 0u, IntPtr.Zero);",
+  "    var si = new STARTUPINFOW();",
+  "    si.cb = Marshal.SizeOf(typeof(STARTUPINFOW));",
+  "    si.dwFlags = 0x00000100;",
+  "    si.hStdInput = (hNul != IntPtr.Zero && hNul != new IntPtr(-1)) ? hNul : IntPtr.Zero;",
+  "    si.hStdOutput = hStdout;",
+  "    si.hStdError = hStderr;",
+  "    var cmdLine = new StringBuilder(\"\\\"\" + cmdExe + \"\\\" /d /s /c \\\"\" + command + \"\\\"\");",
+  "    PROCESS_INFORMATION pi;",
+  "    if (!CreateProcessW(cmdExe, cmdLine, IntPtr.Zero, IntPtr.Zero, true, 0x08000004u, IntPtr.Zero, null, ref si, out pi)) {",
+  "      int err = Marshal.GetLastWin32Error();",
+  "      if (hNul != IntPtr.Zero && hNul != new IntPtr(-1)) CloseHandle(hNul);",
+  "      CloseHandle(hJob); EmitControl(tok, \"ERROR:create_process_\" + err); return 103;",
+  "    }",
+  "    if (hNul != IntPtr.Zero && hNul != new IntPtr(-1)) CloseHandle(hNul);",
+  "    if (!AssignProcessToJobObject(hJob, pi.hProcess)) {",
+  "      int err = Marshal.GetLastWin32Error();",
+  "      TerminateProcess(pi.hProcess, 1u); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(hJob);",
+  "      EmitControl(tok, \"ERROR:assign_job_\" + err); return 104;",
+  "    }",
+  "    if (ResumeThread(pi.hThread) == 0xFFFFFFFFu) {",
+  "      int err = Marshal.GetLastWin32Error();",
+  "      TerminateJobObject(hJob, 1u); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(hJob);",
+  "      EmitControl(tok, \"ERROR:resume_thread_\" + err); return 105;",
+  "    }",
+  "    CloseHandle(pi.hThread);",
+  "    object gate = new object();",
+  "    bool done = false;",
+  "    var ctrlThread = new Thread(() => {",
+  "      while (true) {",
+  "        string line = null;",
+  "        try { line = Console.In.ReadLine(); } catch { line = null; }",
+  "        if (line == null) {",
+  "          lock (gate) { if (done) return; done = true; }",
+  "          TerminateJobObject(hJob, 1u); CloseHandle(pi.hProcess); CloseHandle(hJob); Environment.Exit(1); return;",
+  "        }",
+  "        if (line.Trim() == \"TERMINATE\") {",
+  "          lock (gate) { if (done) return; }",
+  "          if (!TerminateJobObject(hJob, 1u)) {",
+  "            EmitControl(tok, \"TERM_FAILED:win32_\" + Marshal.GetLastWin32Error());",
+  "            continue;",
+  "          }",
+  "          int waited = 0;",
+  "          while (!IsJobEmpty(hJob) && waited < 5000) { Thread.Sleep(20); waited += 20; }",
+  "          if (IsJobEmpty(hJob)) {",
+  "            lock (gate) { if (done) return; done = true; }",
+  "            CloseHandle(pi.hProcess); CloseHandle(hJob);",
+  "            EmitControl(tok, \"JOB_GONE\");",
+  "            Environment.Exit(0); return;",
+  "          }",
+  "          EmitControl(tok, \"TERM_FAILED:active_processes_remaining\");",
+  "        }",
+  "      }",
+  "    });",
+  "    ctrlThread.IsBackground = true;",
+  "    ctrlThread.Start();",
+  "    while (true) {",
+  "      uint waitRes = WaitForSingleObject(pi.hProcess, 50u);",
+  "      if (waitRes == 0u && IsJobEmpty(hJob)) {",
+  "        lock (gate) { if (done) return 0; done = true; }",
+  "        uint exitCode = 0;",
+  "        GetExitCodeProcess(pi.hProcess, out exitCode);",
+  "        CloseHandle(pi.hProcess); CloseHandle(hJob);",
+  "        EmitControl(tok, \"JOB_GONE\");",
+  "        return (int)exitCode;",
+  "      }",
+  "    }",
+  "  }",
+  "}",
+  "'@;",
+  "Add-Type -TypeDefinition $code -Language CSharp;",
+  "exit ([PeekfeedWinJob]::Run($cmdExe, $cmd, $tok))",
+].join("\n");
+
+function parseTrustedWindowsSystemRoot(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0") || /[\r\n]/.test(trimmed)) return undefined;
+  if (!/^[A-Za-z]:[\\/]/.test(trimmed)) return undefined;
+  const drive = trimmed.slice(0, 2);
+  const rest = trimmed.slice(2);
+  const segments = rest.split(/[\\/]+/).filter((seg) => seg.length > 0);
+  if (segments.length === 0) return undefined;
+  if (segments.some((seg) => seg === "." || seg === "..")) return undefined;
+  return `${drive}\\${segments.join("\\")}`;
+}
+
+function resolveWindowsSystemExe(relPath: string, env: NodeJS.ProcessEnv = process.env): string {
+  const rawRoot =
+    env.SystemRoot?.trim() ||
+    env.SYSTEMROOT?.trim() ||
+    env.WINDIR?.trim() ||
+    env.windir?.trim();
+  const trustedRoot = parseTrustedWindowsSystemRoot(rawRoot);
+  if (!trustedRoot) {
+    throw new Error(
+      `Cannot resolve trusted Windows system tool "${relPath}": SystemRoot/WINDIR must be an absolute Windows drive path without traversal segments`,
+    );
+  }
+  return `${trustedRoot}\\${relPath}`;
+}
+
+/**
+ * Spawns a Windows shell command inside a lifetime-bound Win32 Job Object
+ * (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) via a zero-dependency PowerShell supervisor.
+ * Teardown signals the supervisor to invoke `TerminateJobObject` on the retained handle
+ * and confirm `ActiveProcesses == 0`, eliminating numeric-PID reuse races completely.
+ */
+export function spawnWindowsJobCommand(
+  command: string,
+  options: SpawnWindowsJobOptions = {},
+): WindowsJobSpawnResult {
+  if (command.includes("\0")) {
+    throw new Error("Tunnel command must not contain NUL bytes");
+  }
+  const env = options.env ?? process.env;
+  const powershellPath = resolveWindowsSystemExe(
+    "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    env,
+  );
+  const cmdExePath = resolveWindowsSystemExe("System32\\cmd.exe", env);
+  const token = randomBytes(16).toString("hex");
+  const spawnFn = options.spawnImpl ?? spawn;
+  const termTimeoutMs = options.termTimeoutMs ?? TERM_GRACE_MS + KILL_WAIT_MS;
+
+  const child = spawnFn(
+    powershellPath,
+    ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_JOB_SUPERVISOR_PS_SCRIPT],
+    {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: {
+        ...env,
+        [WINDOWS_JOB_CMD_ENV_VAR]: command,
+        [WINDOWS_JOB_CMD_EXE_ENV_VAR]: cmdExePath,
+        [WINDOWS_JOB_TOKEN_ENV_VAR]: token,
+      },
+    },
+  );
+
+  const filteredStderr = new PassThrough();
+  const controlPrefix = `[peekfeed-job:${token}:`;
+  let jobGone = false;
+  let supervisorExited = child.exitCode !== null || Boolean(child.signalCode);
+  let stderrEnded = !child.stderr;
+  let lastSupervisorError: Error | undefined;
+  let pendingTermWaiters: Array<(res: WindowsJobTerminationResult) => void> = [];
+
+  const settlePendingTermWaiters = (res: WindowsJobTerminationResult) => {
+    const waiters = pendingTermWaiters;
+    pendingTermWaiters = [];
+    for (const resolveWaiter of waiters) {
+      resolveWaiter(res);
+    }
+  };
+
+  const maybeSettleStopped = () => {
+    if (jobGone) {
+      settlePendingTermWaiters({ terminated: true });
+      return;
+    }
+    if (supervisorExited && stderrEnded) {
+      settlePendingTermWaiters({
+        terminated: false,
+        error:
+          lastSupervisorError ??
+          new Error("Windows Job Object supervisor exited without confirming job termination"),
+      });
+    }
+  };
+
+  const handleControlLine = (line: string): boolean => {
+    const trimmed = line.replace(/\r$/, "");
+    if (!trimmed.startsWith(controlPrefix) || !trimmed.endsWith("]")) {
+      return false;
+    }
+    const payload = trimmed.slice(controlPrefix.length, -1);
+    if (payload === "JOB_GONE") {
+      jobGone = true;
+      settlePendingTermWaiters({ terminated: true });
+      return true;
+    }
+    if (payload.startsWith("TERM_FAILED:")) {
+      const reason = payload.slice("TERM_FAILED:".length) || "unknown";
+      const err = new Error(`Windows Job Object termination failed (${reason})`);
+      lastSupervisorError = err;
+      settlePendingTermWaiters({ terminated: false, error: err });
+      return true;
+    }
+    if (payload.startsWith("ERROR:")) {
+      const reason = payload.slice("ERROR:".length) || "unknown";
+      const err = new Error(`Windows Job Object supervisor error (${reason})`);
+      lastSupervisorError = err;
+      settlePendingTermWaiters({ terminated: false, error: err });
+      return true;
+    }
+    return false;
+  };
+
+  let stderrCarry = "";
+  const finishStderr = () => {
+    if (stderrEnded) return;
+    stderrEnded = true;
+    if (stderrCarry.length > 0) {
+      const tail = stderrCarry;
+      stderrCarry = "";
+      if (!handleControlLine(tail)) {
+        filteredStderr.write(tail);
+      }
+    }
+    filteredStderr.end();
+    maybeSettleStopped();
+  };
+
+  if (child.stderr) {
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stderrCarry += text;
+      let newlineIdx = stderrCarry.indexOf("\n");
+      while (newlineIdx !== -1) {
+        const line = stderrCarry.slice(0, newlineIdx);
+        stderrCarry = stderrCarry.slice(newlineIdx + 1);
+        if (!handleControlLine(line)) {
+          filteredStderr.write(`${line}\n`);
+        }
+        newlineIdx = stderrCarry.indexOf("\n");
+      }
+    });
+    child.stderr.once("end", finishStderr);
+    child.stderr.once("close", finishStderr);
+  } else {
+    filteredStderr.end();
+  }
+
+  child.once("error", (err) => {
+    supervisorExited = true;
+    stderrEnded = true;
+    lastSupervisorError ??= err instanceof Error ? err : new Error(String(err));
+    maybeSettleStopped();
+  });
+  child.once("exit", () => {
+    supervisorExited = true;
+    maybeSettleStopped();
+  });
+
+  const job: WindowsJobController = {
+    isJobGone: () => jobGone,
+    terminateJob(): Promise<WindowsJobTerminationResult> {
+      if (jobGone) {
+        return Promise.resolve({ terminated: true });
+      }
+      const alreadyExited =
+        supervisorExited || child.exitCode !== null || Boolean(child.signalCode);
+      if (alreadyExited) {
+        supervisorExited = true;
+        if (stderrEnded) {
+          return Promise.resolve({
+            terminated: false,
+            error:
+              lastSupervisorError ??
+              new Error(
+                "Windows Job Object supervisor exited without confirming job termination",
+              ),
+          });
+        }
+        return new Promise<WindowsJobTerminationResult>((resolveDone) => {
+          let settled = false;
+          const finish = (res: WindowsJobTerminationResult) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            pendingTermWaiters = pendingTermWaiters.filter((fn) => fn !== finish);
+            resolveDone(res);
+          };
+          const drainTimeoutMs = Math.min(termTimeoutMs, 500);
+          const timer = setTimeout(() => {
+            finish({
+              terminated: jobGone,
+              error: jobGone
+                ? undefined
+                : (lastSupervisorError ??
+                  new Error(
+                    "Windows Job Object supervisor exited without confirming job termination",
+                  )),
+            });
+          }, drainTimeoutMs);
+          pendingTermWaiters.push(finish);
+          maybeSettleStopped();
+        });
+      }
+      if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) {
+        return Promise.resolve({
+          terminated: false,
+          error:
+            lastSupervisorError ??
+            new Error(
+              "Windows Job Object supervisor control pipe is closed and job termination cannot be confirmed",
+            ),
+        });
+      }
+
+      return new Promise<WindowsJobTerminationResult>((resolveDone) => {
+        let settled = false;
+        const finish = (res: WindowsJobTerminationResult) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          pendingTermWaiters = pendingTermWaiters.filter((fn) => fn !== finish);
+          resolveDone(res);
+        };
+
+        const timer = setTimeout(() => {
+          finish({
+            terminated: false,
+            error: new Error(
+              `Timed out after ${termTimeoutMs}ms waiting for Windows Job Object termination`,
+            ),
+          });
+        }, termTimeoutMs);
+
+        pendingTermWaiters.push(finish);
+        try {
+          child.stdin!.write("TERMINATE\n", (writeErr) => {
+            if (writeErr && !jobGone) {
+              finish({
+                terminated: false,
+                error:
+                  writeErr instanceof Error
+                    ? writeErr
+                    : new Error(`Failed to signal Windows Job Object supervisor: ${String(writeErr)}`),
+              });
+            }
+          });
+        } catch (writeErr) {
+          if (!jobGone) {
+            finish({
+              terminated: false,
+              error:
+                writeErr instanceof Error
+                  ? writeErr
+                  : new Error(`Failed to signal Windows Job Object supervisor: ${String(writeErr)}`),
+            });
+          }
+        }
+      });
+    },
+  };
+
+  return {
+    child,
+    job,
+    stdout: child.stdout,
+    stderr: filteredStderr,
+  };
+}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -105,31 +566,19 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
   });
 }
 
-export interface TaskkillResult {
-  code: number | null;
-  error?: Error;
-}
-
-/** Run `taskkill /PID <pid> /T /F`. Never throws; reports exit code or spawn error. */
-export function runTaskkill(pid: number, spawnImpl: typeof spawn = spawn): Promise<TaskkillResult> {
-  return new Promise((resolveDone) => {
+function destroyStdio(
+  child: ChildProcess,
+  extraStreams: Array<NodeJS.ReadableStream | null | undefined> = [],
+): void {
+  const streams: Array<{ destroy?: () => unknown } | null | undefined> = [
+    child.stdout,
+    child.stderr,
+    child.stdin,
+    ...(extraStreams as Array<{ destroy?: () => unknown } | null | undefined>),
+  ];
+  for (const stream of streams) {
     try {
-      const killer = spawnImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.once("error", (error) => resolveDone({ code: null, error }));
-      killer.once("exit", (code) => resolveDone({ code }));
-    } catch (error) {
-      resolveDone({ code: null, error: error instanceof Error ? error : new Error(String(error)) });
-    }
-  });
-}
-
-function destroyStdio(child: ChildProcess): void {
-  for (const stream of [child.stdout, child.stderr, child.stdin]) {
-    try {
-      stream?.destroy();
+      stream?.destroy?.();
     } catch {
       // ignore
     }
@@ -138,12 +587,14 @@ function destroyStdio(child: ChildProcess): void {
 
 export interface TerminateOptions {
   isWindows?: boolean;
-  taskkill?: (pid: number) => Promise<TaskkillResult>;
+  /** Retained Windows Job Object handle used for race-free tree teardown without numeric PIDs. */
+  windowsJob?: WindowsJobController;
   processKillImpl?: typeof process.kill;
   termGraceMs?: number;
   killWaitMs?: number;
   hasExited?: () => boolean;
   markGroupGone?: () => void;
+  extraStreams?: Array<NodeJS.ReadableStream | null | undefined>;
 }
 
 /** Tears down the tunnel process tree. Rejects with TunnelTerminationError if teardown could not be confirmed. */
@@ -153,7 +604,6 @@ export async function terminate(
   opts: TerminateOptions = {},
 ): Promise<void> {
   const isWindows = opts.isWindows ?? IS_WINDOWS;
-  const taskkill = opts.taskkill ?? ((p: number) => runTaskkill(p));
   const killProcess = opts.processKillImpl ?? process.kill;
   const termGraceMs = opts.termGraceMs ?? TERM_GRACE_MS;
   const killWaitMs = opts.killWaitMs ?? KILL_WAIT_MS;
@@ -196,62 +646,37 @@ export async function terminate(
   }
 
   try {
-    if (isWindows && canSignalPid) {
+    if (isWindows && (opts.windowsJob || canSignalPid)) {
       if (isGroupRetired() || windowsConfirmedTrees.has(child)) {
         return;
       }
-      const priorUnconfirmed = windowsUnconfirmedErrors.get(child);
-      if (priorUnconfirmed) {
-        throw priorUnconfirmed;
-      }
-      if (hasChildExited()) {
-        // Never invoke taskkill on a retired PID: Windows may have reassigned it to an unrelated
-        // process tree, and without a Job Object descendant termination cannot be verified.
-        const priorFailure = windowsPriorFailures.get(child);
-        windowsPriorFailures.delete(child);
-        const err = new TunnelTerminationError(
-          priorFailure
-            ? `${priorFailure.message}; leader has since exited and PID ${pid} can no longer be targeted safely`
-            : `Cannot safely terminate tunnel process tree (pid=${pid}): leader already exited before teardown and descendant termination cannot be confirmed`,
-          priorFailure ? { cause: priorFailure.cause ?? priorFailure } : undefined,
+      const windowsJob = opts.windowsJob;
+      if (!windowsJob) {
+        // Never fall back to numeric-PID taskkill: a leader PID can exit and be recycled before
+        // taskkill opens the target. Fail closed without a retained Job Object handle.
+        throw new TunnelTerminationError(
+          canSignalPid
+            ? `Cannot safely terminate Windows tunnel process tree (pid=${pid}): no retained Windows Job Object handle is attached`
+            : "Cannot safely terminate Windows tunnel process tree: no retained Windows Job Object handle is attached",
         );
-        windowsUnconfirmedErrors.set(child, err);
-        throw err;
       }
-
-      const res = await taskkill(pid);
-      if (!res.error && res.code === 0) {
-        windowsPriorFailures.delete(child);
+      if (windowsJob.isJobGone?.()) {
         windowsConfirmedTrees.add(child);
         markGroupGone();
-      } else {
-        // Re-read leader state: it may have exited while taskkill was running.
-        const leaderGone = hasChildExited();
-        const taskkillReason = res.error
-          ? `error: ${res.error.message}`
-          : `exit code ${res.code}`;
-        if (!leaderGone) {
-          // Never fall back to child.kill() when taskkill /T /F fails: killing only the shell
-          // leader can leave tunnel descendants running and sever the process tree so retries
-          // can no longer invoke taskkill /T /F /PID <leaderPid>. Keep the leader intact so
-          // subsequent retries can re-run taskkill against the full tree.
-          const err = new TunnelTerminationError(
-            `Failed to terminate tunnel process tree (pid=${pid}, taskkill ${taskkillReason})`,
-            res.error ? { cause: res.error } : undefined,
-          );
-          windowsPriorFailures.set(child, err);
-          throw err;
-        }
-        // Leader exited during a non-zero taskkill (including exit code 128 "not found"):
-        // taskkill never confirmed descendant termination, and the retired PID must not be retried.
-        windowsPriorFailures.delete(child);
-        const err = new TunnelTerminationError(
-          `Failed to confirm tunnel process tree termination (pid=${pid}, taskkill ${taskkillReason}): leader exited without confirmed tree termination and descendant subprocesses may still be running`,
-          res.error ? { cause: res.error } : undefined,
-        );
-        windowsUnconfirmedErrors.set(child, err);
-        throw err;
+        return;
       }
+      const res = await windowsJob.terminateJob();
+      if (res.terminated) {
+        windowsConfirmedTrees.add(child);
+        markGroupGone();
+        return;
+      }
+      throw new TunnelTerminationError(
+        `Failed to terminate Windows tunnel Job Object${canSignalPid ? ` (pid=${pid})` : ""}: ${
+          res.error ? res.error.message : "job termination could not be confirmed"
+        }`,
+        res.error ? { cause: res.error } : undefined,
+      );
     } else if (!isWindows && canSignalPid) {
       // Spawned detached: pid is the owned pgid only while the shell leader is still alive.
       // Once the leader exits, a surviving descendant could exit and the OS could recycle the
@@ -367,14 +792,16 @@ export async function terminate(
       child.off("exit", onExit);
       child.off("close", onClose);
     }
-    destroyStdio(child);
+    // Preserve the Windows Job Object supervisor's control pipe while teardown is still pending
+    // so subsequent retry attempts can signal the same retained Job Object handle.
+    if (!isWindows || !opts.windowsJob || isGroupRetired() || windowsConfirmedTrees.has(child)) {
+      destroyStdio(child, opts.extraStreams);
+    }
   }
 }
 
 const stopping = new WeakMap<ChildProcess, Promise<void>>();
 const windowsConfirmedTrees = new WeakSet<ChildProcess>();
-const windowsUnconfirmedErrors = new WeakMap<ChildProcess, TunnelTerminationError>();
-const windowsPriorFailures = new WeakMap<ChildProcess, TunnelTerminationError>();
 
 /** Idempotent teardown; concurrent callers share the exact same promise, while rejections clear so retries can run. */
 function stopProcess(
@@ -428,13 +855,40 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const killProcess = this.options.processKillImpl ?? process.kill;
     const isWindows = this.options.isWindows ?? IS_WINDOWS;
 
-    const child = spawnFn(command, {
-      shell: true,
-      // POSIX: own process group so close()/failure can signal the shell AND its children.
-      detached: !isWindows,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    let child: ChildProcess;
+    let windowsJob: WindowsJobController | undefined;
+    let childStdout: NodeJS.ReadableStream | null | undefined;
+    let childStderr: NodeJS.ReadableStream | null | undefined;
+    const extraStreams: Array<NodeJS.ReadableStream | null | undefined> = [];
+
+    if (isWindows && (this.options.windowsJobSpawnImpl || !this.options.spawnImpl)) {
+      const termTimeoutMs =
+        (this.options.termGraceMs ?? TERM_GRACE_MS) +
+        (this.options.killWaitMs ?? KILL_WAIT_MS);
+      const spawned = this.options.windowsJobSpawnImpl
+        ? this.options.windowsJobSpawnImpl(command)
+        : spawnWindowsJobCommand(command, { termTimeoutMs });
+      child = spawned.child;
+      windowsJob = spawned.job;
+      childStdout = spawned.stdout !== undefined ? spawned.stdout : child.stdout;
+      childStderr = spawned.stderr !== undefined ? spawned.stderr : child.stderr;
+      if (childStdout && childStdout !== child.stdout) {
+        extraStreams.push(childStdout);
+      }
+      if (childStderr && childStderr !== child.stderr) {
+        extraStreams.push(childStderr);
+      }
+    } else {
+      child = spawnFn(command, {
+        shell: true,
+        // POSIX: own process group so close()/failure can signal the shell AND its children.
+        detached: !isWindows,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      childStdout = child.stdout;
+      childStderr = child.stderr;
+    }
 
     // POSIX: the group is owned while the detached shell leader is alive (pgid === child.pid).
     // Record leader exit and whether the group was already confirmed gone at exit so a later
@@ -443,21 +897,24 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const canSignalPid =
       pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
     let childExited = child.exitCode !== null || Boolean(child.signalCode);
-    let groupGone =
-      !isWindows && childExited && canSignalPid && !isGroupAlive(pid, killProcess);
+    let groupGone = false;
     const groupKnownGone = () => groupGone;
     const markGroupGone = () => {
       groupGone = true;
     };
     const terminateOpts: TerminateOptions = {
       isWindows,
-      taskkill: this.options.taskkillImpl,
+      windowsJob,
       processKillImpl: this.options.processKillImpl,
       termGraceMs: this.options.termGraceMs,
       killWaitMs: this.options.killWaitMs,
       hasExited: () => childExited,
       markGroupGone,
+      extraStreams,
     };
+    if (!isWindows && childExited && canSignalPid && !isGroupAlive(pid, killProcess)) {
+      groupGone = true;
+    }
     child.once("exit", () => {
       childExited = true;
       if (!isWindows && canSignalPid && !groupGone && !isGroupAlive(pid, killProcess)) {
@@ -467,7 +924,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
     let closePromise: Promise<void> | undefined;
     // Not `async`: concurrent callers share the exact same promise; rejections clear so retries can run.
-    const stopChild = (): Promise<void> => {
+    const closeProcess = (): Promise<void> => {
       if (closePromise) {
         return closePromise;
       }
@@ -494,29 +951,29 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         settled = true;
         clearTimeout(timer);
         params.signal?.removeEventListener("abort", onAbort);
-        child.stdout?.off("data", onData);
-        child.stderr?.off("data", onData);
+        childStdout?.off("data", onData);
+        childStderr?.off("data", onData);
         if (err) {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
-          void stopChild().then(
+          void closeProcess().then(
             () => rejectUrl(err),
             (teardownErr) =>
               rejectUrl(
                 new TunnelTerminationError(
                   `${err.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-                  { cause: teardownErr, retryClose: () => stopChild() },
+                  { cause: teardownErr, retryClose: closeProcess },
                 ),
               ),
           );
         } else if (params.signal?.aborted) {
           const abortErr = new Error("Tunnel command startup aborted");
-          void stopChild().then(
+          void closeProcess().then(
             () => rejectUrl(abortErr),
             (teardownErr) =>
               rejectUrl(
                 new TunnelTerminationError(
                   `${abortErr.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-                  { cause: teardownErr, retryClose: () => stopChild() },
+                  { cause: teardownErr, retryClose: closeProcess },
                 ),
               ),
           );
@@ -538,8 +995,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         finish(new Error(`Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${logs}`));
       }, timeoutMs);
 
-      child.stdout?.on("data", onData);
-      child.stderr?.on("data", onData);
+      childStdout?.on("data", onData);
+      childStderr?.on("data", onData);
       child.once("error", (err) => finish(err));
       child.once("exit", (code) => {
         finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
@@ -557,7 +1014,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     return {
       mode: "local_tunnel",
       publicUrl,
-      close: () => stopChild(),
+      close: closeProcess,
     };
   }
 }

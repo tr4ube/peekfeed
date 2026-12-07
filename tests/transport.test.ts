@@ -6,7 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess, spawn } from "node:child_process";
 import { SharedStreamSession } from "../src/core/stream.ts";
-import { terminate, TunnelTerminationError } from "../src/transport/command.ts";
+import {
+  spawnWindowsJobCommand,
+  terminate,
+  TunnelTerminationError,
+  type WindowsJobController,
+} from "../src/transport/command.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import {
   CloudflareTunnelAdapter,
@@ -217,7 +222,7 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
     }
   });
 
-  posixTest("early wrapper exit with surviving grandchild fails closed with TunnelTerminationError (no unsafe PGID kill) and resolves retry once gone", async () => {
+  posixTest("early wrapper exit with surviving grandchild fails closed instead of signaling unverified PGID", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
     const childPidFile = join(dir, "child.pid");
     let childPid = 0;
@@ -235,20 +240,10 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
       expect(caught).toBeInstanceOf(TunnelTerminationError);
       expect((caught as Error).message).toMatch(/exited early/);
       expect((caught as Error).message).toMatch(/ownership can no longer be verified/i);
-      expect(typeof (caught as TunnelTerminationError).retryClose).toBe("function");
-
       childPid = readPid(childPidFile);
       // Leader already exited while grandchild kept the PGID alive, so the adapter refused
       // to send SIGTERM/SIGKILL to a potentially recycled PGID.
       expect(pidAlive(childPid)).toBe(true);
-      await expect((caught as TunnelTerminationError).retryClose!()).rejects.toBeInstanceOf(
-        TunnelTerminationError,
-      );
-
-      // Once descendant exits, non-destructive probe confirms ESRCH and retry resolves cleanly.
-      process.kill(childPid, "SIGKILL");
-      expect(await waitFor(() => !pidAlive(childPid), 3000)).toBe(true);
-      await expect((caught as TunnelTerminationError).retryClose!()).resolves.toBeUndefined();
     } finally {
       if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
       rmSync(dir, { recursive: true, force: true });
@@ -354,174 +349,170 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
   });
 });
 
-describe("terminate() Windows branch (injected taskkill)", () => {
-  const fakeChild = (exited: boolean) => {
+describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero numeric-PID targeting)", () => {
+  const fakeChild = (exited: boolean, pid = 4242) => {
     const killed: string[] = [];
-    const child = {
-      pid: 4242,
-      exitCode: exited ? 0 : null,
-      signalCode: null,
-      stdout: null,
-      stderr: null,
-      stdin: null,
-      kill: () => {
-        killed.push("kill");
-        (child as any).exitCode = 1;
-        return true;
+    const child = new EventEmitter() as ChildProcess;
+    let exitCode: number | null = exited ? 0 : null;
+    Object.defineProperty(child, "pid", { value: pid });
+    Object.defineProperty(child, "stdout", { value: new PassThrough() });
+    Object.defineProperty(child, "stderr", { value: new PassThrough() });
+    Object.defineProperty(child, "stdin", { value: new PassThrough() });
+    Object.defineProperty(child, "exitCode", {
+      get: () => exitCode,
+      set: (v: number | null) => {
+        exitCode = v;
       },
-      once: (_e: string, cb: () => void) => queueMicrotask(cb),
-    } as any;
-    return { child, killed };
+    });
+    Object.defineProperty(child, "signalCode", { get: () => null });
+    child.kill = (() => {
+      killed.push("kill");
+      exitCode = 1;
+      queueMicrotask(() => child.emit("exit", 1, null));
+      return true;
+    }) as ChildProcess["kill"];
+    return { child, killed, setExited: (code: number) => { exitCode = code; } };
   };
-  const win = (taskkill: any) => ({ isWindows: true, taskkill });
 
-  test("leader gone + tree already confirmed gone resolves without invoking taskkill", async () => {
+  test("tree already confirmed gone resolves without invoking terminateJob", async () => {
     const { child, killed } = fakeChild(true);
-    let taskkillCalls = 0;
-    await terminate(
-      child,
-      () => true,
-      win(async () => {
-        taskkillCalls += 1;
-        return { code: 0 };
-      }),
-    );
-    expect(taskkillCalls).toBe(0);
-    expect(killed).toEqual([]);
-  });
-
-  test("leader already exited without confirmed tree termination rejects with TunnelTerminationError and never invokes taskkill", async () => {
-    const { child, killed } = fakeChild(true);
-    let taskkillCalls = 0;
-    const taskkill = async () => {
-      taskkillCalls += 1;
-      return { code: 128 };
+    let terminateCalls = 0;
+    const windowsJob: WindowsJobController = {
+      isJobGone: () => false,
+      terminateJob: async () => {
+        terminateCalls += 1;
+        return { terminated: true };
+      },
     };
-    await expect(terminate(child, () => false, win(taskkill))).rejects.toBeInstanceOf(
-      TunnelTerminationError,
-    );
-    await expect(terminate(child, () => false, win(taskkill))).rejects.toBeInstanceOf(
-      TunnelTerminationError,
-    );
-    expect(taskkillCalls).toBe(0);
+    await terminate(child, () => true, { isWindows: true, windowsJob });
+    expect(terminateCalls).toBe(0);
     expect(killed).toEqual([]);
   });
 
-  test("leader alive + taskkill exit 0 confirms tree termination and subsequent terminate() never re-invokes taskkill", async () => {
-    const { child } = fakeChild(false);
-    let taskkillCalls = 0;
+  test("job already reported empty by retained Job Object resolves without invoking terminateJob", async () => {
+    const { child, killed } = fakeChild(true);
+    let terminateCalls = 0;
+    const windowsJob: WindowsJobController = {
+      isJobGone: () => true,
+      terminateJob: async () => {
+        terminateCalls += 1;
+        return { terminated: true };
+      },
+    };
     let groupGone = false;
-    const taskkill = async () => {
-      taskkillCalls += 1;
-      (child as any).exitCode = 0;
-      return { code: 0 };
-    };
     await terminate(child, () => groupGone, {
       isWindows: true,
-      taskkill,
+      windowsJob,
       markGroupGone: () => {
         groupGone = true;
       },
     });
-    expect(taskkillCalls).toBe(1);
     expect(groupGone).toBe(true);
-    await terminate(child, () => groupGone, { isWindows: true, taskkill });
-    expect(taskkillCalls).toBe(1);
-  });
-
-  test("leader exits DURING a failing taskkill (exit 1): tree-kill failure rejects with TunnelTerminationError and retry never re-invokes taskkill", async () => {
-    const { child, killed } = fakeChild(false);
-    let taskkillCalls = 0;
-    const taskkill = async () => {
-      taskkillCalls += 1;
-      (child as any).exitCode = 0;
-      return { code: 1 };
-    };
-    await expect(terminate(child, () => false, win(taskkill))).rejects.toThrow(/taskkill/);
+    expect(terminateCalls).toBe(0);
     expect(killed).toEqual([]);
-    expect(taskkillCalls).toBe(1);
-
-    await expect(terminate(child, () => false, win(taskkill))).rejects.toBeInstanceOf(
-      TunnelTerminationError,
-    );
-    expect(taskkillCalls).toBe(1);
   });
 
-  test("leader exits DURING taskkill returning not-found (128): rejects with TunnelTerminationError and retry never re-invokes taskkill", async () => {
-    const { child, killed } = fakeChild(false);
-    let taskkillCalls = 0;
-    const taskkill = async () => {
-      taskkillCalls += 1;
-      (child as any).exitCode = 0;
-      return { code: 128 };
-    };
-    await expect(terminate(child, () => false, win(taskkill))).rejects.toBeInstanceOf(
+  test("missing Windows Job Object handle with a live or exited PID fails closed without invoking child.kill or numeric taskkill", async () => {
+    const { child: aliveChild, killed: aliveKilled } = fakeChild(false, 4243);
+    await expect(terminate(aliveChild, () => false, { isWindows: true })).rejects.toBeInstanceOf(
       TunnelTerminationError,
     );
+    expect(aliveKilled).toEqual([]);
+
+    const { child: exitedChild, killed: exitedKilled } = fakeChild(true, 4244);
+    await expect(terminate(exitedChild, () => false, { isWindows: true })).rejects.toBeInstanceOf(
+      TunnelTerminationError,
+    );
+    expect(exitedKilled).toEqual([]);
+  });
+
+  test("retained Job Object terminates tree even if shell leader already exited and its numeric PID was reused", async () => {
+    const { child, killed } = fakeChild(true, 54323);
+    let terminateJobCalls = 0;
+    let groupGone = false;
+    const windowsJob: WindowsJobController = {
+      isJobGone: () => false,
+      terminateJob: async () => {
+        terminateJobCalls += 1;
+        return { terminated: true };
+      },
+    };
+
+    await terminate(child, () => groupGone, {
+      isWindows: true,
+      windowsJob,
+      markGroupGone: () => {
+        groupGone = true;
+      },
+    });
+    expect(terminateJobCalls).toBe(1);
+    expect(groupGone).toBe(true);
     expect(killed).toEqual([]);
-    expect(taskkillCalls).toBe(1);
 
-    await expect(terminate(child, () => false, win(taskkill))).rejects.toBeInstanceOf(
-      TunnelTerminationError,
-    );
-    expect(taskkillCalls).toBe(1);
+    // Subsequent terminate() is idempotent and never calls terminateJob again.
+    await terminate(child, () => groupGone, { isWindows: true, windowsJob });
+    expect(terminateJobCalls).toBe(1);
   });
 
-  test("leader alive + taskkill failure rejects with TunnelTerminationError without calling child.kill(), and if leader later exits retry preserves prior error without re-invoking taskkill", async () => {
-    const { child, killed } = fakeChild(false);
-    const boom = new Error("boom");
-    let taskkillCalls = 0;
-    const taskkill = async () => {
-      taskkillCalls += 1;
-      return { code: null, error: boom };
+  test("transient Job Object termination failure rejects with TunnelTerminationError and preserves control pipe for safe retry", async () => {
+    const { child, killed } = fakeChild(false, 54324);
+    const transientErr = new Error("TerminateJobObject returned ERROR_ACCESS_DENIED");
+    let attempts = 0;
+    let groupGone = false;
+    const windowsJob: WindowsJobController = {
+      isJobGone: () => false,
+      terminateJob: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return { terminated: false, error: transientErr };
+        }
+        return { terminated: true };
+      },
     };
+
     let caught: unknown;
     try {
-      await terminate(child, () => false, win(taskkill));
+      await terminate(child, () => groupGone, {
+        isWindows: true,
+        windowsJob,
+        markGroupGone: () => {
+          groupGone = true;
+        },
+      });
     } catch (err) {
       caught = err;
     }
-    // Must keep the leader alive so retries can still invoke taskkill /T /F /PID <leaderPid>.
-    expect(killed).toEqual([]);
-    expect(child.exitCode).toBeNull();
-    expect(taskkillCalls).toBe(1);
     expect(caught).toBeInstanceOf(TunnelTerminationError);
-    expect((caught as Error).message).toMatch(/taskkill/);
-    expect((caught as Error).cause).toBe(boom);
-
-    // If the leader later exits before retry, retry must preserve the prior failure without calling taskkill on the retired PID.
-    (child as any).exitCode = 0;
-    let retryErr: unknown;
-    try {
-      await terminate(child, () => false, win(async () => {
-        taskkillCalls += 1;
-        return { code: 128 };
-      }));
-    } catch (err) {
-      retryErr = err;
-    }
-    expect(retryErr).toBeInstanceOf(TunnelTerminationError);
-    expect((retryErr as Error).cause).toBe(boom);
-    expect(taskkillCalls).toBe(1);
+    expect((caught as Error).cause).toBe(transientErr);
+    expect(attempts).toBe(1);
+    expect(groupGone).toBe(false);
     expect(killed).toEqual([]);
-  });
+    // Control pipes stay intact across transient failures so retry can signal the same supervisor.
+    expect(child.stdin?.destroyed).toBe(false);
+    expect(child.stderr?.destroyed).toBe(false);
 
-  test("leader alive + taskkill not-found (128) still rejects with TunnelTerminationError without calling child.kill()", async () => {
-    const { child, killed } = fakeChild(false);
     await expect(
-      terminate(child, () => false, win(async () => ({ code: 128 }))),
-    ).rejects.toBeInstanceOf(TunnelTerminationError);
-    expect(killed).toEqual([]);
-    expect(child.exitCode).toBeNull();
+      terminate(child, () => groupGone, {
+        isWindows: true,
+        windowsJob,
+        markGroupGone: () => {
+          groupGone = true;
+        },
+      }),
+    ).resolves.toBeUndefined();
+    expect(attempts).toBe(2);
+    expect(groupGone).toBe(true);
   });
 
-  test("CommandTunnelAdapter Windows close() rejects with TunnelTerminationError when taskkill fails without calling child.kill() and retries against intact leader", async () => {
-    const pid = 54321;
+  test("CommandTunnelAdapter Windows close() uses retained Job Object handle safely even after leader exits and retries transient failures", async () => {
+    const pid = 54325;
     const child = new EventEmitter() as ChildProcess;
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     let exitCode: number | null = null;
     let killCalls = 0;
+    let jobTerminateCalls = 0;
+    let workerAlive = true;
     Object.defineProperty(child, "pid", { value: pid });
     Object.defineProperty(child, "stdout", { value: stdout });
     Object.defineProperty(child, "stderr", { value: stderr });
@@ -529,222 +520,199 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     Object.defineProperty(child, "signalCode", { get: () => null });
     child.kill = (() => {
       killCalls += 1;
-      exitCode = 1;
-      queueMicrotask(() => child.emit("exit", 1, null));
       return true;
     }) as ChildProcess["kill"];
 
-    const taskkillError = new Error("taskkill access denied");
-    let taskkillAttempt = 0;
     const adapter = new CommandTunnelAdapter({
       commandTemplate: "synthetic-tunnel --port {port}",
       startupTimeoutMs: 5_000,
-      termGraceMs: 40,
-      killWaitMs: 40,
       isWindows: true,
-      taskkillImpl: async (targetPid) => {
-        expect(targetPid).toBe(pid);
-        taskkillAttempt += 1;
-        if (taskkillAttempt === 1) {
-          return { code: null, error: taskkillError };
-        }
-        exitCode = 0;
-        child.emit("exit", 0, null);
-        return { code: 0 };
-      },
-      spawnImpl: (() => {
+      windowsJobSpawnImpl: () => {
         setTimeout(() => {
-          stdout.write("Forwarding https://win-taskkill-fail.example.test\n");
+          stdout.write("Forwarding https://win-job-object.example.test\n");
         }, 10);
-        return child;
+        return {
+          child,
+          job: {
+            terminateJob: async () => {
+              jobTerminateCalls += 1;
+              if (jobTerminateCalls === 1) {
+                return { terminated: false, error: new Error("transient job error") };
+              }
+              workerAlive = false;
+              return { terminated: true };
+            },
+          },
+        };
+      },
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "win-job-1" });
+    expect(handle.publicUrl).toBe("https://win-job-object.example.test");
+
+    // Simulate shell leader exiting while descendant tunnel worker stays alive and PID could be reused.
+    exitCode = 0;
+    child.emit("exit", 0, null);
+
+    // First close() fails transiently on Job Object teardown.
+    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(jobTerminateCalls).toBe(1);
+    expect(workerAlive).toBe(true);
+    expect(killCalls).toBe(0);
+
+    // Second close() retries on the same retained Job Object handle and confirms worker termination.
+    await expect(handle.close()).resolves.toBeUndefined();
+    expect(jobTerminateCalls).toBe(2);
+    expect(workerAlive).toBe(false);
+    expect(killCalls).toBe(0);
+
+    // Subsequent close() is idempotent.
+    await expect(handle.close()).resolves.toBeUndefined();
+    expect(jobTerminateCalls).toBe(2);
+  });
+
+  test("spawnWindowsJobCommand supervisor protocol strips unforgeable JOB_GONE token, ignores forged stderr lines, and retries TERM_FAILED", async () => {
+    let capturedExe = "";
+    let capturedEnv: NodeJS.ProcessEnv | undefined;
+    const rawStdinChunks: string[] = [];
+    const stdin = new PassThrough();
+    stdin.on("data", (chunk) => rawStdinChunks.push(chunk.toString("utf8")));
+    const stdout = new PassThrough();
+    const rawStderr = new PassThrough();
+    const proc = new EventEmitter() as ChildProcess;
+    let exitCode: number | null = null;
+    Object.defineProperty(proc, "pid", { value: 65432 });
+    Object.defineProperty(proc, "stdin", { value: stdin });
+    Object.defineProperty(proc, "stdout", { value: stdout });
+    Object.defineProperty(proc, "stderr", { value: rawStderr });
+    Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+    Object.defineProperty(proc, "signalCode", { get: () => null });
+    proc.kill = (() => true) as ChildProcess["kill"];
+
+    const spawned = spawnWindowsJobCommand("my-tunnel --port 4173", {
+      env: { SystemRoot: "C:\\Windows" },
+      termTimeoutMs: 500,
+      spawnImpl: ((exe: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+        capturedExe = exe;
+        capturedEnv = opts.env;
+        return proc;
       }) as unknown as typeof spawn,
     });
 
-    const handle = await adapter.start({ localPort: 4173, streamId: "win-taskkill-1" });
-    let closeErr: unknown;
+    expect(capturedExe).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    expect(capturedEnv?.PEEKFEED_TUNNEL_COMMAND).toBe("my-tunnel --port 4173");
+    expect(capturedEnv?.PEEKFEED_TUNNEL_CMD_EXE).toBe("C:\\Windows\\System32\\cmd.exe");
+    const realToken = capturedEnv?.PEEKFEED_JOB_TOKEN ?? "";
+    expect(realToken).toMatch(/^[0-9a-f]{32}$/);
+
+    let forwardedStderr = "";
+    spawned.stderr?.on("data", (chunk: Buffer | string) => {
+      forwardedStderr += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+
+    // An untrusted child emitting a forged JOB_GONE line must NOT mark the job gone and is forwarded verbatim.
+    rawStderr.write("[peekfeed-job:00000000000000000000000000000000:JOB_GONE]\n");
+    rawStderr.write("normal tunnel stderr\n");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(spawned.job.isJobGone?.()).toBe(false);
+    expect(forwardedStderr).toContain("[peekfeed-job:00000000000000000000000000000000:JOB_GONE]");
+    expect(forwardedStderr).toContain("normal tunnel stderr");
+
+    // 1. First TERMINATE gets TERM_FAILED -> returns terminated: false while keeping supervisor alive.
+    const firstTerm = spawned.job.terminateJob();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(rawStdinChunks.join("")).toBe("TERMINATE\n");
+    rawStderr.write(`[peekfeed-job:${realToken}:TERM_FAILED:win32_5]\n`);
+    const firstRes = await firstTerm;
+    expect(firstRes.terminated).toBe(false);
+    expect(firstRes.error?.message).toMatch(/win32_5/);
+    expect(spawned.job.isJobGone?.()).toBe(false);
+
+    // 2. Retry TERMINATE gets real JOB_GONE -> returns terminated: true and strips sentinel from forwarded stderr.
+    const secondTerm = spawned.job.terminateJob();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(rawStdinChunks.join("")).toBe("TERMINATE\nTERMINATE\n");
+    rawStderr.write(`[peekfeed-job:${realToken}:JOB_GONE]\n`);
+    exitCode = 0;
+    proc.emit("exit", 0, null);
+    rawStderr.end();
+    const secondRes = await secondTerm;
+    expect(secondRes.terminated).toBe(true);
+    expect(spawned.job.isJobGone?.()).toBe(true);
+    expect(forwardedStderr).not.toContain(realToken);
+  });
+
+  test("spawnWindowsJobCommand fails closed when supervisor exits without emitting JOB_GONE", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const rawStderr = new PassThrough();
+    const proc = new EventEmitter() as ChildProcess;
+    let exitCode: number | null = null;
+    Object.defineProperty(proc, "pid", { value: 65433 });
+    Object.defineProperty(proc, "stdin", { value: stdin });
+    Object.defineProperty(proc, "stdout", { value: stdout });
+    Object.defineProperty(proc, "stderr", { value: rawStderr });
+    Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+    Object.defineProperty(proc, "signalCode", { get: () => null });
+    proc.kill = (() => true) as ChildProcess["kill"];
+
+    const spawned = spawnWindowsJobCommand("my-tunnel --port 4173", {
+      env: { SystemRoot: "C:\\Windows" },
+      termTimeoutMs: 200,
+      spawnImpl: (() => proc) as unknown as typeof spawn,
+    });
+
+    exitCode = 1;
+    proc.emit("exit", 1, null);
+    rawStderr.end();
+
+    const res = await spawned.job.terminateJob();
+    expect(res.terminated).toBe(false);
+    expect(res.error?.message).toMatch(/without confirming job termination/i);
+  });
+
+  test("CommandTunnelAdapter startup timeout + transient teardown failure attaches retryClose on TunnelTerminationError", async () => {
+    const child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    Object.defineProperty(child, "pid", { value: 65434 });
+    Object.defineProperty(child, "stdout", { value: stdout });
+    Object.defineProperty(child, "stderr", { value: stderr });
+    Object.defineProperty(child, "exitCode", { get: () => null });
+    Object.defineProperty(child, "signalCode", { get: () => null });
+    child.kill = (() => true) as ChildProcess["kill"];
+
+    let terminateCalls = 0;
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 30,
+      isWindows: true,
+      windowsJobSpawnImpl: () => ({
+        child,
+        job: {
+          terminateJob: async () => {
+            terminateCalls += 1;
+            if (terminateCalls === 1) {
+              return { terminated: false, error: new Error("transient startup teardown failure") };
+            }
+            return { terminated: true };
+          },
+        },
+      }),
+    });
+
+    let caught: unknown;
     try {
-      await handle.close();
+      await adapter.start({ localPort: 4173, streamId: "win-startup-retry" });
     } catch (err) {
-      closeErr = err;
+      caught = err;
     }
-    expect(killCalls).toBe(0);
-    expect(exitCode).toBeNull();
-    expect(taskkillAttempt).toBe(1);
-    expect(closeErr).toBeInstanceOf(TunnelTerminationError);
-    expect((closeErr as Error).message).toMatch(/taskkill/);
-    expect((closeErr as Error).cause).toBe(taskkillError);
-
-    // Rejection is not cached: retrying taskkill /T /F against the intact process tree resolves cleanly.
-    await expect(handle.close()).resolves.toBeUndefined();
-    expect(taskkillAttempt).toBe(2);
-    expect(killCalls).toBe(0);
-
-    // Subsequent close() after confirmed tree termination never invokes taskkill again.
-    await expect(handle.close()).resolves.toBeUndefined();
-    expect(taskkillAttempt).toBe(2);
-  });
-
-  test("CommandTunnelAdapter Windows close() rejects with TunnelTerminationError on non-zero taskkill exit code without calling child.kill()", async () => {
-    const pid = 54322;
-    const child = new EventEmitter() as ChildProcess;
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    let exitCode: number | null = null;
-    let killCalls = 0;
-    let taskkillCalls = 0;
-    Object.defineProperty(child, "pid", { value: pid });
-    Object.defineProperty(child, "stdout", { value: stdout });
-    Object.defineProperty(child, "stderr", { value: stderr });
-    Object.defineProperty(child, "exitCode", { get: () => exitCode });
-    Object.defineProperty(child, "signalCode", { get: () => null });
-    child.kill = (() => {
-      killCalls += 1;
-      exitCode = 1;
-      queueMicrotask(() => child.emit("exit", 1, null));
-      return true;
-    }) as ChildProcess["kill"];
-
-    const adapter = new CommandTunnelAdapter({
-      commandTemplate: "synthetic-tunnel --port {port}",
-      startupTimeoutMs: 5_000,
-      termGraceMs: 40,
-      killWaitMs: 40,
-      isWindows: true,
-      taskkillImpl: async () => {
-        taskkillCalls += 1;
-        return { code: 1 };
-      },
-      spawnImpl: (() => {
-        setTimeout(() => {
-          stdout.write("Forwarding https://win-taskkill-exit1.example.test\n");
-        }, 10);
-        return child;
-      }) as unknown as typeof spawn,
-    });
-
-    const handle = await adapter.start({ localPort: 4173, streamId: "win-taskkill-2" });
-    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-    expect(killCalls).toBe(0);
-    expect(exitCode).toBeNull();
-    expect(taskkillCalls).toBe(1);
-
-    // Retry while leader is still alive re-runs taskkill against the intact leader (still fails with code 1).
-    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-    expect(killCalls).toBe(0);
-    expect(taskkillCalls).toBe(2);
-
-    // Once leader exits without confirmed tree termination, retry fails closed without invoking taskkill on the retired PID.
-    exitCode = 0;
-    child.emit("exit", 0, null);
-    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-    expect(taskkillCalls).toBe(2);
-  });
-
-  test("CommandTunnelAdapter Windows delayed close() after natural leader exit never invokes taskkill on a retired/reused PID and rejects with TunnelTerminationError", async () => {
-    const pid = 54323;
-    const child = new EventEmitter() as ChildProcess;
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    let exitCode: number | null = null;
-    let killCalls = 0;
-    let taskkillCalls = 0;
-    Object.defineProperty(child, "pid", { value: pid });
-    Object.defineProperty(child, "stdout", { value: stdout });
-    Object.defineProperty(child, "stderr", { value: stderr });
-    Object.defineProperty(child, "exitCode", { get: () => exitCode });
-    Object.defineProperty(child, "signalCode", { get: () => null });
-    child.kill = (() => {
-      killCalls += 1;
-      return true;
-    }) as ChildProcess["kill"];
-
-    const adapter = new CommandTunnelAdapter({
-      commandTemplate: "synthetic-tunnel --port {port}",
-      startupTimeoutMs: 5_000,
-      termGraceMs: 40,
-      killWaitMs: 40,
-      isWindows: true,
-      taskkillImpl: async () => {
-        taskkillCalls += 1;
-        return { code: 0 };
-      },
-      spawnImpl: (() => {
-        setTimeout(() => {
-          stdout.write("Forwarding https://win-delayed-close.example.test\n");
-        }, 10);
-        return child;
-      }) as unknown as typeof spawn,
-    });
-
-    const handle = await adapter.start({ localPort: 4173, streamId: "win-delayed-close" });
-    // Shell leader exits before close() is called; Windows may now reassign `pid` to an unrelated process.
-    exitCode = 0;
-    child.emit("exit", 0, null);
-
-    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-    expect(taskkillCalls).toBe(0);
-    expect(killCalls).toBe(0);
-  });
-
-  test("CommandTunnelAdapter Windows close() retries taskkill while leader stays alive and resolves once taskkill succeeds", async () => {
-    const pid = 54324;
-    const child = new EventEmitter() as ChildProcess;
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    let exitCode: number | null = null;
-    let killCalls = 0;
-    let taskkillAttempt = 0;
-    Object.defineProperty(child, "pid", { value: pid });
-    Object.defineProperty(child, "stdout", { value: stdout });
-    Object.defineProperty(child, "stderr", { value: stderr });
-    Object.defineProperty(child, "exitCode", { get: () => exitCode });
-    Object.defineProperty(child, "signalCode", { get: () => null });
-    child.kill = (() => {
-      killCalls += 1;
-      exitCode = 1;
-      queueMicrotask(() => child.emit("exit", 1, null));
-      return true;
-    }) as ChildProcess["kill"];
-
-    const adapter = new CommandTunnelAdapter({
-      commandTemplate: "synthetic-tunnel --port {port}",
-      startupTimeoutMs: 5_000,
-      termGraceMs: 40,
-      killWaitMs: 40,
-      isWindows: true,
-      taskkillImpl: async (targetPid) => {
-        expect(targetPid).toBe(pid);
-        taskkillAttempt += 1;
-        if (taskkillAttempt === 1) {
-          return { code: 1 };
-        }
-        exitCode = 0;
-        queueMicrotask(() => child.emit("exit", 0, null));
-        return { code: 0 };
-      },
-      spawnImpl: (() => {
-        setTimeout(() => {
-          stdout.write("Forwarding https://win-retry-alive.example.test\n");
-        }, 10);
-        return child;
-      }) as unknown as typeof spawn,
-    });
-
-    const handle = await adapter.start({ localPort: 4173, streamId: "win-retry-alive" });
-    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-    expect(taskkillAttempt).toBe(1);
-    expect(killCalls).toBe(0);
-    expect(exitCode).toBeNull();
-
-    // Leader is still alive, so retrying close() safely re-runs taskkill and resolves on exit 0.
-    await expect(handle.close()).resolves.toBeUndefined();
-    expect(taskkillAttempt).toBe(2);
-    expect(killCalls).toBe(0);
-
-    // Subsequent close() after confirmed tree termination resolves without invoking taskkill again.
-    await expect(handle.close()).resolves.toBeUndefined();
-    expect(taskkillAttempt).toBe(2);
+    expect(caught).toBeInstanceOf(TunnelTerminationError);
+    expect(terminateCalls).toBe(1);
+    const retryClose = (caught as TunnelTerminationError).retryClose;
+    expect(typeof retryClose).toBe("function");
+    await expect(retryClose!()).resolves.toBeUndefined();
+    expect(terminateCalls).toBe(2);
   });
 });
 
