@@ -171,13 +171,34 @@ function nextLineOffset(src: string, from: number): number {
   return nl === -1 ? src.length : nl + 1;
 }
 
+function addUnquotedVariants(values: Set<string>, rawValue: string): void {
+  const hashIdx = rawValue.indexOf("#");
+  const strictValue = (hashIdx === -1 ? rawValue : rawValue.slice(0, hashIdx)).trim();
+  if (strictValue) {
+    values.add(strictValue);
+  }
+  if (hashIdx > 0) {
+    // python-dotenv and shell-like parsers preserve embedded `#` unless preceded by whitespace.
+    const wsHashIdx = rawValue.search(/\s#/);
+    const embeddedHashValue = (wsHashIdx === -1 ? rawValue : rawValue.slice(0, wsHashIdx)).trim();
+    if (embeddedHashValue) {
+      values.add(embeddedHashValue);
+    }
+  }
+}
+
 /**
- * Dotenv-compatible assignment parser (modelled on Node's `util.parseEnv`, which Bun and the
- * `dotenv` package agree with for the cases that matter here):
+ * Dotenv-compatible assignment parser covering cross-runtime differences across Node's
+ * `util.parseEnv`, Bun, npm `dotenv`, `python-dotenv`, `godotenv`, and shell-like loaders:
  *
- * - `#` starts a comment in unquoted values even without preceding whitespace
- *   (`TOKEN=dummy-value#comment` exposes `dummy-value` to the app);
+ * - unquoted values with embedded `#` report both the strict-comment reading (cut at the first
+ *   `#`, matching Node `util.parseEnv` / Bun / npm `dotenv`) and the embedded-`#` reading
+ *   (preserving `#` not preceded by whitespace and cutting only at whitespace-introduced `#`,
+ *   matching `python-dotenv` / shell-like parsers) before length filtering;
  * - `'...'`, `"..."` and `` `...` `` values keep `#` literally and may span multiple lines;
+ * - `` `...` `` quotes are not recognized by `python-dotenv` (which treats backticks as ordinary
+ *   characters), so backtick values also record the unquoted line reading and multiline backtick
+ *   values explore the next physical line so intervening standalone assignments are never hidden;
  * - `export KEY=...` prefixes are stripped;
  * - a key that is not a plain identifier (`SOME BAD KEY`, `MY-KEY`, `1KEY`) never swallows the
  *   following lines into a multiline quoted value on its own authority: runtimes disagree (Bun drops
@@ -273,6 +294,8 @@ function parseEnvAssignments(content: string): Array<{ key: string; values: stri
             }
           } else {
             valueSet.add(inner);
+            // python-dotenv treats backticks as ordinary unquoted characters.
+            addUnquotedVariants(valueSet, src.slice(i, lineEnd));
           }
 
           if (hasUnclosedEscapeView) {
@@ -293,9 +316,10 @@ function parseEnvAssignments(content: string): Array<{ key: string; values: stri
             enqueue(lineEnd + 1);
           }
 
-          if (!strictKey && close > lineEnd) {
-            // Malformed key: also parse the "swallowed" lines as standalone assignments, because a
-            // runtime that rejects this key (Bun / dotenv) will load them.
+          if ((first === "`" || !strictKey) && close > lineEnd) {
+            // Backtick quotes are ordinary characters in python-dotenv (and malformed keys are
+            // rejected by Bun / dotenv), so also parse the "swallowed" lines as standalone
+            // assignments while still exploring `afterClose`.
             enqueue(afterClose);
             pos = lineEnd + 1;
             continue;
@@ -304,15 +328,21 @@ function parseEnvAssignments(content: string): Array<{ key: string; values: stri
           continue;
         }
         // Unclosed quote: runtimes take the rest of the line verbatim (quote included).
-        out.push({ key, values: [src.slice(i, lineEnd).trim()] });
+        // For unclosed backticks, also record the unquoted python-dotenv reading (e.g. stripping
+        // trailing whitespace-introduced `#` comments).
+        const unclosedSet = new Set<string>([src.slice(i, lineEnd).trim()]);
+        if (first === "`") {
+          addUnquotedVariants(unclosedSet, src.slice(i, lineEnd));
+        }
+        out.push({ key, values: Array.from(unclosedSet) });
         pos = lineEnd + 1;
         continue;
       }
 
       const rawValue = src.slice(i, lineEnd);
-      const hashIdx = rawValue.indexOf("#");
-      const value = (hashIdx === -1 ? rawValue : rawValue.slice(0, hashIdx)).trim();
-      out.push({ key, values: [value] });
+      const unquotedValues = new Set<string>();
+      addUnquotedVariants(unquotedValues, rawValue);
+      out.push({ key, values: Array.from(unquotedValues) });
       pos = lineEnd + 1;
     }
   }

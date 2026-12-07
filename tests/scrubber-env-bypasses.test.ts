@@ -3508,4 +3508,144 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
     expect(enclosed.text).toBe("prefix [REDACTED:ENV] suffix");
     expect(enclosed.count).toBe(1);
   });
+
+  test("extracts and masks unquoted dotenv values with embedded # across python-dotenv and strict-comment parsers", () => {
+    // Short prefix before `#` (`ab`) falls below minLen=4, so dropping at the first `#`
+    // would leave the entire python-dotenv runtime value `ab#sample` completely unmasked.
+    for (const envBody of [
+      "TOKEN=ab#sample",
+      "TOKEN=ab#sample # trailing comment",
+      "TOKEN=ab#sample\t# tab comment",
+      "TOKEN=ab#sample   ",
+    ]) {
+      const parsed = parseEnvLiterals(envBody);
+      expect(parsed).toContain("ab#sample");
+      expect(parsed).not.toContain("ab");
+      expect(parsed.some((v) => v.includes("comment"))).toBe(false);
+
+      const masker = new EnvLiteralMasker(parsed);
+      const maskedAlone = masker.mask("ab#sample");
+      expect(maskedAlone).toEqual({ text: "[REDACTED:ENV]", count: 1 });
+
+      const maskedInLine = masker.mask("printed token=ab#sample ok");
+      expect(maskedInLine).toEqual({ text: "printed token=[REDACTED:ENV] ok", count: 1 });
+
+      const untouchedComment = masker.mask("trailing comment");
+      expect(untouchedComment).toEqual({ text: "trailing comment", count: 0 });
+    }
+
+    // When the strict-comment prefix meets minLen, BOTH stripped and full embedded-# values are masked.
+    const bothParsed = parseEnvLiterals(
+      [
+        "TOKEN=abcd#sample # trailing comment",
+        "SAFE_PREFIX_TOKEN=true#sample",
+        "APP_CONFIG=ab#sample",
+        "MULTI_HASH_TOKEN=a#b#c # comment",
+        "EMPTY_TOKEN=#only-a-comment",
+        "SPACED_EMPTY=   #only-a-comment",
+      ].join("\n"),
+    );
+
+    expect(bothParsed).toContain("abcd");
+    expect(bothParsed).toContain("abcd#sample");
+    expect(bothParsed).toContain("true#sample");
+    expect(bothParsed).not.toContain("true");
+    expect(bothParsed).toContain("ab#sample");
+    expect(bothParsed).toContain("a#b#c");
+    expect(bothParsed).not.toContain("#only-a-comment");
+    expect(bothParsed.some((v) => v.includes("trailing comment"))).toBe(false);
+
+    const bothMasker = new EnvLiteralMasker(bothParsed);
+    expect(bothMasker.mask("abcd")).toEqual({ text: "[REDACTED:ENV]", count: 1 });
+    expect(bothMasker.mask("abcd#sample")).toEqual({ text: "[REDACTED:ENV]", count: 1 });
+    expect(bothMasker.mask("true#sample")).toEqual({ text: "[REDACTED:ENV]", count: 1 });
+    expect(bothMasker.mask("true")).toEqual({ text: "true", count: 0 });
+    expect(bothMasker.mask("a#b#c")).toEqual({ text: "[REDACTED:ENV]", count: 1 });
+  });
+
+  test("extracts and masks both multiline backtick spans and intervening standalone assignments", () => {
+    const basicEnv = [
+      "NOTE=`start",
+      "TOKEN=synth_inner_secret_value",
+      "end`",
+    ].join("\n");
+
+    const basicParsed = parseEnvLiterals(basicEnv);
+    const fullMultiline = "start\nTOKEN=synth_inner_secret_value\nend";
+    expect(basicParsed).toContain(fullMultiline);
+    expect(basicParsed).toContain("synth_inner_secret_value");
+
+    const basicMasker = new EnvLiteralMasker(basicParsed);
+    expect(basicMasker.mask(fullMultiline)).toEqual({ text: "[REDACTED:ENV]", count: 1 });
+    expect(basicMasker.mask("synth_inner_secret_value")).toEqual({
+      text: "[REDACTED:ENV]",
+      count: 1,
+    });
+    expect(basicMasker.mask("leaked=synth_inner_secret_value done")).toEqual({
+      text: "leaked=[REDACTED:ENV] done",
+      count: 1,
+    });
+
+    // Sensitive backtick key, intervening assignments (including embedded-# and assignment on the
+    // closing-backtick line), and trailing assignments after the closing backtick all mask cleanly.
+    const richEnv = [
+      "FIRST_SECRET=`synth_first_line_secret",
+      "TOKEN=ab#sample # inline comment",
+      "TAIL_TOKEN=synth_tail_secret`",
+      "AFTER_TOKEN=synth_after_secret_value",
+    ].join("\n");
+
+    const richParsed = parseEnvLiterals(richEnv);
+    const richFull =
+      "synth_first_line_secret\nTOKEN=ab#sample # inline comment\nTAIL_TOKEN=synth_tail_secret";
+    expect(richParsed).toContain(richFull);
+    expect(richParsed).toContain("`synth_first_line_secret");
+    expect(richParsed).toContain("ab#sample");
+    expect(richParsed).toContain("synth_tail_secret`");
+    expect(richParsed).toContain("synth_after_secret_value");
+
+    const richMasker = new EnvLiteralMasker(richParsed);
+    for (const secret of [
+      richFull,
+      "`synth_first_line_secret",
+      "ab#sample",
+      "synth_tail_secret`",
+      "synth_after_secret_value",
+    ]) {
+      expect(richMasker.mask(`val=${secret};`)).toEqual({
+        text: "val=[REDACTED:ENV];",
+        count: 1,
+      });
+    }
+
+    // Intervening double-quoted multiline assignment crossing the closing backtick still resolves
+    // both the backtick span and the double-quoted span plus subsequent keys.
+    const crossingEnv = [
+      "NOTE=`start",
+      'INNER_SECRET="synth_inner_head',
+      "end`",
+      'synth_inner_tail"',
+      "AFTER_TOKEN=synth_after_crossing_secret",
+    ].join("\n");
+
+    const crossingParsed = parseEnvLiterals(crossingEnv);
+    expect(crossingParsed).toContain('start\nINNER_SECRET="synth_inner_head\nend');
+    expect(crossingParsed).toContain("synth_inner_head\nend`\nsynth_inner_tail");
+    expect(crossingParsed).toContain("synth_after_crossing_secret");
+
+    // Linear-time scaling on many multiline backtick lines
+    const manyBacktickLines: string[] = [];
+    for (let i = 0; i < 200; i += 1) {
+      manyBacktickLines.push(`BT_${i}=\`line_${i}`);
+    }
+    manyBacktickLines.push("FINAL_BT_SECRET=synth_final_backtick_secret_99");
+    manyBacktickLines.push("end`");
+
+    const start = performance.now();
+    const parsedMany = parseEnvLiterals(manyBacktickLines.join("\n"));
+    const elapsedMs = performance.now() - start;
+
+    expect(parsedMany).toContain("synth_final_backtick_secret_99");
+    expect(elapsedMs).toBeLessThan(200);
+  });
 });
