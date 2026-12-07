@@ -1518,6 +1518,20 @@ async function runT3Ingest(flags: Record<string, string | boolean>): Promise<voi
   if (!response.ok) process.exitCode = 1;
 }
 
+const DEFAULT_WATCH_PAGE_LIMIT = 50;
+const WATCH_LIMIT_RECOVERY_SUCCESSES = 2;
+
+export class WatchResponseTooLargeError extends ResponseTooLargeError {
+  readonly status: number;
+
+  constructor(status: number, maxBytes: number) {
+    super(maxBytes);
+    this.name = "WatchResponseTooLargeError";
+    this.message = `Response from peekfeed host exceeded size limit (${status})`;
+    this.status = status;
+  }
+}
+
 export async function fetchWatchEvents(
   baseUrl: string,
   guestToken: string,
@@ -1591,7 +1605,7 @@ export async function fetchWatchEvents(
     rawText = await readBoundedResponseText(res, MAX_REMOTE_RESPONSE_BYTES);
   } catch (err) {
     if (err instanceof ResponseTooLargeError) {
-      throw new Error(`Response from peekfeed host exceeded size limit (${res.status})`);
+      throw new WatchResponseTooLargeError(res.status, err.maxBytes);
     }
     throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
   }
@@ -1616,6 +1630,34 @@ export async function fetchWatchEvents(
     .map((ev) => parseProjectedStreamEvent(ev, scrubValue));
 }
 
+export async function fetchWatchEventsAdaptive(
+  baseUrl: string,
+  guestToken: string,
+  options: { afterSeq: number; limit: number; timeoutMs?: number },
+): Promise<{ events: ProjectedStreamEvent[]; effectiveLimit: number }> {
+  let limit =
+    typeof options.limit === "number" && Number.isFinite(options.limit)
+      ? Math.min(200, Math.max(1, Math.floor(options.limit)))
+      : DEFAULT_WATCH_PAGE_LIMIT;
+
+  while (true) {
+    try {
+      const events = await fetchWatchEvents(baseUrl, guestToken, {
+        afterSeq: options.afterSeq,
+        limit,
+        timeoutMs: options.timeoutMs,
+      });
+      return { events, effectiveLimit: limit };
+    } catch (err) {
+      if (err instanceof WatchResponseTooLargeError && limit > 1) {
+        limit = Math.max(1, Math.floor(limit / 2));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 async function runWatch(
   shareUrl: string | undefined,
   flags: Record<string, string | boolean>,
@@ -1633,10 +1675,29 @@ async function runWatch(
   const scrubWatchToken = createTokenScrubber(guestToken);
 
   let cursor = 0;
+  let pageLimit = DEFAULT_WATCH_PAGE_LIMIT;
+  let consecutiveCleanPages = 0;
 
   try {
     while (true) {
-      const events = await fetchWatchEvents(shareUrl, guestToken, { afterSeq: cursor, limit: 50 });
+      const prevCursor = cursor;
+      const { events, effectiveLimit } = await fetchWatchEventsAdaptive(shareUrl, guestToken, {
+        afterSeq: cursor,
+        limit: pageLimit,
+      });
+      if (effectiveLimit < pageLimit) {
+        pageLimit = effectiveLimit;
+        consecutiveCleanPages = 0;
+      } else if (pageLimit < DEFAULT_WATCH_PAGE_LIMIT) {
+        consecutiveCleanPages += 1;
+        if (consecutiveCleanPages >= WATCH_LIMIT_RECOVERY_SUCCESSES) {
+          pageLimit = Math.min(
+            DEFAULT_WATCH_PAGE_LIMIT,
+            pageLimit + Math.max(1, Math.floor(pageLimit / 2)),
+          );
+          consecutiveCleanPages = 0;
+        }
+      }
       for (const ev of events) {
         if (
           ev &&
@@ -1653,7 +1714,9 @@ async function runWatch(
           console.log(formatWatchEventLine(ev, scrubWatchToken));
         }
       }
-      await new Promise((r) => setTimeout(r, 1000));
+      if (events.length < effectiveLimit || cursor <= prevCursor) {
+        await new Promise((r) => setTimeout(r, 1000));
+      }
     }
   } catch (err) {
     const rawMessage = err instanceof Error ? err.message : String(err);
