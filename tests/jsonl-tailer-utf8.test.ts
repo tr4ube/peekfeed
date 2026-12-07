@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JsonlFileTailer } from "../src/adapters/jsonl-tailer.ts";
+import { JsonlFileTailer, JsonlLineTooLongError } from "../src/adapters/jsonl-tailer.ts";
 
 interface LineCollector {
   readonly lines: string[];
@@ -516,132 +516,150 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
     }
   });
 
-  test("bounds memory for oversized unterminated lines across chunks, polls, and seeded initialPendingBytes", async () => {
+  test("fails closed with JsonlLineTooLongError and bounds memory on oversized live or seeded lines without delivering subsequent lines", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-jsonl-max-line-"));
-    const filePath = join(tempDir, "oversized.jsonl");
-    writeFileSync(filePath, "");
-
     const maxLineBytes = 256;
     const chunkSize = 128;
-    const received: Array<{ line: string; startOffset: number; endOffset: number }> = [];
-    const errors: Error[] = [];
-    const tailer = new JsonlFileTailer(filePath, {
-      startFrom: "start",
-      pollIntervalMs: 10,
-      chunkSize,
-      maxLineBytes,
-    });
-    const stop = tailer.start(
-      (line, meta) => received.push({ line, startOffset: meta.startOffset, endOffset: meta.endOffset }),
-      (err) => errors.push(err),
-    );
 
     try {
-      // Poll 1: unterminated partial line within limit (200 bytes <= 256)
-      const part1 = Buffer.alloc(200, 0x61); // "aaa..."
-      appendFileSync(filePath, part1);
-      await waitForOffset(tailer, 200);
-      expect(tailer.pendingByteLength).toBe(200);
-      expect(received).toHaveLength(0);
+      // 1. Unterminated partial line crossing maxLineBytes across polls fails closed immediately
+      const unterminatedPath = join(tempDir, "oversized-unterminated.jsonl");
+      writeFileSync(unterminatedPath, "");
+      const received1: Array<{ line: string; startOffset: number; endOffset: number }> = [];
+      const errors1: Error[] = [];
+      const tailer1 = new JsonlFileTailer(unterminatedPath, {
+        startFrom: "start",
+        pollIntervalMs: 10,
+        chunkSize,
+        maxLineBytes,
+      });
+      const stop1 = tailer1.start(
+        (line, meta) => received1.push({ line, startOffset: meta.startOffset, endOffset: meta.endOffset }),
+        (err) => errors1.push(err),
+      );
+      try {
+        // Poll 1: unterminated partial line within limit (200 bytes <= 256)
+        appendFileSync(unterminatedPath, Buffer.alloc(200, 0x61));
+        await waitForOffset(tailer1, 200);
+        expect(tailer1.pendingByteLength).toBe(200);
+        expect(received1).toHaveLength(0);
+        expect(errors1).toHaveLength(0);
 
-      // Poll 2: crosses maxLineBytes without a newline (200 + 200 = 400 > 256) -> discarded immediately
-      const part2 = Buffer.alloc(200, 0x62);
-      appendFileSync(filePath, part2);
-      await waitForOffset(tailer, 400);
-      expect(tailer.pendingByteLength).toBe(0);
-      expect(received).toHaveLength(0);
+        // Poll 2: crosses maxLineBytes without newline -> drops pending buffer, stops, and signals error
+        appendFileSync(unterminatedPath, Buffer.alloc(200, 0x62));
+        const deadline1 = Date.now() + 2000;
+        while (errors1.length < 1 && Date.now() < deadline1) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        expect(errors1).toHaveLength(1);
+        expect(errors1[0]).toBeInstanceOf(JsonlLineTooLongError);
+        expect(tailer1.pendingByteLength).toBe(0);
+        expect(received1).toHaveLength(0);
 
-      // Poll 3: multi-chunk unterminated growth (2048 more bytes) stays at 0 retained pending bytes
-      const part3 = Buffer.alloc(2048, 0x63);
-      appendFileSync(filePath, part3);
-      await waitForOffset(tailer, 2448);
-      expect(tailer.pendingByteLength).toBe(0);
-      expect(received).toHaveLength(0);
-
-      // Poll 4: terminates the oversized line and immediately appends a valid line
-      const validAfter = JSON.stringify({ id: "after-oversized", ok: true });
-      const part4 = Buffer.from(`tail-end\n${validAfter}\n`, "utf8");
-      const expectedValidStart = 2448 + Buffer.byteLength("tail-end\n", "utf8");
-      const expectedValidEnd = expectedValidStart + Buffer.byteLength(`${validAfter}\n`, "utf8");
-      appendFileSync(filePath, part4);
-
-      const deadline = Date.now() + 2000;
-      while (received.length < 1 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 5));
+        // Appending newline + valid line afterwards MUST NOT be delivered (tailer already stopped)
+        appendFileSync(
+          unterminatedPath,
+          Buffer.from(`tail-end\n${JSON.stringify({ id: "must-not-deliver-1", ok: true })}\n`, "utf8"),
+        );
+        await new Promise((r) => setTimeout(r, 60));
+        expect(received1).toHaveLength(0);
+        expect(tailer1.pendingByteLength).toBe(0);
+      } finally {
+        stop1();
       }
-      expect(received).toHaveLength(1);
-      expect(received[0]!.line).toBe(validAfter);
-      expect(received[0]!.startOffset).toBe(expectedValidStart);
-      expect(received[0]!.endOffset).toBe(expectedValidEnd);
-      expect(tailer.pendingByteLength).toBe(0);
-      expect(errors).toHaveLength(0);
-    } finally {
-      stop();
-      rmSync(tempDir, { recursive: true, force: true });
-    }
 
-    // Seeded initialPendingBytes + live continuation exceeding maxLineBytes is also bounded & discarded
-    const seededPath = join(tempDir, "seeded-oversized.jsonl");
-    mkdirSync(tempDir, { recursive: true });
-    const seedPrefix = Buffer.alloc(200, 0x73); // 200 bytes <= 256
-    writeFileSync(seededPath, seedPrefix);
-    const st1 = lstatSync(seededPath);
-    const seededReceived: string[] = [];
-    const seededTailer = new JsonlFileTailer(seededPath, {
-      pinnedDev: st1.dev,
-      pinnedIno: st1.ino,
-      startOffset: seedPrefix.length,
-      minObservedSize: seedPrefix.length,
-      initialPendingBytes: seedPrefix,
-      chunkSize,
-      maxLineBytes,
-      pollIntervalMs: 10,
-    });
-    expect(seededTailer.pendingByteLength).toBe(200);
-    const stopSeeded = seededTailer.start((line) => seededReceived.push(line));
-    try {
-      const nextValid = JSON.stringify({ id: "after-seeded-oversized", ok: true });
-      // 100 more bytes pushes seeded 200-byte partial line to 300 > 256, then valid line follows
-      appendFileSync(seededPath, Buffer.concat([Buffer.alloc(100, 0x74), Buffer.from(`\n${nextValid}\n`, "utf8")]));
-      const deadline = Date.now() + 2000;
-      while (seededReceived.length < 1 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 5));
+      // 2. Oversized complete line + valid next line in the SAME chunk fails closed without delivering next line
+      const sameChunkPath = join(tempDir, "oversized-same-chunk.jsonl");
+      writeFileSync(sameChunkPath, "");
+      const received2: string[] = [];
+      const errors2: Error[] = [];
+      const tailer2 = new JsonlFileTailer(sameChunkPath, {
+        startFrom: "start",
+        pollIntervalMs: 10,
+        chunkSize: 4096,
+        maxLineBytes,
+      });
+      const stop2 = tailer2.start(
+        (line) => received2.push(line),
+        (err) => errors2.push(err),
+      );
+      try {
+        const oversizedLine = JSON.stringify({ pad: "x".repeat(300) });
+        const validNext = JSON.stringify({ id: "must-not-deliver-2", ok: true });
+        appendFileSync(sameChunkPath, `${oversizedLine}\n${validNext}\n`, "utf8");
+        const deadline2 = Date.now() + 2000;
+        while (errors2.length < 1 && Date.now() < deadline2) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await new Promise((r) => setTimeout(r, 60));
+        expect(errors2).toHaveLength(1);
+        expect(errors2[0]).toBeInstanceOf(JsonlLineTooLongError);
+        expect(received2).toHaveLength(0);
+        expect(tailer2.pendingByteLength).toBe(0);
+      } finally {
+        stop2();
       }
-      expect(seededReceived).toEqual([nextValid]);
-      expect(seededTailer.pendingByteLength).toBe(0);
-    } finally {
-      stopSeeded();
-    }
 
-    // Seeded initialPendingBytes already exceeding maxLineBytes is discarded immediately at construction
-    const alreadyOverPath = join(tempDir, "already-oversized-seed.jsonl");
-    const overSeed = Buffer.alloc(400, 0x7a); // 400 > 256
-    writeFileSync(alreadyOverPath, overSeed);
-    const st2 = lstatSync(alreadyOverPath);
-    const overReceived: string[] = [];
-    const overTailer = new JsonlFileTailer(alreadyOverPath, {
-      pinnedDev: st2.dev,
-      pinnedIno: st2.ino,
-      startOffset: overSeed.length,
-      minObservedSize: overSeed.length,
-      initialPendingBytes: overSeed,
-      chunkSize,
-      maxLineBytes,
-      pollIntervalMs: 10,
-    });
-    expect(overTailer.pendingByteLength).toBe(0);
-    const stopOver = overTailer.start((line) => overReceived.push(line));
-    try {
-      const afterOverValid = JSON.stringify({ id: "after-over-seed", ok: true });
-      appendFileSync(alreadyOverPath, Buffer.from(`rest-of-oversized\n${afterOverValid}\n`, "utf8"));
-      const deadline = Date.now() + 2000;
-      while (overReceived.length < 1 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 5));
+      // 3. Seeded initialPendingBytes + live continuation exceeding maxLineBytes fails closed
+      const seededPath = join(tempDir, "seeded-oversized.jsonl");
+      const seedPrefix = Buffer.alloc(200, 0x73); // 200 bytes <= 256
+      writeFileSync(seededPath, seedPrefix);
+      const st1 = lstatSync(seededPath);
+      const seededReceived: string[] = [];
+      const seededErrors: Error[] = [];
+      const seededTailer = new JsonlFileTailer(seededPath, {
+        pinnedDev: st1.dev,
+        pinnedIno: st1.ino,
+        startOffset: seedPrefix.length,
+        minObservedSize: seedPrefix.length,
+        initialPendingBytes: seedPrefix,
+        chunkSize,
+        maxLineBytes,
+        pollIntervalMs: 10,
+      });
+      expect(seededTailer.pendingByteLength).toBe(200);
+      const stopSeeded = seededTailer.start(
+        (line) => seededReceived.push(line),
+        (err) => seededErrors.push(err),
+      );
+      try {
+        const nextValid = JSON.stringify({ id: "must-not-deliver-seeded", ok: true });
+        appendFileSync(
+          seededPath,
+          Buffer.concat([Buffer.alloc(100, 0x74), Buffer.from(`\n${nextValid}\n`, "utf8")]),
+        );
+        const deadline3 = Date.now() + 2000;
+        while (seededErrors.length < 1 && Date.now() < deadline3) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await new Promise((r) => setTimeout(r, 60));
+        expect(seededErrors).toHaveLength(1);
+        expect(seededErrors[0]).toBeInstanceOf(JsonlLineTooLongError);
+        expect(seededReceived).toHaveLength(0);
+        expect(seededTailer.pendingByteLength).toBe(0);
+      } finally {
+        stopSeeded();
       }
-      expect(overReceived).toEqual([afterOverValid]);
-      expect(overTailer.pendingByteLength).toBe(0);
+
+      // 4. Seeded initialPendingBytes already exceeding maxLineBytes throws JsonlLineTooLongError immediately
+      const alreadyOverPath = join(tempDir, "already-oversized-seed.jsonl");
+      const overSeed = Buffer.alloc(400, 0x7a); // 400 > 256
+      writeFileSync(alreadyOverPath, overSeed);
+      const st2 = lstatSync(alreadyOverPath);
+      expect(
+        () =>
+          new JsonlFileTailer(alreadyOverPath, {
+            pinnedDev: st2.dev,
+            pinnedIno: st2.ino,
+            startOffset: overSeed.length,
+            minObservedSize: overSeed.length,
+            initialPendingBytes: overSeed,
+            chunkSize,
+            maxLineBytes,
+            pollIntervalMs: 10,
+          }),
+      ).toThrow(JsonlLineTooLongError);
     } finally {
-      stopOver();
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

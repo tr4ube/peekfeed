@@ -23,8 +23,8 @@ import {
   writeSync,
 } from "node:fs";
 import { request } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { ClaudeCodeAdapter, ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import { GenericJsonlAdapter, parseGenericEventLine } from "../src/adapters/generic.ts";
@@ -156,9 +156,11 @@ let otherWorkspaceDir: string;
 let claudeDir: string;
 let codexDir: string;
 let launcher: PeekfeedLauncherServer | undefined;
+let launchers: PeekfeedLauncherServer[] = [];
 
 beforeEach(() => {
-  root = mkdtempSync(fileURLToPath(new URL("../.test-launcher-parser-state-", import.meta.url)));
+  launchers = [];
+  root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-launcher-parser-state-")));
   workspaceDir = join(root, "repo-alpha");
   otherWorkspaceDir = join(root, "repo-beta");
   claudeDir = join(root, "claude-projects");
@@ -170,7 +172,9 @@ beforeEach(() => {
 
 afterEach(async () => {
   try {
-    await launcher?.close();
+    for (const instance of launchers.splice(0).reverse()) {
+      await instance.close();
+    }
   } finally {
     launcher = undefined;
     rmSync(root, { recursive: true, force: true });
@@ -178,6 +182,7 @@ afterEach(async () => {
 });
 
 function createLauncher(overrides: Partial<LauncherServerOptions> = {}): PeekfeedLauncherServer {
+  const index = launchers.length + 1;
   launcher = new PeekfeedLauncherServer({
     workspaceDir,
     discoverOptions: {
@@ -188,12 +193,13 @@ function createLauncher(overrides: Partial<LauncherServerOptions> = {}): Peekfee
       includeDefaultAgentDirs: false,
     },
     consentConfigDir: join(root, "config", "peekfeed"),
-    controlFilePath: join(root, "runtime", "peekfeed", "launcher.json"),
+    controlFilePath: join(root, "runtime", `peekfeed-${index}`, "launcher.json"),
     renderHtml: renderLauncherPickerHtml,
     tunnelBinaryPath: join(root, "absent-cloudflared"),
     verifyRetryDelayMs: 10,
     ...overrides,
   });
+  launchers.push(launcher);
   return launcher;
 }
 
@@ -8140,5 +8146,685 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       const events = await fetchGuestEvents(share.localUrl, guestToken);
       expect(JSON.stringify(events)).not.toContain(`SHOULD_NOT_PUBLISH_${label}`);
     }
+  });
+
+  test("Codex live stream fails closed and pauses when an oversized turn_context switches workspaces", async () => {
+    const now = Date.now();
+    const codexPath = writeJsonl(
+      join(codexDir, "2026", "12", "07", "rollout-oversized-turn-context.jsonl"),
+      now,
+      {
+        timestamp: new Date(now - 20_000).toISOString(),
+        type: "session_meta",
+        payload: { id: "codex-oversized-tc-1", cwd: workspaceDir },
+      },
+      {
+        timestamp: new Date(now - 10_000).toISOString(),
+        type: "turn_context",
+        payload: { cwd: workspaceDir },
+      },
+    );
+
+    const started = await createLauncher({ maxPrimeLineBytes: 1024 }).start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Confirm normal live delivery works before the oversized record
+    appendFileSync(
+      codexPath,
+      JSON.stringify({
+        timestamp: new Date(Date.now() + 100).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "SYNTHETIC_IN_WORKSPACE_LIVE_OK" },
+      }) + "\n",
+      "utf8",
+    );
+    await waitFor(async () => {
+      const evs = await fetchGuestEvents(share.localUrl, guestToken);
+      return JSON.stringify(evs).includes("SYNTHETIC_IN_WORKSPACE_LIVE_OK");
+    });
+
+    // Append an oversized turn_context switching cwd to otherWorkspaceDir, immediately followed
+    // by an assistant message from the new workspace in the same write.
+    const oversizedTurnContext = JSON.stringify({
+      timestamp: new Date(Date.now() + 200).toISOString(),
+      type: "turn_context",
+      payload: {
+        cwd: otherWorkspaceDir,
+        syntheticPadding: "P".repeat(2048),
+      },
+    });
+    expect(Buffer.byteLength(oversizedTurnContext, "utf8")).toBeGreaterThan(1024);
+    const outsideAssistantMsg = JSON.stringify({
+      timestamp: new Date(Date.now() + 300).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "agent_message",
+        message: "SYNTHETIC_OUTSIDE_WORKSPACE_LEAK_AFTER_OVERSIZED_TC",
+      },
+    });
+    appendFileSync(codexPath, `${oversizedTurnContext}\n${outsideAssistantMsg}\n`, "utf8");
+
+    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    await waitFor(async () => {
+      const res = await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders });
+      activeState = (await res.json()) as { active: boolean; share?: ActiveShareSummary };
+      return activeState.share?.paused === true;
+    });
+
+    expect(activeState.share?.pauseReason).toBe("line_too_long");
+
+    // Append yet another line to confirm tailing stays permanently stopped
+    appendFileSync(
+      codexPath,
+      JSON.stringify({
+        timestamp: new Date(Date.now() + 400).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "SYNTHETIC_AFTER_PAUSE_MUST_NOT_DELIVER" },
+      }) + "\n",
+      "utf8",
+    );
+    await new Promise((r) => setTimeout(r, 150));
+
+    const events = await fetchGuestEvents(share.localUrl, guestToken);
+    const serialized = JSON.stringify(events);
+    expect(serialized).toContain("SYNTHETIC_IN_WORKSPACE_LIVE_OK");
+    expect(serialized).not.toContain("SYNTHETIC_OUTSIDE_WORKSPACE_LEAK_AFTER_OVERSIZED_TC");
+    expect(serialized).not.toContain("SYNTHETIC_AFTER_PAUSE_MUST_NOT_DELIVER");
+  });
+
+  test("Codex pre-cutoff child alias namespace is strictly disjoint from live children supplying pre-cutoff-child-1 and isolates expansion", async () => {
+    const now = Date.now();
+    const histCallId = "SYNTHETIC_HIST_CODEX_CHILD_9001";
+    const histCallId2 = "SYNTHETIC_HIST_CODEX_CHILD_9004";
+    const histTranscript = "SYNTHETIC_HIST_CODEX_TRANSCRIPT_9001";
+    const liveCollidingToolLog = "SYNTHETIC_LIVE_COLLIDING_TOOLLOG_9002";
+    const liveCollidingTranscript = "SYNTHETIC_LIVE_COLLIDING_TRANSCRIPT_9002";
+    const liveExpandedTranscript = "SYNTHETIC_LIVE_EXPANDED_TRANSCRIPT_9005";
+    const liveDoubleEscapedTranscript = "SYNTHETIC_LIVE_DOUBLE_ESCAPED_TRANSCRIPT_9003";
+
+    const codexPath = writeJsonl(
+      join(codexDir, "2026", "12", "07", "rollout-child-alias-collision.jsonl"),
+      now,
+      {
+        timestamp: new Date(now - 30_000).toISOString(),
+        type: "session_meta",
+        payload: { id: "codex-alias-collision-1", cwd: workspaceDir },
+      },
+      {
+        timestamp: new Date(now - 20_000).toISOString(),
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: histCallId,
+          arguments: JSON.stringify({ role: "Historical Private Subagent", task: "Pre-cutoff secret work" }),
+        },
+      },
+      {
+        timestamp: new Date(now - 15_000).toISOString(),
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: histCallId2,
+          arguments: JSON.stringify({ role: "Historical Private Subagent 2", task: "Pre-cutoff secret work 2" }),
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        level: "activity_plus_chat",
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Phase 1: Historical pre-cutoff child 1 completes -> gets `pre-cutoff-child-1`
+    appendFileSync(
+      codexPath,
+      JSON.stringify({
+        timestamp: new Date(Date.now() + 100).toISOString(),
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: histCallId,
+          output: histTranscript,
+        },
+      }) + "\n",
+      "utf8",
+    );
+    await waitFor(async () => {
+      const evs = await fetchGuestEvents(share.localUrl, guestToken);
+      return evs.some((e) => e.kind === "subagent_summary" && e.payload.childId === "pre-cutoff-child-1");
+    });
+
+    // Host expands ONLY the historical track `pre-cutoff-child-1`
+    const expandHistRes = await fetch(
+      `${started.localUrl}/api/host/shares/${share.shareId}/subagents/${encodeURIComponent("pre-cutoff-child-1")}/expand`,
+      { method: "POST", headers: postHeaders },
+    );
+    expect(expandHistRes.status).toBe(200);
+
+    // Phase 2: While `pre-cutoff-child-1` IS expanded, a live child literally supplies `pre-cutoff-child-1`
+    // and another live child literally supplies `live:pre-cutoff-child-1`
+    appendFileSync(
+      codexPath,
+      [
+        {
+          timestamp: new Date(Date.now() + 150).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "pre-cutoff-child-1",
+            arguments: JSON.stringify({ role: "Live Colliding Child", task: liveCollidingToolLog }),
+          },
+        },
+        {
+          timestamp: new Date(Date.now() + 200).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "pre-cutoff-child-1",
+            output: liveCollidingTranscript,
+          },
+        },
+        {
+          timestamp: new Date(Date.now() + 250).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "live:pre-cutoff-child-1",
+            arguments: JSON.stringify({ role: "Live Double Escaped Child", task: "double-escaped-task" }),
+          },
+        },
+        {
+          timestamp: new Date(Date.now() + 300).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "live:pre-cutoff-child-1",
+            output: liveDoubleEscapedTranscript,
+          },
+        },
+        {
+          timestamp: new Date(Date.now() + 350).toISOString(),
+          type: "event_msg",
+          payload: { type: "agent_message", message: "CODEX_ALIAS_COLLISION_PHASE2" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return JSON.stringify(events).includes("CODEX_ALIAS_COLLISION_PHASE2");
+    });
+
+    const subEventsPhase2 = events.filter(
+      (e): e is Extract<ProjectedStreamEvent, { kind: "subagent_summary" }> => e.kind === "subagent_summary",
+    );
+    const histEvent = subEventsPhase2.find((e) => e.payload.childId === "pre-cutoff-child-1");
+    const liveCollidingEvents = subEventsPhase2.filter((e) => e.payload.title === "Live Colliding Child");
+    const liveDoubleEvents = subEventsPhase2.filter((e) => e.payload.title === "Live Double Escaped Child");
+
+    expect(histEvent).toBeDefined();
+    expect(liveCollidingEvents).toHaveLength(2);
+    expect(liveDoubleEvents).toHaveLength(2);
+
+    const liveCollidingId = liveCollidingEvents[0]!.payload.childId;
+    const liveDoubleId = liveDoubleEvents[0]!.payload.childId;
+    expect(liveCollidingId).toBe("live:pre-cutoff-child-1");
+    expect(liveCollidingEvents[1]!.payload.childId).toBe(liveCollidingId);
+    expect(liveDoubleId).toBe("live:live:pre-cutoff-child-1");
+    expect(liveDoubleEvents[1]!.payload.childId).toBe(liveDoubleId);
+    expect(new Set([histEvent!.payload.childId, liveCollidingId, liveDoubleId]).size).toBe(3);
+
+    // Expanding `pre-cutoff-child-1` MUST NOT expose the live colliding child's transcript or toolLog!
+    for (const ev of [...liveCollidingEvents, ...liveDoubleEvents]) {
+      expect(ev.payload.logsHidden).toBe(true);
+      expect(ev.payload.transcript).toBeUndefined();
+      expect(ev.payload.toolLog).toBeUndefined();
+    }
+    const serializedPhase2 = JSON.stringify(
+      subEventsPhase2.map((e) => ({
+        childId: e.payload.childId,
+        transcript: e.payload.transcript,
+        toolLog: e.payload.toolLog,
+      })),
+    );
+    expect(serializedPhase2).not.toContain(liveCollidingTranscript);
+    expect(serializedPhase2).not.toContain(liveCollidingToolLog);
+    expect(serializedPhase2).not.toContain(liveDoubleEscapedTranscript);
+
+    // Phase 3: Collapse `pre-cutoff-child-1` and expand ONLY `live:pre-cutoff-child-1`
+    expect(
+      (
+        await fetch(
+          `${started.localUrl}/api/host/shares/${share.shareId}/subagents/${encodeURIComponent("pre-cutoff-child-1")}/collapse`,
+          { method: "POST", headers: postHeaders },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(
+          `${started.localUrl}/api/host/shares/${share.shareId}/subagents/${encodeURIComponent(liveCollidingId)}/expand`,
+          { method: "POST", headers: postHeaders },
+        )
+      ).status,
+    ).toBe(200);
+
+    // Emit a new live child cycle with `call_id: "pre-cutoff-child-1"` AND complete historical child 2
+    appendFileSync(
+      codexPath,
+      [
+        {
+          timestamp: new Date(Date.now() + 400).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "pre-cutoff-child-1",
+            arguments: JSON.stringify({ role: "Live Colliding Child Round 2", task: "round-2-task" }),
+          },
+        },
+        {
+          timestamp: new Date(Date.now() + 450).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "pre-cutoff-child-1",
+            output: liveExpandedTranscript,
+          },
+        },
+        {
+          timestamp: new Date(Date.now() + 500).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: histCallId2,
+            output: "SYNTHETIC_HIST_CODEX_TRANSCRIPT_9004_HIDDEN",
+          },
+        },
+        {
+          timestamp: new Date(Date.now() + 550).toISOString(),
+          type: "event_msg",
+          payload: { type: "agent_message", message: "CODEX_ALIAS_COLLISION_PHASE3" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return JSON.stringify(events).includes("CODEX_ALIAS_COLLISION_PHASE3");
+    });
+
+    const subEventsPhase3 = events.filter(
+      (e): e is Extract<ProjectedStreamEvent, { kind: "subagent_summary" }> => e.kind === "subagent_summary",
+    );
+    // Live expanded track `live:pre-cutoff-child-1` now exposes its new transcript
+    expect(
+      subEventsPhase3.some(
+        (e) =>
+          e.payload.childId === liveCollidingId &&
+          e.payload.logsHidden === false &&
+          e.payload.transcript === liveExpandedTranscript,
+      ),
+    ).toBe(true);
+    // Historical child 2 (`pre-cutoff-child-2`) stays collapsed/hidden
+    const histEvent2 = subEventsPhase3.find((e) => e.payload.childId === "pre-cutoff-child-2");
+    expect(histEvent2).toBeDefined();
+    expect(histEvent2?.payload.logsHidden).toBe(true);
+    expect(histEvent2?.payload.transcript).toBeUndefined();
+  });
+
+  test("Claude pre-cutoff child/parent aliases stay disjoint from live childId, parentEventId, sidechain, and pushed parentChildId", async () => {
+    const now = Date.now();
+    const histParentUuid = "SYNTHETIC_CLAUDE_HIST_PARENT_9100";
+    const histTaskId = "SYNTHETIC_CLAUDE_HIST_TASK_9101";
+    const histSideTranscriptAfterExpand = "SYNTHETIC_CLAUDE_HIST_SIDE_EXPANDED_9101";
+    const histSideTranscriptAfterCollapse = "SYNTHETIC_CLAUDE_HIST_SIDE_COLLAPSED_9105";
+    const liveTaskTranscript = "SYNTHETIC_CLAUDE_LIVE_COLLIDING_TRANSCRIPT_9102";
+    const liveSidechainTranscript = "SYNTHETIC_CLAUDE_LIVE_SIDECHAIN_TRANSCRIPT_9103";
+    const liveSidechainTranscriptExpanded = "SYNTHETIC_CLAUDE_LIVE_SIDECHAIN_EXPANDED_9106";
+    const nestedPushedTranscript = "SYNTHETIC_CLAUDE_NESTED_PUSHED_TRANSCRIPT_9104";
+
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj-alpha", "claude-child-alias-collision.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: histParentUuid,
+        cwd: workspaceDir,
+        timestamp: now - 30_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: histTaskId,
+              name: "Task",
+              input: { description: "Historical Private Task" },
+            },
+          ],
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const claudeSess = sessions.find((s) => s.agent === "claude");
+    expect(claudeSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: claudeSess!.pin },
+        level: "activity_plus_chat",
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Phase 1: Historical pre-cutoff sidechain appears -> childId `pre-cutoff-child-1`, parentEventId `pre-cutoff-parent-1`
+    appendFileSync(
+      sessPath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "live-hist-side-1",
+        parentUuid: histParentUuid,
+        isSidechain: true,
+        agentId: histTaskId,
+        cwd: workspaceDir,
+        timestamp: Date.now() + 100,
+        message: { role: "assistant", content: "initial hidden hist sidechain" },
+      }) + "\n",
+      "utf8",
+    );
+    await waitFor(async () => {
+      const evs = await fetchGuestEvents(share.localUrl, guestToken);
+      return evs.some((e) => e.id === "live-hist-side-1:sidechain");
+    });
+
+    // Host expands ONLY historical `pre-cutoff-child-1`
+    expect(
+      (
+        await fetch(
+          `${started.localUrl}/api/host/shares/${share.shareId}/subagents/${encodeURIComponent("pre-cutoff-child-1")}/expand`,
+          { method: "POST", headers: postHeaders },
+        )
+      ).status,
+    ).toBe(200);
+
+    // Phase 2: While historical `pre-cutoff-child-1` is expanded:
+    // - Historical track emits another sidechain (should be expanded -> visible)
+    // - Live Task + sidechain literally supply `pre-cutoff-child-1` and `pre-cutoff-parent-1` (MUST stay hidden!)
+    appendFileSync(
+      sessPath,
+      [
+        {
+          type: "assistant",
+          uuid: "live-hist-side-2",
+          parentUuid: histParentUuid,
+          isSidechain: true,
+          agentId: histTaskId,
+          cwd: workspaceDir,
+          timestamp: Date.now() + 130,
+          message: { role: "assistant", content: histSideTranscriptAfterExpand },
+        },
+        {
+          type: "assistant",
+          uuid: "pre-cutoff-parent-1",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 150,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "pre-cutoff-child-1",
+                name: "Task",
+                input: { description: "Live Claude Colliding Task", prompt: "live colliding prompt" },
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "pre-cutoff-parent-1",
+          parentUuid: "pre-cutoff-parent-1",
+          isSidechain: true,
+          agentId: "pre-cutoff-child-1",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 180,
+          message: { role: "assistant", content: liveSidechainTranscript },
+        },
+        {
+          type: "user",
+          uuid: "live-colliding-task-done",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "pre-cutoff-child-1",
+                content: liveTaskTranscript,
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "live-claude-collision-sentinel",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 250,
+          message: { role: "assistant", content: "CLAUDE_ALIAS_COLLISION_SENTINEL" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const evs = await fetchGuestEvents(share.localUrl, guestToken);
+      return evs.some((e) => e.id === "live-claude-collision-sentinel:asst");
+    });
+
+    // Push a nested live subagent referencing `parentChildId: "pre-cutoff-child-1"` and `parentEventId: "pre-cutoff-parent-1"`
+    const hostMeta = JSON.parse(readFileSync(join(workspaceDir, share.hostMetaPath!), "utf8")) as {
+      ingestUrl: string;
+      hostToken: string;
+    };
+    const pushRes = await fetch(hostMeta.ingestUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${hostMeta.hostToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            id: "pushed-nested-sub",
+            ts: Date.now() + 300,
+            kind: "subagent_event",
+            parentEventId: "pre-cutoff-parent-1",
+            parentChildId: "pre-cutoff-child-1",
+            childId: "nested-live-child",
+            title: "Nested Live Child",
+            status: "done",
+            rawTranscript: nestedPushedTranscript,
+            context: { repoPath: workspaceDir },
+          },
+        ],
+      }),
+    });
+    expect(pushRes.status).toBe(200);
+
+    const eventsPhase2 = await fetchGuestEvents(share.localUrl, guestToken);
+    const subEvents = eventsPhase2.filter(
+      (e): e is Extract<ProjectedStreamEvent, { kind: "subagent_summary" }> => e.kind === "subagent_summary",
+    );
+
+    const histSide2 = subEvents.find((e) => e.id === "live-hist-side-2:sidechain");
+    const liveStart = subEvents.find((e) => e.id === "live:pre-cutoff-parent-1:substart:1");
+    const liveSide = subEvents.find((e) => e.id === "live:pre-cutoff-parent-1:sidechain");
+    const liveDone = subEvents.find((e) => e.id === "live-colliding-task-done:subdone:1");
+    const nestedPushed = subEvents.find((e) => e.id === "pushed-nested-sub");
+
+    expect(histSide2?.payload.childId).toBe("pre-cutoff-child-1");
+    expect(histSide2?.payload.parentEventId).toBe("pre-cutoff-parent-1");
+    expect(histSide2?.payload.logsHidden).toBe(false);
+    expect(histSide2?.payload.transcript).toBe(histSideTranscriptAfterExpand);
+
+    expect(liveStart?.payload.childId).toBe("live:pre-cutoff-child-1");
+    expect(liveStart?.payload.parentEventId).toBe("live:pre-cutoff-parent-1");
+    expect(liveSide?.payload.childId).toBe("live:pre-cutoff-child-1");
+    expect(liveSide?.payload.parentEventId).toBe("live:pre-cutoff-parent-1");
+    expect(liveDone?.payload.childId).toBe("live:pre-cutoff-child-1");
+    expect(liveDone?.payload.parentEventId).toBe("live:pre-cutoff-parent-1");
+    expect(nestedPushed?.payload.parentChildId).toBe("live:pre-cutoff-child-1");
+    expect(nestedPushed?.payload.parentEventId).toBe("live:pre-cutoff-parent-1");
+
+    // Expanding historical `pre-cutoff-child-1` MUST NOT expose ANY live colliding child transcript or toolLog!
+    for (const liveEv of subEvents.filter((e) => e.payload.childId === "live:pre-cutoff-child-1")) {
+      expect(liveEv.payload.logsHidden).toBe(true);
+      expect(liveEv.payload.transcript).toBeUndefined();
+      expect(liveEv.payload.toolLog).toBeUndefined();
+    }
+
+    // Phase 3: Collapse `pre-cutoff-child-1` and expand ONLY `live:pre-cutoff-child-1`
+    expect(
+      (
+        await fetch(
+          `${started.localUrl}/api/host/shares/${share.shareId}/subagents/${encodeURIComponent("pre-cutoff-child-1")}/collapse`,
+          { method: "POST", headers: postHeaders },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(
+          `${started.localUrl}/api/host/shares/${share.shareId}/subagents/${encodeURIComponent("live:pre-cutoff-child-1")}/expand`,
+          { method: "POST", headers: postHeaders },
+        )
+      ).status,
+    ).toBe(200);
+
+    appendFileSync(
+      sessPath,
+      [
+        // Historical completion arrives AFTER collapsing `pre-cutoff-child-1` -> MUST stay hidden
+        {
+          type: "user",
+          uuid: "live-hist-task-done",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 350,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: histTaskId,
+                content: histSideTranscriptAfterCollapse,
+              },
+            ],
+          },
+        },
+        // Live colliding sidechain arrives AFTER expanding `live:pre-cutoff-child-1` -> MUST be visible
+        {
+          type: "assistant",
+          uuid: "live-side-after-expand",
+          parentUuid: "pre-cutoff-parent-1",
+          isSidechain: true,
+          agentId: "pre-cutoff-child-1",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 380,
+          message: { role: "assistant", content: liveSidechainTranscriptExpanded },
+        },
+        {
+          type: "assistant",
+          uuid: "live-claude-collision-sentinel-2",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 400,
+          message: { role: "assistant", content: "CLAUDE_ALIAS_COLLISION_SENTINEL_2" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const evs = await fetchGuestEvents(share.localUrl, guestToken);
+      return evs.some((e) => e.id === "live-claude-collision-sentinel-2:asst");
+    });
+
+    const afterLiveExpand = (await fetchGuestEvents(share.localUrl, guestToken)).filter(
+      (e): e is Extract<ProjectedStreamEvent, { kind: "subagent_summary" }> => e.kind === "subagent_summary",
+    );
+    const histDone = afterLiveExpand.find((e) => e.id === "live-hist-task-done:subdone:1");
+    const liveSideExpanded = afterLiveExpand.find((e) => e.id === "live-side-after-expand:sidechain");
+
+    expect(histDone?.payload.childId).toBe("pre-cutoff-child-1");
+    expect(histDone?.payload.logsHidden).toBe(true);
+    expect(histDone?.payload.transcript).toBeUndefined();
+
+    expect(liveSideExpanded?.payload.childId).toBe("live:pre-cutoff-child-1");
+    expect(liveSideExpanded?.payload.logsHidden).toBe(false);
+    expect(liveSideExpanded?.payload.transcript).toBe(liveSidechainTranscriptExpanded);
   });
 });

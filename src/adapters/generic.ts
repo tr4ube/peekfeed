@@ -226,13 +226,33 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     if (handoff) {
       this.historyStates.delete(session);
     }
-    const stop = tailer.start((line) => {
-      seq += 1;
-      const ev = parseGenericEventLine(line, seq);
-      if (ev) {
-        onEvent(ev);
+    let stopped = false;
+    const stop = tailer.start(
+      (line) => {
+        if (stopped) {
+          return;
+        }
+        seq += 1;
+        const ev = parseGenericEventLine(line, seq);
+        if (ev && !stopped) {
+          onEvent(ev);
+        }
+      },
+      onError
+        ? (error) => {
+            if (stopped) {
+              return;
+            }
+            onError(error);
+          }
+        : undefined,
+    );
+    return () => {
+      if (stopped) {
+        return;
       }
-    }, onError);
-    return stop;
+      stopped = true;
+      stop();
+    };
   }
 }

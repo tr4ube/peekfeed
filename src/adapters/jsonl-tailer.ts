@@ -189,7 +189,7 @@ export interface JsonlTailerOptions {
   pollIntervalMs?: number;
   /** Chunk size in bytes for live incremental reads (default: 64 KiB). */
   chunkSize?: number;
-  /** Maximum retained/decoded bytes for a single live line before cleanly discarding it (default: 16 MiB). */
+  /** Maximum retained/decoded bytes for a single live line before stopping with JsonlLineTooLongError (default: 16 MiB). */
   maxLineBytes?: number;
   /** Expected device ID for strict open-fd pinning. */
   pinnedDev?: number;
@@ -248,7 +248,6 @@ export class JsonlFileTailer {
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
   private pendingLineStartOffset?: number;
-  private discardingOversizedLine = false;
   private fd?: number;
   private pinnedDev?: number;
   private pinnedIno?: number;
@@ -286,14 +285,13 @@ export class JsonlFileTailer {
       }
       initialPendingLen = options.initialPendingBytes.length;
       if (initialPendingLen > this.maxLineBytes) {
-        // Seeded partial line already exceeds the live line cap: discard without retaining it
-        // and skip incoming bytes until the terminating newline arrives.
-        this.discardingOversizedLine = true;
-      } else {
-        const seed = Buffer.from(options.initialPendingBytes);
-        this.pendingChunks.push(seed);
-        this.pendingBytes = seed.length;
+        // Fail closed: an oversized partial record cannot be safely skipped without risking
+        // stale parser state (e.g. skipped workspace context changes).
+        throw new JsonlLineTooLongError(this.maxLineBytes);
       }
+      const seed = Buffer.from(options.initialPendingBytes);
+      this.pendingChunks.push(seed);
+      this.pendingBytes = seed.length;
     }
     this.minObservedSize = Math.max(initialMinObserved, initialStart, initialPendingLen);
     this.failOnShrink = options.failOnShrink ?? true;
@@ -405,6 +403,11 @@ export class JsonlFileTailer {
       onError?.(new SourceLostError(reason));
     };
 
+    const failOversizedLine = () => {
+      this.stop();
+      onError?.(new JsonlLineTooLongError(this.maxLineBytes));
+    };
+
     const drain = () => {
       if (this.stopped) {
         return;
@@ -466,7 +469,6 @@ export class JsonlFileTailer {
           this.pendingChunks = [];
           this.pendingBytes = 0;
           this.pendingLineStartOffset = undefined;
-          this.discardingOversizedLine = false;
         }
         this.minObservedSize = Math.max(this.minObservedSize, fdStat.size);
         if (pathStat.size < Math.max(this.offset, this.minObservedSize)) {
@@ -479,7 +481,6 @@ export class JsonlFileTailer {
           this.pendingChunks = [];
           this.pendingBytes = 0;
           this.pendingLineStartOffset = undefined;
-          this.discardingOversizedLine = false;
           return;
         }
         this.minObservedSize = Math.max(this.minObservedSize, pathStat.size);
@@ -520,24 +521,11 @@ export class JsonlFileTailer {
             const segmentLen = nlIdx - cursor;
             const lineEndOffset = readStartOffset + nlIdx + 1;
 
-            if (this.discardingOversizedLine) {
-              this.discardingOversizedLine = false;
-              this.offset = lineEndOffset;
-              this.minObservedSize = Math.max(this.minObservedSize, this.offset);
-              cursor = nlIdx + 1;
-              nlIdx = incoming.indexOf(0x0a, cursor);
-              continue;
-            }
-
             if (this.pendingBytes + segmentLen > this.maxLineBytes) {
-              this.pendingChunks = [];
-              this.pendingBytes = 0;
-              this.pendingLineStartOffset = undefined;
-              this.offset = lineEndOffset;
-              this.minObservedSize = Math.max(this.minObservedSize, this.offset);
-              cursor = nlIdx + 1;
-              nlIdx = incoming.indexOf(0x0a, cursor);
-              continue;
+              // Fail closed immediately without advancing past the oversized record or
+              // delivering any subsequent lines under potentially stale parser state.
+              failOversizedLine();
+              return;
             }
 
             let lineBuf: Buffer;
@@ -583,22 +571,21 @@ export class JsonlFileTailer {
             return;
           }
 
-          if (cursor < incoming.length && !this.discardingOversizedLine) {
+          if (cursor < incoming.length) {
             const tailLen = incoming.length - cursor;
             if (this.pendingBytes + tailLen > this.maxLineBytes) {
-              this.pendingChunks = [];
-              this.pendingBytes = 0;
-              this.pendingLineStartOffset = undefined;
-              this.discardingOversizedLine = true;
-            } else {
-              if (this.pendingChunks.length === 0) {
-                this.pendingLineStartOffset = readStartOffset + cursor;
-              }
-              // Copy out of reused readBuf before the next chunk overwrites it.
-              const tail = Buffer.from(incoming.subarray(cursor));
-              this.pendingChunks.push(tail);
-              this.pendingBytes += tail.length;
+              // Bound memory immediately and fail closed: do not silently skip an oversized
+              // record and continue delivering subsequent lines with stale parser state.
+              failOversizedLine();
+              return;
             }
+            if (this.pendingChunks.length === 0) {
+              this.pendingLineStartOffset = readStartOffset + cursor;
+            }
+            // Copy out of reused readBuf before the next chunk overwrites it.
+            const tail = Buffer.from(incoming.subarray(cursor));
+            this.pendingChunks.push(tail);
+            this.pendingBytes += tail.length;
           }
 
           this.offset = readStartOffset + bytesRead;
@@ -641,7 +628,6 @@ export class JsonlFileTailer {
     this.pendingChunks = [];
     this.pendingBytes = 0;
     this.pendingLineStartOffset = undefined;
-    this.discardingOversizedLine = false;
     if (this.watcher) {
       this.watcher.close();
       this.watcher = undefined;

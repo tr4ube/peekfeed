@@ -157,7 +157,7 @@ export interface ActiveShareSummary {
   pendingKnocks: PendingKnockSummary[];
   redactionCount: number;
   paused: boolean;
-  pauseReason: "workspace_drift" | "source_lost" | null;
+  pauseReason: "workspace_drift" | "source_lost" | "line_too_long" | null;
 }
 
 export type LaunchTarget =
@@ -224,8 +224,9 @@ interface RunningShare {
   stopAdapter?: () => void | Promise<void>;
   removeHostMetadata?: () => void;
   hostMetaPath?: string;
+  preCutoffTracker?: PreCutoffPendingTracker;
   paused: boolean;
-  pauseReason: "workspace_drift" | "source_lost" | null;
+  pauseReason: "workspace_drift" | "source_lost" | "line_too_long" | null;
 }
 
 export interface LauncherAddress {
@@ -521,6 +522,18 @@ const SAFE_PRE_CUTOFF_CODEX_TOOL_NAMES = new Set([
   "update_plan",
 ]);
 
+const LIVE_RESERVED_PRE_CUTOFF_RE = /^(?:live:)*pre-cutoff-/;
+
+/**
+ * Bijectively escapes live publisher-supplied identifiers that match the reserved
+ * `pre-cutoff-` namespace (or already-escaped `live:...pre-cutoff-`), guaranteeing strict
+ * disjointness from generated `pre-cutoff-child-<N>` / `pre-cutoff-parent-<N>` aliases
+ * without colliding any two distinct live identifiers.
+ */
+function escapeLiveReservedId(id: string): string {
+  return LIVE_RESERVED_PRE_CUTOFF_RE.test(id) ? `live:${id}` : id;
+}
+
 /**
  * Tracks tool calls and subagents that were started BEFORE a `from_now` cutoff so that when they
  * complete live after sharing starts:
@@ -781,6 +794,7 @@ class PreCutoffPendingTracker {
       : undefined;
     return {
       ...ev,
+      id: escapeLiveReservedId(ev.id),
       parentEventId: this.anonymizePreCutoffParentId(ev.parentEventId),
       childId: this.anonymizePreCutoffChildId(ev.childId),
       ...(ev.parentChildId !== undefined
@@ -791,27 +805,82 @@ class PreCutoffPendingTracker {
     };
   }
 
-  sanitizeLiveEvents(rawLine: string, events: readonly RawAgentEvent[]): RawAgentEvent[] {
+  private escapeLiveSubagentEvent(ev: RawSubagentEvent): RawSubagentEvent {
+    const nextId = escapeLiveReservedId(ev.id);
+    const nextParentEventId = escapeLiveReservedId(ev.parentEventId);
+    const nextChildId = escapeLiveReservedId(ev.childId);
+    const nextParentChildId =
+      ev.parentChildId !== undefined ? escapeLiveReservedId(ev.parentChildId) : undefined;
+    let nextTitle = ev.title;
+    if (nextChildId !== ev.childId) {
+      if (nextTitle === `Subagent ${ev.childId}`) {
+        nextTitle = `Subagent ${nextChildId}`;
+      } else if (nextTitle === ev.childId) {
+        nextTitle = nextChildId;
+      }
+    }
     if (
-      events.length === 0 ||
-      (this.pendingToolIds.size === 0 &&
-        this.pendingSubagentIds.size === 0 &&
-        this.preCutoffClaudeRecordIds.size === 0 &&
-        !this.hasMalformedPreCutoffClaudeId)
+      nextId === ev.id &&
+      nextParentEventId === ev.parentEventId &&
+      nextChildId === ev.childId &&
+      nextParentChildId === ev.parentChildId &&
+      nextTitle === ev.title
     ) {
-      return [...events];
+      return ev;
+    }
+    const nextContext = ev.context
+      ? {
+          ...ev.context,
+          ...(Array.isArray(ev.context.extraPaths) ? { extraPaths: [...ev.context.extraPaths] } : {}),
+        }
+      : undefined;
+    return {
+      ...ev,
+      id: nextId,
+      parentEventId: nextParentEventId,
+      childId: nextChildId,
+      title: nextTitle,
+      ...(nextParentChildId !== undefined ? { parentChildId: nextParentChildId } : {}),
+      ...(nextContext ? { context: nextContext } : {}),
+    };
+  }
+
+  escapeLiveSubagentEvents(events: readonly RawAgentEvent[]): RawAgentEvent[] {
+    let changed = false;
+    const out = events.map((ev) => {
+      if (ev.kind !== "subagent_event") return ev;
+      const escaped = this.escapeLiveSubagentEvent(ev);
+      if (escaped !== ev) {
+        changed = true;
+      }
+      return escaped;
+    });
+    return changed ? out : [...events];
+  }
+
+  sanitizeLiveEvents(rawLine: string, events: readonly RawAgentEvent[]): RawAgentEvent[] {
+    if (events.length === 0) {
+      return [];
+    }
+    if (
+      this.pendingToolIds.size === 0 &&
+      this.pendingSubagentIds.size === 0 &&
+      this.preCutoffClaudeRecordIds.size === 0 &&
+      !this.hasMalformedPreCutoffClaudeId
+    ) {
+      return this.escapeLiveSubagentEvents(events);
     }
     let record: Record<string, unknown> | undefined;
     try {
       record = asRecord(JSON.parse(rawLine));
     } catch {
-      return [...events];
+      return this.escapeLiveSubagentEvents(events);
     }
-    if (!record) return [...events];
+    if (!record) return this.escapeLiveSubagentEvents(events);
 
     if (this.agent === "codex") {
       const payload = asRecord(record.payload);
-      if (!payload) return [...events];
+      if (!payload) return this.escapeLiveSubagentEvents(events);
       const payloadType = typeof payload.type === "string" ? payload.type : "";
 
       if (
@@ -829,7 +898,7 @@ class PreCutoffPendingTracker {
               ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
             );
           }
-          return [...events];
+          return this.escapeLiveSubagentEvents(events);
         }
         if (events.some((ev) => ev.kind === "tool_call") && this.pendingToolIds.has(callId)) {
           this.pendingToolIds.delete(callId);
@@ -838,13 +907,15 @@ class PreCutoffPendingTracker {
             if (ev.kind === "tool_call") {
               const clean = this.sanitizePreCutoffToolEvent(ev, "completed");
               if (clean) out.push(clean);
+            } else if (ev.kind === "subagent_event") {
+              out.push(this.escapeLiveSubagentEvent(ev));
             } else {
               out.push(ev);
             }
           }
           return out;
         }
-        return [...events];
+        return this.escapeLiveSubagentEvents(events);
       }
 
       if (record.type === "event_msg" && payloadType === "exec_command_end") {
@@ -860,13 +931,15 @@ class PreCutoffPendingTracker {
             if (ev.kind === "tool_call") {
               const clean = this.sanitizePreCutoffToolEvent(ev, "completed");
               if (clean) out.push(clean);
+            } else if (ev.kind === "subagent_event") {
+              out.push(this.escapeLiveSubagentEvent(ev));
             } else {
               out.push(ev);
             }
           }
           return out;
         }
-        return [...events];
+        return this.escapeLiveSubagentEvents(events);
       }
 
       // When a live Codex subagent start reuses a pre-cutoff subagent's call_id,
@@ -887,7 +960,7 @@ class PreCutoffPendingTracker {
           }
         }
         if (sawSubagentStart) {
-          return [...events];
+          return this.escapeLiveSubagentEvents(events);
         }
       }
 
@@ -912,6 +985,8 @@ class PreCutoffPendingTracker {
           if (ev.kind === "tool_call") {
             const clean = this.sanitizePreCutoffToolEvent(ev, "call");
             if (clean) out.push(clean);
+          } else if (ev.kind === "subagent_event") {
+            out.push(this.escapeLiveSubagentEvent(ev));
           } else {
             out.push(ev);
           }
@@ -919,7 +994,7 @@ class PreCutoffPendingTracker {
         return out;
       }
 
-      return [...events];
+      return this.escapeLiveSubagentEvents(events);
     }
 
     if (this.agent === "claude" && record.isSidechain) {
@@ -933,27 +1008,29 @@ class PreCutoffPendingTracker {
         if (ev.kind !== "subagent_event") return ev;
 
         const rawParentEventId = ev.parentEventId;
-        const nextParentEventId = this.isHistoricalClaudeId(rawParentEventId)
+        const parentIsHistorical = this.isHistoricalClaudeId(rawParentEventId);
+        const nextParentEventId = parentIsHistorical
           ? this.anonymizePreCutoffParentId(rawParentEventId)
-          : rawParentEventId;
+          : escapeLiveReservedId(rawParentEventId);
 
         const rawChildId = ev.childId;
-        let nextChildId = rawChildId;
-        if (this.isHistoricalClaudeId(rawChildId)) {
-          nextChildId =
-            childDerivedFromParent &&
+        const childIsHistorical = this.isHistoricalClaudeId(rawChildId);
+        const nextChildId = childIsHistorical
+          ? childDerivedFromParent &&
             rawParentUuid !== undefined &&
             rawChildId === rawParentUuid &&
-            nextParentEventId !== rawParentEventId
-              ? nextParentEventId
-              : this.anonymizePreCutoffChildId(rawChildId);
-        }
+            parentIsHistorical
+            ? nextParentEventId
+            : this.anonymizePreCutoffChildId(rawChildId)
+          : escapeLiveReservedId(rawChildId);
 
         const rawParentChildId = ev.parentChildId;
         const nextParentChildId =
-          rawParentChildId !== undefined && this.isHistoricalClaudeId(rawParentChildId)
-            ? this.anonymizePreCutoffChildId(rawParentChildId)
-            : rawParentChildId;
+          rawParentChildId === undefined
+            ? undefined
+            : this.isHistoricalClaudeId(rawParentChildId)
+              ? this.anonymizePreCutoffChildId(rawParentChildId)
+              : escapeLiveReservedId(rawParentChildId);
 
         let nextTitle = ev.title;
         if (nextChildId !== rawChildId) {
@@ -976,12 +1053,14 @@ class PreCutoffPendingTracker {
           const baseId = nextId.slice(0, -":sidechain".length);
           if (this.isHistoricalClaudeId(baseId)) {
             const safeBaseId =
-              baseId === rawChildId && nextChildId !== rawChildId
+              baseId === rawChildId && childIsHistorical
                 ? nextChildId
-                : baseId === rawParentEventId && nextParentEventId !== rawParentEventId
+                : baseId === rawParentEventId && parentIsHistorical
                   ? nextParentEventId
                   : this.anonymizePreCutoffParentId(baseId);
             nextId = `${safeBaseId}:sidechain`;
+          } else {
+            nextId = `${escapeLiveReservedId(baseId)}:sidechain`;
           }
         } else {
           if (nextChildId !== rawChildId && typeof rawChildId === "string" && rawChildId.length > 0) {
@@ -1002,6 +1081,9 @@ class PreCutoffPendingTracker {
             } else if (nextId.startsWith(`${rawParentEventId}:`)) {
               nextId = `${nextParentEventId}${nextId.slice(rawParentEventId.length)}`;
             }
+          }
+          if (nextId === ev.id) {
+            nextId = escapeLiveReservedId(nextId);
           }
         }
 
@@ -1037,7 +1119,7 @@ class PreCutoffPendingTracker {
 
     if (this.agent === "claude" && !record.isSidechain) {
       const message = asRecord(record.message);
-      if (!Array.isArray(message?.content)) return [...events];
+      if (!Array.isArray(message?.content)) return this.escapeLiveSubagentEvents(events);
 
       if (record.type === "assistant") {
         // When a live Claude start reuses an ID of the same kind, ClaudeSessionParser overwrites
@@ -1062,7 +1144,7 @@ class PreCutoffPendingTracker {
             }
           }
         }
-        return [...events];
+        return this.escapeLiveSubagentEvents(events);
       }
 
       if (record.type === "user") {
@@ -1094,7 +1176,7 @@ class PreCutoffPendingTracker {
           }
         }
         if (toolBlocks.size === 0 && subagentBlocks.size === 0) {
-          return [...events];
+          return this.escapeLiveSubagentEvents(events);
         }
         const out: RawAgentEvent[] = [];
         for (const ev of events) {
@@ -1112,6 +1194,8 @@ class PreCutoffPendingTracker {
               out.push(this.sanitizePreCutoffSubagentEvent(ev));
               continue;
             }
+            out.push(this.escapeLiveSubagentEvent(ev));
+            continue;
           }
           out.push(ev);
         }
@@ -1119,7 +1203,7 @@ class PreCutoffPendingTracker {
       }
     }
 
-    return [...events];
+    return this.escapeLiveSubagentEvents(events);
   }
 }
 
@@ -2063,6 +2147,7 @@ export class PeekfeedLauncherServer {
               );
             }
             preCutoffTracker = new PreCutoffPendingTracker(discovered.agent);
+            prepared.preCutoffTracker = preCutoffTracker;
             let primed: StreamJsonlResult;
             try {
               primed = streamCompleteJsonlLinesFromFd(
@@ -2120,6 +2205,13 @@ export class PeekfeedLauncherServer {
               maxLineBytes: this.maxPrimeLineBytes,
             });
           } catch (err) {
+            if (err instanceof JsonlLineTooLongError) {
+              throw new HttpError(
+                413,
+                "Transcript line exceeds live priming size limit",
+                "transcript_too_large",
+              );
+            }
             const code = (err as NodeJS.ErrnoException)?.code;
             if (
               err instanceof SourceLostError ||
@@ -2172,13 +2264,21 @@ export class PeekfeedLauncherServer {
             (err) => {
               if (prepared.paused) return;
               prepared.paused = true;
-              prepared.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
+              prepared.pauseReason =
+                err instanceof JsonlLineTooLongError ? "line_too_long" : "source_lost";
               activeTailer.stop();
             },
           );
           prepared.stopAdapter = stopTailer;
           if (prepared.pauseReason === "source_lost") {
             throw new HttpError(409, "stale_selection", "source_lost");
+          }
+          if (prepared.pauseReason === "line_too_long") {
+            throw new HttpError(
+              413,
+              "Transcript line exceeds live priming size limit",
+              "transcript_too_large",
+            );
           }
         }
       } else if (target.kind === "workspace_live") {
@@ -2247,6 +2347,13 @@ export class PeekfeedLauncherServer {
         }
         if (prepared.pauseReason === "source_lost") {
           throw new HttpError(409, "stale_selection", "source_lost");
+        }
+        if (prepared.pauseReason === "line_too_long") {
+          throw new HttpError(
+            413,
+            "Transcript line exceeds live priming size limit",
+            "transcript_too_large",
+          );
         }
 
         // H7: Complete fallible metadata publication BEFORE stopping active share A.
@@ -2490,7 +2597,10 @@ export class PeekfeedLauncherServer {
       void Promise.resolve().then(() => share.stopAdapter?.());
       throw new HttpError(409, "workspace_drift", "workspace_drift");
     }
-    return events.map((event) => share.sidecar.session.ingest(event));
+    const eventsToIngest = share.preCutoffTracker
+      ? share.preCutoffTracker.escapeLiveSubagentEvents(events)
+      : events;
+    return eventsToIngest.map((event) => share.sidecar.session.ingest(event));
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {

@@ -1772,7 +1772,9 @@ const PICKER_SCRIPT = `
           if (driftDetailEl) {
             driftDetailEl.textContent = reason === "workspace_drift"
               ? "ワークスペース外のパスを検知したため配信を一時停止しました（workspace_drift）"
-              : "監視対象ファイルの変更または消失を検知したため配信を一時停止しました（" + reason + "）";
+              : reason === "line_too_long"
+                ? "上限を超える巨大なログ行を検知したため安全のため配信を一時停止しました（line_too_long）"
+                : "監視対象ファイルの変更または消失を検知したため配信を一時停止しました（" + reason + "）";
           }
         } else {
           driftEl.classList.add("hidden");
