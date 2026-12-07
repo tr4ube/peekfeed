@@ -4703,6 +4703,509 @@ describe("T3 thread adapter hardening", () => {
     expect(nbStale.skipped).toBe(1);
     expect(nbStale.nextAfterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD);
   });
+
+  test("Astra R4-1: pre-share truncated running item completing inline with unchanged updatedAt emits nothing, while genuine edits still emit", async () => {
+    const createdTs = "2024-01-01T00:00:00.000Z";
+    const oldTs = "2024-01-01T00:01:00.000Z";
+    const sinceTs = Date.parse("2024-01-01T00:05:00.000Z");
+    const newTs = "2024-01-01T00:10:00.000Z";
+    const prefix = "PRE-SHARE-PREFIX|";
+    const fullInlineText = `${prefix}FULL-PRE-SHARE-INLINE-BODY`;
+
+    // 1. Fresh watch (without sinceTs): Poll 1 sees running truncated item, Poll 2 completes inline
+    //    (textTruncated: false, no continuation fetch) with unchanged updatedAt -> zero events emitted.
+    let pollsInline = 0;
+    let continuationFetches = 0;
+    const inlineAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-inline-nosince",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId !== undefined) {
+          continuationFetches += 1;
+          throw new Error("Unexpected continuation fetch on inline completion");
+        }
+        pollsInline += 1;
+        const after = req.afterPosition ?? -1;
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "inline-pre-1",
+            type: "assistant_message",
+            status: pollsInline === 1 ? "running" : "completed",
+            createdAt: createdTs,
+            updatedAt: oldTs,
+            text: pollsInline === 1 ? prefix : fullInlineText,
+            textTruncated: pollsInline === 1,
+            nextTextOffset: pollsInline === 1 ? prefix.length : null,
+          }),
+        ];
+        if (pollsInline >= 3) {
+          all.push(
+            threadItem(2, {
+              itemId: "post-share-1",
+              type: "assistant_message",
+              status: "completed",
+              createdAt: newTs,
+              updatedAt: newTs,
+              text: "Genuine post-share message",
+            }),
+          );
+        }
+        const delta = all.filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-inline-nosince",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [inlineSession] = await inlineAdapter.discoverSessions();
+    const inlineEvents: RawAgentEvent[] = [];
+    const inlineErrors: Error[] = [];
+    const stopInline = await inlineAdapter.watch(
+      inlineSession!,
+      (ev) => inlineEvents.push(ev),
+      (err) => inlineErrors.push(err),
+    );
+    try {
+      await until(() => pollsInline >= 4 && inlineEvents.length >= 1, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(inlineErrors).toEqual([]);
+      expect(continuationFetches).toBe(0);
+      expect(inlineEvents).toHaveLength(1);
+      expect(inlineEvents[0]).toMatchObject({
+        id: "post-share-1",
+        text: "Genuine post-share message",
+      });
+    } finally {
+      stopInline();
+    }
+
+    // 2. With sinceTs + cursor pinned by an earlier running item:
+    //    Poll 1: pre-share truncated running item at pos 1.
+    //    Poll 2: pos 1 completes inline with same createdAt/updatedAt -> suppressed & baseline updated.
+    //    Poll 3: pos 1 re-read unchanged -> still skipped via updated baseline.
+    //    Poll 4: pos 1 receives a genuine live edit (new updatedAt) -> emitted cleanly.
+    let pollsPinned = 0;
+    const pinnedAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-inline-pinned",
+      pollIntervalMs: POLL_MS,
+      sinceTs,
+      fetcher: async (req) => {
+        if (req.itemId !== undefined) {
+          throw new Error("Unexpected continuation fetch");
+        }
+        pollsPinned += 1;
+        const after = req.afterPosition ?? -1;
+        const p0 = threadItem(0, {
+          itemId: "pin-0",
+          type: "assistant_message",
+          status: pollsPinned <= 4 ? "running" : "completed",
+          updatedAt: oldTs,
+          text: "Pinned pre-share running item",
+          textTruncated: false,
+        });
+        const p1 = threadItem(1, {
+          itemId: "inline-pre-2",
+          type: "assistant_message",
+          status: pollsPinned === 1 ? "running" : "completed",
+          createdAt: createdTs,
+          updatedAt: pollsPinned <= 3 ? oldTs : newTs,
+          text:
+            pollsPinned === 1
+              ? prefix
+              : pollsPinned <= 3
+                ? fullInlineText
+                : `${fullInlineText} + LIVE-EDIT`,
+          textTruncated: pollsPinned === 1,
+          nextTextOffset: pollsPinned === 1 ? prefix.length : null,
+        });
+        const delta = [p0, p1].filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-inline-pinned",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [pinnedSession] = await pinnedAdapter.discoverSessions();
+    const pinnedEvents: RawAgentEvent[] = [];
+    const pinnedErrors: Error[] = [];
+    const stopPinned = await pinnedAdapter.watch(
+      pinnedSession!,
+      (ev) => pinnedEvents.push(ev),
+      (err) => pinnedErrors.push(err),
+    );
+    try {
+      await until(() => pollsPinned >= 5 && pinnedEvents.length >= 1, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(pinnedErrors).toEqual([]);
+      expect(pinnedEvents).toHaveLength(1);
+      expect(pinnedEvents[0]).toMatchObject({
+        id: "inline-pre-2",
+        text: `${fullInlineText} + LIVE-EDIT`,
+      });
+    } finally {
+      stopPinned();
+    }
+
+    // 3. Non-prefix rewrite OR createdAt change on inline completion (even with same updatedAt) MUST emit.
+    let pollsRewrite = 0;
+    const rewriteAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-inline-rewrite",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        pollsRewrite += 1;
+        const after = req.afterPosition ?? -1;
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "rewrite-non-prefix",
+            type: "assistant_message",
+            status: pollsRewrite === 1 ? "running" : "completed",
+            createdAt: createdTs,
+            updatedAt: oldTs,
+            text: pollsRewrite === 1 ? prefix : "COMPLETELY-REPLACED-CONTENT",
+            textTruncated: pollsRewrite === 1,
+            nextTextOffset: pollsRewrite === 1 ? prefix.length : null,
+          }),
+          threadItem(2, {
+            itemId: "rewrite-created-at",
+            type: "assistant_message",
+            status: pollsRewrite === 1 ? "running" : "completed",
+            createdAt: pollsRewrite === 1 ? createdTs : newTs,
+            updatedAt: oldTs,
+            text: pollsRewrite === 1 ? prefix : fullInlineText,
+            textTruncated: pollsRewrite === 1,
+            nextTextOffset: pollsRewrite === 1 ? prefix.length : null,
+          }),
+        ];
+        const delta = all.filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-inline-rewrite",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [rewriteSession] = await rewriteAdapter.discoverSessions();
+    const rewriteEvents: RawAgentEvent[] = [];
+    const stopRewrite = await rewriteAdapter.watch(rewriteSession!, (ev) => rewriteEvents.push(ev));
+    try {
+      await until(() => pollsRewrite >= 3 && rewriteEvents.length >= 2, 2000);
+      expect(rewriteEvents).toMatchObject([
+        { id: "rewrite-non-prefix", text: "COMPLETELY-REPLACED-CONTENT" },
+        { id: "rewrite-created-at", text: fullInlineText },
+      ]);
+    } finally {
+      stopRewrite();
+    }
+  });
+
+  test("Astra R4-2: equivalent implicit-to-explicit thread identity preserves pre-share suppression across both hydration and inline completion", async () => {
+    const oldTs = "2024-01-01T00:00:00.000Z";
+    const newTs = "2024-01-01T00:10:00.000Z";
+    const prefix = "PRE-SHARE-IMPLICIT|";
+
+    let polls = 0;
+    const adapter = new T3ThreadAdapter({
+      threadId: "thread-main",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "pre-hydrated") {
+          return {
+            threadId: "thread-main",
+            items: [
+              threadItem(1, {
+                itemId: "pre-hydrated",
+                type: "assistant_message",
+                status: "completed",
+                sourceThreadId: "thread-main",
+                updatedAt: oldTs,
+                text: "HYDRATED-SECRET-TAIL",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        polls += 1;
+        const after = req.afterPosition ?? -1;
+        // Poll 1: both pre-share running items omit threadId & sourceThreadId (inheriting "thread-main").
+        // Poll 2: both complete WITH explicit threadId / sourceThreadId === "thread-main":
+        //   - item 1 completes truncated and hydrates via continuation fetch
+        //   - item 2 completes untruncated inline
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "pre-hydrated",
+            type: "assistant_message",
+            status: polls === 1 ? "running" : "completed",
+            ...(polls >= 2 ? { threadId: "thread-main" } : {}),
+            updatedAt: oldTs,
+            text: prefix,
+            textTruncated: true,
+            nextTextOffset: prefix.length,
+          }),
+          threadItem(2, {
+            itemId: "pre-inline",
+            type: "assistant_message",
+            status: polls === 1 ? "running" : "completed",
+            ...(polls >= 2 ? { sourceThreadId: "thread-main", threadId: "thread-main" } : {}),
+            updatedAt: oldTs,
+            text: polls === 1 ? prefix : `${prefix}INLINE-SECRET-TAIL`,
+            textTruncated: polls === 1,
+            nextTextOffset: polls === 1 ? prefix.length : null,
+          }),
+        ];
+        if (polls >= 3) {
+          all.push(
+            threadItem(3, {
+              itemId: "live-after-implicit",
+              type: "assistant_message",
+              status: "completed",
+              threadId: "thread-main",
+              updatedAt: newTs,
+              text: "Genuine live message after suppression",
+            }),
+          );
+        }
+        const delta = all.filter((it) => it.position > after);
+        return {
+          threadId: "thread-main",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+
+    const [session] = await adapter.discoverSessions();
+    const received: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => received.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => polls >= 4 && received.length >= 1, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({
+        id: "live-after-implicit",
+        text: "Genuine live message after suppression",
+        context: { threadId: "thread-main" },
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  test("Astra R4-3: local and foreign event and subagent IDs are strictly disjoint so pinned watch never drops colliding live events", async () => {
+    const localColliding = threadItem(1, {
+      itemId: "1:B:x",
+      type: "assistant_message",
+      status: "completed",
+      text: "Local item whose raw ID mimics foreign thread B item x",
+    });
+    const foreignItem = threadItem(2, {
+      itemId: "x",
+      type: "assistant_message",
+      status: "completed",
+      sourceThreadId: "B",
+      text: "Foreign item x from thread B",
+    });
+    const localEscapeColliding = threadItem(3, {
+      itemId: "t3l:1:B:x",
+      type: "assistant_message",
+      status: "completed",
+      text: "Local item whose raw ID starts with escape prefix",
+    });
+    const localOrdinary = threadItem(4, {
+      itemId: "msg-ordinary",
+      type: "assistant_message",
+      status: "completed",
+      text: "Ordinary local item stays verbatim",
+    });
+    const localSubagent = threadItem(5, {
+      itemId: "1:B:sub-1",
+      type: "subagent",
+      status: "completed",
+      subagentId: "1:B:child-1",
+      runId: "1:B:run-1",
+      parentChildId: "1:B:parent-1",
+      title: "Local subagent",
+      text: "Local subagent summary",
+    });
+    const foreignSubagent = threadItem(6, {
+      itemId: "sub-1",
+      type: "subagent",
+      status: "completed",
+      sourceThreadId: "B",
+      subagentId: "child-1",
+      runId: "run-1",
+      parentChildId: "parent-1",
+      title: "Foreign subagent",
+      text: "Foreign subagent summary",
+    });
+
+    // 1. Pinned T3ThreadAdapter.watch() + PollingSyncBridge: ALL colliding local and foreign
+    //    items arriving in the SAME poll fire distinct watch callbacks with zero dropped events.
+    let polls = 0;
+    const adapter = new T3ThreadAdapter({
+      threadId: "A",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        polls += 1;
+        const after = req.afterPosition ?? -1;
+        const all =
+          polls === 1
+            ? [threadItem(0, { itemId: "seed-0", type: "assistant_message", text: "Seed" })]
+            : [
+                threadItem(0, { itemId: "seed-0", type: "assistant_message", text: "Seed" }),
+                localColliding,
+                foreignItem,
+                localEscapeColliding,
+                localOrdinary,
+                localSubagent,
+                foreignSubagent,
+              ];
+        const delta = all.filter((it) => it.position > after);
+        return {
+          threadId: "A",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => polls >= 3 && live.length >= 6, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(live).toHaveLength(6);
+      expect(new Set(live.map((ev) => ev.id)).size).toBe(6);
+      expect(live).toMatchObject([
+        {
+          id: "t3l:1:B:x",
+          text: "Local item whose raw ID mimics foreign thread B item x",
+          context: { threadId: "A" },
+        },
+        {
+          id: "1:B:x",
+          text: "Foreign item x from thread B",
+          context: { threadId: "B" },
+        },
+        {
+          id: "t3l:t3l:1:B:x",
+          text: "Local item whose raw ID starts with escape prefix",
+          context: { threadId: "A" },
+        },
+        {
+          id: "msg-ordinary",
+          text: "Ordinary local item stays verbatim",
+          context: { threadId: "A" },
+        },
+        {
+          id: "t3l:1:B:sub-1",
+          kind: "subagent_event",
+          childId: "t3l:1:B:child-1",
+          parentEventId: "t3l:1:B:run-1",
+          parentChildId: "t3l:1:B:parent-1",
+          context: { threadId: "A" },
+        },
+        {
+          id: "1:B:sub-1",
+          kind: "subagent_event",
+          childId: "1:B:child-1",
+          parentEventId: "1:B:run-1",
+          parentChildId: "1:B:parent-1",
+          context: { threadId: "B" },
+        },
+      ]);
+    } finally {
+      stop();
+    }
+
+    // 2. reduceT3ThreadPage & pinned T3IngestState produce the same strictly disjoint IDs.
+    const reduced = reduceT3ThreadPage(
+      {
+        threadId: "A",
+        items: [localColliding, foreignItem, localEscapeColliding, localOrdinary],
+        hasMore: false,
+        nextPosition: 4,
+      },
+      undefined,
+      { threadId: "A" },
+    );
+    expect(reduced.updates.map((u) => u.event.id)).toEqual([
+      "t3l:1:B:x",
+      "1:B:x",
+      "t3l:t3l:1:B:x",
+      "msg-ordinary",
+    ]);
+
+    const pinnedIngest = new T3IngestState();
+    const pinnedRes = pinnedIngest.ingestPage(
+      {
+        thread: { threadId: "A" },
+        items: [localColliding, foreignItem, localEscapeColliding, localOrdinary],
+        hasMore: false,
+        nextPosition: 4,
+      },
+      { threadId: "A" },
+    );
+    expect(pinnedRes.updates.map((ev) => ev.id)).toEqual([
+      "t3l:1:B:x",
+      "1:B:x",
+      "t3l:t3l:1:B:x",
+      "msg-ordinary",
+    ]);
+
+    // 3. Unpinned T3IngestState qualifies ALL IDs uniformly with effectiveThreadId so local and
+    //    foreign occurrences of the same (threadId, itemId) stay canonical and never collide.
+    const unpinnedIngest = new T3IngestState();
+    const unpinnedA = unpinnedIngest.ingestPage({
+      thread: { threadId: "A" },
+      items: [
+        localColliding,
+        threadItem(2, {
+          itemId: "1:C:z",
+          type: "assistant_message",
+          sourceThreadId: "B",
+          text: "Foreign B item with digit-colon raw ID",
+        }),
+      ],
+      hasMore: false,
+      nextPosition: 2,
+    });
+    const unpinnedB = unpinnedIngest.ingestPage({
+      thread: { threadId: "B" },
+      items: [
+        threadItem(1, {
+          itemId: "1:C:z",
+          type: "assistant_message",
+          text: "Local B item with digit-colon raw ID",
+        }),
+      ],
+      hasMore: false,
+      nextPosition: 1,
+    });
+    expect(unpinnedA.updates.map((ev) => ev.id)).toEqual(["1:A:1:B:x", "1:B:1:C:z"]);
+    expect(unpinnedB.updates.map((ev) => ev.id)).toEqual(["1:B:1:C:z"]);
+  });
 });
 
 describe("Antigravity transcript adapter hardening", () => {

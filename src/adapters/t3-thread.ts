@@ -15,6 +15,7 @@ export interface T3ThreadItem {
   textTruncated?: boolean;
   nextTextOffset?: number | null;
   title?: string | null;
+  createdAt?: string;
   updatedAt?: string;
   sourceThreadId?: string;
   threadId?: string;
@@ -694,6 +695,14 @@ export interface T3HydrationProgress {
   byteLength: number;
 }
 
+export interface T3PreShareSuppression {
+  baseFingerprint: string;
+  identityFingerprint: string;
+  prefixLength: number;
+  prefixHash: string;
+  wasTruncated: boolean;
+}
+
 export interface T3DeltaCursor {
   afterPosition: number;
   baseline: Map<string, string>;
@@ -702,7 +711,7 @@ export interface T3DeltaCursor {
   hydrations?: Map<string, T3HydrationProgress>;
   hydratedFingerprints?: Map<string, string>;
   cappedHydrationFingerprints?: Map<string, string>;
-  suppressedPreShareFingerprints?: Map<string, string>;
+  suppressedPreShare?: Map<string, T3PreShareSuppression>;
   unresolvedFloor?: number;
   unresolvedCeiling?: number;
   unresolvedPositions?: Set<number>;
@@ -716,7 +725,6 @@ interface T3DeltaOptions {
 type T3Update = { event: RawAgentEvent; revision: string };
 type T3DeltaEntry = {
   key: string;
-  effectiveThreadId?: string;
   event: RawAgentEvent;
   revision: string;
 };
@@ -837,8 +845,18 @@ function selectMatchingContinuationChunk(
   return undefined;
 }
 
+const LOCAL_ID_ESCAPE_PREFIX = "t3l:";
+const QUALIFIED_THREAD_ID_PREFIX_RE = /^[1-9]\d*:/;
+
 function qualifyThreadId(threadId: string, id: string): string {
   return `${threadId.length}:${threadId}:${id}`;
+}
+
+function escapeLocalEventId(id: string): string {
+  if (id.startsWith(LOCAL_ID_ESCAPE_PREFIX) || QUALIFIED_THREAD_ID_PREFIX_RE.test(id)) {
+    return `${LOCAL_ID_ESCAPE_PREFIX}${id}`;
+  }
+  return id;
 }
 
 function itemTrackingKey(effectiveThreadId: string | undefined, itemId: string): string {
@@ -862,21 +880,58 @@ function qualifyEventForThread(event: RawAgentEvent, threadId: string): RawAgent
   return { ...event, id: qualifyThreadId(threadId, event.id) };
 }
 
-function computeHydrationBaseFingerprint(item: T3ThreadItem): string {
-  const itemThreadId =
-    typeof item.threadId === "string"
-      ? item.threadId
-      : item.threadId == null
-        ? null
-        : `non-string:${typeof item.threadId}`;
+function escapeLocalEventIds(event: RawAgentEvent): RawAgentEvent {
+  if (event.kind === "subagent_event") {
+    const id = escapeLocalEventId(event.id);
+    const childId = escapeLocalEventId(event.childId);
+    const parentEventId = escapeLocalEventId(event.parentEventId);
+    const parentChildId =
+      event.parentChildId !== undefined ? escapeLocalEventId(event.parentChildId) : undefined;
+    if (
+      id === event.id &&
+      childId === event.childId &&
+      parentEventId === event.parentEventId &&
+      parentChildId === event.parentChildId
+    ) {
+      return event;
+    }
+    return {
+      ...event,
+      id,
+      childId,
+      parentEventId,
+      ...(parentChildId !== undefined ? { parentChildId } : {}),
+    };
+  }
+  const id = escapeLocalEventId(event.id);
+  return id === event.id ? event : { ...event, id };
+}
+
+function normalizeMetadataValue(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (value == null) return null;
+  if (typeof value === "number" || typeof value === "boolean") {
+    return `${typeof value}:${String(value)}`;
+  }
+  return `non-primitive:${typeof value}`;
+}
+
+function hashText(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function computeHydrationBaseFingerprint(
+  item: T3ThreadItem,
+  effectiveThreadId: string | undefined,
+): string {
   return createHash("sha256")
     .update(
       JSON.stringify([
         item.type,
         item.position,
-        item.sourceThreadId ?? null,
-        itemThreadId,
-        item.updatedAt ?? null,
+        effectiveThreadId ?? null,
+        normalizeMetadataValue(item.createdAt),
+        normalizeMetadataValue(item.updatedAt),
         item.text ?? "",
         item.nextTextOffset ?? null,
       ]),
@@ -884,25 +939,71 @@ function computeHydrationBaseFingerprint(item: T3ThreadItem): string {
     .digest("hex");
 }
 
-function computePreShareBaseFingerprint(item: T3ThreadItem): string {
-  const itemThreadId =
-    typeof item.threadId === "string"
-      ? item.threadId
-      : item.threadId == null
-        ? null
-        : `non-string:${typeof item.threadId}`;
+function computePreShareIdentityFingerprint(
+  item: T3ThreadItem,
+  effectiveThreadId: string | undefined,
+): string {
   return createHash("sha256")
     .update(
       JSON.stringify([
         item.type,
         item.position,
-        item.sourceThreadId ?? null,
-        itemThreadId,
-        item.updatedAt ?? null,
+        effectiveThreadId ?? null,
+        normalizeMetadataValue(item.createdAt),
+        normalizeMetadataValue(item.updatedAt),
+      ]),
+    )
+    .digest("hex");
+}
+
+function computePreShareBaseFingerprint(
+  item: T3ThreadItem,
+  effectiveThreadId: string | undefined,
+): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        item.type,
+        item.position,
+        effectiveThreadId ?? null,
+        normalizeMetadataValue(item.createdAt),
+        normalizeMetadataValue(item.updatedAt),
         item.text ?? "",
       ]),
     )
     .digest("hex");
+}
+
+function createPreShareSuppression(
+  item: T3ThreadItem,
+  effectiveThreadId: string | undefined,
+): T3PreShareSuppression {
+  const prefix = item.text ?? "";
+  return {
+    baseFingerprint: computePreShareBaseFingerprint(item, effectiveThreadId),
+    identityFingerprint: computePreShareIdentityFingerprint(item, effectiveThreadId),
+    prefixLength: prefix.length,
+    prefixHash: hashText(prefix),
+    wasTruncated: item.textTruncated === true,
+  };
+}
+
+function matchesSuppressedPreShareInlineExpansion(
+  entry: T3PreShareSuppression | undefined,
+  item: T3ThreadItem,
+  effectiveThreadId: string | undefined,
+): boolean {
+  if (!entry || !entry.wasTruncated || !isHydratableItemType(item.type)) {
+    return false;
+  }
+  if (entry.identityFingerprint !== computePreShareIdentityFingerprint(item, effectiveThreadId)) {
+    return false;
+  }
+  const text = item.text ?? "";
+  return (
+    text.length >= entry.prefixLength &&
+    hashText(text.slice(0, entry.prefixLength)) === entry.prefixHash
+  );
 }
 
 function collectPageDelta(
@@ -912,6 +1013,7 @@ function collectPageDelta(
   threadId: string | undefined,
   fallbackTs: number,
   skipItemIndices?: ReadonlySet<number>,
+  qualifyAllIds = false,
 ) {
   const entries: T3DeltaEntry[] = [];
   const pageRevisions = new Map<string, string>();
@@ -949,8 +1051,12 @@ function collectPageDelta(
         ? { ...event.context, threadId: event.context.threadId ?? effectiveSource.value }
         : { threadId: effectiveSource.value };
     }
-    if (isForeignSourceThread(effectiveSource.value, pageThreadId)) {
+    if (qualifyAllIds && effectiveSource.value) {
       event = qualifyEventForThread(event, effectiveSource.value);
+    } else if (isForeignSourceThread(effectiveSource.value, pageThreadId)) {
+      event = qualifyEventForThread(event, effectiveSource.value);
+    } else {
+      event = escapeLocalEventIds(event);
     }
     // Ignore timestamps so a status-only transition with identical content is a duplicate.
     const { ts: _ts, ...content } = event;
@@ -959,7 +1065,7 @@ function collectPageDelta(
     if ((pageRevisions.get(key) ?? baseline?.get(key)) === revision) {
       skipped += 1;
     } else {
-      entries.push({ key, effectiveThreadId: effectiveSource.value, event, revision });
+      entries.push({ key, event, revision });
       pageRevisions.set(key, revision);
     }
   }
@@ -1140,7 +1246,7 @@ function pruneSettledReplayEntries(
   hydrations?: Map<string, T3HydrationProgress>,
   hydratedFingerprints?: Map<string, string>,
   cappedHydrationFingerprints?: Map<string, string>,
-  suppressedPreShareFingerprints?: Map<string, string>,
+  suppressedPreShare?: Map<string, T3PreShareSuppression>,
 ): void {
   for (const id of baseline.keys()) {
     if ((positions.get(id) ?? -1) <= settledThrough && !mutablePositions.has(id)) {
@@ -1149,7 +1255,7 @@ function pruneSettledReplayEntries(
       hydrations?.delete(id);
       hydratedFingerprints?.delete(id);
       cappedHydrationFingerprints?.delete(id);
-      suppressedPreShareFingerprints?.delete(id);
+      suppressedPreShare?.delete(id);
     }
   }
   for (const id of positions.keys()) {
@@ -1158,7 +1264,7 @@ function pruneSettledReplayEntries(
       hydrations?.delete(id);
       hydratedFingerprints?.delete(id);
       cappedHydrationFingerprints?.delete(id);
-      suppressedPreShareFingerprints?.delete(id);
+      suppressedPreShare?.delete(id);
     }
   }
   if (hydrations) {
@@ -1182,10 +1288,10 @@ function pruneSettledReplayEntries(
       }
     }
   }
-  if (suppressedPreShareFingerprints) {
-    for (const id of suppressedPreShareFingerprints.keys()) {
+  if (suppressedPreShare) {
+    for (const id of suppressedPreShare.keys()) {
       if ((positions.get(id) ?? -1) <= settledThrough && !mutablePositions.has(id)) {
-        suppressedPreShareFingerprints.delete(id);
+        suppressedPreShare.delete(id);
       }
     }
   }
@@ -1342,7 +1448,18 @@ export class T3IngestState {
 
     const filteredPage: T3ThreadReadResult =
       filteredItems.length !== page.items.length ? { ...page, items: filteredItems } : page;
-    const delta = collectPageDelta(filteredPage, state.baseline, state.highWaterMark, threadId, Date.now());
+    // Namespace event and subagent IDs in unpinned multi-thread push mode with an injective
+    // length-prefixed encoding so distinct (threadId, id) pairs can never collide.
+    const namespaceIds = !options?.threadId;
+    const delta = collectPageDelta(
+      filteredPage,
+      state.baseline,
+      state.highWaterMark,
+      threadId,
+      Date.now(),
+      undefined,
+      namespaceIds,
+    );
     const nextHighWaterMark = Math.max(rawHighWaterMark, delta.highWaterMark);
 
     const pagePositions = new Map<string, number>();
@@ -1377,21 +1494,13 @@ export class T3IngestState {
 
     const stagedBaselineUpdates = new Map<string, string>();
     const updates: RawAgentEvent[] = [];
-    const namespaceIds = !options?.threadId;
-    for (const { key, effectiveThreadId, event, revision } of delta.entries) {
+    for (const { key, event, revision } of delta.entries) {
       stagedBaselineUpdates.set(key, revision);
       const pos = pagePositions.get(key);
       if (pos !== undefined) {
         stagedPositionUpdates.set(key, pos);
       }
-      // Namespace event and subagent IDs in unpinned multi-thread push mode with an injective
-      // length-prefixed encoding so distinct (threadId, id) pairs can never collide.
-      // Foreign-source items were already qualified with their own effectiveThreadId in collectPageDelta.
-      if (!namespaceIds || isForeignSourceThread(effectiveThreadId, threadId)) {
-        updates.push(event);
-      } else {
-        updates.push(qualifyEventForThread(event, threadId));
-      }
+      updates.push(event);
     }
 
     // Validate capacity and compute oldest settled entries to prune BEFORE mutating `state`.
@@ -1685,7 +1794,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     const hydrations = new Map(cursor?.hydrations);
     const hydratedFingerprints = new Map(cursor?.hydratedFingerprints);
     const cappedHydrationFingerprints = new Map(cursor?.cappedHydrationFingerprints);
-    const suppressedPreShareFingerprints = new Map(cursor?.suppressedPreShareFingerprints);
+    const suppressedPreShare = new Map(cursor?.suppressedPreShare);
     const overflowTracker = createOverflowPollTracker(mutablePositions, cursor);
     let afterPosition = cursor?.afterPosition ?? -1;
     let highWaterMark = afterPosition;
@@ -1720,7 +1829,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           hydrations.has(key) ||
           hydratedFingerprints.has(key) ||
           cappedHydrationFingerprints.has(key) ||
-          suppressedPreShareFingerprints.has(key)
+          suppressedPreShare.has(key)
         ) {
           positions.delete(key);
           positions.set(key, item.position);
@@ -1730,18 +1839,28 @@ export class T3ThreadAdapter implements PublisherAdapter {
           hydratedFingerprints.delete(key);
           cappedHydrationFingerprints.delete(key);
           if (isHydratableItemType(item.type)) {
-            const preShareFingerprint = computePreShareBaseFingerprint(item);
-            let isSuppressedPreShare = suppressedPreShareFingerprints.get(key) === preShareFingerprint;
-            if (!isSuppressedPreShare) {
-              suppressedPreShareFingerprints.delete(key);
+            const existingPreShare = suppressedPreShare.get(key);
+            const preShareFingerprint = computePreShareBaseFingerprint(item, eff.value);
+            let isSuppressedPreShare = existingPreShare?.baseFingerprint === preShareFingerprint;
+            if (
+              !isSuppressedPreShare &&
+              item.textTruncated !== true &&
+              matchesSuppressedPreShareInlineExpansion(existingPreShare, item, eff.value)
+            ) {
+              isSuppressedPreShare = true;
+              suppressedPreShare.set(key, createPreShareSuppression(item, eff.value));
+            } else if (!isSuppressedPreShare) {
+              suppressedPreShare.delete(key);
               if (options?.suppressPreShare) {
                 const parsedTs = Date.parse(item.updatedAt ?? "");
                 const itemTs = Number.isFinite(parsedTs) ? parsedTs : pageNow;
                 if (options.sinceTs === undefined || itemTs < options.sinceTs) {
                   isSuppressedPreShare = true;
-                  suppressedPreShareFingerprints.set(key, preShareFingerprint);
+                  suppressedPreShare.set(key, createPreShareSuppression(item, eff.value));
                 }
               }
+            } else if (existingPreShare && item.textTruncated === true && !existingPreShare.wasTruncated) {
+              suppressedPreShare.set(key, createPreShareSuppression(item, eff.value));
             }
             if (isSuppressedPreShare) {
               suppressedOnThisPage.add(key);
@@ -1751,13 +1870,13 @@ export class T3ThreadAdapter implements PublisherAdapter {
               suppressedOnThisPage.delete(key);
             }
           } else {
-            suppressedPreShareFingerprints.delete(key);
+            suppressedPreShare.delete(key);
             suppressedOnThisPage.delete(key);
           }
           items.push(item);
         } else if (isHydratableTruncatedItem(item)) {
-          const baseFingerprint = computeHydrationBaseFingerprint(item);
-          const preShareFingerprint = computePreShareBaseFingerprint(item);
+          const baseFingerprint = computeHydrationBaseFingerprint(item, eff.value);
+          const preShareFingerprint = computePreShareBaseFingerprint(item, eff.value);
           const alreadyHydrated = hydratedFingerprints.get(key) === baseFingerprint;
           const alreadyCapped =
             !alreadyHydrated && cappedHydrationFingerprints.get(key) === baseFingerprint;
@@ -1766,7 +1885,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             // exact base item: avoid restarting hydration or emitting a shorter baseText when an
             // earlier running item pins the cursor.
             hydrations.delete(key);
-            suppressedPreShareFingerprints.delete(key);
+            suppressedPreShare.delete(key);
             positions.delete(key);
             positions.set(key, item.position);
             skipDeltaIndices.add(outIdx);
@@ -1774,9 +1893,12 @@ export class T3ThreadAdapter implements PublisherAdapter {
           } else {
             hydratedFingerprints.delete(key);
             cappedHydrationFingerprints.delete(key);
-            let isSuppressedPreShare = suppressedPreShareFingerprints.get(key) === preShareFingerprint;
+            const existingPreShare = suppressedPreShare.get(key);
+            let isSuppressedPreShare =
+              existingPreShare?.baseFingerprint === preShareFingerprint ||
+              matchesSuppressedPreShareInlineExpansion(existingPreShare, item, eff.value);
             if (!isSuppressedPreShare) {
-              suppressedPreShareFingerprints.delete(key);
+              suppressedPreShare.delete(key);
               if (options?.suppressPreShare) {
                 const parsedTs = Date.parse(item.updatedAt ?? "");
                 const itemTs = Number.isFinite(parsedTs) ? parsedTs : pageNow;
@@ -1802,11 +1924,11 @@ export class T3ThreadAdapter implements PublisherAdapter {
                 cappedHydrationFingerprints.get(key) === baseFingerprint
               ) {
                 // Hydration settled; fingerprint + baseline now suppress future polls.
-                suppressedPreShareFingerprints.delete(key);
+                suppressedPreShare.delete(key);
               } else {
                 // Hydration spans another poll; remember suppression so finishing later never emits pre-share history.
-                suppressedPreShareFingerprints.delete(key);
-                suppressedPreShareFingerprints.set(key, preShareFingerprint);
+                suppressedPreShare.delete(key);
+                suppressedPreShare.set(key, createPreShareSuppression(item, eff.value));
               }
             } else {
               suppressedOnThisPage.delete(key);
@@ -1815,7 +1937,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
               hydrations.has(key) ||
               hydratedFingerprints.has(key) ||
               cappedHydrationFingerprints.has(key) ||
-              suppressedPreShareFingerprints.has(key)
+              suppressedPreShare.has(key)
             ) {
               positions.delete(key);
               positions.set(key, item.position);
@@ -1826,8 +1948,36 @@ export class T3ThreadAdapter implements PublisherAdapter {
           hydrations.delete(key);
           hydratedFingerprints.delete(key);
           cappedHydrationFingerprints.delete(key);
-          suppressedPreShareFingerprints.delete(key);
-          suppressedOnThisPage.delete(key);
+          const existingPreShare = suppressedPreShare.get(key);
+          if (matchesSuppressedPreShareInlineExpansion(existingPreShare, item, eff.value)) {
+            suppressedOnThisPage.add(key);
+            if (item.textTruncated === true) {
+              suppressedPreShare.set(key, createPreShareSuppression(item, eff.value));
+              positions.delete(key);
+              positions.set(key, item.position);
+            } else {
+              // Completed inline expansion of the suppressed pre-share revision: baseline records
+              // the full pre-share revision below without emitting, so future genuine edits emit.
+              suppressedPreShare.delete(key);
+            }
+          } else {
+            suppressedPreShare.delete(key);
+            suppressedOnThisPage.delete(key);
+            if (
+              options?.suppressPreShare &&
+              isHydratableItemType(item.type) &&
+              item.textTruncated === true
+            ) {
+              const parsedTs = Date.parse(item.updatedAt ?? "");
+              const itemTs = Number.isFinite(parsedTs) ? parsedTs : pageNow;
+              if (options.sinceTs === undefined || itemTs < options.sinceTs) {
+                suppressedPreShare.set(key, createPreShareSuppression(item, eff.value));
+                suppressedOnThisPage.add(key);
+                positions.delete(key);
+                positions.set(key, item.position);
+              }
+            }
+          }
           items.push(item);
         }
       }
@@ -1882,7 +2032,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           hydrations,
           hydratedFingerprints,
           cappedHydrationFingerprints,
-          suppressedPreShareFingerprints,
+          suppressedPreShare,
         );
         // Never evict entries still inside the active replay window; fail closed instead of
         // risking silent re-emission of unchanged history on subsequent polls.
@@ -1898,7 +2048,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             ...(hydrations.size > 0 ? { hydrations } : {}),
             ...(hydratedFingerprints.size > 0 ? { hydratedFingerprints } : {}),
             ...(cappedHydrationFingerprints.size > 0 ? { cappedHydrationFingerprints } : {}),
-            ...(suppressedPreShareFingerprints.size > 0 ? { suppressedPreShareFingerprints } : {}),
+            ...(suppressedPreShare.size > 0 ? { suppressedPreShare } : {}),
             ...overflow,
           },
           updates,
@@ -1920,7 +2070,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           hydrations,
           hydratedFingerprints,
           cappedHydrationFingerprints,
-          suppressedPreShareFingerprints,
+          suppressedPreShare,
         );
         if (baseline.size > MAX_REPLAY_WINDOW_REVISIONS || positions.size > MAX_REPLAY_WINDOW_REVISIONS) {
           throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
