@@ -742,6 +742,28 @@ class PreCutoffPendingTracker {
         return [...events];
       }
 
+      // When a live Codex subagent start reuses a pre-cutoff subagent's call_id,
+      // CodexSessionParser overwrites its pendingSubagents entry; clear ONLY
+      // pendingSubagentIds so the live completion preserves its title while any
+      // same-ID pre-cutoff tool in pendingToolIds stays protected.
+      // Live Codex tool starts merge mirrored starts into the existing pendingCalls
+      // entry instead of overwriting it, so pendingToolIds must remain intact below.
+      if (
+        record.type === "response_item" &&
+        (payloadType === "function_call" || payloadType === "custom_tool_call")
+      ) {
+        let sawSubagentStart = false;
+        for (const ev of events) {
+          if (ev.kind === "subagent_event" && ev.status === "running" && ev.id.endsWith(":substart")) {
+            this.pendingSubagentIds.delete(ev.childId);
+            sawSubagentStart = true;
+          }
+        }
+        if (sawSubagentStart) {
+          return [...events];
+        }
+      }
+
       // Mirrored start for an already-pending pre-cutoff call_id must not republish pre-cutoff command text.
       let mirroredCallId: string | undefined;
       if (

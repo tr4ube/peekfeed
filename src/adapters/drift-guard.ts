@@ -44,6 +44,15 @@ function escapesRelativeRoot(path: string): boolean {
   return false;
 }
 
+function formatMalformedPath(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return String(value);
+  } catch {
+    return "(malformed path)";
+  }
+}
+
 export function verifyEventWorkspaceContainment(
   event: RawAgentEvent,
   canonicalWorkspaceRoot: string,
@@ -58,6 +67,13 @@ export function verifyEventWorkspaceContainment(
 
   for (const path of paths) {
     if (path === undefined) continue;
+    if (typeof path !== "string" || path.length === 0) {
+      return {
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: formatMalformedPath(path),
+      };
+    }
     try {
       const absolute = isAbsolute(path);
       // Preserve intermediate symlinks and dot segments for the filesystem lookup.

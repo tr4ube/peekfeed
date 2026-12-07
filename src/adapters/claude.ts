@@ -99,8 +99,8 @@ function mergeStartContext(
   const extraPaths = base.extraPaths ? [...base.extraPaths] : [];
   let changed = false;
 
-  if (startCwd) {
-    if (!repoPath) {
+  if (startCwd !== undefined) {
+    if (repoPath === undefined) {
       repoPath = startCwd;
       changed = true;
     } else if (repoPath !== startCwd && !extraPaths.includes(startCwd)) {
@@ -438,9 +438,12 @@ export class ClaudeSessionParser {
     this.lineSeq += 1;
     const baseId = asNonEmptyString(parsed.uuid) ?? `claude-${this.lineSeq}`;
     const ts = parseTimestamp(parsed.timestamp, fallbackTs);
-    const recordCwd = asNonEmptyPathString(parsed.cwd);
+    const rawCwd = parsed.cwd;
+    const recordCwd = asNonEmptyPathString(rawCwd);
     const context: EventContext = {
-      repoPath: recordCwd,
+      // Preserve any explicitly supplied `cwd` (including malformed non-strings or `""`)
+      // so downstream workspace drift containment fails closed instead of treating it as absent.
+      repoPath: rawCwd,
       branch: parsed.gitBranch,
     };
 
@@ -494,7 +497,7 @@ export class ClaudeSessionParser {
         status: "running",
         touchedFiles,
         rawTranscript: text || undefined,
-        context: mergeStartContext(context, sidechainCwd, sidechainExtraPaths),
+        context: mergeStartContext(context, rawCwd, sidechainExtraPaths),
       });
       return events;
     }
@@ -664,7 +667,7 @@ export class ClaudeSessionParser {
                   parentEventId: baseId,
                   childId: validToolUseId,
                   title: shortTitle,
-                  cwd: startCwd,
+                  cwd: rawCwd,
                   ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
                 });
               }
@@ -677,7 +680,7 @@ export class ClaudeSessionParser {
                 title: shortTitle,
                 status: "running",
                 rawToolLog: pickScrubbedString(input, ["prompt"]),
-                context: mergeStartContext(context, startCwd, subExtraPaths),
+                context: mergeStartContext(context, rawCwd, subExtraPaths),
               });
               continue;
             }
@@ -699,7 +702,7 @@ export class ClaudeSessionParser {
                 changeType,
                 diffSummary: summary,
                 rawFileContent: newContent,
-                context: mergeStartContext(context, startCwd, toolExtraPaths),
+                context: mergeStartContext(context, rawCwd, toolExtraPaths),
               });
             } else {
               if (validToolUseId !== undefined) {
@@ -708,7 +711,7 @@ export class ClaudeSessionParser {
                   filePath,
                   command,
                   summary,
-                  cwd: startCwd,
+                  cwd: rawCwd,
                   ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
                 });
               }
@@ -720,7 +723,7 @@ export class ClaudeSessionParser {
                 summary,
                 filePath,
                 command,
-                context: mergeStartContext(context, startCwd, toolExtraPaths),
+                context: mergeStartContext(context, rawCwd, toolExtraPaths),
               });
             }
           }

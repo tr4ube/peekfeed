@@ -6559,4 +6559,546 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(eventsC).toHaveLength(0);
     expect(JSON.stringify(eventsC)).not.toContain("outside-ws-secret.txt");
   });
+
+  test("Malformed Claude cwd fails closed in drift guard while whitespace-only paths and absent cwd keep exact semantics", () => {
+    const canonicalRoot = realpathSync(workspaceDir);
+    const parser = new ClaudeSessionParser();
+
+    // 1. Assistant messages with malformed supplied cwd (non-string, null, empty string) fail closed.
+    for (const [label, badCwd] of [
+      ["number", 42],
+      ["object", {}],
+      ["null", null],
+      ["empty", ""],
+    ] as const) {
+      const evs = parser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: `malformed-asst-${label}`,
+          cwd: badCwd,
+          timestamp: 1000,
+          message: { role: "assistant", content: `Malformed cwd message (${label})` },
+        }),
+      );
+      expect(evs).toHaveLength(1);
+      const check = verifyEventWorkspaceContainment(evs[0]!, canonicalRoot);
+      expect(check.allowed).toBe(false);
+      if (!check.allowed) {
+        expect(check.reason).toBe("workspace_drift");
+      }
+    }
+
+    // 2. Tool record with malformed cwd: 42 fails closed on start AND carries malformed cwd to completion.
+    const badToolStart = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "malformed-tool-start",
+        cwd: 42,
+        timestamp: 1010,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "malformed-tool-1",
+              name: "Read",
+              input: { file_path: "README.md" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(badToolStart).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(badToolStart[0]!, canonicalRoot)).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+    });
+
+    const badToolDone = parser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "malformed-tool-done",
+        cwd: workspaceDir,
+        timestamp: 1020,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "malformed-tool-1",
+              content: "SYNTHETIC_MALFORMED_CWD_TOOL_RESULT",
+            },
+          ],
+        },
+      }),
+    );
+    expect(badToolDone).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(badToolDone[0]!, canonicalRoot)).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+    });
+
+    // 3. Valid tool start followed by tool_result with falsy malformed cwd ("", null) still fails closed.
+    for (const [label, badCwd] of [
+      ["empty", ""],
+      ["null", null],
+    ] as const) {
+      const okStart = parser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: `valid-tool-start-${label}`,
+          cwd: workspaceDir,
+          timestamp: 1030,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: `valid-tool-${label}`,
+                name: "Read",
+                input: { file_path: "README.md" },
+              },
+            ],
+          },
+        }),
+      );
+      expect(okStart).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(okStart[0]!, canonicalRoot)).toEqual({ allowed: true });
+
+      const badRes = parser.parseLine(
+        JSON.stringify({
+          type: "user",
+          uuid: `bad-res-${label}`,
+          cwd: badCwd,
+          timestamp: 1040,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: `valid-tool-${label}`,
+                content: "SYNTHETIC_BAD_RES_CONTENT",
+              },
+            ],
+          },
+        }),
+      );
+      expect(badRes).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(badRes[0]!, canonicalRoot)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+    }
+
+    // 4. Absent cwd remains allowed.
+    const absentCwdEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "absent-cwd-msg",
+        timestamp: 1050,
+        message: { role: "assistant", content: "No cwd property present" },
+      }),
+    );
+    expect(absentCwdEvents).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(absentCwdEvents[0]!, canonicalRoot)).toEqual({
+      allowed: true,
+    });
+
+    // 5. Whitespace-only cwd (" ") is still treated as a real POSIX path:
+    //    allowed when inside workspace, rejected when symlinked outside workspace.
+    const realSpaceDir = join(workspaceDir, " ");
+    mkdirSync(realSpaceDir);
+    const insideSpaceEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "space-inside-msg",
+        cwd: " ",
+        timestamp: 1060,
+        message: { role: "assistant", content: "Inside whitespace-only dir" },
+      }),
+    );
+    expect(insideSpaceEvents).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(insideSpaceEvents[0]!, canonicalRoot)).toEqual({
+      allowed: true,
+    });
+
+    rmSync(realSpaceDir, { recursive: true, force: true });
+    symlinkSync(otherWorkspaceDir, realSpaceDir);
+    const outsideSpaceEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "space-outside-msg",
+        cwd: " ",
+        timestamp: 1070,
+        message: { role: "assistant", content: "Escaped whitespace-only dir" },
+      }),
+    );
+    expect(outsideSpaceEvents).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(outsideSpaceEvents[0]!, canonicalRoot)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: " ",
+    });
+  });
+
+  test("Launcher pauses with workspace_drift on Claude records with malformed cwd: 42 before publication", async () => {
+    const now = Date.now();
+
+    // Scenario A: live assistant message with malformed cwd: 42
+    const msgPath = writeJsonl(
+      join(claudeDir, "proj-malformed-msg", "claude-malformed-msg.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "malformed-anchor-a",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "Safe anchor A" },
+      },
+    );
+
+    const startedA = await createLauncher().start();
+    const { getHeaders: getHeadersA, postHeaders: postHeadersA } = await bootstrapLauncher(startedA);
+    const { sessions: sessionsA } = (await (
+      await fetch(`${startedA.localUrl}/api/launcher/sessions`, { headers: getHeadersA })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessA = sessionsA.find((s) => s.title.includes("claude-malformed-msg"));
+    expect(sessA).toBeDefined();
+
+    const startResA = await fetch(`${startedA.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeadersA,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessA!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startResA.status).toBe(200);
+    const shareA = (await startResA.json()) as ActiveShareSummary;
+    const guestA = await knockGuest(shareA.localUrl);
+
+    appendFileSync(
+      msgPath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "malformed-live-msg",
+        cwd: 42,
+        timestamp: Date.now() + 200,
+        message: { role: "assistant", content: "SYNTHETIC_MALFORMED_CWD_MSG_MUST_NOT_PUBLISH" },
+      }) + "\n",
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const active = (await (
+        await fetch(`${startedA.localUrl}/api/launcher/active`, { headers: getHeadersA })
+      ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+      return active.share?.paused === true;
+    });
+
+    const activeA = (await (
+      await fetch(`${startedA.localUrl}/api/launcher/active`, { headers: getHeadersA })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(activeA.share.pauseReason).toBe("workspace_drift");
+
+    const eventsA = await fetchGuestEvents(shareA.localUrl, guestA);
+    expect(eventsA).toHaveLength(0);
+    expect(JSON.stringify(eventsA)).not.toContain("SYNTHETIC_MALFORMED_CWD_MSG_MUST_NOT_PUBLISH");
+    await launcher!.close();
+    launcher = undefined;
+
+    // Scenario B: live tool record with malformed cwd: 42
+    const toolPath = writeJsonl(
+      join(claudeDir, "proj-malformed-tool", "claude-malformed-tool.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "malformed-anchor-b",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "Safe anchor B" },
+      },
+    );
+
+    const startedB = await createLauncher().start();
+    const { getHeaders: getHeadersB, postHeaders: postHeadersB } = await bootstrapLauncher(startedB);
+    const { sessions: sessionsB } = (await (
+      await fetch(`${startedB.localUrl}/api/launcher/sessions`, { headers: getHeadersB })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessB = sessionsB.find((s) => s.title.includes("claude-malformed-tool"));
+    expect(sessB).toBeDefined();
+
+    const startResB = await fetch(`${startedB.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeadersB,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessB!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startResB.status).toBe(200);
+    const shareB = (await startResB.json()) as ActiveShareSummary;
+    const guestB = await knockGuest(shareB.localUrl);
+
+    appendFileSync(
+      toolPath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "malformed-live-tool",
+        cwd: 42,
+        timestamp: Date.now() + 200,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "malformed-live-tool-1",
+              name: "Bash",
+              input: { command: "echo SYNTHETIC_MALFORMED_CWD_TOOL_MUST_NOT_PUBLISH" },
+            },
+          ],
+        },
+      }) + "\n",
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const active = (await (
+        await fetch(`${startedB.localUrl}/api/launcher/active`, { headers: getHeadersB })
+      ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+      return active.share?.paused === true;
+    });
+
+    const activeB = (await (
+      await fetch(`${startedB.localUrl}/api/launcher/active`, { headers: getHeadersB })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(activeB.share.pauseReason).toBe("workspace_drift");
+
+    const eventsB = await fetchGuestEvents(shareB.localUrl, guestB);
+    expect(eventsB).toHaveLength(0);
+    expect(JSON.stringify(eventsB)).not.toContain("SYNTHETIC_MALFORMED_CWD_TOOL_MUST_NOT_PUBLISH");
+    await launcher!.close();
+    launcher = undefined;
+
+    // Scenario C: live assistant message with absent cwd remains allowed and publishes normally.
+    const absentPath = writeJsonl(
+      join(claudeDir, "proj-absent-cwd", "claude-absent-cwd.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "absent-anchor-c",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "Safe anchor C" },
+      },
+    );
+
+    const startedC = await createLauncher().start();
+    const { getHeaders: getHeadersC, postHeaders: postHeadersC } = await bootstrapLauncher(startedC);
+    const { sessions: sessionsC } = (await (
+      await fetch(`${startedC.localUrl}/api/launcher/sessions`, { headers: getHeadersC })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessC = sessionsC.find((s) => s.title.includes("claude-absent-cwd"));
+    expect(sessC).toBeDefined();
+
+    const startResC = await fetch(`${startedC.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeadersC,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessC!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startResC.status).toBe(200);
+    const shareC = (await startResC.json()) as ActiveShareSummary;
+    const guestC = await knockGuest(shareC.localUrl);
+
+    appendFileSync(
+      absentPath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "absent-live-msg",
+        timestamp: Date.now() + 200,
+        message: { role: "assistant", content: "SYNTHETIC_ABSENT_CWD_ALLOWED_MSG" },
+      }) + "\n",
+      "utf8",
+    );
+
+    let eventsC: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      eventsC = await fetchGuestEvents(shareC.localUrl, guestC);
+      return eventsC.some(
+        (ev) => ev.kind === "chat" && ev.payload.text.includes("SYNTHETIC_ABSENT_CWD_ALLOWED_MSG"),
+      );
+    });
+    const activeC = (await (
+      await fetch(`${startedC.localUrl}/api/launcher/active`, { headers: getHeadersC })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(activeC.share.paused).toBe(false);
+    expect(activeC.share.pauseReason).toBeNull();
+  });
+
+  test("Codex live spawn_agent reusing a pre-cutoff call_id preserves live title while keeping same-ID pending tool protected", async () => {
+    const now = Date.now();
+    const preToolFile = join(workspaceDir, "codex-same-id-pre-tool-secret.txt");
+    const codexPath = writeJsonl(
+      join(codexDir, "2026", "12", "07", "rollout-codex-subagent-same-id-reuse.jsonl"),
+      now,
+      {
+        timestamp: now - 10_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+      // Pre-cutoff subagent with call_id "codex-reused-id"
+      {
+        timestamp: now - 9_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          call_id: "codex-reused-id",
+          arguments: JSON.stringify({ role: "SYNTHETIC_PRE_CUTOFF_SUBAGENT_TITLE" }),
+        },
+      },
+      // Pre-cutoff tool with the SAME call_id "codex-reused-id"
+      {
+        timestamp: now - 8_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "shell",
+          call_id: "codex-reused-id",
+          arguments: JSON.stringify({
+            cmd: "echo SYNTHETIC_PRE_CUTOFF_SAME_ID_TOOL_CMD",
+            path: preToolFile,
+          }),
+        },
+      },
+      // Pre-cutoff mirrored tool call to verify mirrored live starts stay sanitized
+      {
+        timestamp: now - 7_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "codex-mirrored-tool-id",
+          arguments: JSON.stringify({
+            cmd: "echo SYNTHETIC_PRE_CUTOFF_MIRRORED_TOOL_CMD",
+          }),
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sess = sessions.find((s) => s.title.includes("rollout-codex-subagent-same-id-reuse"));
+    expect(sess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    const subDir = join(workspaceDir, "subdir-mirrored");
+    mkdirSync(subDir, { recursive: true });
+
+    appendFileSync(
+      codexPath,
+      [
+        // Live spawn_agent reuses pre-cutoff subagent's call_id "codex-reused-id"
+        {
+          timestamp: Date.now() + 200,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "codex-reused-id",
+            arguments: JSON.stringify({ role: "live title" }),
+          },
+        },
+        // Completion of the live subagent MUST keep "live title"
+        {
+          timestamp: Date.now() + 300,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "codex-reused-id",
+            output: "Live reused subagent finished cleanly",
+          },
+        },
+        // Completion of the pre-cutoff tool with the SAME call_id MUST remain sanitized
+        {
+          timestamp: Date.now() + 400,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "codex-reused-id",
+            output: "Historical tool finished after live subagent",
+          },
+        },
+        // Live mirrored start (new in-workspace workdir) + completion of pre-cutoff tool MUST stay sanitized
+        {
+          timestamp: Date.now() + 500,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "codex-mirrored-tool-id",
+            workdir: subDir,
+          },
+        },
+        {
+          timestamp: Date.now() + 600,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "codex-mirrored-tool-id",
+            stdout: "Mirrored tool finished",
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return (
+        events.some((e) => e.kind === "subagent_summary" && e.payload.status === "done") &&
+        events.some((e) => e.kind === "activity" && e.payload.summary === "shell (completed)") &&
+        events.some((e) => e.kind === "activity" && e.payload.summary === "exec_command (completed)")
+      );
+    });
+
+    const subEvents = events.filter((e) => e.kind === "subagent_summary");
+    const subStart = subEvents.find((e) => e.payload.status === "running");
+    const subDone = subEvents.find((e) => e.payload.status === "done");
+    expect(subStart?.payload.title).toBe("live title");
+    expect(subDone?.payload.title).toBe("live title");
+
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_SUBAGENT_TITLE");
+    expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_SAME_ID_TOOL_CMD");
+    expect(serialized).not.toContain("codex-same-id-pre-tool-secret.txt");
+    expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_MIRRORED_TOOL_CMD");
+  });
 });

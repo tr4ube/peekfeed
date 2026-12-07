@@ -156,7 +156,7 @@ export class PathSourceBlocklist {
   }
 
   isBlockedPath(filePath: string): boolean {
-    if (!filePath.trim()) {
+    if (typeof filePath !== "string" || !filePath.trim()) {
       return false;
     }
     const candidates = expandT3WorktreeCandidates(normalizeCandidatePath(filePath));
