@@ -1,15 +1,73 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
-const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s"'<>]*)?/i;
+const GENERIC_HTTPS_URL_RE =
+  /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?(?:\/[^\s"'`<>()[\]{}|,;?\x1b]*)?(?:\?[^\s"'`<>()[\]{}|,;\x1b]+)?/i;
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_LOG_CHARS = 4000;
 /**
  * Characters that cleanly delimit the end of a URL match in CLI output:
  * whitespace/newline, closing/framing punctuation, ANSI escape start,
- * or a sentence-ending period followed by one of those delimiters.
+ * or trailing sentence/separator punctuation (`.`, `!`, `?`, `:`) followed by one of those delimiters.
  */
-const URL_DELIMITER_RE = /^(?:[\s"'`<>)\]}|,;!\x1b]|\.(?=[\s"'`<>)\]}|,;!\x1b]))/;
+const URL_DELIMITER_RE =
+  /^(?:[\s"'`<>()[\]{}|,;\x1b]|[.!?:]+(?=[\s"'`<>()[\]{}|,;\x1b]))/;
+const TRAILING_SOFT_PUNCT_RE = /^[.!?:]+$/;
+
+/**
+ * Strips trailing sentence/framing punctuation that may be consumed by URL patterns
+ * (e.g. a trailing period in "Visit https://example.test/live." or unmatched closing
+ * brackets/quotes from a custom urlPattern) without removing balanced brackets or
+ * interior dots like "/live.html".
+ */
+function trimTrailingUrlPunctuation(raw: string): string {
+  let trimmed = raw;
+  for (;;) {
+    const prev = trimmed;
+    trimmed = trimmed.replace(/["'`<>|,;.!?:]+$/, "");
+    for (const [open, close] of [
+      ["(", ")"],
+      ["[", "]"],
+      ["{", "}"],
+    ] as const) {
+      while (trimmed.endsWith(close)) {
+        let balance = 0;
+        for (const ch of trimmed) {
+          if (ch === open) balance += 1;
+          else if (ch === close) balance -= 1;
+        }
+        if (balance < 0) {
+          trimmed = trimmed.slice(0, -1);
+        } else {
+          break;
+        }
+      }
+    }
+    if (trimmed === prev) break;
+  }
+  return trimmed;
+}
+
+function isValidCandidateUrl(candidate: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return false;
+    }
+    if (!parsed.hostname) {
+      return false;
+    }
+    if (parsed.port !== "") {
+      const portNum = Number(parsed.port);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function assertValidLocalPort(port: number): void {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -309,14 +367,16 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           let endOfStreamCandidate: string | undefined;
           for (const m of searchText.matchAll(searchPattern)) {
             if (!m[0] || m.index === undefined) continue;
-            const candidate = m[0].replace(/\/+$/, "");
-            const matchEnd = m.index + m[0].length;
+            const trimmed = trimTrailingUrlPunctuation(m[0]);
+            const candidate = trimmed.replace(/\/+$/, "");
+            if (!isValidCandidateUrl(candidate)) continue;
+            const matchEnd = m.index + trimmed.length;
             const trailing = searchText.slice(matchEnd);
             if (URL_DELIMITER_RE.test(trailing)) {
               finish(null, candidate);
               return;
             }
-            if (matchEnd === searchText.length || trailing === ".") {
+            if (matchEnd === searchText.length || TRAILING_SOFT_PUNCT_RE.test(trailing)) {
               endOfStreamCandidate = candidate;
             }
           }

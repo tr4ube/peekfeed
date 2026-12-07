@@ -708,6 +708,170 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
     await handle.close();
   });
 
+  test("extracts complete URLs with explicit ports and direct query strings", async () => {
+    const cases: Array<{ output: string; expected: string; id: string }> = [
+      {
+        output: "Forwarding https://demo.example.test:8443/live\n",
+        expected: "https://demo.example.test:8443/live",
+        id: "s-port-path",
+      },
+      {
+        output: "Forwarding https://demo.example.test:8443\n",
+        expected: "https://demo.example.test:8443",
+        id: "s-port-only",
+      },
+      {
+        output: "Forwarding https://demo.example.test?mode=live\n",
+        expected: "https://demo.example.test?mode=live",
+        id: "s-direct-query",
+      },
+      {
+        output: "Forwarding https://demo.example.test:8443?mode=live&room=42\n",
+        expected: "https://demo.example.test:8443?mode=live&room=42",
+        id: "s-port-query",
+      },
+    ];
+
+    for (const { output, expected, id } of cases) {
+      const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2000,
+        spawnImpl: (() => {
+          setTimeout(() => fake.stdout.write(output), 5);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: id });
+      expect(handle.publicUrl).toBe(expected);
+      await handle.close();
+    }
+
+    // Coalesces port and direct query split across chunks without publishing truncated prefix.
+    const fakeSplitPort = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSplitPort = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeSplitPort.stdout.write("https://demo.example.test:"), 5);
+        setTimeout(() => fakeSplitPort.stdout.write("8443/live\n"), 20);
+        return fakeSplitPort.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSplitPort = await adapterSplitPort.start({ localPort: 4173, streamId: "s-split-port" });
+    expect(handleSplitPort.publicUrl).toBe("https://demo.example.test:8443/live");
+    await handleSplitPort.close();
+
+    const fakeSplitQuery = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSplitQuery = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeSplitQuery.stdout.write("https://demo.example.test?"), 5);
+        setTimeout(() => fakeSplitQuery.stdout.write("mode=live\n"), 20);
+        return fakeSplitQuery.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSplitQuery = await adapterSplitQuery.start({ localPort: 4173, streamId: "s-split-query" });
+    expect(handleSplitQuery.publicUrl).toBe("https://demo.example.test?mode=live");
+    await handleSplitQuery.close();
+
+    // Skips invalid out-of-range port URLs and resolves the next valid URL.
+    const fakeInvalidPort = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterInvalidPort = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeInvalidPort.stdout.write(
+            "Ignoring https://bad.example.test:99999/live\nReady https://good.example.test:8443/live\n",
+          );
+        }, 5);
+        return fakeInvalidPort.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleInvalidPort = await adapterInvalidPort.start({ localPort: 4173, streamId: "s-invalid-port" });
+    expect(handleInvalidPort.publicUrl).toBe("https://good.example.test:8443/live");
+    await handleInvalidPort.close();
+  });
+
+  test("does not consume closing/framing punctuation or trailing sentence periods into URL path or query", async () => {
+    const cases: Array<{ output: string; expected: string; id: string }> = [
+      {
+        output: "(https://demo.example.test/live)\n",
+        expected: "https://demo.example.test/live",
+        id: "s-parens",
+      },
+      {
+        output: "[https://demo.example.test/live?a=1]\n",
+        expected: "https://demo.example.test/live?a=1",
+        id: "s-brackets-query",
+      },
+      {
+        output: '"https://demo.example.test:8443/live"\n',
+        expected: "https://demo.example.test:8443/live",
+        id: "s-quotes-port",
+      },
+      {
+        output: "Visit https://demo.example.test/live.\n",
+        expected: "https://demo.example.test/live",
+        id: "s-sentence-dot",
+      },
+      {
+        output: "Visit https://demo.example.test/live.html.\n",
+        expected: "https://demo.example.test/live.html",
+        id: "s-interior-dot",
+      },
+      {
+        output: "<https://demo.example.test/live>, 'https://ignored.example.test/x';\n",
+        expected: "https://demo.example.test/live",
+        id: "s-angle-comma",
+      },
+      {
+        output: "{https://demo.example.test/live?a=1&b=2};\n",
+        expected: "https://demo.example.test/live?a=1&b=2",
+        id: "s-braces-semicolon",
+      },
+      {
+        output: "Ready: \x1b[32mhttps://demo.example.test:8443/live?a=1\x1b[0m\n",
+        expected: "https://demo.example.test:8443/live?a=1",
+        id: "s-ansi-escape",
+      },
+    ];
+
+    for (const { output, expected, id } of cases) {
+      const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2000,
+        spawnImpl: (() => {
+          setTimeout(() => fake.stdout.write(output), 5);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: id });
+      expect(handle.publicUrl).toBe(expected);
+      await handle.close();
+    }
+
+    // Trailing period at end of a chunk waits for possible path extension (e.g. ".html") instead of publishing early.
+    const fakeChunkDot = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterChunkDot = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeChunkDot.stdout.write("Visit https://demo.example.test/live."), 5);
+        setTimeout(() => fakeChunkDot.stdout.write("html\n"), 20);
+        return fakeChunkDot.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleChunkDot = await adapterChunkDot.start({ localPort: 4173, streamId: "s-chunk-dot" });
+    expect(handleChunkDot.publicUrl).toBe("https://demo.example.test/live.html");
+    await handleChunkDot.close();
+  });
+
   test("stderr noise or early stderr close does not truncate a chunk-split URL on stdout", async () => {
     const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapter = new CommandTunnelAdapter({
