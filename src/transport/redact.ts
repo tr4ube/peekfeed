@@ -142,17 +142,35 @@ function updateOuterDelimiters(
   }
 }
 
+function isTrailingWrapperPunctuation(code: number): boolean {
+  return (
+    code === 0x3a /* : */ ||
+    code === 0x2c /* , */ ||
+    code === 0x3b /* ; */ ||
+    code === 0x2e /* . */ ||
+    code === 0x21 /* ! */
+  );
+}
+
 /**
  * Linear-time URL token scanner that keeps balanced `[...]`, `(...)`, and `{...}` inside
- * IPv6 hosts, paths, queries, and fragments (e.g. `https://[::1]/?item[]=dummy#frag`)
- * while stopping before unmatched enclosing closing punctuation (e.g. `[https://...]`).
+ * IPv6 hosts, paths, queries, and fragments (e.g. `https://[::1]/?item[]=dummy#frag`).
+ * Inside a query (`?`) or fragment (`#`), unmatched closing wrappers (`)`, `]`, `}`) do not
+ * stop the scan early when URL-like characters continue after them; only trailing wrapper
+ * punctuation at the end of the token is trimmed back.
  */
-function scanUrlTokenEnd(text: string, start: number, outer: OuterDelimiterState): number {
+function scanUrlTokenEnd(
+  text: string,
+  start: number,
+  outer: OuterDelimiterState,
+  startInQueryOrFragment = false,
+): number {
   const len = text.length;
   let innerSquare = 0;
   let innerParen = 0;
   let innerBrace = 0;
-  let trailingUnmatched = 0;
+  let inQueryOrFragment = startInQueryOrFragment;
+  let trailingEnd = -1;
   let i = start;
 
   while (i < len) {
@@ -161,50 +179,53 @@ function scanUrlTokenEnd(text: string, start: number, outer: OuterDelimiterState
       break;
     }
 
-    if (code === 0x5b /* [ */) {
+    if (code === 0x3f /* ? */ || code === 0x23 /* # */) {
+      inQueryOrFragment = true;
+      trailingEnd = -1;
+    } else if (code === 0x5b /* [ */) {
       innerSquare += 1;
-      trailingUnmatched = 0;
+      trailingEnd = -1;
     } else if (code === 0x5d /* ] */) {
       if (innerSquare > 0) {
         innerSquare -= 1;
-        trailingUnmatched = 0;
-      } else if (outer.square > 0) {
+        trailingEnd = -1;
+      } else if (!inQueryOrFragment && outer.square > 0) {
         break;
-      } else {
-        trailingUnmatched += 1;
+      } else if (trailingEnd === -1) {
+        trailingEnd = i;
       }
     } else if (code === 0x28 /* ( */) {
       innerParen += 1;
-      trailingUnmatched = 0;
+      trailingEnd = -1;
     } else if (code === 0x29 /* ) */) {
       if (innerParen > 0) {
         innerParen -= 1;
-        trailingUnmatched = 0;
-      } else if (outer.paren > 0) {
+        trailingEnd = -1;
+      } else if (!inQueryOrFragment && outer.paren > 0) {
         break;
-      } else {
-        trailingUnmatched += 1;
+      } else if (trailingEnd === -1) {
+        trailingEnd = i;
       }
     } else if (code === 0x7b /* { */) {
       innerBrace += 1;
-      trailingUnmatched = 0;
+      trailingEnd = -1;
     } else if (code === 0x7d /* } */) {
       if (innerBrace > 0) {
         innerBrace -= 1;
-        trailingUnmatched = 0;
-      } else if (outer.brace > 0) {
+        trailingEnd = -1;
+      } else if (!inQueryOrFragment && outer.brace > 0) {
         break;
-      } else {
-        trailingUnmatched += 1;
+      } else if (trailingEnd === -1) {
+        trailingEnd = i;
       }
-    } else {
-      trailingUnmatched = 0;
+    } else if (trailingEnd === -1 || !isTrailingWrapperPunctuation(code)) {
+      trailingEnd = -1;
     }
 
     i += 1;
   }
 
-  return i - trailingUnmatched;
+  return trailingEnd !== -1 ? trailingEnd : i;
 }
 
 function scrubUrlToken(scheme: string, rest: string): string {
@@ -326,7 +347,7 @@ function redactRelativeUrlQueries(text: string): string {
 
     updateOuterDelimiters(text, cursor, tokStart, outer);
     const queryStart = qIdx + 1;
-    const end = scanUrlTokenEnd(text, queryStart, outer);
+    const end = scanUrlTokenEnd(text, queryStart, outer, true);
     if (end === queryStart) {
       updateOuterDelimiters(text, tokStart, queryStart, outer);
       parts.push(text.slice(cursor, queryStart));
@@ -368,7 +389,8 @@ function isCliPrefixBoundary(code: number): boolean {
     code === 0x26 /* & */ ||
     code === 0x28 /* ( */ ||
     code === 0x5b /* [ */ ||
-    code === 0x2c /* , */
+    code === 0x2c /* , */ ||
+    code === 0x7b /* { */
   );
 }
 
@@ -394,13 +416,126 @@ function isOuterQuotedContinuation(code: number): boolean {
   );
 }
 
+function isJsonClosingQuoteAt(text: string, idx: number): boolean {
+  if (idx >= text.length || text.charCodeAt(idx) !== 0x22 /* " */) {
+    return false;
+  }
+  const nextIdx = idx + 1;
+  if (nextIdx >= text.length) {
+    return true;
+  }
+  const next = text.charCodeAt(nextIdx);
+  return (
+    isWhitespaceCode(next) ||
+    next === 0x7d /* } */ ||
+    next === 0x5d /* ] */ ||
+    next === 0x2c /* , */ ||
+    next === 0x3a /* : */ ||
+    next === 0x29 /* ) */
+  );
+}
+
+type CliQuoteKind = "double" | "single" | "json-double";
+
+/**
+ * Scans from `valueStart` (immediately after an opening quote) across line breaks until
+ * the matching unescaped closing quote, or to EOF if unterminated. For JSON-escaped
+ * `\"...\"`, an unescaped `"` closes the enclosing JSON string and stops the scan safely.
+ */
+function scanQuotedSegmentEnd(
+  text: string,
+  valueStart: number,
+  quoteKind: CliQuoteKind,
+): { end: number; closed: boolean } {
+  const len = text.length;
+  let i = valueStart;
+
+  if (quoteKind === "single") {
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      i += 1;
+      if (c === 0x27 /* ' */) {
+        return { end: i, closed: true };
+      }
+    }
+    return { end: len, closed: false };
+  }
+
+  if (quoteKind === "double") {
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (c === 0x5c /* \ */) {
+        i += 1;
+        if (i < len) {
+          i += 1;
+        }
+        continue;
+      }
+      i += 1;
+      if (c === 0x22 /* " */) {
+        return { end: i, closed: true };
+      }
+    }
+    return { end: len, closed: false };
+  }
+
+  // quoteKind === "json-double" (\"...\")
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (c === 0x22 /* " */) {
+      return { end: i, closed: false };
+    }
+    if (c === 0x5c /* \ */ && i + 1 < len) {
+      const escaped = text.charCodeAt(i + 1);
+      if (escaped === 0x22 /* " */) {
+        return { end: i + 2, closed: true };
+      }
+      if (escaped === 0x5c /* \ */) {
+        if (
+          i + 3 < len &&
+          text.charCodeAt(i + 2) === 0x5c &&
+          (text.charCodeAt(i + 3) === 0x22 || text.charCodeAt(i + 3) === 0x5c)
+        ) {
+          i += 4;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return { end: len, closed: false };
+}
+
+function scanArrayUnquotedToken(text: string, start: number): number {
+  const len = text.length;
+  let i = start;
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    if (
+      isShellArgDelimiter(code) ||
+      code === 0x2c /* , */ ||
+      code === 0x5d /* ] */ ||
+      code === 0x7d /* } */
+    ) {
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
 /**
  * Consumes a single contiguous shell argv token starting at `start`, including
  * mixed-quoted concatenations such as `build:"dummy phrase"`, `'user':"a \"b\" c"`,
  * `build:$'a \'b\''`, backslash-escaped characters, and JSON-escaped `\"...\"` values.
- * Unterminated quotes consume safely to end-of-line in linear time.
+ * Open quotes continue across line breaks until the matching unescaped closing quote,
+ * or safely to EOF when unterminated, in linear time.
  */
-function scanShellArgToken(text: string, start: number): number {
+function scanShellArgToken(text: string, start: number, inJsonString = false): number {
   const len = text.length;
   let i = start;
 
@@ -411,38 +546,22 @@ function scanShellArgToken(text: string, start: number): number {
     }
 
     if (code === 0x22 /* " */) {
-      i += 1;
-      while (i < len) {
-        const c = text.charCodeAt(i);
-        if (isLineBreak(c)) {
-          return i;
-        }
-        if (c === 0x5c /* \ */) {
-          i += 1;
-          if (i < len && !isLineBreak(text.charCodeAt(i))) {
-            i += 1;
-          }
-          continue;
-        }
-        i += 1;
-        if (c === 0x22 /* " */) {
-          break;
-        }
+      if (inJsonString) {
+        break;
+      }
+      const res = scanQuotedSegmentEnd(text, i + 1, "double");
+      i = res.end;
+      if (!res.closed) {
+        return i;
       }
       continue;
     }
 
     if (code === 0x27 /* ' */) {
-      i += 1;
-      while (i < len) {
-        const c = text.charCodeAt(i);
-        if (isLineBreak(c)) {
-          return i;
-        }
-        i += 1;
-        if (c === 0x27 /* ' */) {
-          break;
-        }
+      const res = scanQuotedSegmentEnd(text, i + 1, "single");
+      i = res.end;
+      if (!res.closed) {
+        return i;
       }
       continue;
     }
@@ -450,44 +569,48 @@ function scanShellArgToken(text: string, start: number): number {
     if (code === 0x24 /* $ */ && i + 1 < len && text.charCodeAt(i + 1) === 0x27 /* ' */) {
       // ANSI-C quoted segment $'...'
       i += 2;
+      let closed = false;
       while (i < len) {
         const c = text.charCodeAt(i);
-        if (isLineBreak(c)) {
-          return i;
-        }
         if (c === 0x5c /* \ */) {
           i += 1;
-          if (i < len && !isLineBreak(text.charCodeAt(i))) {
+          if (i < len) {
             i += 1;
           }
           continue;
         }
         i += 1;
         if (c === 0x27 /* ' */) {
+          closed = true;
           break;
         }
+      }
+      if (!closed) {
+        return i;
       }
       continue;
     }
 
     if (code === 0x60 /* ` */) {
       i += 1;
+      let closed = false;
       while (i < len) {
         const c = text.charCodeAt(i);
-        if (isLineBreak(c)) {
-          return i;
-        }
         if (c === 0x5c /* \ */) {
           i += 1;
-          if (i < len && !isLineBreak(text.charCodeAt(i))) {
+          if (i < len) {
             i += 1;
           }
           continue;
         }
         i += 1;
         if (c === 0x60 /* ` */) {
+          closed = true;
           break;
         }
+      }
+      if (!closed) {
+        return i;
       }
       continue;
     }
@@ -496,36 +619,10 @@ function scanShellArgToken(text: string, start: number): number {
       const next = text.charCodeAt(i + 1);
       if (next === 0x22 /* " */) {
         // JSON-escaped double-quoted segment: \"...\"
-        i += 2;
-        while (i < len) {
-          const c = text.charCodeAt(i);
-          if (isLineBreak(c) || c === 0x22 /* " */) {
-            return i;
-          }
-          if (c === 0x5c /* \ */ && i + 1 < len) {
-            const escaped = text.charCodeAt(i + 1);
-            if (escaped === 0x22 /* " */) {
-              i += 2;
-              break;
-            }
-            if (escaped === 0x5c /* \ */) {
-              if (
-                i + 3 < len &&
-                text.charCodeAt(i + 2) === 0x5c &&
-                (text.charCodeAt(i + 3) === 0x22 || text.charCodeAt(i + 3) === 0x5c)
-              ) {
-                i += 4;
-                continue;
-              }
-              i += 2;
-              continue;
-            }
-            if (!isLineBreak(escaped)) {
-              i += 2;
-              continue;
-            }
-          }
-          i += 1;
+        const res = scanQuotedSegmentEnd(text, i + 2, "json-double");
+        i = res.end;
+        if (!res.closed || isJsonClosingQuoteAt(text, i)) {
+          return i;
         }
         continue;
       }
@@ -549,53 +646,203 @@ function redactCliUserCredentials(text: string): string {
 
   while (i < len) {
     const code = text.charCodeAt(i);
-    if (
-      (code !== 0x2d /* - */ && code !== 0x22 /* " */ && code !== 0x27 /* ' */) ||
-      (i > 0 && !isCliPrefixBoundary(text.charCodeAt(i - 1)))
-    ) {
+    const isJsonQuoteStart =
+      code === 0x5c /* \ */ && i + 1 < len && text.charCodeAt(i + 1) === 0x22 /* " */;
+    const isQuoteStart = code === 0x22 /* " */ || code === 0x27 /* ' */ || isJsonQuoteStart;
+
+    if (code !== 0x2d /* - */ && !isQuoteStart) {
       i += 1;
       continue;
     }
 
-    // Outer-quoted "--user=..." or "-u=..." (and single-quoted '--user=...' / '-u=...')
-    if (code === 0x22 /* " */ || code === 0x27 /* ' */) {
-      const quoteCode = code;
-      const quoteChar = code === 0x22 ? '"' : "'";
+    if (i > 0) {
+      const prev = text.charCodeAt(i - 1);
+      const validBoundary =
+        isCliPrefixBoundary(prev) || (isJsonQuoteStart && prev === 0x22 /* " */);
+      if (!validBoundary) {
+        i += 1;
+        continue;
+      }
+    }
+
+    // Quoted option forms:
+    // - "--user=...", '--user=...', \"--user=...\", "-u=...", '-u=...', \"-u=...\"
+    // - "--user" <arg>, "-u" <arg>, '--user' <arg>, '-u' <arg>, \"--user\" <arg>, \"-u\" <arg>
+    // - JSON/array argv: ["--user","<arg>"], ["-u", "<arg>"], [\"--user\",\"<arg>\"]
+    // - Outer-quoted attached short option: "-udemo:dummy", '-udemo:dummy', \"-udemo:dummy\"
+    if (isQuoteStart) {
+      const quoteKind: CliQuoteKind = isJsonQuoteStart
+        ? "json-double"
+        : code === 0x22
+          ? "double"
+          : "single";
+      const quoteToken =
+        quoteKind === "json-double" ? '\\"' : quoteKind === "double" ? '"' : "'";
+      const innerStart = i + quoteToken.length;
+
+      // 1. Outer-quoted --user=... or -u=...
       let eqEnd = -1;
-      if (text.startsWith(`${quoteChar}--user=`, i)) {
-        eqEnd = i + 8;
-      } else if (text.startsWith(`${quoteChar}-u=`, i)) {
-        eqEnd = i + 4;
+      if (text.startsWith("--user=", innerStart)) {
+        eqEnd = innerStart + 7;
+      } else if (text.startsWith("-u=", innerStart)) {
+        eqEnd = innerStart + 3;
       }
 
       if (eqEnd !== -1) {
-        let j = eqEnd;
-        let closed = false;
-        while (j < len) {
-          const c = text.charCodeAt(j);
-          if (isLineBreak(c)) {
-            break;
-          }
-          if (quoteCode === 0x22 && c === 0x5c /* \ */) {
-            j += 1;
-            if (j < len && !isLineBreak(text.charCodeAt(j))) {
-              j += 1;
-            }
-            continue;
-          }
-          j += 1;
-          if (c === quoteCode) {
-            closed = true;
-            break;
-          }
-        }
-
-        if (closed && j < len && isOuterQuotedContinuation(text.charCodeAt(j))) {
-          j = scanShellArgToken(text, j);
+        const res = scanQuotedSegmentEnd(text, eqEnd, quoteKind);
+        let j = res.end;
+        if (
+          res.closed &&
+          j < len &&
+          isOuterQuotedContinuation(text.charCodeAt(j)) &&
+          !(quoteKind === "json-double" && isJsonClosingQuoteAt(text, j))
+        ) {
+          j = scanShellArgToken(text, j, quoteKind === "json-double");
         }
 
         parts.push(text.slice(cursor, eqEnd));
-        parts.push(`[REDACTED:CREDENTIALS]${closed ? quoteChar : ""}`);
+        parts.push(`[REDACTED:CREDENTIALS]${res.closed ? quoteToken : ""}`);
+        cursor = j;
+        i = j;
+        continue;
+      }
+
+      // 2. Complete quoted option name: "--user", "-u", '--user', '-u', \"--user\", \"-u\"
+      let optEnd = -1;
+      let isShortQuoted = false;
+      if (text.startsWith(`--user${quoteToken}`, innerStart)) {
+        optEnd = innerStart + 6 + quoteToken.length;
+      } else if (text.startsWith(`-u${quoteToken}`, innerStart)) {
+        optEnd = innerStart + 2 + quoteToken.length;
+        isShortQuoted = true;
+      }
+
+      if (optEnd !== -1) {
+        const inJson = quoteKind === "json-double";
+
+        // "--user"=<arg> or "-u"=<arg>
+        if (optEnd < len && text.charCodeAt(optEnd) === 0x3d /* = */) {
+          const valueStart = optEnd + 1;
+          const argEnd = scanShellArgToken(text, valueStart, inJson);
+          if (argEnd > valueStart) {
+            parts.push(text.slice(cursor, valueStart));
+            parts.push("[REDACTED:CREDENTIALS]");
+            cursor = argEnd;
+            i = argEnd;
+            continue;
+          }
+          i = valueStart;
+          continue;
+        }
+
+        // Attached continuation right after quoted short flag, e.g. "-u"demo:dummy
+        if (
+          isShortQuoted &&
+          optEnd < len &&
+          isOuterQuotedContinuation(text.charCodeAt(optEnd)) &&
+          !(inJson && isJsonClosingQuoteAt(text, optEnd))
+        ) {
+          const argEnd = scanShellArgToken(text, optEnd, inJson);
+          if (argEnd > optEnd) {
+            parts.push(text.slice(cursor, optEnd));
+            parts.push("[REDACTED:CREDENTIALS]");
+            cursor = argEnd;
+            i = argEnd;
+            continue;
+          }
+        }
+
+        // JSON/array argv separator: optional whitespace, ',', optional whitespace
+        let wsEnd = optEnd;
+        while (wsEnd < len && isWhitespaceCode(text.charCodeAt(wsEnd))) {
+          wsEnd += 1;
+        }
+        if (wsEnd < len && text.charCodeAt(wsEnd) === 0x2c /* , */) {
+          let valueStart = wsEnd + 1;
+          while (valueStart < len && isWhitespaceCode(text.charCodeAt(valueStart))) {
+            valueStart += 1;
+          }
+          if (valueStart < len) {
+            const valCode = text.charCodeAt(valueStart);
+            if (valCode === 0x22 /* " */) {
+              const res = scanQuotedSegmentEnd(text, valueStart + 1, "double");
+              parts.push(text.slice(cursor, valueStart + 1));
+              parts.push(`[REDACTED:CREDENTIALS]${res.closed ? '"' : ""}`);
+              cursor = res.end;
+              i = res.end;
+              continue;
+            }
+            if (valCode === 0x27 /* ' */) {
+              const res = scanQuotedSegmentEnd(text, valueStart + 1, "single");
+              parts.push(text.slice(cursor, valueStart + 1));
+              parts.push(`[REDACTED:CREDENTIALS]${res.closed ? "'" : ""}`);
+              cursor = res.end;
+              i = res.end;
+              continue;
+            }
+            if (
+              valCode === 0x5c /* \ */ &&
+              valueStart + 1 < len &&
+              text.charCodeAt(valueStart + 1) === 0x22 /* " */
+            ) {
+              const res = scanQuotedSegmentEnd(text, valueStart + 2, "json-double");
+              parts.push(text.slice(cursor, valueStart + 2));
+              parts.push(`[REDACTED:CREDENTIALS]${res.closed ? '\\"' : ""}`);
+              cursor = res.end;
+              i = res.end;
+              continue;
+            }
+            const argEnd = scanArrayUnquotedToken(text, valueStart);
+            if (argEnd > valueStart) {
+              parts.push(text.slice(cursor, valueStart));
+              parts.push("[REDACTED:CREDENTIALS]");
+              cursor = argEnd;
+              i = argEnd;
+              continue;
+            }
+          }
+          i = valueStart;
+          continue;
+        }
+
+        // Shell whitespace separator: "--user" <arg>, "-u" <arg>, '-u' <arg>, \"--user\" <arg>
+        if (optEnd < len && isHorizontalWhitespace(text.charCodeAt(optEnd))) {
+          let valueStart = optEnd;
+          while (valueStart < len && isHorizontalWhitespace(text.charCodeAt(valueStart))) {
+            valueStart += 1;
+          }
+          const argEnd = scanShellArgToken(text, valueStart, inJson);
+          if (argEnd > valueStart) {
+            parts.push(text.slice(cursor, valueStart));
+            parts.push("[REDACTED:CREDENTIALS]");
+            cursor = argEnd;
+            i = argEnd;
+            continue;
+          }
+          i = valueStart;
+          continue;
+        }
+
+        i = optEnd;
+        continue;
+      }
+
+      // 3. Outer-quoted attached short option: "-udemo:dummy", '-udemo:dummy', \"-udemo:dummy\"
+      if (text.startsWith("-u", innerStart)) {
+        const valueStart = innerStart + 2;
+        const res = scanQuotedSegmentEnd(text, valueStart, quoteKind);
+        let j = res.end;
+        if (
+          res.closed &&
+          j < len &&
+          isOuterQuotedContinuation(text.charCodeAt(j)) &&
+          !(quoteKind === "json-double" && isJsonClosingQuoteAt(text, j))
+        ) {
+          j = scanShellArgToken(text, j, quoteKind === "json-double");
+        }
+
+        parts.push(text.slice(cursor, valueStart));
+        parts.push(`[REDACTED:CREDENTIALS]${res.closed ? quoteToken : ""}`);
         cursor = j;
         i = j;
         continue;
@@ -655,19 +902,8 @@ function redactCliUserCredentials(text: string): string {
       continue;
     }
 
-    // Attached short flag immediately followed by a quote: -u"...", -u'...', -u`...`, -u$'...', -u\"...\"
-    if (
-      isShort &&
-      (afterFlag === 0x22 /* " */ ||
-        afterFlag === 0x27 /* ' */ ||
-        afterFlag === 0x60 /* ` */ ||
-        (afterFlag === 0x24 /* $ */ &&
-          flagEnd + 1 < len &&
-          text.charCodeAt(flagEnd + 1) === 0x27 /* ' */) ||
-        (afterFlag === 0x5c /* \ */ &&
-          flagEnd + 1 < len &&
-          text.charCodeAt(flagEnd + 1) === 0x22 /* " */))
-    ) {
+    // Attached short flag: -udemo:dummy, -u"demo:dummy", -uuser:"p a s s", etc.
+    if (isShort) {
       const argEnd = scanShellArgToken(text, flagEnd);
       if (argEnd > flagEnd) {
         parts.push(text.slice(cursor, flagEnd));

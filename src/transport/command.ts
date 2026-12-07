@@ -17,12 +17,68 @@ import {
 
 export { TunnelTerminationError };
 
-const GENERIC_HTTPS_TOKEN_RE =
-  /https:\/\/(?:\[[0-9a-f:.]+\]|[^\s"'<>)\]]+)[^\s"'<>)\]]*/gi;
-const URL_TERMINATOR_CHAR_RE = /^[\s"'<>)\]]/;
+const HTTPS_SCHEME_RE = /https:\/\//gi;
 const EMPTY_PORT_AUTHORITY_RE = /^https:\/\/(?:\[[0-9a-f:.]+\]|[^/:?#]+):(?=[/?#]|$)/i;
 const VALID_PUBLIC_HOSTNAME_RE =
   /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i;
+
+function isGenericHttpsHardStop(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0x22 /* " */ ||
+    code === 0x27 /* ' */ ||
+    code === 0x3c /* < */ ||
+    code === 0x3e /* > */ ||
+    (code > 0x7f && /\s/.test(String.fromCharCode(code)))
+  );
+}
+
+/**
+ * Linear-time token scanner starting right after `https://` that preserves balanced
+ * `[...]` (IPv6 literals like `[::1]` and bracketed query parameters like `item[]=dummy`)
+ * and `(...)`, while stopping on hard delimiters (`[\s"'<>]`) or unmatched closing `]` / `)`.
+ */
+function scanGenericHttpsToken(
+  scanWindow: string,
+  restStart: number,
+): { end: number; hasImmediateDelimiter: boolean } {
+  const len = scanWindow.length;
+  let innerSquare = 0;
+  let innerParen = 0;
+  let i = restStart;
+
+  while (i < len) {
+    const code = scanWindow.charCodeAt(i);
+    if (isGenericHttpsHardStop(code)) {
+      return { end: i, hasImmediateDelimiter: true };
+    }
+    if (code === 0x5b /* [ */) {
+      innerSquare += 1;
+    } else if (code === 0x5d /* ] */) {
+      if (innerSquare > 0) {
+        innerSquare -= 1;
+      } else {
+        return { end: i, hasImmediateDelimiter: true };
+      }
+    } else if (code === 0x28 /* ( */) {
+      innerParen += 1;
+    } else if (code === 0x29 /* ) */) {
+      if (innerParen > 0) {
+        innerParen -= 1;
+      } else {
+        return { end: i, hasImmediateDelimiter: true };
+      }
+    }
+    i += 1;
+  }
+
+  return { end: i, hasImmediateDelimiter: false };
+}
 
 function isValidGenericHttpsUrl(candidate: string): boolean {
   if (EMPTY_PORT_AUTHORITY_RE.test(candidate)) {
@@ -63,8 +119,8 @@ function normalizeExtractedHttpsUrl(rawToken: string): string {
 
 /**
  * Scans `scanWindow` for a complete `https://` URL token bounded immediately by a delimiter
- * (`[\s"'<>)\]]`) or stream EOF, validates it with `new URL(...)`, and preserves explicit
- * `:port`, IPv6 literals, path, and `?query` components.
+ * (`[\s"'<>]` or an unmatched closing `)` / `]`) or stream EOF, validates it with `new URL(...)`,
+ * and preserves explicit `:port`, IPv6 literals, path, and bracketed `?query` components.
  *
  * @internal Exported for deterministic unit testing.
  */
@@ -72,17 +128,20 @@ export function extractGenericHttpsUrl(
   scanWindow: string,
   streamEnded: boolean,
 ): string | undefined {
-  GENERIC_HTTPS_TOKEN_RE.lastIndex = 0;
-  for (const match of scanWindow.matchAll(GENERIC_HTTPS_TOKEN_RE)) {
-    const rawToken = match[0];
-    const index = match.index;
-    if (!rawToken || index === undefined) continue;
-    const matchEnd = index + rawToken.length;
-    const hasImmediateDelimiter =
-      matchEnd < scanWindow.length && URL_TERMINATOR_CHAR_RE.test(scanWindow[matchEnd]!);
+  HTTPS_SCHEME_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = HTTPS_SCHEME_RE.exec(scanWindow)) !== null) {
+    const start = match.index;
+    const restStart = start + match[0].length;
+    const { end, hasImmediateDelimiter } = scanGenericHttpsToken(scanWindow, restStart);
+    HTTPS_SCHEME_RE.lastIndex = Math.max(HTTPS_SCHEME_RE.lastIndex, end);
+    if (end === restStart) {
+      continue;
+    }
     if (!hasImmediateDelimiter && !streamEnded) {
       continue;
     }
+    const rawToken = scanWindow.slice(start, end);
     if (!isValidGenericHttpsUrl(rawToken)) {
       continue;
     }
