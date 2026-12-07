@@ -6002,15 +6002,15 @@ describe("control-file.ts hardening", () => {
         waitForBindNonce(nonce, { ...searchOpts, baseline, pollIntervalMs: 10, timeoutMs: 500 }),
       ).rejects.toBeInstanceOf(IncompleteBindScanError);
 
-      // Direct scanCandidatesForBindNonce with baselineOffset also refuses to claim quietFile is unique.
+      // Direct scanCandidatesForBindNonce with baseline also refuses to claim quietFile is unique.
       const noisyBase = baseline.get(noisyReal)!;
       const quietBase = baseline.get(quietReal)!;
       try {
         scanCandidatesForBindNonce(
           nonce,
           [
-            { sourceLocation: quietReal, agent: "claude", dev: quietBase.dev, ino: quietBase.ino, baselineOffset: quietBase.offset },
-            { sourceLocation: noisyReal, agent: "claude", dev: noisyBase.dev, ino: noisyBase.ino, baselineOffset: noisyBase.offset },
+            { sourceLocation: quietReal, agent: "claude", dev: quietBase.dev, ino: quietBase.ino, baseline: quietBase },
+            { sourceLocation: noisyReal, agent: "claude", dev: noisyBase.dev, ino: noisyBase.ino, baseline: noisyBase },
           ],
           maxScanBytes,
         );
@@ -6045,6 +6045,331 @@ describe("control-file.ts hardening", () => {
           baseline: freshBaselineMap,
         }),
       ).rejects.toBeInstanceOf(IncompleteBindScanError);
+    } finally {
+      rmSync(bindRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("detects same-inode in-place rewrites on large transcripts (> maxScanBytes) via baseline prefix SHA-256 and fails closed", async () => {
+    const bindRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-same-inode-rewrite-")));
+    try {
+      const ws = join(bindRoot, "repo");
+      const claudeDir = join(bindRoot, "claude-projects");
+      mkdirSync(ws, { recursive: true });
+      mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+      const candA = join(claudeDir, "proj", "cand-a.jsonl");
+      const candB = join(claudeDir, "proj", "cand-b.jsonl");
+      const maxScanBytes = 2048;
+
+      const makePaddingLine = (id: string, padLen: number) =>
+        JSON.stringify({
+          type: "assistant",
+          uuid: id,
+          cwd: ws,
+          message: { content: "x".repeat(padLen) },
+        }) + "\n";
+
+      // Seed candA (> 64 KiB streaming hash chunk AND > maxScanBytes, with small metadata header line)
+      // and candB before nonce issuance.
+      const initialCandAContent =
+        makePaddingLine("a0", 64) +
+        Array.from({ length: 18 }, (_, i) => makePaddingLine(`a-pad-${i}`, 4096)).join("");
+      writeFileSync(candA, initialCandAContent);
+      writeFileSync(candB, makePaddingLine("b0", 64));
+      const candAReal = realpathSync(candA);
+      const candBReal = realpathSync(candB);
+      const originalStatA = lstatSync(candAReal, { bigint: true });
+      const originalSizeA = Number(originalStatA.size);
+      expect(originalSizeA).toBeGreaterThan(maxScanBytes);
+
+      const searchOpts = {
+        workspaceDir: ws,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        maxScanBytes,
+      };
+      const baseline = await captureBindBaseline(searchOpts);
+      const baseA = baseline.get(candAReal)!;
+      const baseB = baseline.get(candBReal)!;
+      expect(baseA.offset).toBe(originalSizeA);
+      expect(baseA.prefixSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(baseA.incomplete).toBeUndefined();
+
+      const nonce = generateBindNonce();
+      const bindPair = (prefix: string) =>
+        JSON.stringify({
+          type: "assistant",
+          uuid: `${prefix}-exec`,
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_use", id: `${prefix}-tu`, name: "Bash", input: { command: formatBindCommand(nonce) } }],
+          },
+        }) +
+        "\n" +
+        JSON.stringify({
+          type: "user",
+          uuid: `${prefix}-res`,
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_result", tool_use_id: `${prefix}-tu`, content: `${nonce}\n` }],
+          },
+        }) +
+        "\n";
+
+      // Candidate B executes the bind nonce normally.
+      appendFileSync(candB, bindPair("b1"));
+
+      // Case 1: Candidate A is rewritten IN PLACE on the SAME inode, hiding a bind execution at
+      // offset 0 (before the tail window) and ending at the EXACT original size (size === baseline.offset).
+      const hiddenExec = bindPair("a-hidden");
+      const fillerTemplate = makePaddingLine("a-fill", 0);
+      const fillerOverhead = Buffer.byteLength(fillerTemplate, "utf8");
+      const exactPadLen = originalSizeA - Buffer.byteLength(hiddenExec, "utf8") - fillerOverhead;
+      expect(exactPadLen).toBeGreaterThan(maxScanBytes);
+      const sameSizeRewrite = hiddenExec + makePaddingLine("a-fill", exactPadLen);
+      expect(Buffer.byteLength(sameSizeRewrite, "utf8")).toBe(originalSizeA);
+
+      // writeFileSync truncates and writes in place, preserving the same inode.
+      writeFileSync(candA, sameSizeRewrite);
+      const sameSizeStatA = lstatSync(candAReal, { bigint: true });
+      expect(sameSizeStatA.ino).toBe(originalStatA.ino);
+      expect(sameSizeStatA.dev).toBe(originalStatA.dev);
+      expect(Number(sameSizeStatA.size)).toBe(originalSizeA);
+
+      try {
+        await findSessionByBindNonce(nonce, { ...searchOpts, baseline });
+        throw new Error("Expected IncompleteBindScanError on same-size same-inode rewrite");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+
+      // Direct scanCandidatesForBindNonce with captured baselines must also fail closed.
+      try {
+        scanCandidatesForBindNonce(
+          nonce,
+          [
+            { sourceLocation: candAReal, agent: "claude", dev: baseA.dev, ino: baseA.ino, baseline: baseA },
+            { sourceLocation: candBReal, agent: "claude", dev: baseB.dev, ino: baseB.ino, baseline: baseB },
+          ],
+          maxScanBytes,
+        );
+        throw new Error("Expected IncompleteBindScanError in direct scan on same-size same-inode rewrite");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+
+      // Case 2: Candidate A is rewritten IN PLACE on the SAME inode, ending SLIGHTLY LARGER than
+      // originalSizeA (delta < maxScanBytes), still hiding the bind execution at offset 0.
+      const slightlyLargerRewrite = sameSizeRewrite + makePaddingLine("a-tail", 64);
+      writeFileSync(candA, slightlyLargerRewrite);
+      const largerStatA = lstatSync(candAReal, { bigint: true });
+      expect(largerStatA.ino).toBe(originalStatA.ino);
+      expect(Number(largerStatA.size)).toBeGreaterThan(originalSizeA);
+      expect(Number(largerStatA.size) - originalSizeA).toBeLessThan(maxScanBytes);
+
+      try {
+        await findSessionByBindNonce(nonce, { ...searchOpts, baseline });
+        throw new Error("Expected IncompleteBindScanError on slightly-larger same-inode rewrite");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+
+      // Case 3: When a file's pre-baseline prefix exceeds maxBaselinePrefixBytes, baseline capture
+      // marks it incomplete instead of hashing unbounded bytes, and scanning fails closed.
+      writeFileSync(candA, initialCandAContent);
+      const cappedBaseline = await captureBindBaseline({
+        ...searchOpts,
+        maxBaselinePrefixBytes: 1024,
+      });
+      const cappedBaseA = cappedBaseline.get(candAReal)!;
+      expect(cappedBaseA.incomplete).toBe(true);
+      expect(cappedBaseA.prefixSha256).toBeUndefined();
+
+      try {
+        await findSessionByBindNonce(nonce, {
+          ...searchOpts,
+          maxBaselinePrefixBytes: 1024,
+          baseline: cappedBaseline,
+        });
+        throw new Error("Expected IncompleteBindScanError when baseline exceeded maxBaselinePrefixBytes");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+    } finally {
+      rmSync(bindRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("backs up baseline over unfinished trailing JSONL records and fails closed when unfinished line exceeds maxScanBytes", async () => {
+    const bindRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-unfinished-jsonl-")));
+    try {
+      const ws = join(bindRoot, "repo");
+      const claudeDir = join(bindRoot, "claude-projects");
+      mkdirSync(ws, { recursive: true });
+      mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+      const candA = join(claudeDir, "proj", "cand-unfinished-a.jsonl");
+      const candB = join(claudeDir, "proj", "cand-b.jsonl");
+      const maxScanBytes = 2048;
+
+      const makePaddingLine = (id: string, padLen: number) =>
+        JSON.stringify({
+          type: "assistant",
+          uuid: id,
+          cwd: ws,
+          message: { content: "y".repeat(padLen) },
+        }) + "\n";
+
+      // Scenario 1: Candidate A (> maxScanBytes) ends mid-JSONL-record (no trailing '\n') at
+      // baseline capture, then finishes that record with the bind command and appends the tool result.
+      const prefixA = makePaddingLine("a0", maxScanBytes * 2);
+      const prefixABytes = Buffer.byteLength(prefixA, "utf8");
+      const unfinishedStart =
+        `{"type":"assistant","uuid":"a-exec","cwd":${JSON.stringify(ws)},"message":{"content":[{"type":"tool_use","id":"a-tu","name":"Bash","input":`;
+      writeFileSync(candA, prefixA + unfinishedStart);
+      writeFileSync(candB, makePaddingLine("b0", 64));
+      const candAReal = realpathSync(candA);
+      const candBReal = realpathSync(candB);
+
+      const searchOpts = {
+        workspaceDir: ws,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        maxScanBytes,
+      };
+      const baseline = await captureBindBaseline(searchOpts);
+      const baseA = baseline.get(candAReal)!;
+      expect(baseA.offset).toBe(prefixABytes);
+      expect(baseA.prefixSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(baseA.incomplete).toBeUndefined();
+
+      const nonce = generateBindNonce();
+      const finishRecordA =
+        `${JSON.stringify({ command: formatBindCommand(nonce) })}}]}}\n` +
+        JSON.stringify({
+          type: "user",
+          uuid: "a-res",
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "a-tu", content: `${nonce}\n` }],
+          },
+        }) +
+        "\n";
+      const bindPairB =
+        JSON.stringify({
+          type: "assistant",
+          uuid: "b-exec",
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_use", id: "b-tu", name: "Bash", input: { command: formatBindCommand(nonce) } }],
+          },
+        }) +
+        "\n" +
+        JSON.stringify({
+          type: "user",
+          uuid: "b-res",
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "b-tu", content: `${nonce}\n` }],
+          },
+        }) +
+        "\n";
+
+      // Complete Candidate A's unfinished JSONL record with the bind command + tool result.
+      appendFileSync(candA, finishRecordA);
+
+      // Alone, Candidate A must be detected (not discarded as a leading partial line!).
+      const matchedA = await findSessionByBindNonce(nonce, { ...searchOpts, baseline });
+      expect(matchedA?.sourceLocation).toBe(candAReal);
+
+      // When Candidate B ALSO executes the nonce, binding must detect BOTH -> AmbiguousBindNonceError
+      // (never falsely selecting Candidate B as unique).
+      appendFileSync(candB, bindPairB);
+      await expect(findSessionByBindNonce(nonce, { ...searchOpts, baseline })).rejects.toBeInstanceOf(
+        AmbiguousBindNonceError,
+      );
+
+      // Scenario 2: If Candidate A also appends > maxScanBytes of noise after completing the record
+      // so the completed post-boundary interval exceeds maxScanBytes, binding fails closed with
+      // IncompleteBindScanError instead of falsely selecting Candidate B as unique.
+      appendFileSync(candA, makePaddingLine("a-noise", maxScanBytes + 512));
+      try {
+        await findSessionByBindNonce(nonce, { ...searchOpts, baseline });
+        throw new Error("Expected IncompleteBindScanError when completed interval exceeded maxScanBytes");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+
+      // Scenario 3: At baseline capture, Candidate A's trailing unfinished line ALREADY exceeds
+      // maxScanBytes. Baseline MUST be marked incomplete and scanning MUST fail closed (never
+      // falsely selecting Candidate B as unique).
+      const candOverA = join(claudeDir, "proj", "cand-overlong-unfinished-a.jsonl");
+      const candOverB = join(claudeDir, "proj", "cand-overlong-b.jsonl");
+      const overlongUnfinished =
+        `{"type":"assistant","uuid":"oa-exec","cwd":${JSON.stringify(ws)},"pad":"${"z".repeat(maxScanBytes + 256)}","message":{"content":[{"type":"tool_use","id":"oa-tu","name":"Bash","input":`;
+      writeFileSync(candOverA, makePaddingLine("oa0", 256) + overlongUnfinished);
+      writeFileSync(candOverB, makePaddingLine("ob0", 64));
+      const candOverAReal = realpathSync(candOverA);
+      const candOverBReal = realpathSync(candOverB);
+
+      const overOpts = {
+        ...searchOpts,
+        sessionFilter: (s: { sourceLocation: string }) =>
+          s.sourceLocation === candOverAReal || s.sourceLocation === candOverBReal,
+      };
+      const overBaseline = await captureBindBaseline(overOpts);
+      const overBaseA = overBaseline.get(candOverAReal)!;
+      expect(overBaseA.incomplete).toBe(true);
+      expect(overBaseA.prefixSha256).toBeUndefined();
+
+      const overNonce = generateBindNonce();
+      // Candidate A completes its overlong unfinished line with the bind execution + tool result,
+      // while Candidate B also executes overNonce.
+      appendFileSync(
+        candOverA,
+        `${JSON.stringify({ command: formatBindCommand(overNonce) })}}]}}\n` +
+          JSON.stringify({
+            type: "user",
+            uuid: "oa-res",
+            cwd: ws,
+            message: {
+              content: [{ type: "tool_result", tool_use_id: "oa-tu", content: `${overNonce}\n` }],
+            },
+          }) +
+          "\n",
+      );
+      appendFileSync(candOverB, bindPairB.replaceAll(nonce, overNonce));
+
+      try {
+        await findSessionByBindNonce(overNonce, { ...overOpts, baseline: overBaseline });
+        throw new Error("Expected IncompleteBindScanError when baseline unfinished line exceeded maxScanBytes");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+
+      // Direct scanCandidatesForBindNonce with the incomplete baseline also fails closed.
+      const overBaseB = overBaseline.get(candOverBReal)!;
+      try {
+        scanCandidatesForBindNonce(
+          overNonce,
+          [
+            { sourceLocation: candOverAReal, agent: "claude", dev: overBaseA.dev, ino: overBaseA.ino, baseline: overBaseA },
+            { sourceLocation: candOverBReal, agent: "claude", dev: overBaseB.dev, ino: overBaseB.ino, baseline: overBaseB },
+          ],
+          maxScanBytes,
+        );
+        throw new Error("Expected IncompleteBindScanError in direct scan with incomplete baseline");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
     } finally {
       rmSync(bindRoot, { recursive: true, force: true });
     }

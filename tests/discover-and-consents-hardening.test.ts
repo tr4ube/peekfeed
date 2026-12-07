@@ -10,8 +10,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  AmbiguousBindNonceError, BindConsentRevokedError, findSessionByBindNonce, generateBindNonce, IncompleteBindScanError,
-  scanCandidatesForBindNonce, waitForBindNonce,
+  AmbiguousBindNonceError, BindConsentRevokedError, captureCandidateBaseline, findSessionByBindNonce, generateBindNonce,
+  IncompleteBindScanError, scanCandidatesForBindNonce, waitForBindNonce,
 } from "../src/adapters/bind.ts";
 import {
   DirectoryConsentStore, getCurrentProcessNamespaceIdentity, parseDarwinPlatformUuid,
@@ -4683,8 +4683,10 @@ describe("consents.ts hardening", () => {
         exactBoundaryScanBytes,
       ),
     ).toThrow(IncompleteBindScanError);
-    // With a baseline proving bytes before the tail window predated the nonce, the discarded mid-line fragment does not forge a match or false ambiguity.
-    expect(
+    // A bare or mid-line baselineOffset without cryptographic prefix verification must also fail closed
+    // with IncompleteBindScanError (never trusting unverified/mid-line pre-baseline bytes and never
+    // triggering false AmbiguousBindNonceError).
+    expect(() =>
       scanCandidatesForBindNonce(
         nonce,
         [
@@ -4696,6 +4698,32 @@ describe("consents.ts hardening", () => {
           },
         ],
         exactBoundaryScanBytes,
+      ),
+    ).toThrow(IncompleteBindScanError);
+    // With a verified baseline captured at an LF boundary before a post-baseline malformed line
+    // containing an embedded bindRecord substring, cand1 is uniquely selected without false ambiguity.
+    const candVerifiedPrefixMidLine = join(root, "cand-verified-prefix-midline.jsonl");
+    writeFileSync(candVerifiedPrefixMidLine, `${paddingRecord}\n${paddingRecord}\n`);
+    const verifiedMidBase = captureCandidateBaseline(
+      { sourceLocation: candVerifiedPrefixMidLine, agent: "claude" },
+      undefined,
+      { maxScanBytes: exactBoundaryScanBytes + 64 },
+    );
+    expect(verifiedMidBase?.prefixSha256).toBeDefined();
+    expect(verifiedMidBase?.incomplete).toBeUndefined();
+    appendFileSync(candVerifiedPrefixMidLine, `{"type":"user","junk":"aaa${bindRecord}\n${bindResultRecord}\n`);
+    expect(
+      scanCandidatesForBindNonce(
+        nonce,
+        [
+          { sourceLocation: cand1, agent: "claude" },
+          {
+            sourceLocation: candVerifiedPrefixMidLine,
+            agent: "claude",
+            baseline: verifiedMidBase,
+          },
+        ],
+        exactBoundaryScanBytes + 64,
       )?.sourceLocation,
     ).toBe(cand1);
   });

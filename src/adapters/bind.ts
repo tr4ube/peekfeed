@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ConsentCheckStatus, DirectoryConsentSnapshot, DirectoryConsentStore } from "./consents.ts";
@@ -29,6 +29,9 @@ export const BIND_NONCE_PREFIX = "pf-bind-";
 
 const BIND_NONCE_PATTERN = /^pf-bind-[0-9a-f]{8,32}$/;
 const DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
+const DEFAULT_MAX_BASELINE_PREFIX_BYTES = 64 * 1024 * 1024;
+const BASELINE_IO_CHUNK_BYTES = 64 * 1024;
+const EMPTY_SHA256_HEX = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
 const DEFAULT_MAX_CANDIDATES = 40;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 400;
@@ -168,7 +171,31 @@ export interface BindCandidateBaseline {
   readonly agent?: DiscoveredAgentKind;
   readonly dev: FileStatId;
   readonly ino: FileStatId;
+  /**
+   * Verified JSONL record boundary offset at baseline capture (`0` or immediately after `\n`),
+   * backing up over any trailing unfinished record so a record completed after nonce issuance
+   * is scanned in full.
+   */
   readonly offset: number;
+  /**
+   * Hex-encoded SHA-256 digest of `[0, offset)` captured in bounded chunks. Present whenever
+   * `!incomplete` and re-verified before trusting `offset` on files larger than `maxScanBytes`.
+   */
+  readonly prefixSha256?: string;
+  /**
+   * `true` when the baseline could not be cryptographically anchored at a complete record
+   * boundary within configured bounds (e.g., the trailing unfinished record already exceeded
+   * `maxScanBytes` or `offset` exceeded `maxBaselinePrefixBytes`). Scanning a file larger than
+   * `maxScanBytes` with an incomplete baseline fails closed as `"incomplete"`.
+   */
+  readonly incomplete?: boolean;
+}
+
+export interface CaptureBaselineOptions {
+  /** Scan window budget used to bound trailing unfinished JSONL records (default 256 KiB). */
+  maxScanBytes?: number;
+  /** Upper cap in bytes on pre-baseline prefixes hashed with SHA-256 (default 64 MiB). */
+  maxBaselinePrefixBytes?: number;
 }
 
 export type BindBaselineMap = ReadonlyMap<string, BindCandidateBaseline>;
@@ -182,6 +209,8 @@ export interface BindSearchOptions extends DiscoverSessionsOptions {
   allowAnyWorkspace?: boolean;
   /** Tail bytes scanned per candidate file (default 256 KiB). */
   maxScanBytes?: number;
+  /** Upper cap in bytes on pre-baseline prefixes hashed/verified with SHA-256 (default 64 MiB). */
+  maxBaselinePrefixBytes?: number;
   /** Maximum number of (newest) candidate files scanned per search (default 40). */
   maxCandidates?: number;
   /**
@@ -1872,20 +1901,118 @@ export function transcriptLinesHaveBindExecution(
 
 type TailBindScanResult = "match" | "no_match" | "incomplete" | "unreadable";
 
+function parseSha256Hex(value: string | undefined): Buffer | undefined {
+  if (typeof value !== "string" || !/^[0-9a-fA-F]{64}$/.test(value)) return undefined;
+  const buf = Buffer.from(value, "hex");
+  return buf.length === 32 ? buf : undefined;
+}
+
+function readExactFdRange(
+  fd: number,
+  buffer: Buffer,
+  length: number,
+  position: number,
+  fsReadSync: typeof readSync,
+): boolean {
+  let totalRead = 0;
+  while (totalRead < length) {
+    const remaining = length - totalRead;
+    let bytesRead: number;
+    try {
+      bytesRead = fsReadSync(fd, buffer, totalRead, remaining, position + totalRead);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EINTR") continue;
+      return false;
+    }
+    if (bytesRead <= 0 || bytesRead > remaining) return false;
+    totalRead += bytesRead;
+  }
+  return true;
+}
+
+function hashOpenFdPrefix(
+  fd: number,
+  byteLength: number,
+  fsReadSync: typeof readSync,
+): { digest: Buffer; lastByte: number | undefined } | undefined {
+  const hash = createHash("sha256");
+  if (byteLength === 0) {
+    return { digest: hash.digest(), lastByte: undefined };
+  }
+  const chunkSize = Math.min(BASELINE_IO_CHUNK_BYTES, byteLength);
+  const chunk = Buffer.allocUnsafe(chunkSize);
+  let pos = 0;
+  let lastByte: number | undefined;
+  while (pos < byteLength) {
+    const toRead = Math.min(chunkSize, byteLength - pos);
+    if (!readExactFdRange(fd, chunk, toRead, pos, fsReadSync)) {
+      return undefined;
+    }
+    hash.update(chunk.subarray(0, toRead));
+    lastByte = chunk[toRead - 1];
+    pos += toRead;
+  }
+  return { digest: hash.digest(), lastByte };
+}
+
 /**
- * Snapshot a candidate file's exact canonical identity `(dev, ino)` and byte offset at nonce issuance.
+ * Back up from `statSize` to the start of any trailing unfinished JSONL record (the byte
+ * immediately after the last `\n` before `statSize`, or `0` if there is no `\n` and the file fits
+ * within `maxScanBytes`). If the trailing unfinished record alone exceeds `maxScanBytes`, marks
+ * `incomplete: true` so scanning a file larger than `maxScanBytes` fails closed.
+ */
+function findTrailingRecordBoundary(
+  fd: number,
+  statSize: number,
+  maxScanBytes: number,
+  fsReadSync: typeof readSync,
+): { boundaryOffset: number; incomplete: boolean } | undefined {
+  if (statSize === 0) {
+    return { boundaryOffset: 0, incomplete: false };
+  }
+  // A newline at index `k` yields `boundaryOffset = k + 1` with `statSize - boundaryOffset <= maxScanBytes`
+  // iff `k >= statSize - maxScanBytes - 1`.
+  const windowStart = Math.max(0, statSize - maxScanBytes - 1);
+  const windowLen = statSize - windowStart;
+  const chunk = Buffer.allocUnsafe(Math.min(BASELINE_IO_CHUNK_BYTES, windowLen));
+  let cursor = statSize;
+  while (cursor > windowStart) {
+    const chunkStart = Math.max(windowStart, cursor - chunk.length);
+    const chunkLen = cursor - chunkStart;
+    if (!readExactFdRange(fd, chunk, chunkLen, chunkStart, fsReadSync)) {
+      return undefined;
+    }
+    const relNewline = chunk.subarray(0, chunkLen).lastIndexOf(0x0a);
+    if (relNewline !== -1) {
+      return { boundaryOffset: chunkStart + relNewline + 1, incomplete: false };
+    }
+    cursor = chunkStart;
+  }
+  if (windowStart === 0 && statSize <= maxScanBytes) {
+    return { boundaryOffset: 0, incomplete: false };
+  }
+  return { boundaryOffset: 0, incomplete: true };
+}
+
+/**
+ * Snapshot a candidate file's exact canonical identity `(dev, ino)`, verified JSONL record
+ * boundary offset, and cryptographic SHA-256 digest of `[0, offset)` at nonce issuance.
  * Returns `undefined` if the path is not canonical, is a symlink, is not a regular file, fails
- * identity checks, or cannot be stat'd safely.
+ * identity checks, or cannot be stat'd/read safely.
  */
 export function captureCandidateBaseline(
   candidate: { sourceLocation: string; agent?: DiscoveredAgentKind; dev?: FileStatId; ino?: FileStatId },
   fsOps?: BindScanFsOps,
+  options?: CaptureBaselineOptions,
 ): BindCandidateBaseline | undefined {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
   const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
   const fsOpenSync = fsOps?.openSync ?? openSync;
   const fsFstatSync = fsOps?.fstatSync ?? fstatSync;
+  const fsReadSync = fsOps?.readSync ?? readSync;
   const fsCloseSync = fsOps?.closeSync ?? closeSync;
+  const maxScanBytes = positiveInt(options?.maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const maxBaselinePrefixBytes = positiveInt(options?.maxBaselinePrefixBytes, DEFAULT_MAX_BASELINE_PREFIX_BYTES);
   let fd: number | undefined;
   try {
     if (fsRealpathSync(candidate.sourceLocation) !== candidate.sourceLocation) return undefined;
@@ -1906,6 +2033,32 @@ export function captureCandidateBaseline(
     }
     if (candidate.dev !== undefined && !sameStatId(candidate.dev, statDev)) return undefined;
     if (candidate.ino !== undefined && !sameStatId(candidate.ino, statIno)) return undefined;
+
+    const boundary = findTrailingRecordBoundary(fd, statSize, maxScanBytes, fsReadSync);
+    if (!boundary) return undefined;
+
+    let offset = boundary.boundaryOffset;
+    let prefixSha256: string | undefined;
+    let incomplete = boundary.incomplete;
+
+    if (!incomplete) {
+      if (offset > maxBaselinePrefixBytes) {
+        incomplete = true;
+      } else if (offset === 0) {
+        prefixSha256 = EMPTY_SHA256_HEX;
+      } else {
+        const hashed = hashOpenFdPrefix(fd, offset, fsReadSync);
+        if (!hashed) return undefined;
+        // Re-verify the hashed prefix ends at LF (guards against concurrent in-place mutation
+        // between boundary search and prefix hashing).
+        if (hashed.lastByte !== 0x0a) {
+          offset = 0;
+          incomplete = true;
+        } else {
+          prefixSha256 = hashed.digest.toString("hex");
+        }
+      }
+    }
 
     const pathStat = fsLstatSync(candidate.sourceLocation, { bigint: true });
     const pathDev = parseExactStatId(pathStat.dev);
@@ -1929,7 +2082,9 @@ export function captureCandidateBaseline(
       ...(candidate.agent !== undefined ? { agent: candidate.agent } : {}),
       dev: statDev,
       ino: statIno,
-      offset: statSize,
+      offset,
+      ...(prefixSha256 !== undefined ? { prefixSha256 } : {}),
+      ...(incomplete ? { incomplete: true } : {}),
     };
   } catch {
     return undefined;
@@ -1945,14 +2100,15 @@ export function captureCandidateBaseline(
 }
 
 /**
- * Snapshot all currently discoverable eligible candidates' `(dev, ino, offset)` baselines before
- * revealing a newly generated bind nonce. Pass the returned map as `options.baseline` to
- * {@link findSessionByBindNonce} or {@link waitForBindNonce}.
+ * Snapshot all currently discoverable eligible candidates' `(dev, ino, offset, prefixSha256)`
+ * baselines before revealing a newly generated bind nonce. Pass the returned map as
+ * `options.baseline` to {@link findSessionByBindNonce} or {@link waitForBindNonce}.
  */
 export async function captureBindBaseline(options: BindSearchOptions = {}): Promise<BindBaselineMap> {
   const {
     allowAnyWorkspace = false,
-    maxScanBytes: _maxScanBytes,
+    maxScanBytes,
+    maxBaselinePrefixBytes,
     maxCandidates,
     baseline: _baseline,
     onCandidatesDiscovered: _onCandidatesDiscovered,
@@ -1981,6 +2137,10 @@ export async function captureBindBaseline(options: BindSearchOptions = {}): Prom
     limit: requestedLimit,
   });
 
+  const captureOptions: CaptureBaselineOptions = {
+    maxScanBytes,
+    maxBaselinePrefixBytes,
+  };
   for (const session of sessions) {
     const entry = captureCandidateBaseline(
       {
@@ -1990,6 +2150,7 @@ export async function captureBindBaseline(options: BindSearchOptions = {}): Prom
         ino: session.ino,
       },
       fsOps,
+      captureOptions,
     );
     if (entry) {
       baselines.set(session.sourceLocation, entry);
@@ -2003,17 +2164,26 @@ export async function captureBindBaseline(options: BindSearchOptions = {}): Prom
  * candidate file for a bind execution record.
  * - Returns `"unreadable"` whenever pre-read or post-read path/inode identity verification fails or
  *   an I/O / premature-EOF error prevents inspecting the planned window.
- * - Returns `"incomplete"` when the candidate did not match within the last `maxScanBytes` AND bytes
- *   after `baselineOffset` (default `0`) fell outside the scanned window, so callers cannot mistake
- *   a scrolled-out execution for a proven `"no_match"`.
+ * - Returns `"incomplete"` when the candidate did not match within the last `maxScanBytes` AND
+ *   either the pre-baseline prefix `[0, baselineOffset)` could not be cryptographically verified
+ *   unchanged (missing/incomplete baseline, same-inode rewrite, or non-LF boundary) OR bytes after
+ *   `baselineOffset` fell outside the scanned window, so callers cannot mistake an uninspected or
+ *   rewritten execution for a proven `"no_match"`.
  */
 function scanFileTailForBindExecution(
   sourceLocation: string,
   agent: DiscoveredAgentKind,
   nonce: string,
   maxScanBytes: number,
-  expectedIdentity?: { dev?: FileStatId; ino?: FileStatId; baselineOffset?: number },
+  expectedIdentity?: {
+    dev?: FileStatId;
+    ino?: FileStatId;
+    baselineOffset?: number;
+    baselinePrefixSha256?: string;
+    baselineIncomplete?: boolean;
+  },
   fsOps?: BindScanFsOps,
+  maxBaselinePrefixBytes: number = DEFAULT_MAX_BASELINE_PREFIX_BYTES,
 ): TailBindScanResult {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
   const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
@@ -2069,25 +2239,59 @@ function scanFileTailForBindExecution(
     }
 
     const rawBaseline = expectedIdentity?.baselineOffset;
-    // When the entire file fits within maxScanBytes, scan from offset 0 so in-place rewrites and
-    // pre-baseline content are also covered within the same byte budget. For files larger than
-    // maxScanBytes, anchor the interval at the captured baseline offset (falling back to 0 if the
-    // file was truncated below its baseline).
-    const intervalStart =
-      statSize > maxScanBytes &&
-      typeof rawBaseline === "number" &&
-      Number.isSafeInteger(rawBaseline) &&
-      rawBaseline >= 0 &&
-      rawBaseline <= statSize
-        ? rawBaseline
-        : 0;
+    const expectedPrefixDigest = parseSha256Hex(expectedIdentity?.baselinePrefixSha256);
+
+    let intervalStart = 0;
+    let intervalTruncated = false;
+    let verifiedBaselineBoundary = false;
+
+    if (statSize > maxScanBytes) {
+      // When the file exceeds maxScanBytes, we can only skip [0, baselineOffset) if:
+      // 1. Baseline capture succeeded completely at a verified record boundary,
+      // 2. baselineOffset is in (0, statSize] and within the prefix verification cap,
+      // 3. The post-baseline interval [baselineOffset, statSize] fits within maxScanBytes, AND
+      // 4. [0, baselineOffset) still matches the captured SHA-256 digest and ends with LF (0x0a),
+      //    proving no same-inode rewrite occurred.
+      const candidateBaselineUsable =
+        expectedIdentity?.baselineIncomplete !== true &&
+        typeof rawBaseline === "number" &&
+        Number.isSafeInteger(rawBaseline) &&
+        rawBaseline > 0 &&
+        rawBaseline <= statSize &&
+        rawBaseline <= maxBaselinePrefixBytes &&
+        statSize - rawBaseline <= maxScanBytes &&
+        expectedPrefixDigest !== undefined;
+
+      if (candidateBaselineUsable) {
+        const hashed = hashOpenFdPrefix(fd, rawBaseline, fsReadSync);
+        if (!hashed) return "unreadable";
+        const prefixMatches =
+          hashed.digest.length === expectedPrefixDigest.length &&
+          timingSafeEqual(hashed.digest, expectedPrefixDigest) &&
+          hashed.lastByte === 0x0a;
+        if (prefixMatches) {
+          intervalStart = rawBaseline;
+          verifiedBaselineBoundary = true;
+          intervalTruncated = false;
+        } else {
+          // Same-inode rewrite or non-LF boundary: fail closed unless the tail itself matches.
+          intervalStart = 0;
+          intervalTruncated = true;
+        }
+      } else {
+        intervalStart = 0;
+        intervalTruncated = true;
+      }
+    }
 
     if (statSize === intervalStart) {
       return verifyPostReadPathIdentity() ? "no_match" : "unreadable";
     }
 
     const intervalBytes = statSize - intervalStart;
-    const intervalTruncated = intervalBytes > maxScanBytes;
+    if (intervalBytes > maxScanBytes) {
+      intervalTruncated = true;
+    }
     const length = intervalTruncated ? maxScanBytes : intervalBytes;
     const start = statSize - length;
     const hasPrecedingByte = start > 0;
@@ -2095,18 +2299,8 @@ function scanFileTailForBindExecution(
     const readLength = length + (hasPrecedingByte ? 1 : 0);
     const buffer = Buffer.alloc(readLength);
 
-    let totalRead = 0;
-    while (totalRead < readLength) {
-      const remaining = readLength - totalRead;
-      let bytesRead: number;
-      try {
-        bytesRead = fsReadSync(fd, buffer, totalRead, remaining, readStart + totalRead);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "EINTR") continue;
-        return "unreadable";
-      }
-      if (bytesRead <= 0 || bytesRead > remaining) return "unreadable";
-      totalRead += bytesRead;
+    if (!readExactFdRange(fd, buffer, readLength, readStart, fsReadSync)) {
+      return "unreadable";
     }
     // Recheck candidate pathname identity while fd is still open so an unlinked, symlink-swapped,
     // or replaced transcript mid-read is never accepted as either `"match"` or `"no_match"`.
@@ -2115,6 +2309,10 @@ function scanFileTailForBindExecution(
     const startsAtLineBoundary = !hasPrecedingByte || buffer[0] === 0x0a;
     let haystack = hasPrecedingByte ? buffer.subarray(1, readLength) : buffer.subarray(0, readLength);
     if (!startsAtLineBoundary) {
+      if (verifiedBaselineBoundary) {
+        // Concurrent in-place mutation changed the verified LF boundary mid-scan; fail closed.
+        intervalTruncated = true;
+      }
       // Window starts mid-line; discard only the incomplete leading line fragment.
       const firstNewline = haystack.indexOf(0x0a);
       if (firstNewline === -1) return intervalTruncated ? "incomplete" : "no_match";
@@ -2157,6 +2355,9 @@ export function scanCandidatesForBindNonce<
     dev?: FileStatId;
     ino?: FileStatId;
     baselineOffset?: number;
+    baselinePrefixSha256?: string;
+    baselineIncomplete?: boolean;
+    baseline?: BindCandidateBaseline;
   },
 >(
   nonce: string,
@@ -2171,6 +2372,7 @@ export function scanCandidatesForBindNonce<
     nonce,
     candidates,
     scanBytes,
+    maxBaselinePrefixBytes: DEFAULT_MAX_BASELINE_PREFIX_BYTES,
     fsOps,
     consentStore: consentOptions?.consentStore,
     antigravityBrainDir: consentOptions?.antigravityBrainDir,
@@ -2243,11 +2445,15 @@ function scanCandidateListForBindNonce<
     dev?: FileStatId;
     ino?: FileStatId;
     baselineOffset?: number;
+    baselinePrefixSha256?: string;
+    baselineIncomplete?: boolean;
+    baseline?: BindCandidateBaseline;
   },
 >(options: {
   nonce: string;
   candidates: readonly T[];
   scanBytes: number;
+  maxBaselinePrefixBytes: number;
   fsOps?: BindScanFsOps;
   consentStore?: DirectoryConsentStore;
   antigravityBrainDir?: string;
@@ -2261,6 +2467,7 @@ function scanCandidateListForBindNonce<
     nonce,
     candidates,
     scanBytes,
+    maxBaselinePrefixBytes,
     fsOps,
     consentStore,
     antigravityBrainDir,
@@ -2302,7 +2509,11 @@ function scanCandidateListForBindNonce<
     if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
       continue;
     }
-    const base = baseline?.get(candidate.sourceLocation);
+    if (candidate.baseline && candidate.baseline.sourceLocation !== candidate.sourceLocation) {
+      unreadableCandidates += 1;
+      continue;
+    }
+    const base = baseline?.get(candidate.sourceLocation) ?? candidate.baseline;
     if (
       base &&
       ((candidate.dev !== undefined && !sameStatId(candidate.dev, base.dev)) ||
@@ -2322,13 +2533,18 @@ function scanCandidateListForBindNonce<
             dev: base.dev,
             ino: base.ino,
             baselineOffset: base.offset,
+            baselinePrefixSha256: base.prefixSha256,
+            baselineIncomplete: base.incomplete,
           }
         : {
             dev: candidate.dev,
             ino: candidate.ino,
             baselineOffset: candidate.baselineOffset,
+            baselinePrefixSha256: candidate.baselinePrefixSha256,
+            baselineIncomplete: candidate.baselineIncomplete,
           },
       fsOps,
+      maxBaselinePrefixBytes,
     );
     if (outcome === "match") {
       if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
@@ -2399,6 +2615,7 @@ export async function findSessionByBindNonce(
   const {
     allowAnyWorkspace = false,
     maxScanBytes,
+    maxBaselinePrefixBytes,
     maxCandidates,
     baseline,
     onCandidatesDiscovered,
@@ -2406,6 +2623,7 @@ export async function findSessionByBindNonce(
     ...discoverOptions
   } = options;
   const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const baselinePrefixCap = positiveInt(maxBaselinePrefixBytes, DEFAULT_MAX_BASELINE_PREFIX_BYTES);
   const candidateCap = positiveInt(maxCandidates, DEFAULT_MAX_CANDIDATES);
   const requestedLimit =
     typeof discoverOptions.limit === "number" && Number.isFinite(discoverOptions.limit)
@@ -2452,6 +2670,7 @@ export async function findSessionByBindNonce(
     nonce,
     candidates,
     scanBytes,
+    maxBaselinePrefixBytes: baselinePrefixCap,
     fsOps,
     consentStore: discoverOptions.consentStore,
     antigravityBrainDir: discoverOptions.antigravityBrainDir,

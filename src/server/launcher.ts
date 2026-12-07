@@ -2559,7 +2559,7 @@ export class PeekfeedLauncherServer {
                 agent: c.session.agent,
                 dev: baseline?.dev ?? c.session.dev,
                 ino: baseline?.ino ?? c.session.ino,
-                baselineOffset: baseline?.offset,
+                baseline,
                 candidate: c,
               };
             }),
