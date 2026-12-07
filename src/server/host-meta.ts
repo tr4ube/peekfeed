@@ -56,6 +56,13 @@ export interface PublishHostMetadataOptions {
     dev: number;
     ino: number;
   }) => void;
+  /** @internal Test hook invoked immediately after pre-link validation completes and before the final synchronous identity recheck and `linkSync`. */
+  onBeforeLockLink?: (stagedLock: {
+    lockPath: string;
+    stagingPath: string;
+    dev: number;
+    ino: number;
+  }) => void;
   /** @internal Test hook invoked after creating a lockfile in the direct-create fallback path and before writing its payload. */
   onAfterLockFileCreate?: (createdLock: {
     lockPath: string;
@@ -142,6 +149,7 @@ type LockIdentityOptions = Pick<
 type LockCreationHooks = Pick<
   PublishHostMetadataOptions,
   | "onBeforeLockPublish"
+  | "onBeforeLockLink"
   | "onAfterLockFileCreate"
   | "onBeforeLockVerify"
   | "simulateLinkErrorCode"
@@ -2225,15 +2233,12 @@ async function unlinkRegularFileIfMatchingAsync(
   }
 }
 
-function verifyOwnedLockPathMatchesInode(
-  validatedDir: DirectoryIdentity,
+function verifyOwnedLockPathMatchesInodeStatOnly(
   lockPath: string,
   expectedDev: number,
   expectedIno: number,
-  aclPass?: DirectoryAclCheckPass,
 ): boolean {
-  assertValidatedDirectory(validatedDir, aclPass);
-  let pathStat;
+  let pathStat: Stats;
   try {
     pathStat = lstatSync(lockPath);
   } catch (err) {
@@ -2245,7 +2250,25 @@ function verifyOwnedLockPathMatchesInode(
   if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
     throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
   }
-  return pathStat.dev === expectedDev && pathStat.ino === expectedIno;
+  if (pathStat.dev !== expectedDev || pathStat.ino !== expectedIno) {
+    return false;
+  }
+  const currentUid = getCurrentUid();
+  if (currentUid !== undefined && pathStat.uid !== currentUid) {
+    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+  }
+  return true;
+}
+
+function verifyOwnedLockPathMatchesInode(
+  validatedDir: DirectoryIdentity,
+  lockPath: string,
+  expectedDev: number,
+  expectedIno: number,
+  aclPass?: DirectoryAclCheckPass,
+): boolean {
+  assertValidatedDirectory(validatedDir, aclPass);
+  return verifyOwnedLockPathMatchesInodeStatOnly(lockPath, expectedDev, expectedIno);
 }
 
 async function verifyOwnedLockPathMatchesInodeAsync(
@@ -2256,19 +2279,7 @@ async function verifyOwnedLockPathMatchesInodeAsync(
   aclPass?: DirectoryAclCheckPass,
 ): Promise<boolean> {
   await assertValidatedDirectoryAsync(validatedDir, aclPass);
-  let pathStat;
-  try {
-    pathStat = lstatSync(lockPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return false;
-    }
-    throw err;
-  }
-  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
-    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
-  }
-  return pathStat.dev === expectedDev && pathStat.ino === expectedIno;
+  return verifyOwnedLockPathMatchesInodeStatOnly(lockPath, expectedDev, expectedIno);
 }
 
 function verifyOwnedLockFileLive(
@@ -2681,6 +2692,13 @@ function tryCreateOwnedLockFile(
     ) {
       return null;
     }
+    if (hooks?.onBeforeLockLink) {
+      hooks.onBeforeLockLink({ lockPath, stagingPath, dev: stagedDev, ino: stagedIno });
+    }
+    assertValidatedDirectoryStatOnly(validatedDir);
+    if (!verifyOwnedLockPathMatchesInodeStatOnly(stagingPath, stagedDev, stagedIno)) {
+      return null;
+    }
     try {
       if (hooks?.simulateLinkErrorCode) {
         const simulated = new Error(
@@ -2849,7 +2867,14 @@ async function tryCreateOwnedLockFileAsync(
     ) {
       return null;
     }
+    if (hooks?.onBeforeLockLink) {
+      hooks.onBeforeLockLink({ lockPath, stagingPath, dev: stagedDev, ino: stagedIno });
+    }
+    // Zero awaits between final synchronous directory + staged-file identity checks and linkSync.
     assertValidatedDirectoryStatOnly(validatedDir);
+    if (!verifyOwnedLockPathMatchesInodeStatOnly(stagingPath, stagedDev, stagedIno)) {
+      return null;
+    }
     try {
       if (hooks?.simulateLinkErrorCode) {
         const simulated = new Error(

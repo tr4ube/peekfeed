@@ -4481,6 +4481,384 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("tryCreateOwnedLockFileAsync and tryCreateOwnedLockFile synchronously recheck staged lockfile identity immediately before linkSync so a replacement never creates host.lock", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("host-meta-lock-link-toctou");
+    try {
+      // Case 1: Async pre-link regular-file swap on every attempt never creates host.lock
+      // and never blocks subsequent publications.
+      const wsAsyncRegular = resolve(dir, "ws-async-regular");
+      const peekfeedAsyncRegular = resolve(wsAsyncRegular, ".peekfeed");
+      const lockPathAsyncRegular = resolve(peekfeedAsyncRegular, "host.lock");
+      const hostMetaAsyncRegular = resolve(peekfeedAsyncRegular, "host.json");
+      mkdirSync(wsAsyncRegular, { mode: 0o700 });
+
+      const replacedPaths: string[] = [];
+      const roguePayload = "synthetic-rogue-lock-replacement\n";
+
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-lock-link-async-1", 46441), wsAsyncRegular, {
+          lockTimeoutMs: 120,
+          platformOverride: "darwin",
+          checkDirectoryExtendedAclAsync: async () => "none",
+          onBeforeLockLink: ({ lockPath, stagingPath, ino }) => {
+            expect(existsSync(lockPath)).toBe(false);
+            const swapTmp = resolve(dir, `swap-async-reg-${replacedPaths.length}`);
+            writeFileSync(swapTmp, roguePayload, { mode: 0o600 });
+            renameSync(swapTmp, stagingPath);
+            expect(lstatSync(stagingPath).ino).not.toBe(ino);
+            replacedPaths.push(stagingPath);
+          },
+        }),
+      ).rejects.toThrow(/Timed out waiting for host metadata lock/);
+
+      expect(replacedPaths.length).toBeGreaterThanOrEqual(1);
+      expect(existsSync(lockPathAsyncRegular)).toBe(false);
+      expect(existsSync(hostMetaAsyncRegular)).toBe(false);
+      for (const replacedPath of replacedPaths) {
+        expect(existsSync(replacedPath)).toBe(true);
+        expect(readFileSync(replacedPath, "utf8")).toBe(roguePayload);
+      }
+
+      // Subsequent publication succeeds immediately because no rogue host.lock was left behind.
+      const cleanupAfterAsyncSwap = await publishHostMetadataAsync(
+        sampleMeta("dummy-token-lock-link-async-follow-up", 46442),
+        wsAsyncRegular,
+        { lockTimeoutMs: 250 },
+      );
+      expect(JSON.parse(readFileSync(hostMetaAsyncRegular, "utf8")).hostToken).toBe(
+        "dummy-token-lock-link-async-follow-up",
+      );
+      await cleanupAfterAsyncSwap();
+      expect(existsSync(lockPathAsyncRegular)).toBe(false);
+      expect(existsSync(hostMetaAsyncRegular)).toBe(false);
+
+      // Case 2: Async pre-link swap on attempt 1 only — attempt 1 does NOT create host.lock,
+      // and attempt 2 immediately acquires the lock and publishes cleanly.
+      const wsAsyncRetry = resolve(dir, "ws-async-retry");
+      const peekfeedAsyncRetry = resolve(wsAsyncRetry, ".peekfeed");
+      const lockPathAsyncRetry = resolve(peekfeedAsyncRetry, "host.lock");
+      const hostMetaAsyncRetry = resolve(peekfeedAsyncRetry, "host.json");
+      mkdirSync(wsAsyncRetry, { mode: 0o700 });
+
+      let attemptCount = 0;
+      let sawLockMissingOnRetry = false;
+      const cleanupAsyncRetry = await publishHostMetadataAsync(
+        sampleMeta("dummy-token-lock-link-async-retry", 46443),
+        wsAsyncRetry,
+        {
+          lockTimeoutMs: 500,
+          platformOverride: "darwin",
+          checkDirectoryExtendedAclAsync: async () => "none",
+          onBeforeLockPublish: ({ lockPath }) => {
+            if (attemptCount === 1) {
+              sawLockMissingOnRetry = !existsSync(lockPath);
+            }
+          },
+          onBeforeLockLink: ({ lockPath, stagingPath, ino }) => {
+            attemptCount += 1;
+            if (attemptCount === 1) {
+              expect(existsSync(lockPath)).toBe(false);
+              const swapTmp = resolve(dir, "swap-async-retry-1");
+              writeFileSync(swapTmp, roguePayload, { mode: 0o600 });
+              renameSync(swapTmp, stagingPath);
+              expect(lstatSync(stagingPath).ino).not.toBe(ino);
+            }
+          },
+        },
+      );
+      expect(attemptCount).toBe(2);
+      expect(sawLockMissingOnRetry).toBe(true);
+      expect(JSON.parse(readFileSync(hostMetaAsyncRetry, "utf8")).hostToken).toBe(
+        "dummy-token-lock-link-async-retry",
+      );
+      await cleanupAsyncRetry();
+      expect(existsSync(lockPathAsyncRetry)).toBe(false);
+
+      // Case 3: Async pre-link symlink swap rejects immediately without creating host.lock or unlinking target.
+      const wsAsyncSymlink = resolve(dir, "ws-async-symlink");
+      const peekfeedAsyncSymlink = resolve(wsAsyncSymlink, ".peekfeed");
+      const lockPathAsyncSymlink = resolve(peekfeedAsyncSymlink, "host.lock");
+      const externalKeep = resolve(dir, "external-lock-target.txt");
+      mkdirSync(wsAsyncSymlink, { mode: 0o700 });
+      writeFileSync(externalKeep, "external-target-untouched\n", { mode: 0o600 });
+
+      let swappedSymlinkStaging: string | undefined;
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-lock-link-async-sym", 46444), wsAsyncSymlink, {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAclAsync: async () => "none",
+          onBeforeLockLink: ({ lockPath, stagingPath }) => {
+            expect(existsSync(lockPath)).toBe(false);
+            swappedSymlinkStaging = stagingPath;
+            unlinkSync(stagingPath);
+            symlinkSync(externalKeep, stagingPath);
+          },
+        }),
+      ).rejects.toThrow(/Refusing to use non-regular host metadata lockfile/);
+
+      expect(swappedSymlinkStaging).toBeDefined();
+      expect(existsSync(lockPathAsyncSymlink)).toBe(false);
+      expect(lstatSync(swappedSymlinkStaging!).isSymbolicLink()).toBe(true);
+      expect(readFileSync(externalKeep, "utf8")).toBe("external-target-untouched\n");
+
+      // Case 4: Sync tryCreateOwnedLockFile also rechecks staged lockfile identity immediately before linkSync.
+      const wsSync = resolve(dir, "ws-sync-recheck");
+      const peekfeedSync = resolve(wsSync, ".peekfeed");
+      const lockPathSync = resolve(peekfeedSync, "host.lock");
+      const hostMetaSync = resolve(peekfeedSync, "host.json");
+      mkdirSync(wsSync, { mode: 0o700 });
+
+      let syncAttempts = 0;
+      let syncSwappedPath: string | undefined;
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-lock-link-sync-reg", 46445), wsSync, {
+          lockTimeoutMs: 80,
+          onBeforeLockLink: ({ lockPath, stagingPath, ino }) => {
+            syncAttempts += 1;
+            expect(existsSync(lockPath)).toBe(false);
+            const swapTmp = resolve(dir, `swap-sync-reg-${syncAttempts}`);
+            writeFileSync(swapTmp, roguePayload, { mode: 0o600 });
+            renameSync(swapTmp, stagingPath);
+            expect(lstatSync(stagingPath).ino).not.toBe(ino);
+            syncSwappedPath = stagingPath;
+          },
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+
+      expect(syncAttempts).toBeGreaterThanOrEqual(1);
+      expect(syncSwappedPath).toBeDefined();
+      expect(existsSync(lockPathSync)).toBe(false);
+      expect(existsSync(hostMetaSync)).toBe(false);
+      expect(readFileSync(syncSwappedPath!, "utf8")).toBe(roguePayload);
+
+      // Sync pre-link symlink swap also rejects without creating host.lock.
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-lock-link-sync-sym", 46446), wsSync, {
+          onBeforeLockLink: ({ lockPath, stagingPath }) => {
+            expect(existsSync(lockPath)).toBe(false);
+            unlinkSync(stagingPath);
+            symlinkSync(externalKeep, stagingPath);
+          },
+        }),
+      ).toThrow(/Refusing to use non-regular host metadata lockfile/);
+      expect(existsSync(lockPathSync)).toBe(false);
+      expect(readFileSync(externalKeep, "utf8")).toBe("external-target-untouched\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ensureCloudflaredBinary resists pre-existing temp symlinks, mid-download directory swaps, and pre-rename temp swaps without touching external targets", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("cloudflared-toctou-symlink");
+    const savedPath = process.env.PATH;
+    const savedUmask = process.umask(0o022);
+    const syntheticBinBytes = new TextEncoder().encode("#!/bin/sh\necho synthetic-cloudflared\n");
+    const makeFetch =
+      (onFetch?: () => void | Promise<void>): typeof fetch =>
+      (async () => {
+        if (onFetch) {
+          await onFetch();
+        }
+        return new Response(syntheticBinBytes, { status: 200 });
+      }) as typeof fetch;
+
+    try {
+      // Directory validation rejects unsafe pre-existing permissions on all POSIX platforms.
+      const wsUnsafeDir = resolve(dir, "ws-unsafe-dir");
+      mkdirSync(resolve(wsUnsafeDir, ".peekfeed", "bin"), { recursive: true, mode: 0o700 });
+      chmodSync(resolve(wsUnsafeDir, ".peekfeed"), 0o700);
+      chmodSync(resolve(wsUnsafeDir, ".peekfeed", "bin"), 0o777);
+      expect(() => ensureCloudflaredBinDirectory(wsUnsafeDir)).toThrow(/strict 0700 permissions/);
+
+      if (process.platform !== "linux") {
+        return;
+      }
+      process.env.PATH = "";
+
+      // Case 1: Pre-existing symlink at the old predictable temp path (`cloudflared.tmp-<pid>`)
+      // is never opened, overwritten, or chmodded because randomized O_CREAT|O_EXCL|O_NOFOLLOW is used.
+      const ws1 = resolve(dir, "ws-predictable-symlink");
+      const binDir1 = resolve(ws1, ".peekfeed", "bin");
+      mkdirSync(resolve(ws1, ".peekfeed"), { recursive: true, mode: 0o700 });
+      mkdirSync(binDir1, { mode: 0o700 });
+      chmodSync(resolve(ws1, ".peekfeed"), 0o700);
+      chmodSync(binDir1, 0o700);
+
+      const externalTarget1 = resolve(dir, "external-target-1.txt");
+      const sentinel1 = "external-target-1-must-not-change\n";
+      writeFileSync(externalTarget1, sentinel1, { mode: 0o600 });
+      chmodSync(externalTarget1, 0o600);
+
+      const predictableTmpPath = resolve(binDir1, `cloudflared.tmp-${process.pid}`);
+      symlinkSync(externalTarget1, predictableTmpPath);
+
+      const installedBin1 = await ensureCloudflaredBinary({
+        workspaceDir: ws1,
+        fetchImpl: makeFetch(),
+      });
+      expect(installedBin1).toBe(resolve(binDir1, "cloudflared"));
+      expect(readFileSync(installedBin1, "utf8")).toBe("#!/bin/sh\necho synthetic-cloudflared\n");
+      expect(lstatSync(installedBin1).mode & 0o7777).toBe(0o755);
+      expect(lstatSync(predictableTmpPath).isSymbolicLink()).toBe(true);
+      expect(readFileSync(externalTarget1, "utf8")).toBe(sentinel1);
+      expect(lstatSync(externalTarget1).mode & 0o7777).toBe(0o600);
+
+      // Case 2: Pre-existing symlink at the exact temporary path fails closed via O_CREAT|O_EXCL|O_NOFOLLOW
+      // without overwriting or chmodding the external target.
+      const ws2 = resolve(dir, "ws-exact-tmp-symlink");
+      const binDir2 = resolve(ws2, ".peekfeed", "bin");
+      mkdirSync(resolve(ws2, ".peekfeed"), { recursive: true, mode: 0o700 });
+      mkdirSync(binDir2, { mode: 0o700 });
+      chmodSync(resolve(ws2, ".peekfeed"), 0o700);
+      chmodSync(binDir2, 0o700);
+
+      const externalTarget2 = resolve(dir, "external-target-2.txt");
+      const sentinel2 = "external-target-2-must-not-change\n";
+      writeFileSync(externalTarget2, sentinel2, { mode: 0o600 });
+      chmodSync(externalTarget2, 0o600);
+
+      const collidingTmpName = ".cloudflared.tmp.colliding";
+      const collidingTmpPath = resolve(binDir2, collidingTmpName);
+      symlinkSync(externalTarget2, collidingTmpPath);
+
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: ws2,
+          tempFileName: collidingTmpName,
+          fetchImpl: makeFetch(),
+        }),
+      ).rejects.toThrow();
+
+      expect(existsSync(resolve(binDir2, "cloudflared"))).toBe(false);
+      expect(lstatSync(collidingTmpPath).isSymbolicLink()).toBe(true);
+      expect(readFileSync(externalTarget2, "utf8")).toBe(sentinel2);
+      expect(lstatSync(externalTarget2).mode & 0o7777).toBe(0o600);
+
+      // Case 3: Mid-download swap of `.peekfeed/bin` to a symlink pointing to an external directory
+      // is caught on post-download revalidation before opening/writing/chmodding any temp file.
+      const ws3 = resolve(dir, "ws-mid-download-bin-swap");
+      const externalDir3 = resolve(dir, "external-dir-3");
+      const movedBin3 = resolve(dir, "moved-bin-3");
+      mkdirSync(ws3, { mode: 0o700 });
+      mkdirSync(externalDir3, { mode: 0o700 });
+      const externalSentinel3 = resolve(externalDir3, "sentinel.txt");
+      writeFileSync(externalSentinel3, "external-dir-3-sentinel\n", { mode: 0o600 });
+      chmodSync(externalSentinel3, 0o600);
+
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: ws3,
+          fetchImpl: makeFetch(() => {
+            const binDir3 = resolve(ws3, ".peekfeed", "bin");
+            renameSync(binDir3, movedBin3);
+            symlinkSync(externalDir3, binDir3);
+          }),
+        }),
+      ).rejects.toThrow(/non-directory or symlink/);
+
+      expect(readdirSync(externalDir3)).toEqual(["sentinel.txt"]);
+      expect(readFileSync(externalSentinel3, "utf8")).toBe("external-dir-3-sentinel\n");
+      expect(lstatSync(externalSentinel3).mode & 0o7777).toBe(0o600);
+
+      // Case 4: Mid-download swap of `.peekfeed` itself to a symlink pointing to an external dir
+      // with a 0700 `bin` subdirectory is also caught before any file creation.
+      const ws4 = resolve(dir, "ws-mid-download-peekfeed-swap");
+      const externalPeekfeed4 = resolve(dir, "external-peekfeed-4");
+      const externalBin4 = resolve(externalPeekfeed4, "bin");
+      const movedPeekfeed4 = resolve(dir, "moved-peekfeed-4");
+      mkdirSync(ws4, { mode: 0o700 });
+      mkdirSync(externalPeekfeed4, { mode: 0o700 });
+      mkdirSync(externalBin4, { mode: 0o700 });
+
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: ws4,
+          fetchImpl: makeFetch(() => {
+            const peekfeedDir4 = resolve(ws4, ".peekfeed");
+            renameSync(peekfeedDir4, movedPeekfeed4);
+            symlinkSync(externalPeekfeed4, peekfeedDir4);
+          }),
+        }),
+      ).rejects.toThrow(/non-directory or symlink/);
+
+      expect(readdirSync(externalBin4)).toEqual([]);
+
+      // Case 5: Mid-download permission widening on `.peekfeed/bin` is rejected before openSync.
+      const ws5 = resolve(dir, "ws-mid-download-chmod");
+      mkdirSync(ws5, { mode: 0o700 });
+
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: ws5,
+          fetchImpl: makeFetch(() => {
+            chmodSync(resolve(ws5, ".peekfeed", "bin"), 0o777);
+          }),
+        }),
+      ).rejects.toThrow(/strict 0700 permissions/);
+      expect(existsSync(resolve(ws5, ".peekfeed", "bin", "cloudflared"))).toBe(false);
+
+      // Case 6: Pre-rename swap of the temporary file to a symlink is rejected before renameSync
+      // and leaves both the symlink and external target untouched.
+      const ws6 = resolve(dir, "ws-pre-rename-tmp-swap");
+      mkdirSync(ws6, { mode: 0o700 });
+      const externalTarget6 = resolve(dir, "external-target-6.txt");
+      const sentinel6 = "external-target-6-must-not-change\n";
+      writeFileSync(externalTarget6, sentinel6, { mode: 0o600 });
+      chmodSync(externalTarget6, 0o600);
+
+      let swappedTmp6: string | undefined;
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: ws6,
+          fetchImpl: makeFetch(),
+          onBeforeRename: ({ tmpDest }) => {
+            swappedTmp6 = tmpDest;
+            unlinkSync(tmpDest);
+            symlinkSync(externalTarget6, tmpDest);
+          },
+        }),
+      ).rejects.toThrow(/identity changed/);
+
+      expect(swappedTmp6).toBeDefined();
+      expect(lstatSync(swappedTmp6!).isSymbolicLink()).toBe(true);
+      expect(existsSync(resolve(ws6, ".peekfeed", "bin", "cloudflared"))).toBe(false);
+      expect(readFileSync(externalTarget6, "utf8")).toBe(sentinel6);
+      expect(lstatSync(externalTarget6).mode & 0o7777).toBe(0o600);
+
+      // Case 7: When renameSync fails (e.g. destination is a directory), the temporary file is cleaned up.
+      const ws7 = resolve(dir, "ws-rename-failure-cleanup");
+      mkdirSync(ws7, { mode: 0o700 });
+      let createdTmp7: string | undefined;
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: ws7,
+          fetchImpl: makeFetch(),
+          onBeforeRename: ({ tmpDest, dest }) => {
+            createdTmp7 = tmpDest;
+            mkdirSync(dest, { mode: 0o700 });
+          },
+        }),
+      ).rejects.toThrow();
+
+      expect(createdTmp7).toBeDefined();
+      expect(existsSync(createdTmp7!)).toBe(false);
+    } finally {
+      process.umask(savedUmask);
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("SubagentTracker.getTree() cycle safety", () => {

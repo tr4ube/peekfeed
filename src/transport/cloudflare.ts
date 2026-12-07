@@ -1,12 +1,18 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
-  chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   renameSync,
   unlinkSync,
-  writeFileSync,
+  writeSync,
+  type Stats,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { normalizeNewlyCreatedPrivateDirectory } from "../server/host-meta.ts";
@@ -85,22 +91,126 @@ export function getCloudflaredDownloadUrl(
   );
 }
 
-/**
- * Ensures `<workspaceDir>/.peekfeed/bin` exists while creating `<workspaceDir>/.peekfeed`
- * with strict private `0700` permissions (and stripping any inherited setgid/special bits
- * when newly created under a setgid parent) so subsequent `host.json` publication in the
- * same workspace remains compatible with strict `0700` validation.
- */
-export function ensureCloudflaredBinDirectory(workspaceDir = process.cwd()): string {
+interface ValidatedCloudflaredDirectories {
+  peekfeedDir: string;
+  peekfeedDev: number;
+  peekfeedIno: number;
+  binDir: string;
+  binDev: number;
+  binIno: number;
+}
+
+function getCurrentUid(): number | undefined {
+  return process.platform !== "win32" && typeof process.getuid === "function"
+    ? process.getuid()
+    : undefined;
+}
+
+function assertSafePrivateInstallDirectory(
+  dirPath: string,
+  st: Stats,
+  currentUid: number | undefined,
+): void {
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${dirPath}`);
+  }
+  if (currentUid === undefined) {
+    return;
+  }
+  if (st.uid !== currentUid) {
+    throw new Error(
+      `Refusing to install cloudflared into directory not owned by current user (uid ${currentUid}): ${dirPath}`,
+    );
+  }
+  const mode = st.mode & 0o7777;
+  if (mode !== 0o700) {
+    throw new Error(
+      `Refusing to install cloudflared into directory without strict 0700 permissions (got 0${mode.toString(8)}): ${dirPath}`,
+    );
+  }
+}
+
+function revalidateCloudflaredInstallDirectories(validated: ValidatedCloudflaredDirectories): void {
+  const currentUid = getCurrentUid();
+
+  let peekfeedStat: Stats;
+  try {
+    peekfeedStat = lstatSync(validated.peekfeedDir);
+  } catch (err) {
+    throw new Error(
+      `Refusing to install cloudflared: validated directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${validated.peekfeedDir}`,
+    );
+  }
+  assertSafePrivateInstallDirectory(validated.peekfeedDir, peekfeedStat, currentUid);
+  if (peekfeedStat.dev !== validated.peekfeedDev || peekfeedStat.ino !== validated.peekfeedIno) {
+    throw new Error(
+      `Refusing to install cloudflared: validated directory was replaced: ${validated.peekfeedDir}`,
+    );
+  }
+
+  let binStat: Stats;
+  try {
+    binStat = lstatSync(validated.binDir);
+  } catch (err) {
+    throw new Error(
+      `Refusing to install cloudflared: validated bin directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${validated.binDir}`,
+    );
+  }
+  assertSafePrivateInstallDirectory(validated.binDir, binStat, currentUid);
+  if (binStat.dev !== validated.binDev || binStat.ino !== validated.binIno) {
+    throw new Error(
+      `Refusing to install cloudflared: validated bin directory was replaced: ${validated.binDir}`,
+    );
+  }
+}
+
+function writeAllSync(fd: number, payload: Buffer, context: string): void {
+  let offset = 0;
+  while (offset < payload.length) {
+    const written = writeSync(fd, payload, offset, payload.length - offset);
+    if (written <= 0) {
+      throw new Error(`Short write while writing ${context}`);
+    }
+    offset += written;
+  }
+}
+
+function cleanupTemporaryCloudflaredFile(
+  validated: ValidatedCloudflaredDirectories,
+  tmpDest: string,
+  expectedDev: number | undefined,
+  expectedIno: number | undefined,
+): void {
+  try {
+    revalidateCloudflaredInstallDirectories(validated);
+    const st = lstatSync(tmpDest);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return;
+    }
+    if (expectedDev !== undefined && expectedIno !== undefined) {
+      if (st.dev !== expectedDev || st.ino !== expectedIno) {
+        return;
+      }
+    }
+    const currentUid = getCurrentUid();
+    if (currentUid !== undefined && st.uid !== currentUid) {
+      return;
+    }
+    unlinkSync(tmpDest);
+  } catch {
+    // Ignore cleanup errors (e.g. ENOENT or replaced directory/file).
+  }
+}
+
+function ensureValidatedCloudflaredBinDirectories(
+  workspaceDir = process.cwd(),
+): ValidatedCloudflaredDirectories {
   const wsDir = resolve(workspaceDir);
   if (!existsSync(wsDir)) {
     mkdirSync(wsDir, { recursive: true });
   }
 
-  const currentUid =
-    process.platform !== "win32" && typeof process.getuid === "function"
-      ? process.getuid()
-      : undefined;
+  const currentUid = getCurrentUid();
 
   const peekfeedDir = resolve(wsDir, ".peekfeed");
   let createdPeekfeedDir = false;
@@ -120,6 +230,7 @@ export function ensureCloudflaredBinDirectory(workspaceDir = process.cwd()): str
   if (createdPeekfeedDir && currentUid !== undefined && (peekfeedStat.mode & 0o7777) !== 0o700) {
     peekfeedStat = normalizeNewlyCreatedPrivateDirectory(peekfeedDir, peekfeedStat, currentUid);
   }
+  assertSafePrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
 
   const binDir = resolve(peekfeedDir, "bin");
   let createdBinDir = false;
@@ -139,8 +250,35 @@ export function ensureCloudflaredBinDirectory(workspaceDir = process.cwd()): str
   if (createdBinDir && currentUid !== undefined && (binStat.mode & 0o7777) !== 0o700) {
     binStat = normalizeNewlyCreatedPrivateDirectory(binDir, binStat, currentUid);
   }
+  assertSafePrivateInstallDirectory(binDir, binStat, currentUid);
 
-  return binDir;
+  // Re-verify `.peekfeed` did not change while creating/validating `bin`.
+  const recheckPeekfeedStat = lstatSync(peekfeedDir);
+  assertSafePrivateInstallDirectory(peekfeedDir, recheckPeekfeedStat, currentUid);
+  if (recheckPeekfeedStat.dev !== peekfeedStat.dev || recheckPeekfeedStat.ino !== peekfeedStat.ino) {
+    throw new Error(
+      `Refusing to install cloudflared: validated directory was replaced: ${peekfeedDir}`,
+    );
+  }
+
+  return {
+    peekfeedDir,
+    peekfeedDev: peekfeedStat.dev,
+    peekfeedIno: peekfeedStat.ino,
+    binDir,
+    binDev: binStat.dev,
+    binIno: binStat.ino,
+  };
+}
+
+/**
+ * Ensures `<workspaceDir>/.peekfeed/bin` exists while creating `<workspaceDir>/.peekfeed`
+ * with strict private `0700` permissions (and stripping any inherited setgid/special bits
+ * when newly created under a setgid parent) so subsequent `host.json` publication in the
+ * same workspace remains compatible with strict `0700` validation.
+ */
+export function ensureCloudflaredBinDirectory(workspaceDir = process.cwd()): string {
+  return ensureValidatedCloudflaredBinDirectories(workspaceDir).binDir;
 }
 
 /**
@@ -152,6 +290,10 @@ export async function ensureCloudflaredBinary(options: {
   onLog?: (msg: string) => void;
   /** Optional custom fetch implementation (for deterministic synthetic tests). */
   fetchImpl?: typeof fetch;
+  /** @internal Optional override for the temporary filename inside `.peekfeed/bin` (for deterministic tests). */
+  tempFileName?: string;
+  /** @internal Optional hook invoked after closing the staged temp file and before final revalidation + `renameSync`. */
+  onBeforeRename?: (stage: { tmpDest: string; dest: string; binDir: string }) => void;
 } = {}): Promise<string> {
   const existing = resolveCloudflaredBinary({ workspaceDir: options.workspaceDir });
   if (existing) {
@@ -165,9 +307,9 @@ export async function ensureCloudflaredBinary(options: {
     );
   }
 
-  ensureCloudflaredBinDirectory(options.workspaceDir);
-  const dest = getLocalCloudflaredPath(options.workspaceDir);
-  const tmpDest = `${dest}.tmp-${process.pid}`;
+  const validatedDirs = ensureValidatedCloudflaredBinDirectories(options.workspaceDir);
+  const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
+  const dest = resolve(validatedDirs.binDir, binName);
 
   options.onLog?.(`[peekfeed] Downloading cloudflared to ${dest}...`);
   const fetchFn = options.fetchImpl ?? fetch;
@@ -177,18 +319,111 @@ export async function ensureCloudflaredBinary(options: {
   }
 
   const bytes = new Uint8Array(await res.arrayBuffer());
-  writeFileSync(tmpDest, bytes);
-  chmodSync(tmpDest, 0o755);
-  try {
-    renameSync(tmpDest, dest);
-  } catch (err) {
-    try {
-      unlinkSync(tmpDest);
-    } catch {
-      // ignore cleanup error
-    }
-    throw err;
+
+  // Revalidate `.peekfeed` and `.peekfeed/bin` after the async download completes (zero awaits below).
+  revalidateCloudflaredInstallDirectories(validatedDirs);
+
+  const tmpName =
+    options.tempFileName ?? `.cloudflared.tmp.${process.pid}.${randomBytes(16).toString("hex")}`;
+  if (
+    !tmpName ||
+    tmpName.includes("/") ||
+    tmpName.includes("\\") ||
+    tmpName === "." ||
+    tmpName === ".."
+  ) {
+    throw new Error(`Invalid temporary cloudflared filename: ${tmpName}`);
   }
+  const tmpDest = resolve(validatedDirs.binDir, tmpName);
+  const currentUid = getCurrentUid();
+
+  let fd: number | undefined;
+  let tmpCreated = false;
+  let tmpDev: number | undefined;
+  let tmpIno: number | undefined;
+  let renamed = false;
+
+  try {
+    try {
+      fd = openSync(
+        tmpDest,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+        0o700,
+      );
+      tmpCreated = true;
+
+      const fdStat = fstatSync(fd);
+      if (!fdStat.isFile() || (currentUid !== undefined && fdStat.uid !== currentUid)) {
+        throw new Error(`Refusing to use non-regular temporary cloudflared file: ${tmpDest}`);
+      }
+      tmpDev = fdStat.dev;
+      tmpIno = fdStat.ino;
+
+      const payload = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      writeAllSync(fd, payload, "cloudflared binary");
+
+      if (process.platform !== "win32") {
+        fchmodSync(fd, 0o755);
+        const chmodStat = fstatSync(fd);
+        if (
+          !chmodStat.isFile() ||
+          chmodStat.dev !== tmpDev ||
+          chmodStat.ino !== tmpIno ||
+          (currentUid !== undefined && chmodStat.uid !== currentUid) ||
+          (chmodStat.mode & 0o7777) !== 0o755
+        ) {
+          throw new Error(
+            `Failed to set executable permissions on temporary cloudflared binary: ${tmpDest}`,
+          );
+        }
+      }
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+        fd = undefined;
+      }
+    }
+
+    if (tmpDev === undefined || tmpIno === undefined) {
+      throw new Error(`Failed to stat temporary cloudflared binary: ${tmpDest}`);
+    }
+
+    if (options.onBeforeRename) {
+      options.onBeforeRename({ tmpDest, dest, binDir: validatedDirs.binDir });
+    }
+
+    // Re-check `.peekfeed`, `.peekfeed/bin`, and staged temp file identity right before renameSync.
+    revalidateCloudflaredInstallDirectories(validatedDirs);
+    const tmpPathStat = lstatSync(tmpDest);
+    if (
+      tmpPathStat.isSymbolicLink() ||
+      !tmpPathStat.isFile() ||
+      tmpPathStat.dev !== tmpDev ||
+      tmpPathStat.ino !== tmpIno ||
+      (currentUid !== undefined && tmpPathStat.uid !== currentUid)
+    ) {
+      throw new Error(
+        `Refusing to publish temporary cloudflared binary whose identity changed: ${tmpDest}`,
+      );
+    }
+    if (process.platform !== "win32" && (tmpPathStat.mode & 0o7777) !== 0o755) {
+      throw new Error(
+        `Refusing to publish temporary cloudflared binary whose permissions changed: ${tmpDest}`,
+      );
+    }
+
+    renameSync(tmpDest, dest);
+    renamed = true;
+  } finally {
+    if (tmpCreated && !renamed) {
+      cleanupTemporaryCloudflaredFile(validatedDirs, tmpDest, tmpDev, tmpIno);
+    }
+  }
+
   options.onLog?.(`[peekfeed] cloudflared ready at ${dest}`);
   return dest;
 }
