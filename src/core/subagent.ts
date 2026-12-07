@@ -238,6 +238,9 @@ export class SubagentTracker {
   }
 
   getTree(): SubagentTrack[] {
+    const compareNodes = (a: MutableSubagentNode, b: MutableSubagentNode): number =>
+      a.startedAt - b.startedAt || (a.childId < b.childId ? -1 : a.childId > b.childId ? 1 : 0);
+
     const childrenByParent = new Map<string, MutableSubagentNode[]>();
     const roots: MutableSubagentNode[] = [];
 
@@ -255,19 +258,105 @@ export class SubagentTracker {
       }
     }
 
-    const build = (node: MutableSubagentNode, ancestors: Set<string>): SubagentTrack => {
-      const nextAncestors = new Set(ancestors);
-      nextAncestors.add(node.childId);
-      const childNodes = (childrenByParent.get(node.childId) ?? [])
-        .filter((child) => !nextAncestors.has(child.childId))
-        .sort((a, b) => a.startedAt - b.startedAt);
-      return this.toSnapshot(
-        node,
-        childNodes.map((child) => build(child, nextAncestors)),
-      );
+    const visited = new Set<string>();
+    const ancestors = new Set<string>();
+
+    const build = (root: MutableSubagentNode): SubagentTrack => {
+      interface BuildFrame {
+        node: MutableSubagentNode;
+        childNodes: MutableSubagentNode[];
+        nextChildIndex: number;
+        builtChildren: SubagentTrack[];
+      }
+
+      const makeFrame = (node: MutableSubagentNode): BuildFrame => {
+        visited.add(node.childId);
+        ancestors.add(node.childId);
+        const childNodes = (childrenByParent.get(node.childId) ?? [])
+          .filter((child) => !ancestors.has(child.childId) && !visited.has(child.childId))
+          .sort(compareNodes);
+        return {
+          node,
+          childNodes,
+          nextChildIndex: 0,
+          builtChildren: [],
+        };
+      };
+
+      const stack: BuildFrame[] = [];
+      try {
+        stack.push(makeFrame(root));
+        while (stack.length > 0) {
+          const top = stack[stack.length - 1]!;
+          if (top.nextChildIndex < top.childNodes.length) {
+            const nextChild = top.childNodes[top.nextChildIndex]!;
+            top.nextChildIndex += 1;
+            if (ancestors.has(nextChild.childId) || visited.has(nextChild.childId)) {
+              continue;
+            }
+            stack.push(makeFrame(nextChild));
+            continue;
+          }
+          stack.pop();
+          ancestors.delete(top.node.childId);
+          const snapshot = this.toSnapshot(top.node, top.builtChildren);
+          if (stack.length === 0) {
+            return snapshot;
+          }
+          stack[stack.length - 1]!.builtChildren.push(snapshot);
+        }
+        return this.toSnapshot(root, []);
+      } finally {
+        ancestors.clear();
+      }
     };
 
-    return roots.sort((a, b) => a.startedAt - b.startedAt).map((root) => build(root, new Set()));
+    const topLevel: Array<{ node: MutableSubagentNode; track: SubagentTrack }> = [];
+    for (const root of roots.sort(compareNodes)) {
+      if (!visited.has(root.childId)) {
+        topLevel.push({ node: root, track: build(root) });
+      }
+    }
+
+    if (visited.size < this.nodes.size) {
+      const remaining = Array.from(this.nodes.values())
+        .filter((node) => !visited.has(node.childId))
+        .sort(compareNodes);
+
+      for (const node of remaining) {
+        if (visited.has(node.childId)) {
+          continue;
+        }
+        const path: MutableSubagentNode[] = [];
+        const pathIndex = new Map<string, number>();
+        let cur: MutableSubagentNode | undefined = node;
+        let cycleRoot: MutableSubagentNode = node;
+
+        while (cur && !visited.has(cur.childId)) {
+          const existingIdx = pathIndex.get(cur.childId);
+          if (existingIdx !== undefined) {
+            cycleRoot = path[existingIdx]!;
+            for (let i = existingIdx + 1; i < path.length; i += 1) {
+              const candidate = path[i]!;
+              if (compareNodes(candidate, cycleRoot) < 0) {
+                cycleRoot = candidate;
+              }
+            }
+            break;
+          }
+          pathIndex.set(cur.childId, path.length);
+          path.push(cur);
+          cur = cur.parentChildId ? this.nodes.get(cur.parentChildId) : undefined;
+        }
+
+        if (!visited.has(cycleRoot.childId)) {
+          topLevel.push({ node: cycleRoot, track: build(cycleRoot) });
+        }
+      }
+    }
+
+    topLevel.sort((a, b) => compareNodes(a.node, b.node));
+    return topLevel.map((entry) => entry.track);
   }
 
   private toSnapshot(node: MutableSubagentNode, children: SubagentTrack[]): SubagentTrack {

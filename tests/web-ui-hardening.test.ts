@@ -4953,4 +4953,230 @@ describe("Web UI Hardening regressions", () => {
     expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(0);
     expect(h.getEl("nonce-status-text").textContent).toBe("対象セッションを特定しました。");
   });
+
+  test("Astra R6-1: interleaved mixed-kind evicted sequences report exact missing count without double-counting across buckets", async () => {
+    const SERVER_RETENTION_LIMIT = 2000;
+
+    const runMixedKindEvictionCase = async (opts: {
+      targetLevel: "activity_plus_chat" | "activity_only";
+      overflowSeqs: Array<{ seq: number; kind: "activity" | "chat" }>;
+      serverMaxSeq: number;
+      minRetainedSeq: number;
+    }) => {
+      let holdFirstBacklogPage = false;
+      let backlogHeld = false;
+      let releaseFirstBacklogPage!: () => void;
+      const backlogPageHold = new Promise<void>((r) => {
+        releaseFirstBacklogPage = r;
+      });
+      let currentRev = 1;
+      const kindBySeq = new Map<number, "activity" | "chat">();
+      for (const item of opts.overflowSeqs) {
+        kindBySeq.set(item.seq, item.kind);
+      }
+
+      const makeEv = (seq: number, kindOverride?: "activity" | "chat") => {
+        const kind = kindOverride ?? kindBySeq.get(seq) ?? "activity";
+        if (kind === "chat") {
+          return {
+            id: `ev_mix_${seq}`,
+            seq,
+            kind: "chat",
+            ts: 80_000 + seq,
+            payload: { role: "assistant", text: `Mixed chat ${seq}` },
+            redactions: { count: 0, categories: [] },
+          };
+        }
+        return {
+          id: `ev_mix_${seq}`,
+          seq,
+          kind: "activity",
+          ts: 80_000 + seq,
+          payload: { toolName: "bash", summary: `Mixed activity ${seq}` },
+          redactions: { count: 0, categories: [] },
+        };
+      };
+
+      const allowedViews =
+        opts.targetLevel === "activity_only"
+          ? ["activity_only"]
+          : ["all", "chat_only", "activity_only"];
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: opts.targetLevel, includeRawStdout: false },
+                disclosureRevision: currentRev,
+                allowedGuestViews: allowedViews,
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            if (currentRev === 1) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: afterSeq < 1 ? [makeEv(1, "activity")] : [],
+                  nextCursor: 1,
+                  disclosureLevel: opts.targetLevel,
+                  disclosure: { level: opts.targetLevel, includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: allowedViews,
+                }),
+              };
+            }
+            if (holdFirstBacklogPage && !backlogHeld && afterSeq === 0) {
+              backlogHeld = true;
+              await backlogPageHold;
+            }
+            const start = Math.max(afterSeq + 1, opts.minRetainedSeq);
+            const events = [];
+            let lastCursor = afterSeq;
+            for (let s = start; s <= opts.serverMaxSeq && events.length < limit; s += 1) {
+              const ev = makeEv(s);
+              if (opts.targetLevel === "activity_only" && ev.kind === "chat") {
+                lastCursor = s;
+                continue;
+              }
+              events.push(ev);
+              lastCursor = s;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor: lastCursor,
+                disclosureLevel: opts.targetLevel,
+                disclosure: { level: opts.targetLevel, includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: allowedViews,
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_mix_evict", "tok_mix_evict");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      currentRev = 2;
+      holdFirstBacklogPage = true;
+      emitSse("disclosure", {
+        level: opts.targetLevel,
+        allowedGuestViews: allowedViews,
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(backlogHeld).toBe(true);
+
+      // Fill the 1,000-event browser resync live buffer (seq 2..1001)
+      for (let seq = 2; seq <= 1001; seq += 1) {
+        emitSse("stream_event", makeEv(seq, "activity"));
+      }
+      // Emit overflow events with exact requested interleaved kinds
+      for (const item of opts.overflowSeqs) {
+        emitSse("stream_event", makeEv(item.seq, item.kind));
+      }
+
+      releaseFirstBacklogPage();
+      for (let i = 0; i < 60 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      return h;
+    };
+
+    // Case A: activity(1002), chat(1003), activity(1004) evicted before firstReturnedSeq=1005.
+    // Must report EXACTLY 3 missing (1002..1004), NOT 4 (3 for activity + 1 for chat)!
+    {
+      const h = await runMixedKindEvictionCase({
+        targetLevel: "activity_plus_chat",
+        overflowSeqs: [
+          { seq: 1002, kind: "activity" },
+          { seq: 1003, kind: "chat" },
+          { seq: 1004, kind: "activity" },
+          { seq: 1005, kind: "activity" },
+          { seq: 1006, kind: "chat" },
+        ],
+        minRetainedSeq: 1005,
+        serverMaxSeq: 1005 + SERVER_RETENTION_LIMIT - 1,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1004,
+        missingCount: 3,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-count")).toBe("3");
+      expect(h.getEl("g-gap-notice-text").textContent).toContain("1002〜1004");
+      expect(h.getEl("g-gap-notice-text").textContent).toContain("3件");
+    }
+
+    // Case B: Under activity_only, disallowed chat(1003) between activity(1002) and activity(1004)
+    // must NOT be counted as missing -> reports 2 missing (1002, 1004), not 3!
+    {
+      const h = await runMixedKindEvictionCase({
+        targetLevel: "activity_only",
+        overflowSeqs: [
+          { seq: 1002, kind: "activity" },
+          { seq: 1003, kind: "chat" },
+          { seq: 1004, kind: "activity" },
+          { seq: 1005, kind: "activity" },
+        ],
+        minRetainedSeq: 1005,
+        serverMaxSeq: 1005 + SERVER_RETENTION_LIMIT - 1,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1004,
+        missingCount: 2,
+        reason: "resync_overflow_gap",
+      });
+      expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("2");
+    }
+
+    // Case C: Large alternating mixed-kind overflow exceeding per-bucket range compaction cap (>512 runs per kind).
+    // 1,200 alternating events (seq 1002..2201: 600 activity + 600 chat) evicted before firstReturnedSeq=2202.
+    {
+      const overflowSeqs: Array<{ seq: number; kind: "activity" | "chat" }> = [];
+      for (let seq = 1002; seq <= 2501; seq += 1) {
+        overflowSeqs.push({ seq, kind: seq % 2 === 0 ? "activity" : "chat" });
+      }
+      const h = await runMixedKindEvictionCase({
+        targetLevel: "activity_plus_chat",
+        overflowSeqs,
+        minRetainedSeq: 2202,
+        serverMaxSeq: 2202 + SERVER_RETENTION_LIMIT - 1,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 2201,
+        missingCount: 1200,
+        reason: "resync_overflow_gap",
+      });
+      expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("1200");
+    }
+  });
 });

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent } from "../src/core/model.ts";
+import {
+  DEFAULT_DISCLOSURE_CONFIG,
+  type ProjectedStreamEvent,
+  type RawAgentEvent,
+  type SubagentTrack,
+} from "../src/core/model.ts";
 import { SubagentTracker } from "../src/core/subagent.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 
@@ -254,5 +259,134 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
     expect(tree[0]!.children).toHaveLength(1);
     expect(tree[0]!.children[0]!.childId).toBe("sub-1a");
     expect(tree[0]!.children[0]!.finalSummary).toBe("Verified expiry handling");
+  });
+
+  test("Astra R6-2: SubagentTracker.getTree() builds deep linear chains in O(n) time without quadratic ancestor copying or stack overflow", () => {
+    const tracker = new SubagentTracker();
+    const depth = 4000;
+
+    for (let i = 0; i < depth; i += 1) {
+      const ev: ProjectedStreamEvent = {
+        id: `ev-chain-${i}`,
+        seq: i + 1,
+        ts: 1000 + i,
+        kind: "subagent_summary",
+        payload: {
+          childId: `chain-${i}`,
+          parentEventId: i === 0 ? "root-ev" : `ev-chain-${i - 1}`,
+          parentChildId: i === 0 ? undefined : `chain-${i - 1}`,
+          title: `Chain step ${i}`,
+          status: "done",
+          touchedFiles: [],
+        },
+        redactions: { count: 0, categories: [] },
+      };
+      tracker.applyProjectedEvent(ev);
+    }
+
+    const startedMs = performance.now();
+    const tree = tracker.getTree();
+    const elapsedMs = performance.now() - startedMs;
+
+    expect(tree).toHaveLength(1);
+    expect(elapsedMs).toBeLessThan(1000);
+
+    let count = 0;
+    let cur: SubagentTrack | undefined = tree[0];
+    while (cur) {
+      expect(cur.childId).toBe(`chain-${count}`);
+      count += 1;
+      expect(cur.children.length).toBeLessThanOrEqual(1);
+      cur = cur.children[0];
+    }
+    expect(count).toBe(depth);
+  });
+
+  test("Astra R6-3: SubagentTracker.getTree() preserves disconnected 2-node and 3-node parent cycles and their descendants deterministically", () => {
+    const makeSubagentEvent = (opts: {
+      seq: number;
+      ts: number;
+      childId: string;
+      parentChildId?: string;
+      title?: string;
+    }): ProjectedStreamEvent => ({
+      id: `ev-${opts.childId}`,
+      seq: opts.seq,
+      ts: opts.ts,
+      kind: "subagent_summary",
+      payload: {
+        childId: opts.childId,
+        parentEventId: opts.parentChildId ? `ev-${opts.parentChildId}` : "root-ev",
+        parentChildId: opts.parentChildId,
+        title: opts.title ?? `Task ${opts.childId}`,
+        status: "running",
+        touchedFiles: [],
+      },
+      redactions: { count: 0, categories: [] },
+    });
+
+    const flattenIds = (tracks: SubagentTrack[]): string[] => {
+      const out: string[] = [];
+      const stack = [...tracks].reverse();
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        out.push(cur.childId);
+        for (let i = cur.children.length - 1; i >= 0; i -= 1) {
+          stack.push(cur.children[i]!);
+        }
+      }
+      return out;
+    };
+
+    // Case A: 2-node cycle A <-> B with descendant C under B (even when C.startedAt < A.startedAt),
+    // alongside a normal rooted tree R -> R1.
+    {
+      const tracker = new SubagentTracker();
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 1, ts: 50, childId: "R" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 2, ts: 60, childId: "R1", parentChildId: "R" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 3, ts: 200, childId: "A", parentChildId: "B" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 4, ts: 300, childId: "B", parentChildId: "A" }));
+      // C has earlier timestamp than cycle members A/B, yet MUST remain nested under its real parent B
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 5, ts: 100, childId: "C", parentChildId: "B" }));
+
+      const tree = tracker.getTree();
+      expect(tree.map((t) => t.childId)).toEqual(["R", "A"]);
+      expect(tree[0]!.children.map((t) => t.childId)).toEqual(["R1"]);
+      expect(tree[1]!.children.map((t) => t.childId)).toEqual(["B"]);
+      expect(tree[1]!.children[0]!.children.map((t) => t.childId)).toEqual(["C"]);
+      expect(tree[1]!.children[0]!.children[0]!.children).toEqual([]);
+      expect(flattenIds(tree)).toEqual(["R", "R1", "A", "B", "C"]);
+    }
+
+    // Case B: 3-node cycle X -> Y -> Z -> X with descendants D (under Y) and E (under Z),
+    // plus a second disconnected 2-node cycle P <-> Q.
+    {
+      const tracker = new SubagentTracker();
+      // Cycle 1: X (ts=200, parent=Z) -> Y (ts=210, parent=X) -> Z (ts=220, parent=Y) -> X
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 1, ts: 220, childId: "Z", parentChildId: "Y" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 2, ts: 200, childId: "X", parentChildId: "Z" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 3, ts: 210, childId: "Y", parentChildId: "X" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 4, ts: 230, childId: "D", parentChildId: "Y" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 5, ts: 240, childId: "E", parentChildId: "Z" }));
+      // Cycle 2: P (ts=100, parent=Q) <-> Q (ts=100, parent=P) (tie-broken deterministically by childId)
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 6, ts: 100, childId: "Q", parentChildId: "P" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 7, ts: 100, childId: "P", parentChildId: "Q" }));
+
+      const tree = tracker.getTree();
+      expect(tree.map((t) => t.childId)).toEqual(["P", "X"]);
+      // Cycle 2: P -> Q
+      expect(tree[0]!.children.map((t) => t.childId)).toEqual(["Q"]);
+      expect(tree[0]!.children[0]!.children).toEqual([]);
+      // Cycle 1: X -> Y -> [Z -> [E], D]
+      expect(tree[1]!.children.map((t) => t.childId)).toEqual(["Y"]);
+      const nodeY = tree[1]!.children[0]!;
+      expect(nodeY.children.map((t) => t.childId)).toEqual(["Z", "D"]);
+      expect(nodeY.children[0]!.children.map((t) => t.childId)).toEqual(["E"]);
+      expect(nodeY.children[1]!.children).toEqual([]);
+      // Every node appears exactly once
+      const allIds = flattenIds(tree);
+      expect(allIds).toHaveLength(7);
+      expect(new Set(allIds).size).toBe(7);
+    }
   });
 });

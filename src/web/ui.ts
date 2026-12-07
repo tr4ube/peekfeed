@@ -2959,6 +2959,7 @@ ${SHARED_VIEWER_JS}
     const DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS = 10000;
     const MAX_RESYNC_LIVE_BUFFER_EVENTS = 1000;
     const MAX_RESYNC_LIVE_BUFFER_BYTES = 2 * 1024 * 1024;
+    const MAX_RESYNC_OVERFLOW_BUCKET_RANGES = 512;
     let initialBacklogSettled = false;
     let liveStarted = false;
     let maxSeenSeq = 0;
@@ -3087,6 +3088,146 @@ ${SHARED_VIEWER_JS}
       bar.classList.remove("hidden");
     }
 
+    function addSeqToOverflowRanges(ranges, seq) {
+      const len = ranges.length;
+      if (len === 0) {
+        ranges.push({ lo: seq, hi: seq, count: 1, exact: true });
+        return;
+      }
+      const last = ranges[len - 1];
+      if (seq > last.hi) {
+        if (last.exact && seq === last.hi + 1) {
+          last.hi = seq;
+          last.count += 1;
+          return;
+        }
+        ranges.push({ lo: seq, hi: seq, count: 1, exact: true });
+      } else {
+        let left = 0;
+        let right = len;
+        while (left < right) {
+          const mid = (left + right) >>> 1;
+          if (ranges[mid].hi < seq) left = mid + 1;
+          else right = mid;
+        }
+        if (left < len && ranges[left].lo <= seq) {
+          const cur = ranges[left];
+          if (!cur.exact) {
+            const span = cur.hi - cur.lo + 1;
+            if (cur.count < span) {
+              cur.count += 1;
+              if (cur.count >= span) {
+                cur.count = span;
+                cur.exact = true;
+              }
+            }
+          }
+          return;
+        }
+        const prev = left > 0 ? ranges[left - 1] : null;
+        const next = left < len ? ranges[left] : null;
+        const touchPrev = Boolean(prev && prev.exact && seq === prev.hi + 1);
+        const touchNext = Boolean(next && next.exact && seq === next.lo - 1);
+        if (touchPrev && touchNext) {
+          prev.hi = next.hi;
+          prev.count += next.count + 1;
+          ranges.splice(left, 1);
+          return;
+        }
+        if (touchPrev) {
+          prev.hi = seq;
+          prev.count += 1;
+          return;
+        }
+        if (touchNext) {
+          next.lo = seq;
+          next.count += 1;
+          return;
+        }
+        ranges.splice(left, 0, { lo: seq, hi: seq, count: 1, exact: true });
+      }
+      if (ranges.length > MAX_RESYNC_OVERFLOW_BUCKET_RANGES) {
+        const compacted = [];
+        const pairLimit = ranges.length - 1;
+        for (let i = 0; i < pairLimit; i += 2) {
+          const a = ranges[i];
+          const b = ranges[i + 1];
+          const span = b.hi - a.lo + 1;
+          const totalCount = Math.min(span, a.count + b.count);
+          compacted.push({
+            lo: a.lo,
+            hi: b.hi,
+            count: totalCount,
+            exact: totalCount === span,
+          });
+        }
+        if (pairLimit % 2 === 0) {
+          compacted.push(ranges[pairLimit]);
+        }
+        ranges.length = 0;
+        for (let i = 0; i < compacted.length; i += 1) {
+          ranges.push(compacted[i]);
+        }
+      }
+    }
+
+    function collectSnapshotSeqIntervals(list) {
+      if (!Array.isArray(list) || list.length === 0) return [];
+      const raw = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const ev = list[i];
+        if (!ev) continue;
+        const lo = typeof ev.firstSeq === "number" ? ev.firstSeq : (typeof ev.seq === "number" ? ev.seq : null);
+        const hi = eventLatestSeq(ev);
+        if (lo === null && hi === null) continue;
+        const a = lo !== null ? lo : hi;
+        const b = hi !== null ? hi : lo;
+        raw.push([Math.min(a, b), Math.max(a, b)]);
+      }
+      if (raw.length === 0) return [];
+      raw.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+      const merged = [raw[0]];
+      for (let i = 1; i < raw.length; i += 1) {
+        const cur = raw[i];
+        const prev = merged[merged.length - 1];
+        if (cur[0] <= prev[1] + 1) {
+          if (cur[1] > prev[1]) prev[1] = cur[1];
+        } else {
+          merged.push(cur);
+        }
+      }
+      return merged;
+    }
+
+    function subtractSeqIntervals(lo, hi, covered) {
+      if (hi < lo) return [];
+      if (!Array.isArray(covered) || covered.length === 0) return [[lo, hi]];
+      let left = 0;
+      let right = covered.length;
+      while (left < right) {
+        const mid = (left + right) >>> 1;
+        if (covered[mid][1] < lo) left = mid + 1;
+        else right = mid;
+      }
+      const out = [];
+      let cur = lo;
+      for (let i = left; i < covered.length && cur <= hi; i += 1) {
+        const cLo = covered[i][0];
+        const cHi = covered[i][1];
+        if (cLo > hi) break;
+        if (cLo > cur) {
+          out.push([cur, Math.min(hi, cLo - 1)]);
+        }
+        if (cHi >= cur) {
+          cur = cHi + 1;
+        }
+      }
+      if (cur <= hi) {
+        out.push([cur, hi]);
+      }
+      return out;
+    }
+
     function recordResyncOverflowEvent(ev, entryRev) {
       if (!ev || typeof ev !== "object") return;
       const ovSeq = eventLatestSeq(ev);
@@ -3101,11 +3242,13 @@ ${SHARED_VIEWER_JS}
         if (ovSeq < existing.minSeq) existing.minSeq = ovSeq;
         if (ovSeq > existing.maxSeq) existing.maxSeq = ovSeq;
         existing.count += 1;
+        addSeqToOverflowRanges(existing.ranges, ovSeq);
       } else {
         activeResyncOverflowBuckets.set(bucketKey, {
           minSeq: ovSeq,
           maxSeq: ovSeq,
           count: 1,
+          ranges: [{ lo: ovSeq, hi: ovSeq, count: 1, exact: true }],
           kind: ev.kind || "",
           entryRev,
           evRev,
@@ -4698,22 +4841,127 @@ ${SHARED_VIEWER_JS}
               let catchUpPasses = 0;
               const maxCatchUpPasses = 20;
               let resyncGap = null;
+              const gapIntervals = [];
               let catchUpFailed = false;
-              const recordGapRange = (gapFrom, gapTo) => {
+              const rebuildResyncGap = () => {
+                if (gapIntervals.length === 0) {
+                  resyncGap = null;
+                  return;
+                }
+                let totalMissing = 0;
+                for (let i = 0; i < gapIntervals.length; i += 1) {
+                  totalMissing += gapIntervals[i].count;
+                }
+                resyncGap = {
+                  fromSeq: gapIntervals[0].lo,
+                  toSeq: gapIntervals[gapIntervals.length - 1].hi,
+                  missingCount: totalMissing,
+                  reason: "resync_overflow_gap",
+                };
+              };
+              const recordGapRange = (gapFrom, gapTo, explicitCount, isExact) => {
                 const lo = Math.min(gapFrom, gapTo);
                 const hi = Math.max(gapFrom, gapTo);
-                const count = Math.max(1, hi - lo + 1);
-                if (!resyncGap) {
-                  resyncGap = {
-                    fromSeq: lo,
-                    toSeq: hi,
-                    missingCount: count,
-                    reason: "resync_overflow_gap",
-                  };
-                } else {
-                  resyncGap.fromSeq = Math.min(resyncGap.fromSeq, lo);
-                  resyncGap.toSeq = Math.max(resyncGap.toSeq, hi);
-                  resyncGap.missingCount += count;
+                const span = Math.max(1, hi - lo + 1);
+                const exact =
+                  isExact !== undefined
+                    ? Boolean(isExact)
+                    : (explicitCount === undefined || explicitCount === null);
+                const count = exact
+                  ? span
+                  : Math.max(1, Math.min(span, Math.floor(explicitCount)));
+                gapIntervals.push({ lo, hi, count, exact: exact || count === span });
+                gapIntervals.sort((a, b) => (a.lo - b.lo) || (a.hi - b.hi));
+                const mergedIntervals = [gapIntervals[0]];
+                for (let i = 1; i < gapIntervals.length; i += 1) {
+                  const cur = gapIntervals[i];
+                  const prev = mergedIntervals[mergedIntervals.length - 1];
+                  if (cur.lo <= prev.hi + 1) {
+                    const nextHi = Math.max(prev.hi, cur.hi);
+                    const nextSpan = nextHi - prev.lo + 1;
+                    let nextCount;
+                    let nextExact;
+                    if (prev.exact && cur.exact) {
+                      nextCount = nextSpan;
+                      nextExact = true;
+                    } else {
+                      nextCount = Math.min(nextSpan, prev.count + cur.count);
+                      nextExact = nextCount === nextSpan;
+                    }
+                    prev.hi = nextHi;
+                    prev.count = nextCount;
+                    prev.exact = nextExact;
+                  } else {
+                    mergedIntervals.push(cur);
+                  }
+                }
+                gapIntervals.length = 0;
+                for (let i = 0; i < mergedIntervals.length; i += 1) {
+                  gapIntervals.push(mergedIntervals[i]);
+                }
+                rebuildResyncGap();
+              };
+              const recordBucketRangesInWindow = (bucket, windowMin, windowMax, snapshotCovered) => {
+                if (!bucket || windowMax < windowMin) return;
+                const ranges =
+                  Array.isArray(bucket.ranges) && bucket.ranges.length > 0
+                    ? bucket.ranges
+                    : [{
+                        lo: bucket.minSeq,
+                        hi: bucket.maxSeq,
+                        count: Math.min(bucket.count || 1, bucket.maxSeq - bucket.minSeq + 1),
+                        exact: (bucket.count || 0) >= (bucket.maxSeq - bucket.minSeq + 1),
+                      }];
+                for (let j = 0; j < ranges.length; j += 1) {
+                  const r = ranges[j];
+                  if (r.hi < windowMin) continue;
+                  if (r.lo > windowMax) break;
+                  const clippedLo = Math.max(r.lo, windowMin);
+                  const clippedHi = Math.min(r.hi, windowMax);
+                  if (clippedHi < clippedLo) continue;
+                  const uncovered = subtractSeqIntervals(clippedLo, clippedHi, snapshotCovered);
+                  if (uncovered.length === 0) continue;
+                  if (r.exact) {
+                    for (let k = 0; k < uncovered.length; k += 1) {
+                      recordGapRange(uncovered[k][0], uncovered[k][1], undefined, true);
+                    }
+                  } else {
+                    const fullSpan = Math.max(1, r.hi - r.lo + 1);
+                    let uncoveredSpan = 0;
+                    for (let k = 0; k < uncovered.length; k += 1) {
+                      uncoveredSpan += uncovered[k][1] - uncovered[k][0] + 1;
+                    }
+                    const scaledTotal =
+                      uncoveredSpan === fullSpan
+                        ? r.count
+                        : Math.max(
+                            1,
+                            Math.min(
+                              r.count,
+                              uncoveredSpan,
+                              Math.round((r.count * uncoveredSpan) / fullSpan),
+                            ),
+                          );
+                    let remaining = scaledTotal;
+                    for (let k = 0; k < uncovered.length && remaining > 0; k += 1) {
+                      const segLo = uncovered[k][0];
+                      const segHi = uncovered[k][1];
+                      const segSpan = segHi - segLo + 1;
+                      const segCount =
+                        k === uncovered.length - 1
+                          ? Math.min(segSpan, remaining)
+                          : Math.max(
+                              1,
+                              Math.min(
+                                segSpan,
+                                remaining,
+                                Math.round((scaledTotal * segSpan) / uncoveredSpan),
+                              ),
+                            );
+                      recordGapRange(segLo, segHi, segCount, segCount === segSpan);
+                      remaining -= segCount;
+                    }
+                  }
                 }
               };
 
@@ -4748,10 +4996,19 @@ ${SHARED_VIEWER_JS}
 
                   let expectedOverflowMinSeq = null;
                   let expectedOverflowMaxSeq = null;
+                  let allOverflowMaxSeq = null;
+                  const allowedOverflowBuckets = [];
                   const initialFirstReturnedSeq =
                     typeof backlogResult.firstReturnedSeq === "number" ? backlogResult.firstReturnedSeq : null;
+                  const preSnapshotCovered =
+                    initialFirstReturnedSeq !== null
+                      ? collectSnapshotSeqIntervals(backlogResult.snapshot.list)
+                      : [];
                   for (let i = 0; i < overflowBuckets.length; i += 1) {
                     const b = overflowBuckets[i];
+                    if (allOverflowMaxSeq === null || b.maxSeq > allOverflowMaxSeq) {
+                      allOverflowMaxSeq = b.maxSeq;
+                    }
                     if (!isEventAllowedByDisclosure({ kind: b.kind }, targetLevel)) continue;
                     if (
                       !isSseEventCompatibleWithRevision(
@@ -4762,14 +5019,11 @@ ${SHARED_VIEWER_JS}
                     ) {
                       continue;
                     }
-                    if (
-                      initialFirstReturnedSeq !== null &&
-                      b.minSeq < initialFirstReturnedSeq &&
-                      !snapshotHasSeq(backlogResult.snapshot.list, b.minSeq)
-                    ) {
+                    allowedOverflowBuckets.push(b);
+                    if (initialFirstReturnedSeq !== null && b.minSeq < initialFirstReturnedSeq) {
                       const preGapTo = Math.min(b.maxSeq, initialFirstReturnedSeq - 1);
                       if (preGapTo >= b.minSeq) {
-                        recordGapRange(b.minSeq, preGapTo);
+                        recordBucketRangesInWindow(b, b.minSeq, preGapTo, preSnapshotCovered);
                       }
                     }
                     if (b.maxSeq <= merged.contiguousCursor) continue;
@@ -4825,14 +5079,37 @@ ${SHARED_VIEWER_JS}
                         catchUp.firstReturnedSeq !== null
                           ? Math.max(expectedOverflowMinSeq, catchUp.firstReturnedSeq - 1)
                           : Math.max(expectedOverflowMinSeq, expectedOverflowMaxSeq);
-                      recordGapRange(expectedOverflowMinSeq, gapTo);
+                      const catchUpCovered = collectSnapshotSeqIntervals(catchUp.snapshot.list);
+                      for (let i = 0; i < allowedOverflowBuckets.length; i += 1) {
+                        recordBucketRangesInWindow(
+                          allowedOverflowBuckets[i],
+                          expectedOverflowMinSeq,
+                          gapTo,
+                          catchUpCovered,
+                        );
+                      }
+                      if (allOverflowMaxSeq !== null && gapTo > allOverflowMaxSeq) {
+                        const unseenFrom = Math.max(expectedOverflowMinSeq, allOverflowMaxSeq + 1);
+                        const unseenSegs = subtractSeqIntervals(unseenFrom, gapTo, catchUpCovered);
+                        for (let k = 0; k < unseenSegs.length; k += 1) {
+                          recordGapRange(unseenSegs[k][0], unseenSegs[k][1], undefined, true);
+                        }
+                      }
                     } else if (
                       expectedOverflowMaxSeq !== null &&
                       catchUp.snapshot.cursor < expectedOverflowMaxSeq &&
                       !snapshotHasSeq(catchUp.snapshot.list, expectedOverflowMaxSeq)
                     ) {
                       const gapFrom = Math.max(expectedOverflowMinSeq, catchUp.snapshot.cursor + 1);
-                      recordGapRange(gapFrom, expectedOverflowMaxSeq);
+                      const catchUpCovered = collectSnapshotSeqIntervals(catchUp.snapshot.list);
+                      for (let i = 0; i < allowedOverflowBuckets.length; i += 1) {
+                        recordBucketRangesInWindow(
+                          allowedOverflowBuckets[i],
+                          gapFrom,
+                          expectedOverflowMaxSeq,
+                          catchUpCovered,
+                        );
+                      }
                     }
                   } else if (overflowUnknownSeqCount > 0 && catchUp.firstReturnedSeq === null) {
                     recordGapRange(merged.contiguousCursor + 1, merged.contiguousCursor + overflowUnknownSeqCount);
