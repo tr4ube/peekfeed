@@ -8843,6 +8843,38 @@ describe("Antigravity transcript adapter hardening", () => {
       "+new",
     ].join("\n");
 
+    const unifiedLiteralBDirPatch = [
+      "--- b/config.ts",
+      "+++ b/config.ts",
+      "@@ -1 +1 @@",
+      "-export const mode = 'old';",
+      "+export const mode = 'new';",
+    ].join("\n");
+
+    const unifiedLiteralADirPatch = [
+      "--- a/config.ts",
+      "+++ a/config.ts",
+      "@@ -1 +1 @@",
+      "-export const mode = 'old';",
+      "+export const mode = 'new';",
+    ].join("\n");
+
+    const unifiedLiteralQuotedBDirPatch = [
+      '--- "b/my config.ts"',
+      '+++ "b/my config.ts"',
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
+    const unifiedStandardABPatch = [
+      "--- a/src/standard-unified.ts",
+      "+++ b/src/standard-unified.ts",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
     const events = parseT3ThreadItems([
       threadItem(950, { type: "file_change", text: modifyPatch }),
       threadItem(951, { type: "file_change", text: createPatch }),
@@ -8851,6 +8883,10 @@ describe("Antigravity transcript adapter hardening", () => {
       threadItem(954, { type: "file_change", text: renamePatch }),
       threadItem(955, { type: "file_change", text: noPrefixPatch }),
       threadItem(956, { type: "file_change", text: quotedSpacePatch }),
+      threadItem(957, { type: "file_change", text: unifiedLiteralBDirPatch }),
+      threadItem(958, { type: "file_change", text: unifiedLiteralADirPatch }),
+      threadItem(959, { type: "file_change", text: unifiedLiteralQuotedBDirPatch }),
+      threadItem(965, { type: "file_change", text: unifiedStandardABPatch }),
     ]);
 
     expect(events).toMatchObject([
@@ -8861,6 +8897,10 @@ describe("Antigravity transcript adapter hardening", () => {
       { kind: "file_change", filePath: "src/new-name.ts", changeType: "rename" },
       { kind: "file_change", filePath: "a/real.ts", changeType: "modify" },
       { kind: "file_change", filePath: "src/my app.ts", changeType: "modify" },
+      { kind: "file_change", filePath: "b/config.ts", changeType: "modify" },
+      { kind: "file_change", filePath: "a/config.ts", changeType: "modify" },
+      { kind: "file_change", filePath: "b/my config.ts", changeType: "modify" },
+      { kind: "file_change", filePath: "src/standard-unified.ts", changeType: "modify" },
     ]);
     for (const ev of events) {
       expect(ev.kind).toBe("file_change");
@@ -8913,5 +8953,284 @@ describe("Antigravity transcript adapter hardening", () => {
       threadItem(964, { type: "file_change", text: blockedHeaderFirst }),
     ]);
     expect(rejected).toEqual([]);
+  });
+
+  test("partial explicit pinnedDev without pinnedIno preserves cached readHistory inode pin across Claude, Codex, Generic, and Antigravity adapters", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    mkdirSync(workspaceDir, { recursive: true });
+
+    const verifyPartialPinRejectsSameDeviceReplacement = async (
+      name: string,
+      originalLine: string,
+      replacementLines: string[],
+      createAdapterAndDesc: (filePath: string) => {
+        adapter: {
+          readHistory: (session: ReturnType<typeof ClaudeCodeAdapter.descriptorForFile>) => Promise<RawAgentEvent[]>;
+          watch: (
+            session: ReturnType<typeof ClaudeCodeAdapter.descriptorForFile>,
+            onEvent: (ev: RawAgentEvent) => void,
+            onError?: (err: Error) => void,
+          ) => Promise<() => void>;
+        };
+        desc: ReturnType<typeof ClaudeCodeAdapter.descriptorForFile>;
+      },
+    ) => {
+      const filePath = join(fixture, `${name}-partial-pin.jsonl`);
+      const replacementPath = join(fixture, `${name}-partial-pin-replacement.jsonl`);
+      writeFileSync(filePath, `${originalLine}\n`, "utf8");
+      const originalStat = statSync(filePath);
+
+      const { adapter, desc } = createAdapterAndDesc(filePath);
+      expect(desc.pinnedDev).toBeUndefined();
+      expect(desc.pinnedIno).toBeUndefined();
+
+      const history = await adapter.readHistory(desc);
+      expect(history.length).toBeGreaterThanOrEqual(1);
+
+      // Replace with a LARGER file on the same device (new inode) so byte-offset shrink cannot mask a missing inode check.
+      writeFileSync(replacementPath, `${replacementLines.join("\n")}\n`, "utf8");
+      renameSync(replacementPath, filePath);
+      const replacementStat = statSync(filePath);
+      expect(replacementStat.dev).toBe(originalStat.dev);
+      expect(replacementStat.ino).not.toBe(originalStat.ino);
+      expect(replacementStat.size).toBeGreaterThan(originalStat.size);
+
+      // Supply ONLY pinnedDev (omitting pinnedIno): watch() must still enforce the cached readHistory inode.
+      desc.pinnedDev = originalStat.dev;
+      delete desc.pinnedIno;
+
+      const emitted: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      await expect(
+        adapter.watch(
+          desc,
+          (ev) => emitted.push(ev),
+          (err) => errors.push(err),
+        ),
+      ).rejects.toThrow(SourceLostError);
+      expect(emitted).toEqual([]);
+      expect(errors).toEqual([]);
+
+      // Also verify the same after a successful initial watch() consumes the one-shot handoff (historyPins path).
+      const postWatchPath = join(fixture, `${name}-partial-pin-postwatch.jsonl`);
+      const postWatchReplacement = join(fixture, `${name}-partial-pin-postwatch-replacement.jsonl`);
+      writeFileSync(postWatchPath, `${originalLine}\n`, "utf8");
+      const postWatchOriginalStat = statSync(postWatchPath);
+      const { adapter: adapter2, desc: desc2 } = createAdapterAndDesc(postWatchPath);
+      await adapter2.readHistory(desc2);
+      const stopInitial = await adapter2.watch(desc2, () => {});
+      stopInitial();
+
+      writeFileSync(postWatchReplacement, `${replacementLines.join("\n")}\n`, "utf8");
+      renameSync(postWatchReplacement, postWatchPath);
+      desc2.pinnedDev = postWatchOriginalStat.dev;
+      delete desc2.pinnedIno;
+
+      const postWatchEmitted: RawAgentEvent[] = [];
+      await expect(
+        adapter2.watch(desc2, (ev) => postWatchEmitted.push(ev)),
+      ).rejects.toThrow(SourceLostError);
+      expect(postWatchEmitted).toEqual([]);
+    };
+
+    await verifyPartialPinRejectsSameDeviceReplacement(
+      "claude",
+      JSON.stringify({
+        type: "user",
+        uuid: "claude-orig-1",
+        timestamp: "2026-12-07T05:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "user", content: "Original claude prompt" },
+      }),
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "claude-rep-1",
+          timestamp: "2026-12-07T05:00:01.000Z",
+          cwd: workspaceDir,
+          message: { role: "user", content: "Replacement claude padding record 1" },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "claude-rep-2",
+          timestamp: "2026-12-07T05:00:02.000Z",
+          cwd: workspaceDir,
+          message: { role: "user", content: "Replacement claude secret record 2" },
+        }),
+      ],
+      (filePath) => ({
+        adapter: new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS }),
+        desc: ClaudeCodeAdapter.descriptorForFile(filePath),
+      }),
+    );
+
+    await verifyPartialPinRejectsSameDeviceReplacement(
+      "codex",
+      JSON.stringify({
+        timestamp: "2026-12-07T05:00:00.000Z",
+        type: "event_msg",
+        payload: { type: "user_message", message: "Original codex prompt" },
+      }),
+      [
+        JSON.stringify({
+          timestamp: "2026-12-07T05:00:01.000Z",
+          type: "event_msg",
+          payload: { type: "user_message", message: "Replacement codex padding record 1" },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-07T05:00:02.000Z",
+          type: "event_msg",
+          payload: { type: "user_message", message: "Replacement codex secret record 2" },
+        }),
+      ],
+      (filePath) => ({
+        adapter: new CodexCliAdapter({ pollIntervalMs: POLL_MS }),
+        desc: CodexCliAdapter.descriptorForFile(filePath),
+      }),
+    );
+
+    await verifyPartialPinRejectsSameDeviceReplacement(
+      "generic",
+      JSON.stringify({
+        id: "gen-orig-1",
+        ts: 1_700_000_001_000,
+        kind: "message",
+        role: "user",
+        text: "Original generic prompt",
+      }),
+      [
+        JSON.stringify({
+          id: "gen-rep-1",
+          ts: 1_700_000_002_000,
+          kind: "message",
+          role: "user",
+          text: "Replacement generic padding record 1",
+        }),
+        JSON.stringify({
+          id: "gen-rep-2",
+          ts: 1_700_000_003_000,
+          kind: "message",
+          role: "user",
+          text: "Replacement generic secret record 2",
+        }),
+      ],
+      (filePath) => ({
+        adapter: new GenericJsonlAdapter({ filePath, pollIntervalMs: POLL_MS }),
+        desc: GenericJsonlAdapter.descriptorForFile(filePath),
+      }),
+    );
+
+    await verifyPartialPinRejectsSameDeviceReplacement(
+      "antigravity",
+      JSON.stringify({
+        type: "USER_INPUT",
+        step_index: 1,
+        content: "Original antigravity prompt",
+      }),
+      [
+        JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 90,
+          content: "Replacement antigravity padding record 1",
+        }),
+        JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 91,
+          content: "Replacement antigravity secret record 2",
+        }),
+      ],
+      (filePath) => ({
+        adapter: new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS }),
+        desc: AntigravityTranscriptAdapter.descriptorForFile(filePath),
+      }),
+    );
+  });
+
+  test("CodexCliAdapter clones cached handoff parser so failed initial watch delivery retains pending tool call state for retry", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    mkdirSync(workspaceDir, { recursive: true });
+    const rolloutPath = join(fixture, "codex-retry-handoff.jsonl");
+
+    const historyLines = [
+      JSON.stringify({
+        timestamp: "2026-12-07T06:00:00.000Z",
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-07T06:00:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call_retry_1",
+          name: "exec_command",
+          arguments: JSON.stringify({ cmd: "echo synthetic-check", workdir: workspaceDir }),
+        },
+      }),
+    ];
+    writeFileSync(rolloutPath, `${historyLines.join("\n")}\n`, "utf8");
+
+    const adapter = new CodexCliAdapter({ pollIntervalMs: POLL_MS });
+    const desc = CodexCliAdapter.descriptorForFile(rolloutPath);
+    const history = await adapter.readHistory(desc);
+    expect(history).toMatchObject([
+      {
+        id: "codex-2:call",
+        kind: "tool_call",
+        toolName: "exec_command",
+        command: "echo synthetic-check",
+        context: { repoPath: workspaceDir, branch: "main" },
+      },
+    ]);
+
+    // Append tool completion BEFORE watch() starts so it is drained during initial startup delivery.
+    const completionLine = JSON.stringify({
+      timestamp: "2026-12-07T06:00:02.000Z",
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "call_retry_1",
+        output: "synthetic-check-ok",
+      },
+    });
+    appendFileSync(rolloutPath, `${completionLine}\n`, "utf8");
+
+    // First watch() fails when onEvent throws on the completion event.
+    let firstAttempts = 0;
+    await expect(
+      adapter.watch(desc, () => {
+        firstAttempts += 1;
+        throw new Error("Transient initial delivery failure");
+      }),
+    ).rejects.toThrow("Transient initial delivery failure");
+    expect(firstAttempts).toBe(1);
+
+    // Retry watch() must still see the untouched pending tool call in the cached handoff parser
+    // and emit the completion event cleanly!
+    const delivered: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      desc,
+      (ev) => delivered.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => delivered.length >= 1);
+      expect(errors).toEqual([]);
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({
+        id: "codex-3:out",
+        kind: "tool_call",
+        toolName: "exec_command",
+        summary: "exec_command: echo synthetic-check (completed)",
+        command: "echo synthetic-check",
+        rawStdout: "synthetic-check-ok",
+        context: { repoPath: workspaceDir, branch: "main" },
+      });
+    } finally {
+      stop();
+    }
   });
 });

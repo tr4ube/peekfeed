@@ -330,6 +330,45 @@ export class CodexSessionParser {
   private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
   private seq = 0;
 
+  clone(): CodexSessionParser {
+    const copy = new CodexSessionParser();
+    copy.context = cloneContext(this.context);
+    copy.seq = this.seq;
+    if (this.pendingMirror) {
+      copy.pendingMirror = { ...this.pendingMirror };
+    }
+    const clonedTracks = new Map<CallTrack, CallTrack>();
+    const cloneTrack = (track: CallTrack): CallTrack => {
+      let existing = clonedTracks.get(track);
+      if (!existing) {
+        existing = {
+          ...track,
+          observedDirs: [...track.observedDirs],
+          observedFiles: [...track.observedFiles],
+        };
+        clonedTracks.set(track, existing);
+      }
+      return existing;
+    };
+    for (const [callId, track] of this.startedCalls) {
+      copy.startedCalls.set(callId, cloneTrack(track));
+    }
+    for (const [callId, pending] of this.pendingCalls) {
+      copy.pendingCalls.set(callId, {
+        ...pending,
+        context: cloneContext(pending.context),
+        track: cloneTrack(pending.track),
+      });
+    }
+    for (const [callId, sub] of this.pendingSubagents) {
+      copy.pendingSubagents.set(callId, {
+        ...sub,
+        context: cloneContext(sub.context),
+      });
+    }
+    return copy;
+  }
+
   private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
     const dir = resolveCallDir(pickString(...dirs), this.context.repoPath);
     return dir
@@ -867,25 +906,21 @@ export class CodexCliAdapter implements PublisherAdapter {
       pendingHandoff.sourceLocation === session.sourceLocation
         ? pendingHandoff
         : undefined;
-    const hasExplicitPin =
-      session.pinnedDev !== undefined || session.pinnedIno !== undefined;
-    const pinnedDev = hasExplicitPin
-      ? session.pinnedDev
-      : (matchingPinHandoff?.dev ?? matchingHistoryPin?.dev);
-    const pinnedIno = hasExplicitPin
-      ? session.pinnedIno
-      : (matchingPinHandoff?.ino ?? matchingHistoryPin?.ino);
+    const pinnedDev =
+      session.pinnedDev ?? matchingPinHandoff?.dev ?? matchingHistoryPin?.dev;
+    const pinnedIno =
+      session.pinnedIno ?? matchingPinHandoff?.ino ?? matchingHistoryPin?.ino;
     const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
 
     const handoff =
       session.startOffset === undefined &&
       matchingPinHandoff !== undefined &&
-      (session.pinnedDev === undefined || session.pinnedDev === matchingPinHandoff.dev) &&
-      (session.pinnedIno === undefined || session.pinnedIno === matchingPinHandoff.ino)
+      pinnedDev === matchingPinHandoff.dev &&
+      pinnedIno === matchingPinHandoff.ino
         ? matchingPinHandoff
         : undefined;
 
-    const parser = handoff?.parser ?? new CodexSessionParser();
+    const parser = handoff ? handoff.parser.clone() : new CodexSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,

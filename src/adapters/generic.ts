@@ -167,20 +167,17 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       pendingHandoff !== undefined && pendingHandoff.sourceLocation === session.sourceLocation
         ? pendingHandoff
         : undefined;
-    const hasExplicitPin = session.pinnedDev !== undefined || session.pinnedIno !== undefined;
-    const pinnedDev = hasExplicitPin
-      ? session.pinnedDev
-      : (matchingPinHandoff?.dev ?? matchingHistoryPin?.dev);
-    const pinnedIno = hasExplicitPin
-      ? session.pinnedIno
-      : (matchingPinHandoff?.ino ?? matchingHistoryPin?.ino);
+    const pinnedDev =
+      session.pinnedDev ?? matchingPinHandoff?.dev ?? matchingHistoryPin?.dev;
+    const pinnedIno =
+      session.pinnedIno ?? matchingPinHandoff?.ino ?? matchingHistoryPin?.ino;
     const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
 
     const handoff =
       session.startOffset === undefined &&
       matchingPinHandoff !== undefined &&
-      (session.pinnedDev === undefined || session.pinnedDev === matchingPinHandoff.dev) &&
-      (session.pinnedIno === undefined || session.pinnedIno === matchingPinHandoff.ino)
+      pinnedDev === matchingPinHandoff.dev &&
+      pinnedIno === matchingPinHandoff.ino
         ? matchingPinHandoff
         : undefined;
 

@@ -163,11 +163,10 @@ function normalizeDiffHeaderPaths(raw: string): string[] {
   return candidates;
 }
 
-function normalizeSectionHeaderPath(
-  raw: string,
+function normalizeUnquotedSectionPath(
+  unquoted: string,
   side: "old" | "new" | "none",
 ): string | undefined {
-  const unquoted = unquoteDiffPath(raw);
   if (!unquoted || unquoted === "/dev/null") return undefined;
   if (side === "old" && unquoted.startsWith("a/")) {
     const stripped = unquoted.slice(2);
@@ -178,6 +177,13 @@ function normalizeSectionHeaderPath(
     return stripped && stripped !== "/dev/null" ? stripped : undefined;
   }
   return unquoted;
+}
+
+function normalizeSectionHeaderPath(
+  raw: string,
+  side: "old" | "new" | "none",
+): string | undefined {
+  return normalizeUnquotedSectionPath(unquoteDiffPath(raw), side);
 }
 
 interface DiffHeaderInspection {
@@ -193,6 +199,9 @@ interface DiffSection {
   gitOldPath?: string;
   gitNewPath?: string;
   gitAmbiguous: boolean;
+  hasDiffGit: boolean;
+  oldHeaderUnquoted?: string;
+  newHeaderUnquoted?: string;
   oldHeaderPath?: string;
   newHeaderPath?: string;
   renameFromPath?: string;
@@ -215,6 +224,7 @@ function createDiffSection(): DiffSection {
   return {
     paths: new Set<string>(),
     gitAmbiguous: false,
+    hasDiffGit: false,
     noPrefix: false,
     oldHeaderNull: false,
     newHeaderNull: false,
@@ -611,6 +621,7 @@ function inspectDiffHeaders(text: string, targetFilePath?: string): DiffHeaderIn
     if (line.startsWith("diff --git ")) {
       const section = startNewSection();
       section.hasMetadata = true;
+      section.hasDiffGit = true;
       if (inspectDiffGitHeader(line.slice("diff --git ".length), observedPaths, state, section)) {
         return { blocked: true, paths: [], overflowed: false, changeType: "modify" };
       }
@@ -646,25 +657,19 @@ function inspectDiffHeaders(text: string, targetFilePath?: string): DiffHeaderIn
         section.oldHeaderSeen = true;
         if (unquoted === "/dev/null") {
           section.oldHeaderNull = true;
+        } else if (unquoted) {
+          section.oldHeaderUnquoted = unquoted;
         }
       } else {
         section.newHeaderSeen = true;
         if (unquoted === "/dev/null") {
           section.newHeaderNull = true;
+        } else if (unquoted) {
+          section.newHeaderUnquoted = unquoted;
         }
       }
       if (recordDiffPaths(normalizeDiffHeaderPaths(rawPath), observedPaths, state)) {
         return { blocked: true, paths: [], overflowed: false, changeType: "modify" };
-      }
-      const sectionPath = normalizeSectionHeaderPath(
-        rawPath,
-        section.noPrefix ? "none" : isOld ? "old" : "new",
-      );
-      addSectionPath(section, sectionPath);
-      if (isOld) {
-        section.oldHeaderPath = sectionPath;
-      } else {
-        section.newHeaderPath = sectionPath;
       }
       continue;
     }
@@ -712,6 +717,28 @@ function inspectDiffHeaders(text: string, targetFilePath?: string): DiffHeaderIn
       if (isTo) {
         section.copyToPath = sectionPath;
       }
+    }
+  }
+  for (const section of sections) {
+    const literalSamePair =
+      !section.hasDiffGit &&
+      section.oldHeaderUnquoted !== undefined &&
+      section.newHeaderUnquoted !== undefined &&
+      section.oldHeaderUnquoted === section.newHeaderUnquoted;
+    const preservePrefix = section.noPrefix || literalSamePair;
+    if (section.oldHeaderUnquoted !== undefined) {
+      section.oldHeaderPath = normalizeUnquotedSectionPath(
+        section.oldHeaderUnquoted,
+        preservePrefix ? "none" : "old",
+      );
+      addSectionPath(section, section.oldHeaderPath);
+    }
+    if (section.newHeaderUnquoted !== undefined) {
+      section.newHeaderPath = normalizeUnquotedSectionPath(
+        section.newHeaderUnquoted,
+        preservePrefix ? "none" : "new",
+      );
+      addSectionPath(section, section.newHeaderPath);
     }
   }
   return {
