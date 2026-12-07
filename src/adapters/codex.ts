@@ -2380,22 +2380,46 @@ export class CodexSessionParser {
       }
       track.firstExplicitDir ??= dir;
     }
+    const repoPath = track.firstExplicitDir ?? track.primaryDir;
     const fileBase = firstEndDir ?? retainedDir ?? this.context.repoPath;
     const fileBases = [...new Set([...(fileBase === undefined ? [] : [fileBase]), ...track.observedDirs, ...currentDirs])];
+    const firstEndFile = provenance.files[0];
+    if (eligibleForMirror && firstEndFile !== undefined) {
+      track.eligibleFilePath ??= fileBase !== undefined && isAbsolute(fileBase)
+        ? (resolveCallDir(firstEndFile, fileBase) ?? firstEndFile)
+        : firstEndFile;
+    }
+
+    // A relative filePath already gets checked against repoPath. Keep the composed spelling
+    // in the track for deduplication, but omit it from extraPaths if this completion supplied
+    // the only evidence for it under that base. Extra paths are also interpreted under repoPath.
+    const eligibleFilePath = track.eligibleFilePath;
+    const representedCompletionPath =
+      eligibleForMirror && !call.preShare && !track.historical &&
+      repoPath !== undefined && !isAbsolute(repoPath) && fileBase === repoPath &&
+      eligibleFilePath !== undefined && !isAbsolute(eligibleFilePath)
+        ? resolveCallDir(eligibleFilePath, repoPath)
+        : undefined;
+    let omitRepresentedCompletionPath =
+      representedCompletionPath !== undefined &&
+      !track.observedFiles.includes(representedCompletionPath) &&
+      (call.filePath ?? track.primaryFile) !== representedCompletionPath;
+    const recordCompletionFile = (path: string, rawPath: string, base: string | undefined) => {
+      if (path === representedCompletionPath && (base !== repoPath || rawPath !== eligibleFilePath)) {
+        omitRepresentedCompletionPath = false;
+      }
+      recordObserved(track, track.observedFiles, path);
+    };
     for (const rawPath of [...provenance.files, ...provenance.touchedFiles]) {
       const primary = resolveCallDir(rawPath, fileBase) ?? rawPath;
-      recordObserved(track, track.observedFiles, primary);
+      recordCompletionFile(primary, rawPath, fileBase);
       if (provenance.files.includes(rawPath)) {
         track.primaryFile ??= primary;
-        // The drift guard anchors a relative filePath against repoPath.
-        if (eligibleForMirror) {
-          track.eligibleFilePath ??= fileBase !== undefined && isAbsolute(fileBase) ? primary : rawPath;
-        }
       }
       if (!isAbsolute(rawPath)) {
         for (const base of fileBases) {
           const resolved = resolveCallDir(rawPath, base);
-          if (resolved) recordObserved(track, track.observedFiles, resolved);
+          if (resolved) recordCompletionFile(resolved, rawPath, base);
         }
       }
     }
@@ -2420,7 +2444,6 @@ export class CodexSessionParser {
     // keeps its transcript-path meaning. Built once per call, so it is O(K) in the capped set.
     const dirs = new Set<string>(track.observedDirs);
     if (track.primaryDir !== undefined) dirs.add(track.primaryDir);
-    const repoPath = track.firstExplicitDir ?? track.primaryDir;
     if (repoPath !== undefined) context.repoPath = repoPath;
     // The primary file was anchored to its own start's directory when that start was parsed.
     const rawFilePath = call.filePath ?? track.primaryFile;
@@ -2478,10 +2501,11 @@ export class CodexSessionParser {
     for (const observed of dirs) {
       if (observed !== repoPath) extraPathSet.add(observed);
     }
+    const redundantCompletionPath = omitRepresentedCompletionPath ? representedCompletionPath : undefined;
     for (const observed of track.observedFiles) {
-      if (observed !== redundantExtraPath) extraPathSet.add(observed);
+      if (observed !== redundantExtraPath && observed !== redundantCompletionPath) extraPathSet.add(observed);
     }
-    if (rawFilePath !== undefined && rawFilePath !== emittedFilePath) {
+    if (rawFilePath !== undefined && rawFilePath !== emittedFilePath && rawFilePath !== redundantCompletionPath) {
       extraPathSet.add(rawFilePath);
     }
     const extraPaths = [...extraPathSet];
