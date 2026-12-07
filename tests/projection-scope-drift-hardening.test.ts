@@ -3969,4 +3969,554 @@ describe("Astra security & correctness regression hardening", () => {
     expect(revTracks[0]!.childId).toBe(revChildId);
     expect(revTracks[0]!.status).toBe("done");
   });
+
+  test("24. blocklist walks intermediate symlink targets so multi-hop links through denied dirs (alias -> private, private/exit -> public) are blocked", () => {
+    if (sep !== "/") {
+      return;
+    }
+    const ws = createFixtureDir();
+    const privateDir = join(ws, "private");
+    const publicDir = join(ws, "public");
+    const publicNested = join(publicDir, "nested");
+    const outsideDir = createFixtureDir();
+    const outsideSsh = join(outsideDir, ".ssh");
+    mkdirSync(privateDir, { recursive: true });
+    mkdirSync(publicNested, { recursive: true });
+    mkdirSync(outsideSsh, { recursive: true });
+
+    const publicFile = join(publicDir, "file");
+    const publicNestedFile = join(publicNested, "ok.txt");
+    writeFileSync(publicFile, "public content\n");
+    writeFileSync(publicNestedFile, "nested ok\n");
+
+    // Two-link workspace-relative case: alias -> private, private/exit -> public.
+    symlinkSync("private", join(ws, "alias"));
+    symlinkSync("../public", join(privateDir, "exit"));
+
+    // Absolute-target two-link variant: abs-alias -> <ws>/private, private/abs-exit -> <ws>/public.
+    symlinkSync(privateDir, join(ws, "abs-alias"));
+    symlinkSync(publicDir, join(privateDir, "abs-exit"));
+
+    // Global-deny intermediate symlink case: ssh-alias -> <outside>/.ssh, .ssh/exit -> <ws>/public.
+    symlinkSync(outsideSsh, join(ws, "ssh-alias"));
+    symlinkSync(publicDir, join(outsideSsh, "exit"));
+
+    // Benign two-link chain: benign-alias -> public, public/nested-link -> nested.
+    symlinkSync("public", join(ws, "benign-alias"));
+    symlinkSync("nested", join(publicDir, "nested-link"));
+
+    // Symlink loop (must fail closed without hanging).
+    symlinkSync("loop-b", join(ws, "loop-a"));
+    symlinkSync("loop-a", join(ws, "loop-b"));
+
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns: ["private/**"],
+    });
+    const baseOnlyBlocklist = new PathSourceBlocklist({
+      extraDenyPatterns: ["private/**"],
+    });
+    const defaultOnlyBlocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns: ["private/**"] },
+    });
+
+    // Two-link traversal through workspace-relative denied dir is blocked for relative, absolute,
+    // prospective (non-existent leaf), and command token forms.
+    for (const candidate of [
+      "alias/exit/file",
+      "alias/exit/prospective-new.txt",
+      join(ws, "alias/exit/file"),
+      "abs-alias/abs-exit/file",
+      join(ws, "abs-alias/abs-exit/file"),
+    ]) {
+      expect(blocklist.isBlockedPath(candidate)).toBe(true);
+      expect(baseOnlyBlocklist.isBlockedPath(candidate, ws)).toBe(true);
+    }
+    expect(blocklist.containsBlockedPathReference("cat alias/exit/file")).toBe(true);
+    expect(
+      pipeline.project(
+        { id: "two-link-fc", ts: 1, kind: "file_change", filePath: "alias/exit/file", changeType: "modify" },
+        1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      pipeline.project(
+        {
+          id: "two-link-cmd",
+          ts: 2,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Read via intermediate symlink",
+          command: "cat alias/exit/file",
+        },
+        2,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // Global deny pattern (**/.ssh/**) is also caught on intermediate symlink target.
+    expect(defaultOnlyBlocklist.isBlockedPath("ssh-alias/exit/file")).toBe(true);
+    expect(defaultOnlyBlocklist.isBlockedPath(join(ws, "ssh-alias/exit/file"))).toBe(true);
+
+    // Symlink loop fails closed cleanly.
+    expect(blocklist.isBlockedPath("loop-a/file")).toBe(true);
+
+    // Benign two-hop symlink stays allowed.
+    expect(blocklist.isBlockedPath("benign-alias/nested-link/ok.txt")).toBe(false);
+    expect(blocklist.isBlockedPath("public/file")).toBe(false);
+    expect(
+      pipeline.project(
+        {
+          id: "benign-two-link-fc",
+          ts: 3,
+          kind: "file_change",
+          filePath: "benign-alias/nested-link/ok.txt",
+          changeType: "modify",
+        },
+        3,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ).status,
+    ).toBe("emitted");
+  });
+
+  test("25. on Win32, blocklist never invokes realpathSync/lstatSync/readlinkSync on UNC or namespace-prefixed UNC spellings", () => {
+    const realpathCalls: string[] = [];
+    const lstatCalls: string[] = [];
+    const readlinkCalls: string[] = [];
+
+    const spyFsOps = {
+      realpathSync: (p: string): string => {
+        realpathCalls.push(p);
+        return p;
+      },
+      lstatSync: (p: string) => {
+        lstatCalls.push(p);
+        return { isSymbolicLink: () => false };
+      },
+      readlinkSync: (p: string): string => {
+        readlinkCalls.push(p);
+        throw new Error(`unexpected readlinkSync(${p})`);
+      },
+    };
+
+    const resetCalls = (): void => {
+      realpathCalls.length = 0;
+      lstatCalls.length = 0;
+      readlinkCalls.length = 0;
+    };
+
+    const winBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      extraDenyPatterns: ["private/**"],
+      platform: "win32",
+      fsOps: spyFsOps,
+    });
+
+    const benignUncSpellings = [
+      "\\\\server\\share\\readme.md",
+      "//server/share/readme.md",
+      "/\\server\\share\\readme.md",
+      "\\/server/share/readme.md",
+      "\\\\?\\UNC\\server\\share\\readme.md",
+      "\\\\.\\UNC\\server\\share\\readme.md",
+      "//?/UNC/server/share/readme.md",
+      "//./unc/server/share/readme.md",
+      "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share\\readme.md",
+      "\\\\.\\pipe\\peekfeed-synthetic",
+      "  \\\\server\\share\\readme.md  ",
+      "  \\\\?\\UNC\\server\\share\\readme.md  ",
+    ];
+
+    for (const uncPath of benignUncSpellings) {
+      resetCalls();
+      expect(winBlocklist.isBlockedPath(uncPath)).toBe(false);
+      expect(realpathCalls).toEqual([]);
+      expect(lstatCalls).toEqual([]);
+      expect(readlinkCalls).toEqual([]);
+    }
+
+    // Lexical deny rules still block denied files on UNC shares with zero filesystem syscalls.
+    const deniedUncSpellings = [
+      "\\\\server\\share\\.env",
+      "//server/share/.env",
+      "\\\\?\\UNC\\server\\share\\.env",
+      "\\\\.\\UNC\\server\\share\\.ssh\\id_rsa",
+      "//?/UNC/server/share/sub/../.env",
+    ];
+    for (const uncPath of deniedUncSpellings) {
+      resetCalls();
+      expect(winBlocklist.isBlockedPath(uncPath)).toBe(true);
+      expect(realpathCalls).toEqual([]);
+      expect(lstatCalls).toEqual([]);
+      expect(readlinkCalls).toEqual([]);
+    }
+
+    // Relative paths anchored to a UNC basePath / workspaceRoot also perform zero filesystem calls
+    // while still enforcing lexical global and workspace-relative deny rules.
+    const uncWorkspaceBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "\\\\?\\UNC\\server\\share\\repo",
+      extraDenyPatterns: ["private/**"],
+      platform: "win32",
+      fsOps: spyFsOps,
+    });
+    resetCalls();
+    expect(uncWorkspaceBlocklist.isBlockedPath("readme.md")).toBe(false);
+    expect(uncWorkspaceBlocklist.isBlockedPath("readme.md", "\\\\server\\share\\repo")).toBe(false);
+    expect(uncWorkspaceBlocklist.isBlockedPath(".env")).toBe(true);
+    expect(uncWorkspaceBlocklist.isBlockedPath("\\\\server\\share\\repo\\private\\secret.txt")).toBe(true);
+    expect(uncWorkspaceBlocklist.containsBlockedPathReference("type \\\\server\\share\\readme.md")).toBe(false);
+    expect(realpathCalls).toEqual([]);
+    expect(lstatCalls).toEqual([]);
+    expect(readlinkCalls).toEqual([]);
+
+    // A local Win32 symlink pointing to a UNC path fails closed without calling fs hooks on the UNC target.
+    const symlinkToUncCalls: string[] = [];
+    const symlinkToUncBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      platform: "win32",
+      fsOps: {
+        realpathSync: (p: string): string => {
+          symlinkToUncCalls.push(`realpath:${p}`);
+          if (p.toLowerCase().includes("server")) {
+            throw new Error(`network realpath must never run: ${p}`);
+          }
+          return p;
+        },
+        lstatSync: (p: string) => {
+          symlinkToUncCalls.push(`lstat:${p}`);
+          if (p.toLowerCase().includes("server")) {
+            throw new Error(`network lstat must never run: ${p}`);
+          }
+          return { isSymbolicLink: () => p === "C:\\ws\\net-link" };
+        },
+        readlinkSync: (p: string): string => {
+          symlinkToUncCalls.push(`readlink:${p}`);
+          if (p === "C:\\ws\\net-link") {
+            return "\\\\?\\UNC\\server\\share\\secret.txt";
+          }
+          throw new Error(`unexpected readlink:${p}`);
+        },
+      },
+    });
+    expect(symlinkToUncBlocklist.isBlockedPath("C:\\ws\\net-link")).toBe(true);
+    expect(symlinkToUncCalls.some((c) => c.toLowerCase().includes("server"))).toBe(false);
+
+    // Non-vacuous control: local drive-letter paths DO invoke filesystem hooks on Win32.
+    resetCalls();
+    expect(winBlocklist.isBlockedPath("C:\\ws\\src\\app.ts")).toBe(false);
+    expect(realpathCalls.length).toBeGreaterThan(0);
+    expect(lstatCalls.length).toBeGreaterThan(0);
+  });
+
+  test("26. POSIX project scope accepts mixed single-slash and double-slash spellings while blocking symlink escapes in both directions", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const ws = mkdtempSync(join(realpathSync(tmpdir()), "pf-posix-mixed-slash-"));
+    tempDirs.push(ws);
+
+    const appDir = join(ws, "app");
+    const appSub = join(appDir, "sub");
+    const otherDir = join(ws, "other");
+    mkdirSync(appSub, { recursive: true });
+    mkdirSync(otherDir, { recursive: true });
+
+    const readmeFile = join(appDir, "README.md");
+    const newFile = join(appDir, "new-file.md");
+    const siblingSecret = join(otherDir, "secret.txt");
+    writeFileSync(readmeFile, "# Demo app\n");
+    writeFileSync(siblingSecret, "sibling secret\n");
+    symlinkSync(siblingSecret, join(appDir, "escape.txt"));
+
+    const singleApp = appDir;
+    const doubleApp = `/${appDir}`;
+    const singleReadme = readmeFile;
+    const doubleReadme = `/${readmeFile}`;
+    const singleNew = newFile;
+    const doubleNew = `/${newFile}`;
+    const singleEscape = join(appDir, "escape.txt");
+    const doubleEscape = `/${singleEscape}`;
+    const doubleTraversalEscape = `/${appDir}/sub/../escape.txt`;
+    const singleSibling = siblingSecret;
+    const doubleSibling = `/${siblingSecret}`;
+
+    expect(doubleApp.startsWith("//")).toBe(true);
+    expect(doubleReadme.startsWith("//")).toBe(true);
+    expect(doubleEscape.startsWith("//")).toBe(true);
+
+    // Direction 1: `//ws/app` filter with `/ws/app/README.md` (single leading `/`).
+    expect(isPathWithin(singleReadme, doubleApp)).toBe(true);
+    expect(isPathWithin(singleNew, doubleApp)).toBe(true);
+    expect(isPathWithin("README.md", doubleApp, singleApp)).toBe(true);
+    expect(isPathWithin(singleEscape, doubleApp)).toBe(false);
+    expect(isPathWithin("escape.txt", doubleApp, singleApp)).toBe(false);
+    expect(isPathWithin(singleSibling, doubleApp)).toBe(false);
+
+    // Direction 2: `/ws/app` filter with `//ws/app/README.md` (double leading `//`).
+    expect(isPathWithin(doubleReadme, singleApp)).toBe(true);
+    expect(isPathWithin(doubleNew, singleApp)).toBe(true);
+    expect(isPathWithin("README.md", singleApp, doubleApp)).toBe(true);
+    expect(isPathWithin(doubleEscape, singleApp)).toBe(false);
+    expect(isPathWithin(doubleTraversalEscape, singleApp)).toBe(false);
+    expect(isPathWithin("escape.txt", singleApp, doubleApp)).toBe(false);
+    expect(isPathWithin(doubleSibling, singleApp)).toBe(false);
+
+    // Backslash UNC spelling against a local POSIX filter still fails closed.
+    expect(isPathWithin(`\\\\${appDir.slice(1).replaceAll("/", "\\")}\\README.md`, singleApp)).toBe(false);
+
+    // End-to-end scope + SharedStreamSession (previewEvent + ingest) in both directions.
+    const dblFilterScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: doubleApp },
+    };
+    const singleFilterScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: singleApp },
+    };
+
+    const singleReadmeEvent: RawAgentEvent = {
+      id: "mixed-single-readme",
+      ts: 100,
+      kind: "file_change",
+      filePath: singleReadme,
+      changeType: "modify",
+    };
+    const doubleReadmeEvent: RawAgentEvent = {
+      id: "mixed-double-readme",
+      ts: 101,
+      kind: "file_change",
+      filePath: doubleReadme,
+      changeType: "modify",
+    };
+    const singleEscapeEvent: RawAgentEvent = {
+      id: "mixed-single-escape",
+      ts: 102,
+      kind: "file_change",
+      filePath: singleEscape,
+      changeType: "modify",
+    };
+    const doubleEscapeEvent: RawAgentEvent = {
+      id: "mixed-double-escape",
+      ts: 103,
+      kind: "file_change",
+      filePath: doubleEscape,
+      changeType: "modify",
+    };
+
+    expect(evaluateScope(singleReadmeEvent, dblFilterScope)).toEqual({ allowed: true });
+    expect(evaluateScope(singleEscapeEvent, dblFilterScope)).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+    expect(evaluateScope(doubleReadmeEvent, singleFilterScope)).toEqual({ allowed: true });
+    expect(evaluateScope(doubleEscapeEvent, singleFilterScope)).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+
+    const dblSession = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: dblFilterScope,
+      clock: () => 1_000,
+    });
+    expect(dblSession.previewEvent(singleReadmeEvent).status).toBe("emitted");
+    expect(dblSession.ingest(singleReadmeEvent).status).toBe("emitted");
+    expect(dblSession.previewEvent(singleEscapeEvent)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    expect(dblSession.ingest(singleEscapeEvent)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+
+    const singleSession = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: singleFilterScope,
+      clock: () => 1_000,
+    });
+    expect(singleSession.previewEvent(doubleReadmeEvent).status).toBe("emitted");
+    expect(singleSession.ingest(doubleReadmeEvent).status).toBe("emitted");
+    expect(singleSession.previewEvent(doubleEscapeEvent)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    expect(singleSession.ingest(doubleEscapeEvent)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+  });
+
+  test("27. SharedStreamSession.previewEvent matches ingest for expanded subagents across redactPii toggles", () => {
+    const synthChildId = "worker-alice@example.test";
+    const synthParentEventId = "evt-parent-bob@example.test";
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "preview-expanded-parity" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { redactPii: true, includeSubagentLogs: false },
+      clock: () => 1_000,
+    });
+
+    const runningEv: RawAgentEvent = {
+      id: "sub-preview-run",
+      ts: 1_000,
+      kind: "subagent_event",
+      parentEventId: synthParentEventId,
+      childId: synthChildId,
+      title: "Preview Worker",
+      status: "running",
+      rawTranscript: "starting contact carol@example.test",
+      rawToolLog: "bun test",
+    };
+
+    // Before expansion: previewEvent and ingest both hide logs.
+    const prePreview = session.previewEvent(runningEv);
+    const preIngest = session.ingest(runningEv);
+    expect(prePreview.status).toBe("emitted");
+    expect(preIngest.status).toBe("emitted");
+    if (
+      prePreview.status !== "emitted" ||
+      prePreview.event.kind !== "subagent_summary" ||
+      preIngest.status !== "emitted" ||
+      preIngest.event.kind !== "subagent_summary"
+    ) {
+      throw new Error("Expected subagent_summary events");
+    }
+    expect(prePreview.event.payload).toEqual(preIngest.event.payload);
+    expect(prePreview.event.payload.logsHidden).toBe(true);
+    expect(prePreview.event.payload.transcript).toBeUndefined();
+
+    // Expand child by its projected opaque ID.
+    const projectedChildId = preIngest.event.payload.childId;
+    expect(projectedChildId).toMatch(/^id_[0-9a-f]{12}$/);
+    session.expandSubagent(projectedChildId);
+
+    const doneEv: RawAgentEvent = {
+      id: "sub-preview-done",
+      ts: 1_100,
+      kind: "subagent_event",
+      parentEventId: synthParentEventId,
+      childId: synthChildId,
+      title: "Preview Worker",
+      status: "done",
+      summary: "Finished verification",
+      rawTranscript: "contact carol@example.test for notes",
+      rawToolLog: "bun test --bail",
+    };
+
+    // Expanded with redactPii: true -> previewEvent exposes redacted transcript & toolLog.
+    const expandedPreviewPiiOn = session.previewEvent(doneEv);
+    expect(expandedPreviewPiiOn.status).toBe("emitted");
+    if (expandedPreviewPiiOn.status !== "emitted" || expandedPreviewPiiOn.event.kind !== "subagent_summary") {
+      throw new Error("Expected expanded preview subagent_summary");
+    }
+    expect(expandedPreviewPiiOn.event.payload.logsHidden).toBe(false);
+    expect(expandedPreviewPiiOn.event.payload.transcript).toBe("contact [REDACTED:EMAIL] for notes");
+    expect(expandedPreviewPiiOn.event.payload.toolLog).toBe("bun test --bail");
+
+    // Toggle redactPii off -> previewEvent and ingest must match identically with logsHidden: false.
+    session.setDisclosure({ redactPii: false });
+    const expandedPreviewPiiOff = session.previewEvent(doneEv);
+    const expandedIngestPiiOff = session.ingest(doneEv);
+    expect(expandedPreviewPiiOff.status).toBe("emitted");
+    expect(expandedIngestPiiOff.status).toBe("emitted");
+    if (
+      expandedPreviewPiiOff.status !== "emitted" ||
+      expandedPreviewPiiOff.event.kind !== "subagent_summary" ||
+      expandedIngestPiiOff.status !== "emitted" ||
+      expandedIngestPiiOff.event.kind !== "subagent_summary"
+    ) {
+      throw new Error("Expected emitted subagent_summary events");
+    }
+    expect(expandedPreviewPiiOff.event.id).toBe(expandedIngestPiiOff.event.id);
+    expect(expandedPreviewPiiOff.event.payload).toEqual(expandedIngestPiiOff.event.payload);
+    expect(expandedPreviewPiiOff.event.redactions).toEqual(expandedIngestPiiOff.event.redactions);
+    expect(expandedPreviewPiiOff.event.payload.logsHidden).toBe(false);
+    expect(expandedPreviewPiiOff.event.payload.transcript).toBe("contact carol@example.test for notes");
+
+    // Toggle redactPii back on -> previewEvent and ingest still match identically.
+    session.setDisclosure({ redactPii: true });
+    const expandedPreviewPiiBackOn = session.previewEvent(doneEv);
+    const expandedIngestPiiBackOn = session.ingest(doneEv);
+    expect(expandedPreviewPiiBackOn.status).toBe("emitted");
+    expect(expandedIngestPiiBackOn.status).toBe("emitted");
+    if (
+      expandedPreviewPiiBackOn.status !== "emitted" ||
+      expandedPreviewPiiBackOn.event.kind !== "subagent_summary" ||
+      expandedIngestPiiBackOn.status !== "emitted" ||
+      expandedIngestPiiBackOn.event.kind !== "subagent_summary"
+    ) {
+      throw new Error("Expected emitted subagent_summary events");
+    }
+    expect(expandedPreviewPiiBackOn.event.payload).toEqual(expandedIngestPiiBackOn.event.payload);
+    expect(expandedPreviewPiiBackOn.event.payload.logsHidden).toBe(false);
+    expect(expandedPreviewPiiBackOn.event.payload.transcript).toBe("contact [REDACTED:EMAIL] for notes");
+
+    // Collapsing immediately hides logs in previewEvent again.
+    session.collapseSubagent(projectedChildId);
+    const collapsedPreview = session.previewEvent(doneEv);
+    expect(collapsedPreview.status).toBe("emitted");
+    if (collapsedPreview.status !== "emitted" || collapsedPreview.event.kind !== "subagent_summary") {
+      throw new Error("Expected collapsed preview subagent_summary");
+    }
+    expect(collapsedPreview.event.payload.logsHidden).toBe(true);
+    expect(collapsedPreview.event.payload.transcript).toBeUndefined();
+    expect(collapsedPreview.event.payload.toolLog).toBeUndefined();
+  });
+
+  test("28. renderMarkdownContext handles finite out-of-Date-range timestamps (e.g. ts: 1e16) without throwing RangeError", () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "out-of-range-ts" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => 1_700_000_000_000,
+    });
+
+    const events: RawAgentEvent[] = [
+      {
+        id: "ts-1e16",
+        ts: 1e16,
+        kind: "message",
+        role: "assistant",
+        text: "Far future out-of-range timestamp",
+      },
+      {
+        id: "ts-neg-1e16",
+        ts: -1e16,
+        kind: "goal_update",
+        goal: "Far past out-of-range timestamp",
+      },
+      {
+        id: "ts-just-over-max",
+        ts: 8_640_000_000_000_001,
+        kind: "file_change",
+        filePath: "src/index.ts",
+        changeType: "modify",
+      },
+      {
+        id: "ts-exact-max-date",
+        ts: 8_640_000_000_000_000,
+        kind: "message",
+        role: "assistant",
+        text: "Exact max Date boundary",
+      },
+      {
+        id: "ts-normal",
+        ts: 1_700_000_000_000,
+        kind: "message",
+        role: "assistant",
+        text: "Normal timestamp",
+      },
+    ];
+
+    for (const ev of events) {
+      expect(session.ingest(ev).status).toBe("emitted");
+    }
+
+    let markdown = "";
+    expect(() => {
+      markdown = session.renderMarkdownContext();
+    }).not.toThrow();
+
+    expect(markdown).toContain("- [--:--:--] **assistant**: Far future out-of-range timestamp");
+    expect(markdown).toContain("- [--:--:--] **goal**: Far past out-of-range timestamp");
+    expect(markdown).toContain("- [--:--:--] **modify** `src/index.ts`");
+    expect(markdown).toContain("- [00:00:00] **assistant**: Exact max Date boundary");
+    expect(markdown).toContain("- [22:13:20] **assistant**: Normal timestamp");
+  });
 });

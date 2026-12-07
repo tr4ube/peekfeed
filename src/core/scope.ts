@@ -262,7 +262,7 @@ function isLocalAbsolutePath(resolved: ResolvedPath, rawPath: string): boolean {
     // filesystem and must undergo canonical on-disk containment checks whenever it exists.
     return resolved.flavor === "posix" || rawPath.startsWith("/");
   }
-  return resolved.flavor === "win32";
+  return resolved.flavor === "win32" && !resolved.root.startsWith("//");
 }
 
 function resolveExistingBaseDir(
@@ -314,6 +314,30 @@ function resolveExistingBaseDir(
   return tryOne(resolvedBaseDir);
 }
 
+function checkExistingLocalPosixPath(
+  rawPath: string,
+):
+  | { status: "exists"; canonical: string; normalized: string }
+  | { status: "missing" }
+  | { status: "error" } {
+  if (
+    process.platform === "win32" ||
+    typeof rawPath !== "string" ||
+    !rawPath.startsWith("/") ||
+    rawPath.includes("\0")
+  ) {
+    return { status: "missing" };
+  }
+  const normalized = normalizeLocalFsPath(rawPath);
+  const parsed = parseAndResolvePath(normalized, "posix");
+  const resolved = parsed ? formatResolvedPath(parsed) : normalized;
+  const check = resolveExistingBaseDir(normalized, resolved);
+  if (check.status === "exists") {
+    return { status: "exists", canonical: check.canonical, normalized };
+  }
+  return check;
+}
+
 /**
  * Segment-wise containment check after resolving dot segments on both sides, plus canonical
  * on-disk symlink containment whenever `baseDir` (or `join(workspaceRoot, baseDir)` for a
@@ -332,51 +356,96 @@ export function isPathWithin(
   relativeTo?: string,
   workspaceRoot?: string,
 ): boolean {
-  const base = parseAndResolvePath(baseDir);
+  let effectiveWorkspaceRoot = workspaceRoot;
+  let precomputedWsCanonical: string | null = null;
+  if (
+    process.platform !== "win32" &&
+    typeof workspaceRoot === "string" &&
+    workspaceRoot.startsWith("/")
+  ) {
+    const wsPosix = checkExistingLocalPosixPath(workspaceRoot);
+    if (wsPosix.status === "error") {
+      return false;
+    }
+    if (wsPosix.status === "exists") {
+      effectiveWorkspaceRoot = wsPosix.normalized;
+      precomputedWsCanonical = wsPosix.canonical;
+    }
+  }
+
+  let effectiveBaseDirInput = baseDir;
+  let effectiveTargetPath = targetPath;
+  let effectiveRelativeTo = relativeTo;
+  let precomputedBaseCheck: { status: "exists"; canonical: string } | null = null;
+
+  if (process.platform !== "win32" && typeof baseDir === "string" && baseDir.startsWith("/")) {
+    const basePosix = checkExistingLocalPosixPath(baseDir);
+    if (basePosix.status === "error") {
+      return false;
+    }
+    if (basePosix.status === "exists") {
+      // On POSIX, once the local base directory exists on disk, normalize leading `//...`
+      // consistently on both sides before root/segment comparison so mixed `/` and `//`
+      // spellings (e.g. `//ws/app` vs `/ws/app/README.md`) match while still enforcing
+      // on-disk canonical symlink containment.
+      effectiveBaseDirInput = basePosix.normalized;
+      precomputedBaseCheck = { status: "exists", canonical: basePosix.canonical };
+      if (typeof effectiveTargetPath === "string" && effectiveTargetPath.startsWith("//")) {
+        effectiveTargetPath = normalizeLocalFsPath(effectiveTargetPath);
+      }
+      if (typeof effectiveRelativeTo === "string" && effectiveRelativeTo.startsWith("//")) {
+        effectiveRelativeTo = normalizeLocalFsPath(effectiveRelativeTo);
+      }
+    }
+  }
+
+  const base = parseAndResolvePath(effectiveBaseDirInput);
   if (!base) {
     return false;
   }
 
   let effectiveBase: ResolvedPath = base;
-  let effectiveBaseRawFs = baseDir;
+  let effectiveBaseRawFs = effectiveBaseDirInput;
   let target: ResolvedPath | null = null;
   let rawTargetFs: string | null = null;
-  let wsCheckCanonical: string | null = null;
+  let wsCheckCanonical: string | null = precomputedWsCanonical;
 
   const resolveTargetWithWorkspace = (
     wsRoot: string,
     parsedWs: ResolvedPath,
   ): { target: ResolvedPath | null; rawTargetFs: string | null } | null => {
-    const parsedTargetAbs = parseAndResolvePath(targetPath, "posix");
+    const parsedTargetAbs = parseAndResolvePath(effectiveTargetPath, "posix");
     if (parsedTargetAbs && parsedTargetAbs.root !== "") {
       return {
         target: parsedTargetAbs,
-        rawTargetFs: isAbsolute(targetPath) ? targetPath : null,
+        rawTargetFs: isAbsolute(effectiveTargetPath) ? effectiveTargetPath : null,
       };
     }
-    if (relativeTo === undefined) {
+    if (effectiveRelativeTo === undefined) {
       return {
-        target: resolveAnchored(targetPath, wsRoot),
-        rawTargetFs: isAbsolute(wsRoot) ? joinPreservingSegments(wsRoot, targetPath) : null,
+        target: resolveAnchored(effectiveTargetPath, wsRoot),
+        rawTargetFs: isAbsolute(wsRoot) ? joinPreservingSegments(wsRoot, effectiveTargetPath) : null,
       };
     }
-    const parsedRelAnchorAbs = parseAndResolvePath(relativeTo, "posix");
+    const parsedRelAnchorAbs = parseAndResolvePath(effectiveRelativeTo, "posix");
     if (parsedRelAnchorAbs && parsedRelAnchorAbs.root !== "") {
       return {
-        target: resolveAnchored(targetPath, relativeTo),
-        rawTargetFs: isAbsolute(relativeTo) ? joinPreservingSegments(relativeTo, targetPath) : null,
+        target: resolveAnchored(effectiveTargetPath, effectiveRelativeTo),
+        rawTargetFs: isAbsolute(effectiveRelativeTo)
+          ? joinPreservingSegments(effectiveRelativeTo, effectiveTargetPath)
+          : null,
       };
     }
-    const relAnchor = parseAndResolvePath(relativeTo, parsedWs.flavor);
+    const relAnchor = parseAndResolvePath(effectiveRelativeTo, parsedWs.flavor);
     if (!relAnchor || relAnchor.root !== "") {
       return null;
     }
-    const relTarget = parseAndResolvePath(targetPath, parsedWs.flavor);
+    const relTarget = parseAndResolvePath(effectiveTargetPath, parsedWs.flavor);
     if (!relTarget || relTarget.root !== "") {
       return null;
     }
     const anchoredRelativeToRawFs = isAbsolute(wsRoot)
-      ? joinPreservingSegments(wsRoot, relativeTo)
+      ? joinPreservingSegments(wsRoot, effectiveRelativeTo)
       : null;
     return {
       target: {
@@ -386,17 +455,17 @@ export function isPathWithin(
       },
       rawTargetFs:
         anchoredRelativeToRawFs !== null
-          ? joinPreservingSegments(anchoredRelativeToRawFs, targetPath)
+          ? joinPreservingSegments(anchoredRelativeToRawFs, effectiveTargetPath)
           : null,
     };
   };
 
-  if (base.root === "" && workspaceRoot !== undefined) {
-    const parsedWs = parseAndResolvePath(workspaceRoot);
+  if (base.root === "" && effectiveWorkspaceRoot !== undefined) {
+    const parsedWs = parseAndResolvePath(effectiveWorkspaceRoot);
     if (!parsedWs || parsedWs.root === "") {
       return false;
     }
-    const relBase = parseAndResolvePath(baseDir, parsedWs.flavor);
+    const relBase = parseAndResolvePath(effectiveBaseDirInput, parsedWs.flavor);
     if (!relBase || relBase.root !== "") {
       return false;
     }
@@ -405,18 +474,34 @@ export function isPathWithin(
       segments: [...parsedWs.segments, ...relBase.segments],
       flavor: parsedWs.flavor,
     };
-    effectiveBaseRawFs = joinPreservingSegments(workspaceRoot, baseDir);
+    effectiveBaseRawFs = joinPreservingSegments(effectiveWorkspaceRoot, effectiveBaseDirInput);
 
-    const resolvedTarget = resolveTargetWithWorkspace(workspaceRoot, parsedWs);
+    if (process.platform !== "win32" && precomputedWsCanonical !== null) {
+      const relBasePosix = checkExistingLocalPosixPath(effectiveBaseRawFs);
+      if (relBasePosix.status === "error") {
+        return false;
+      }
+      if (relBasePosix.status === "exists") {
+        precomputedBaseCheck = { status: "exists", canonical: relBasePosix.canonical };
+        if (typeof effectiveTargetPath === "string" && effectiveTargetPath.startsWith("//")) {
+          effectiveTargetPath = normalizeLocalFsPath(effectiveTargetPath);
+        }
+        if (typeof effectiveRelativeTo === "string" && effectiveRelativeTo.startsWith("//")) {
+          effectiveRelativeTo = normalizeLocalFsPath(effectiveRelativeTo);
+        }
+      }
+    }
+
+    const resolvedTarget = resolveTargetWithWorkspace(effectiveWorkspaceRoot, parsedWs);
     if (!resolvedTarget) {
       return false;
     }
     target = resolvedTarget.target;
     rawTargetFs = resolvedTarget.rawTargetFs;
 
-    if (isLocalAbsolutePath(parsedWs, workspaceRoot)) {
+    if (wsCheckCanonical === null && isLocalAbsolutePath(parsedWs, effectiveWorkspaceRoot)) {
       const wsCheck = resolveExistingBaseDir(
-        normalizeLocalFsPath(workspaceRoot),
+        normalizeLocalFsPath(effectiveWorkspaceRoot),
         normalizeLocalFsPath(formatResolvedPath(parsedWs)),
       );
       if (wsCheck.status === "error") {
@@ -427,18 +512,18 @@ export function isPathWithin(
       }
     }
   } else if (base.root === "") {
-    if (relativeTo === undefined) {
-      target = parseAndResolvePath(targetPath);
+    if (effectiveRelativeTo === undefined) {
+      target = parseAndResolvePath(effectiveTargetPath);
     } else {
-      const parsedAbs = parseAndResolvePath(targetPath, "posix");
+      const parsedAbs = parseAndResolvePath(effectiveTargetPath, "posix");
       if (parsedAbs && parsedAbs.root !== "") {
         return false;
       }
-      const anchor = parseAndResolvePath(relativeTo);
+      const anchor = parseAndResolvePath(effectiveRelativeTo);
       if (!anchor || anchor.root !== "") {
         return false;
       }
-      const relTarget = parseAndResolvePath(targetPath, anchor.flavor);
+      const relTarget = parseAndResolvePath(effectiveTargetPath, anchor.flavor);
       if (!relTarget || relTarget.root !== "") {
         return false;
       }
@@ -448,23 +533,23 @@ export function isPathWithin(
         flavor: anchor.flavor,
       };
     }
-  } else if (workspaceRoot !== undefined) {
-    const parsedWs = parseAndResolvePath(workspaceRoot);
+  } else if (effectiveWorkspaceRoot !== undefined) {
+    const parsedWs = parseAndResolvePath(effectiveWorkspaceRoot);
     if (!parsedWs || parsedWs.root === "") {
       return false;
     }
-    const resolvedTarget = resolveTargetWithWorkspace(workspaceRoot, parsedWs);
+    const resolvedTarget = resolveTargetWithWorkspace(effectiveWorkspaceRoot, parsedWs);
     if (!resolvedTarget) {
       return false;
     }
     target = resolvedTarget.target;
     rawTargetFs = resolvedTarget.rawTargetFs;
   } else {
-    target = resolveAnchored(targetPath, relativeTo);
-    rawTargetFs = isAbsolute(targetPath)
-      ? targetPath
-      : relativeTo !== undefined && isAbsolute(relativeTo)
-        ? joinPreservingSegments(relativeTo, targetPath)
+    target = resolveAnchored(effectiveTargetPath, effectiveRelativeTo);
+    rawTargetFs = isAbsolute(effectiveTargetPath)
+      ? effectiveTargetPath
+      : effectiveRelativeTo !== undefined && isAbsolute(effectiveRelativeTo)
+        ? joinPreservingSegments(effectiveRelativeTo, effectiveTargetPath)
         : null;
   }
 
@@ -481,10 +566,12 @@ export function isPathWithin(
   // When effectiveBase exists on the local filesystem, also verify that symlink resolution keeps
   // targetPath inside the canonical baseDir (preventing in-workspace cross-project symlink escapes).
   if (isLocalAbsolutePath(effectiveBase, effectiveBaseRawFs)) {
-    const baseCheck = resolveExistingBaseDir(
-      normalizeLocalFsPath(effectiveBaseRawFs),
-      normalizeLocalFsPath(formatResolvedPath(effectiveBase)),
-    );
+    const baseCheck =
+      precomputedBaseCheck ??
+      resolveExistingBaseDir(
+        normalizeLocalFsPath(effectiveBaseRawFs),
+        normalizeLocalFsPath(formatResolvedPath(effectiveBase)),
+      );
     if (baseCheck.status === "error") {
       return false;
     }

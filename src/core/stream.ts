@@ -584,7 +584,9 @@ export class SharedStreamSession {
       ...this.stream.disclosure,
       ...overrideDisclosure,
     };
-    return this.pipeline.project(rawEvent, 0, effectiveDisclosure);
+    return this.pipeline.project(rawEvent, 0, effectiveDisclosure, {
+      expandedSubagentIds: this.expandedSubagentIds,
+    });
   }
 
   previewAllEvents(
