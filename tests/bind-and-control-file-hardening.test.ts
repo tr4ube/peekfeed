@@ -528,6 +528,95 @@ describe("bind.ts hardening", () => {
         isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", cmd: `echo ${nonce}` }), "generic", nonce),
       ).toBe(false);
     });
+
+    test("Generic tool_call enforces recognized shell/command execution toolName allowlist", () => {
+      for (const allowedTool of [
+        "sh",
+        "bash",
+        "Bash",
+        "zsh",
+        "shell",
+        "shell_command",
+        "local_shell",
+        "exec_command",
+        "run_command",
+        "run_shell_command",
+        "command_execution",
+        "container.exec",
+      ]) {
+        const strRecord = line({ kind: "tool_call", toolName: allowedTool, command: `echo ${nonce}` });
+        const argvRecord = line({ kind: "tool_call", toolName: allowedTool, command: ["echo", nonce] });
+        expect(isStructuredBindExecutionLine(strRecord, "generic", nonce)).toBe(true);
+        expect(transcriptLinesHaveBindExecution([strRecord], "generic", nonce)).toBe(true);
+        expect(isStructuredBindExecutionLine(argvRecord, "generic", nonce)).toBe(true);
+        expect(transcriptLinesHaveBindExecution([argvRecord], "generic", nonce)).toBe(true);
+      }
+
+      // Non-executing tools carrying the exact same `command` field MUST NOT bind.
+      for (const blockedTool of [
+        "preview_command",
+        "display_command",
+        "format_command",
+        "explain_command",
+        "read_file",
+        "write_file",
+        "dynamic_tool",
+        "git",
+        "",
+        "toString",
+        "constructor",
+        "__proto__",
+      ]) {
+        const strRecord = line({ kind: "tool_call", toolName: blockedTool, command: `echo ${nonce}` });
+        const argvRecord = line({ kind: "tool_call", toolName: blockedTool, command: ["echo", nonce] });
+        expect(isStructuredBindExecutionLine(strRecord, "generic", nonce)).toBe(false);
+        expect(transcriptLinesHaveBindExecution([strRecord], "generic", nonce)).toBe(false);
+        expect(isStructuredBindExecutionLine(argvRecord, "generic", nonce)).toBe(false);
+        expect(transcriptLinesHaveBindExecution([argvRecord], "generic", nonce)).toBe(false);
+      }
+
+      // Missing or non-string toolName MUST NOT bind.
+      for (const malformedRecord of [
+        line({ kind: "tool_call", command: `echo ${nonce}` }),
+        line({ kind: "tool_call", toolName: null, command: `echo ${nonce}` }),
+        line({ kind: "tool_call", toolName: 123, command: `echo ${nonce}` }),
+        line({ kind: "tool_call", toolName: ["sh"], command: `echo ${nonce}` }),
+      ]) {
+        expect(isStructuredBindExecutionLine(malformedRecord, "generic", nonce)).toBe(false);
+        expect(transcriptLinesHaveBindExecution([malformedRecord], "generic", nonce)).toBe(false);
+      }
+
+      // End-to-end candidate scan: preview_command generic transcript does not bind; recognized shell tool does.
+      const genericRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-generic-allowlist-")));
+      try {
+        const bindNonce = generateBindNonce();
+        const cmd = formatBindCommand(bindNonce);
+        const previewFile = join(genericRoot, "preview.jsonl");
+        const execFile = join(genericRoot, "exec.jsonl");
+        writeFileSync(
+          previewFile,
+          `${JSON.stringify({ kind: "tool_call", toolName: "preview_command", command: cmd })}\n`,
+        );
+        writeFileSync(
+          execFile,
+          `${JSON.stringify({ kind: "tool_call", toolName: "bash", command: cmd })}\n`,
+        );
+        const previewReal = realpathSync(previewFile);
+        const execReal = realpathSync(execFile);
+
+        expect(
+          scanCandidatesForBindNonce(bindNonce, [{ sourceLocation: previewReal, agent: "generic" }]),
+        ).toBeUndefined();
+
+        const matched = scanCandidatesForBindNonce(bindNonce, [
+          { sourceLocation: previewReal, agent: "generic" },
+          { sourceLocation: execReal, agent: "generic" },
+        ]);
+        expect(matched?.sourceLocation).toBe(execReal);
+      } finally {
+        rmSync(genericRoot, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("tool-call execution correlation (denied/pending requests never bind)", () => {
@@ -645,6 +734,11 @@ describe("bind.ts hardening", () => {
         `approval denied\n${nonce}\n`,
         `Command aborted by user\n${nonce}\n`,
         JSON.stringify({ output: `Command rejected by user\n${nonce}\n` }),
+        { output: `Command rejected by user\n${nonce}\n` },
+        { stdout: `Command rejected by user\n${nonce}\n` },
+        { stdout: `${nonce}\n`, stderr: "permission denied" },
+        JSON.stringify({ output: `${nonce}\n`, metadata: { exit_code: "1" } }),
+        JSON.stringify({ output: `${nonce}\n`, exit_code: null }),
       ]) {
         expect(
           transcriptLinesHaveBindExecution(

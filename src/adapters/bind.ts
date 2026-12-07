@@ -16,7 +16,7 @@ import {
  * session-id plumbing required.
  *
  * Security: only structured *command execution* records count (Claude `tool_use`, Codex
- * `function_call` / `local_shell_call` / `exec_command_begin`, generic `tool_call.command`). Tool
+ * `function_call` / `local_shell_call` / `exec_command_begin`, generic shell `tool_call.command`). Tool
  * output, user messages, and assistant prose never match, so the launcher's own stderr hint
  * (`Ask your agent to run once: echo pf-bind-…`) landing in *its* `tool_result` cannot hijack the
  * bind. If more than one session executed the nonce, binding fails closed.
@@ -49,6 +49,24 @@ const CODEX_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
   local_shell: { field: "command", valueKind: "string-or-argv" },
   "container.exec": { field: "cmd", valueKind: "string-or-argv" },
   bash: { field: "command", valueKind: "string" },
+};
+
+const GENERIC_COMMAND_SCHEMA: ToolCommandSchema = { field: "command", valueKind: "string-or-argv" };
+
+const GENERIC_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
+  sh: GENERIC_COMMAND_SCHEMA,
+  bash: GENERIC_COMMAND_SCHEMA,
+  zsh: GENERIC_COMMAND_SCHEMA,
+  dash: GENERIC_COMMAND_SCHEMA,
+  ksh: GENERIC_COMMAND_SCHEMA,
+  shell: GENERIC_COMMAND_SCHEMA,
+  shell_command: GENERIC_COMMAND_SCHEMA,
+  local_shell: GENERIC_COMMAND_SCHEMA,
+  exec_command: GENERIC_COMMAND_SCHEMA,
+  run_command: GENERIC_COMMAND_SCHEMA,
+  run_shell_command: GENERIC_COMMAND_SCHEMA,
+  command_execution: GENERIC_COMMAND_SCHEMA,
+  "container.exec": GENERIC_COMMAND_SCHEMA,
 };
 
 /** Thrown when more than one candidate session executed the same bind nonce. */
@@ -382,17 +400,19 @@ function evaluateCodexCallOutput(payload: JsonObject, nonce: string): "confirmed
   }
   if (parsedObj) {
     const meta = asObject(parsedObj.metadata);
-    const exitCode =
-      typeof meta?.exit_code === "number"
-        ? meta.exit_code
-        : typeof parsedObj.exit_code === "number"
-          ? parsedObj.exit_code
-          : undefined;
-    if (exitCode !== undefined && exitCode !== 0) return "denied";
+    const hasMetaExit =
+      meta !== undefined && Object.prototype.hasOwnProperty.call(meta, "exit_code") && meta.exit_code !== undefined;
+    const hasTopExit =
+      Object.prototype.hasOwnProperty.call(parsedObj, "exit_code") && parsedObj.exit_code !== undefined;
+    if ((hasMetaExit && meta.exit_code !== 0) || (hasTopExit && parsedObj.exit_code !== 0)) {
+      return "denied";
+    }
     if (
       parsedObj.is_error === true ||
       isFailedToolStatus(parsedObj.status) ||
-      (typeof parsedObj.error === "string" && parsedObj.error.trim().length > 0)
+      (typeof parsedObj.error === "string" && parsedObj.error.trim().length > 0) ||
+      parsedObj.error === true ||
+      asObject(parsedObj.error) !== undefined
     ) {
       return "denied";
     }
@@ -402,7 +422,14 @@ function evaluateCodexCallOutput(payload: JsonObject, nonce: string): "confirmed
         : typeof parsedObj.stdout === "string"
           ? parsedObj.stdout
           : "";
-    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) return "denied";
+    const stderrText = typeof parsedObj.stderr === "string" ? parsedObj.stderr : "";
+    if (
+      CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) ||
+      CODEX_DENIAL_TEXT_RE.test(text) ||
+      (stderrText !== "" && (CODEX_NON_ZERO_EXIT_BANNER_RE.test(stderrText) || CODEX_DENIAL_TEXT_RE.test(stderrText)))
+    ) {
+      return "denied";
+    }
     return outputContainsStandaloneNonceLine(text, nonce) ? "confirmed" : "none";
   }
   if (typeof rawOutput === "string") {
@@ -476,7 +503,9 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
   // generic RawAgentEvent JSONL
   if (record.kind === "tool_call") {
     if (record.is_error === true || isFailedToolStatus(record.status)) return [];
-    const command = commandFromSchema(record, { field: "command", valueKind: "string-or-argv" });
+    const schema = lookupToolSchema(GENERIC_TOOL_SCHEMAS, record.toolName);
+    if (!schema) return [];
+    const command = commandFromSchema(record, schema);
     return command !== undefined ? [command] : [];
   }
   return [];
@@ -683,7 +712,12 @@ export function transcriptLinesHaveBindExecution(
             (typeof payload.formatted_output === "string" && payload.formatted_output) ||
             (typeof payload.stdout === "string" && payload.stdout) ||
             "";
-          if (output && (CODEX_NON_ZERO_EXIT_BANNER_RE.test(output) || CODEX_DENIAL_TEXT_RE.test(output))) {
+          const stderrOutput = typeof payload.stderr === "string" ? payload.stderr : "";
+          if (
+            (output && (CODEX_NON_ZERO_EXIT_BANNER_RE.test(output) || CODEX_DENIAL_TEXT_RE.test(output))) ||
+            (stderrOutput &&
+              (CODEX_NON_ZERO_EXIT_BANNER_RE.test(stderrOutput) || CODEX_DENIAL_TEXT_RE.test(stderrOutput)))
+          ) {
             deniedCallIds.add(callId);
             continue;
           }

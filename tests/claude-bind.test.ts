@@ -668,8 +668,11 @@ describe("isStructuredBindExecutionLine", () => {
     )).toBe(false);
   });
 
-  test("Generic: only tool_call.command matches", () => {
+  test("Generic: only recognized shell tool_call.command matches", () => {
     expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", command: `echo ${nonce}` }), "generic", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "preview_command", command: `echo ${nonce}` }), "generic", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "display_command", command: `echo ${nonce}` }), "generic", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(line({ kind: "tool_call", command: `echo ${nonce}` }), "generic", nonce)).toBe(false);
     expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", command: "peekfeed share --bind", rawStdout: hint }), "generic", nonce)).toBe(false);
     expect(isStructuredBindExecutionLine(line({ kind: "message", role: "assistant", text: `echo ${nonce}` }), "generic", nonce)).toBe(false);
     expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", summary: `echo ${nonce}`, message: `echo ${nonce}` }), "generic", nonce)).toBe(false);
