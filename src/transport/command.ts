@@ -1862,6 +1862,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             processText(flushed);
             if (settled || discoveredUrl !== undefined) return;
           }
+          streamDiagnostics.flush();
           if (pendingUrl) {
             finishSuccess(pendingUrl);
             return;

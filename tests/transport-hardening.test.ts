@@ -16290,4 +16290,125 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
     // All three overlapping pathological cases combined should complete well under 2 seconds.
     expect(Date.now() - t0).toBeLessThan(2_000);
   });
+
+  test("PR26 Astra Re-review Finding 4: TunnelDiagnosticLog preserves unredacted multiline prefix window for nested and overlapping multiline secrets", () => {
+    // 1. Exact reproduction: nested 2-line and 3-line multiline prefix literals.
+    const nestedMasker = new EnvLiteralMasker(["alpha\nbravo", "alpha\nbravo\ncharlie"]);
+
+    // 1a. Full 3-line literal in a single push MUST redact completely (never `[REDACTED:ENV]\ncharlie`).
+    const fullSingleLog = new TunnelDiagnosticLog({ literalSecretMasker: nestedMasker });
+    fullSingleLog.createStreamCollector().push("alpha\nbravo\ncharlie\n");
+    expect(fullSingleLog.format()).toBe("[REDACTED:ENV]");
+
+    // 1b. Line-by-line pushes with prefix/suffix text, including mid-stream format() preview check.
+    const fullChunkedLog = new TunnelDiagnosticLog({ literalSecretMasker: nestedMasker });
+    const fullChunked = fullChunkedLog.createStreamCollector();
+    fullChunked.push("prefix alpha\n");
+    expect(fullChunkedLog.format()).toBe("");
+    fullChunked.push("bravo\n");
+    // Mid-stream: shorter match is already complete so format() previews it safely without mutating held lines.
+    expect(fullChunkedLog.format()).toBe("prefix [REDACTED:ENV]");
+    expect(fullChunkedLog.format()).not.toContain("alpha");
+    expect(fullChunkedLog.format()).not.toContain("bravo");
+    fullChunked.push("charlie suffix\n");
+    expect(fullChunkedLog.format()).toBe("prefix [REDACTED:ENV] suffix");
+    expect(fullChunkedLog.format()).not.toContain("charlie");
+
+    // 2. Non-extending 3rd line: shorter 2-line secret still redacts cleanly and 3rd line is preserved.
+    const nonExtendingLog = new TunnelDiagnosticLog({ literalSecretMasker: nestedMasker });
+    const nonExtending = nonExtendingLog.createStreamCollector();
+    nonExtending.push("alpha\n");
+    nonExtending.push("bravo\n");
+    nonExtending.push("other\n");
+    expect(nonExtendingLog.format()).toBe("[REDACTED:ENV]\nother");
+
+    const nonExtendingAffixLog = new TunnelDiagnosticLog({ literalSecretMasker: nestedMasker });
+    nonExtendingAffixLog.createStreamCollector().push("lead alpha\nbravo\nother_tail\n");
+    expect(nonExtendingAffixLog.format()).toBe("lead [REDACTED:ENV]\nother_tail");
+
+    // 3. Flush / end-of-stream right after the shorter 2-line secret (no 3rd line arrives).
+    const eofShortLog = new TunnelDiagnosticLog({ literalSecretMasker: nestedMasker });
+    const eofShort = eofShortLog.createStreamCollector();
+    eofShort.push("lead alpha\nbravo\n");
+    expect(eofShortLog.format()).toBe("lead [REDACTED:ENV]");
+    eofShort.flush();
+    expect(eofShortLog.format()).toBe("lead [REDACTED:ENV]");
+    expect(eofShortLog.format()).not.toContain("alpha");
+    expect(eofShortLog.format()).not.toContain("bravo");
+
+    // 3b. Unmatched partial prefix MUST remain withheld even on flush() (never leak line 1 of a truncated secret).
+    const eofPartialLog = new TunnelDiagnosticLog({ literalSecretMasker: nestedMasker });
+    const eofPartial = eofPartialLog.createStreamCollector();
+    eofPartial.push("lead alpha\n");
+    eofPartial.flush();
+    expect(eofPartialLog.format()).toBe("");
+    expect(eofPartialLog.format()).not.toContain("alpha");
+
+    // 4. 4-line nested prefix with uncovered 3rd line (`alpha\nbravo` + `alpha\nbravo\ncharlie\ndelta`).
+    const fourLineMasker = new EnvLiteralMasker([
+      "alpha\nbravo",
+      "alpha\nbravo\ncharlie\ndelta",
+    ]);
+    const fourLineEofLog = new TunnelDiagnosticLog({ literalSecretMasker: fourLineMasker });
+    const fourLineEof = fourLineEofLog.createStreamCollector();
+    fourLineEof.push("alpha\nbravo\ncharlie\n");
+    // Uncovered 3rd line `charlie` MUST NOT leak on format() or flush().
+    expect(fourLineEofLog.format()).not.toContain("charlie");
+    fourLineEof.flush();
+    expect(fourLineEofLog.format()).not.toContain("charlie");
+    // Completing the 4th line still masks the entire 4-line secret.
+    fourLineEof.push("delta\n");
+    expect(fourLineEofLog.format()).toBe("[REDACTED:ENV]");
+
+    const fourLineDivergeLog = new TunnelDiagnosticLog({ literalSecretMasker: fourLineMasker });
+    fourLineDivergeLog.createStreamCollector().push("alpha\nbravo\ncharlie\nother\n");
+    expect(fourLineDivergeLog.format()).toBe("[REDACTED:ENV]\ncharlie\nother");
+
+    // 5. Staggered (non-nested) overlapping multiline secrets (`alpha\nbravo` + `bravo\ncharlie`) + quote continuation.
+    const staggeredMasker = new EnvLiteralMasker(["alpha\nbravo", "bravo\ncharlie"]);
+    const staggeredFullLog = new TunnelDiagnosticLog({ literalSecretMasker: staggeredMasker });
+    staggeredFullLog.createStreamCollector().push("alpha\nbravo\ncharlie\n");
+    expect(staggeredFullLog.format()).toBe("[REDACTED:ENV]");
+
+    const staggeredOtherLog = new TunnelDiagnosticLog({ literalSecretMasker: staggeredMasker });
+    staggeredOtherLog.createStreamCollector().push("alpha\nbravo\nother\n");
+    expect(staggeredOtherLog.format()).toBe("[REDACTED:ENV]\nother");
+
+    const staggeredEofLog = new TunnelDiagnosticLog({ literalSecretMasker: staggeredMasker });
+    const staggeredEof = staggeredEofLog.createStreamCollector();
+    staggeredEof.push("alpha\nbravo\n");
+    expect(staggeredEofLog.format()).toBe("[REDACTED:ENV]");
+    staggeredEof.flush();
+    expect(staggeredEofLog.format()).toBe("[REDACTED:ENV]");
+
+    const staggeredQuoteLog = new TunnelDiagnosticLog({ literalSecretMasker: staggeredMasker });
+    staggeredQuoteLog
+      .createStreamCollector()
+      .push('PASSWORD="alpha\nbravo\ncharlie\nstill_in_quote"\nstatus: ok\n');
+    const staggeredQuoteOut = staggeredQuoteLog.format();
+    expect(staggeredQuoteOut).not.toContain("alpha");
+    expect(staggeredQuoteOut).not.toContain("bravo");
+    expect(staggeredQuoteOut).not.toContain("charlie");
+    expect(staggeredQuoteOut).not.toContain("still_in_quote");
+    expect(staggeredQuoteOut).toContain("status: ok");
+
+    // 6. Long chained overlapping multiline secrets stay strictly O(N) bounded without suppressing subsequent lines.
+    const chainMasker = new EnvLiteralMasker(["alpha\nbravo", "bravo\nalpha"]);
+    const chainLog = new TunnelDiagnosticLog({ literalSecretMasker: chainMasker });
+    const chainCollector = chainLog.createStreamCollector();
+    const chainStart = Date.now();
+    chainCollector.push(`${"alpha\nbravo\n".repeat(2_000)}status: ok\n`);
+    expect(Date.now() - chainStart).toBeLessThan(2_000);
+    expect(chainLog.format()).toBe("[REDACTED:ENV]\nstatus: ok");
+
+    // 7. Long (>512 char) direct-fallback hold prefixes still match 3-line nested secrets cleanly.
+    const longLine = "x".repeat(600);
+    const longNestedMasker = new EnvLiteralMasker([
+      `${longLine}\nbravo`,
+      `${longLine}\nbravo\ncharlie`,
+    ]);
+    const longNestedLog = new TunnelDiagnosticLog({ literalSecretMasker: longNestedMasker });
+    longNestedLog.createStreamCollector().push(`${longLine}\nbravo\ncharlie\n`);
+    expect(longNestedLog.format()).toBe("[REDACTED:ENV]");
+  });
 });

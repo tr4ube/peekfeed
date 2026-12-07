@@ -1463,6 +1463,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
               processText(flushed);
               if (settled || discoveredUrl !== undefined) return;
             }
+            streamDiagnostics.flush();
             if (pendingUrl) {
               finishSuccess(pendingUrl);
             }

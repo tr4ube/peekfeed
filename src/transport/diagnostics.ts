@@ -77,9 +77,23 @@ interface TextEdit {
   replacement: string;
 }
 
+const HOLD_TRIE_LEAF_EDGE = -1;
+const HOLD_TRIE_MULTI_EDGE = -2;
+const MAX_HOLD_TRIE_PREFIX_LENGTH = 512;
+const MAX_HOLD_TRIE_NODES = 32_768;
+
+interface HoldPrefixMatcher {
+  /**
+   * Returns the length of the longest proper multiline literal prefix matching the end of
+   * `lines.join("\n") + "\n"`, or 0 if none matches.
+   */
+  findLongestSuffixLength(lines: readonly string[], totalChars: number): number;
+}
+
 interface MultilineLiteralMatcher {
   spanMatcher: EnvLiteralMasker;
-  holdPrefixes: readonly string[];
+  holdPrefixMatcher: HoldPrefixMatcher;
+  hasSingleLineTrailingNewlineLiteral: boolean;
   maxLiteralChars: number;
 }
 
@@ -155,6 +169,174 @@ function extractMaskerLiterals(
   return Array.from(out).sort((a, b) => b.length - a.length);
 }
 
+function buildHoldPrefixMatcher(holdPrefixes: readonly string[]): HoldPrefixMatcher {
+  if (holdPrefixes.length === 0) {
+    return {
+      findLongestSuffixLength: () => 0,
+    };
+  }
+
+  // Sort ascending by length so short prefixes pack tightly into the bounded reverse trie first.
+  const sortedAsc = [...holdPrefixes].sort((a, b) => a.length - b.length);
+  const singleCode: number[] = [HOLD_TRIE_LEAF_EDGE];
+  const singleChild: number[] = [0];
+  const multiChildren: Array<Map<number, number> | undefined> = [undefined];
+  const isTerminal: number[] = [0];
+  const directPrefixes: string[] = [];
+  let trieCount = 0;
+
+  const getBuildChild = (node: number, code: number): number => {
+    const sc = singleCode[node]!;
+    if (sc === code) {
+      return singleChild[node]!;
+    }
+    if (sc === HOLD_TRIE_MULTI_EDGE) {
+      return multiChildren[node]!.get(code) ?? -1;
+    }
+    return -1;
+  };
+
+  const addBuildChild = (node: number, code: number, next: number): void => {
+    const sc = singleCode[node]!;
+    if (sc === HOLD_TRIE_LEAF_EDGE) {
+      singleCode[node] = code;
+      singleChild[node] = next;
+    } else if (sc === HOLD_TRIE_MULTI_EDGE) {
+      multiChildren[node]!.set(code, next);
+    } else {
+      const map = new Map<number, number>();
+      map.set(sc, singleChild[node]!);
+      map.set(code, next);
+      singleCode[node] = HOLD_TRIE_MULTI_EDGE;
+      singleChild[node] = 0;
+      multiChildren[node] = map;
+    }
+  };
+
+  for (const prefix of sortedAsc) {
+    if (
+      prefix.length > MAX_HOLD_TRIE_PREFIX_LENGTH ||
+      singleCode.length + prefix.length > MAX_HOLD_TRIE_NODES
+    ) {
+      directPrefixes.push(prefix);
+      continue;
+    }
+    trieCount += 1;
+    let node = 0;
+    for (let i = prefix.length - 1; i >= 0; i -= 1) {
+      const code = prefix.charCodeAt(i);
+      let next = getBuildChild(node, code);
+      if (next === -1) {
+        next = singleCode.length;
+        addBuildChild(node, code, next);
+        singleCode.push(HOLD_TRIE_LEAF_EDGE);
+        singleChild.push(0);
+        multiChildren.push(undefined);
+        isTerminal.push(0);
+      }
+      node = next;
+    }
+    isTerminal[node] = 1;
+  }
+
+  // Sort overflow direct prefixes descending by length so the first `endsWith` match wins.
+  directPrefixes.sort((a, b) => b.length - a.length);
+  const minDirectLen =
+    directPrefixes.length > 0
+      ? directPrefixes[directPrefixes.length - 1]!.length
+      : Number.POSITIVE_INFINITY;
+  const maxDirectLen = directPrefixes.length > 0 ? directPrefixes[0]!.length : 0;
+
+  const hasTrie = trieCount > 0;
+  const flatCode = hasTrie ? new Int32Array(singleCode) : new Int32Array(0);
+  const flatChild = hasTrie ? new Int32Array(singleChild) : new Int32Array(0);
+  const flatTerminal = hasTrie ? new Uint8Array(isTerminal) : new Uint8Array(0);
+
+  const getChild = (node: number, code: number): number => {
+    const sc = flatCode[node]!;
+    if (sc === code) {
+      return flatChild[node]!;
+    }
+    if (sc === HOLD_TRIE_MULTI_EDGE) {
+      return multiChildren[node]!.get(code) ?? -1;
+    }
+    return -1;
+  };
+
+  return {
+    findLongestSuffixLength(lines: readonly string[], totalChars: number): number {
+      let best = 0;
+      if (hasTrie && totalChars > 0) {
+        // Walk backwards over the virtual string `lines.join("\n") + "\n"` starting at its final `\n`.
+        let next = getChild(0, 10);
+        if (next !== -1) {
+          let node = next;
+          let walked = 1;
+          if (flatTerminal[node] === 1) {
+            best = 1;
+          }
+          outer: for (let lineIdx = lines.length - 1; lineIdx >= 0; lineIdx -= 1) {
+            const line = lines[lineIdx]!;
+            for (let charIdx = line.length - 1; charIdx >= 0; charIdx -= 1) {
+              next = getChild(node, line.charCodeAt(charIdx));
+              if (next === -1) {
+                break outer;
+              }
+              node = next;
+              walked += 1;
+              if (flatTerminal[node] === 1) {
+                best = walked;
+              }
+            }
+            if (lineIdx > 0) {
+              next = getChild(node, 10);
+              if (next === -1) {
+                break outer;
+              }
+              node = next;
+              walked += 1;
+              if (flatTerminal[node] === 1) {
+                best = walked;
+              }
+            }
+          }
+        }
+      }
+
+      if (directPrefixes.length > 0 && totalChars >= minDirectLen && maxDirectLen > best) {
+        const tailParts: string[] = ["\n"];
+        let needed = Math.min(totalChars, maxDirectLen) - 1;
+        for (let lineIdx = lines.length - 1; lineIdx >= 0 && needed > 0; lineIdx -= 1) {
+          const line = lines[lineIdx]!;
+          if (line.length >= needed) {
+            tailParts.push(line.slice(line.length - needed));
+            needed = 0;
+          } else {
+            tailParts.push(line);
+            needed -= line.length;
+            if (lineIdx > 0 && needed > 0) {
+              tailParts.push("\n");
+              needed -= 1;
+            }
+          }
+        }
+        const tail = tailParts.reverse().join("");
+        for (const prefix of directPrefixes) {
+          if (prefix.length <= best) {
+            break;
+          }
+          if (tail.endsWith(prefix)) {
+            best = prefix.length;
+            break;
+          }
+        }
+      }
+
+      return best;
+    },
+  };
+}
+
 function buildMultilineLiteralMatcher(
   allLiterals: readonly string[] | null,
 ): MultilineLiteralMatcher | null {
@@ -167,11 +349,15 @@ function buildMultilineLiteralMatcher(
   }
   const holdPrefixSet = new Set<string>();
   let maxLiteralChars = 0;
+  let hasSingleLineTrailingNewlineLiteral = false;
   for (const lit of multilineLiterals) {
     if (lit.length > maxLiteralChars) {
       maxLiteralChars = lit.length;
     }
     let idx = lit.indexOf("\n");
+    if (idx === lit.length - 1) {
+      hasSingleLineTrailingNewlineLiteral = true;
+    }
     while (idx !== -1) {
       // Only hold proper line-terminated prefixes (not the full literal ending in `\n`
       // and not pure-newline prefixes that would hold every ordinary line).
@@ -186,7 +372,8 @@ function buildMultilineLiteralMatcher(
   }
   return {
     spanMatcher: EnvLiteralMasker.fromExactLiterals(multilineLiterals),
-    holdPrefixes: Array.from(holdPrefixSet),
+    holdPrefixMatcher: buildHoldPrefixMatcher(Array.from(holdPrefixSet)),
+    hasSingleLineTrailingNewlineLiteral,
     maxLiteralChars,
   };
 }
@@ -318,6 +505,7 @@ function applySpansReplacement(
 
 export interface TunnelStreamDiagnosticCollector {
   push(text: string): void;
+  flush(): void;
 }
 
 function isAlreadyRedactedToken(value: string): boolean {
@@ -2545,10 +2733,43 @@ function boundRedactedLine(line: string, maxLineChars: number): string {
   return `${cut}${suffix}`;
 }
 
-interface HeldLineEntry {
-  clean: string;
-  origLines: string[];
-  multilineMasked: boolean;
+interface StructuralState {
+  inPrivateKeyBlock: boolean;
+  pendingUnclosedQuote: QuoteDelimiter | null;
+  pendingSecretContinuation: SecretContinuationIndent | null;
+  pendingArraySecretValue: boolean;
+  inArrayBlockComment: boolean;
+}
+
+interface ActiveCrossingMatch {
+  /** Single-line masked prefix strictly before the active crossing `[REDACTED:ENV]` span. */
+  leadingText: string;
+  /** Number of leading chars of the remaining `heldLines` joined text already covered by the active span. */
+  coveredChars: number;
+  /** Structural state captured BEFORE the first original line merged into this output line. */
+  preState: StructuralState;
+  /** Structural state after replaying all original lines already compacted out of `heldLines`. */
+  replayedState: StructuralState;
+}
+
+function mergeWithActiveMatch(
+  rawMatches: readonly TextSpan[],
+  activeMatch: ActiveCrossingMatch | null,
+): TextSpan[] {
+  if (activeMatch === null) {
+    return rawMatches as TextSpan[];
+  }
+  const merged: TextSpan[] = [{ start: 0, end: activeMatch.coveredChars }];
+  for (const m of rawMatches) {
+    if (m.start <= merged[0]!.end) {
+      if (m.end > merged[0]!.end) {
+        merged[0]!.end = m.end;
+      }
+    } else {
+      merged.push(m);
+    }
+  }
+  return merged;
 }
 
 /**
@@ -2567,6 +2788,7 @@ export class TunnelDiagnosticLog {
   private readonly hasOpaqueLiteralMasker: boolean;
   private readonly multilineMatcher: MultilineLiteralMatcher | null;
   private readonly redactedLines: string[] = [];
+  private readonly previewHeldLinesFns: Array<() => string[]> = [];
   private totalChars = 0;
 
   constructor(options: TunnelDiagnosticLogOptions = {}) {
@@ -2599,16 +2821,37 @@ export class TunnelDiagnosticLog {
     let pendingSecretContinuation: SecretContinuationIndent | null = null;
     let pendingArraySecretValue = false;
     let inArrayBlockComment = false;
-    let heldLines: HeldLineEntry[] = [];
+    let heldLines: string[] = [];
     let heldChars = 0;
+    let activeMatch: ActiveCrossingMatch | null = null;
     const maxHeldChars = this.multilineMatcher
       ? Math.max(this.maxPendingLineChars, this.multilineMatcher.maxLiteralChars * 2)
       : 0;
+    const defaultSink = (line: string) => {
+      this.appendRedactedLine(line);
+    };
+
+    const snapshotState = (): StructuralState => ({
+      inPrivateKeyBlock,
+      pendingUnclosedQuote,
+      pendingSecretContinuation,
+      pendingArraySecretValue,
+      inArrayBlockComment,
+    });
+
+    const restoreState = (state: StructuralState): void => {
+      inPrivateKeyBlock = state.inPrivateKeyBlock;
+      pendingUnclosedQuote = state.pendingUnclosedQuote;
+      pendingSecretContinuation = state.pendingSecretContinuation;
+      pendingArraySecretValue = state.pendingArraySecretValue;
+      inArrayBlockComment = state.inArrayBlockComment;
+    };
 
     const suppressOversizedStream = () => {
       pendingLine = "";
       heldLines = [];
       heldChars = 0;
+      activeMatch = null;
       streamSuppressed = true;
       inPrivateKeyBlock = false;
       pendingUnclosedQuote = null;
@@ -2618,7 +2861,7 @@ export class TunnelDiagnosticLog {
       this.appendRedactedLine(TRUNCATED_OVERSIZED_STREAM);
     };
 
-    const commitCompleteLine = (cleanLine: string, emit: boolean) => {
+    const commitCompleteLine = (cleanLine: string, emitSink: ((line: string) => void) | null) => {
       const isBlank = cleanLine.trim().length === 0;
       const lineIndent = isBlank ? 0 : measureLeadingIndent(cleanLine);
 
@@ -2671,16 +2914,16 @@ export class TunnelDiagnosticLog {
               pendingUnclosedQuote = null;
             }
             inPrivateKeyBlock = true;
-            if (emit) {
-              this.appendRedactedLine("[REDACTED:PRIVATE_KEY]");
+            if (emitSink) {
+              emitSink("[REDACTED:PRIVATE_KEY]");
             }
             return;
           }
         }
         const quoteScan = scanUnclosedQuoteContinuation(cleanLine, pendingUnclosedQuote);
         if (!quoteScan.closed) {
-          if (emit) {
-            this.appendRedactedLine("[REDACTED:SECRET]");
+          if (emitSink) {
+            emitSink("[REDACTED:SECRET]");
           }
           return;
         }
@@ -2706,10 +2949,8 @@ export class TunnelDiagnosticLog {
             pendingArraySecretValue = true;
             inArrayBlockComment = scrubbedSibling.inArrayBlockComment;
           }
-          if (emit) {
-            this.appendRedactedLine(
-              `[REDACTED:SECRET]${siblingMatch[1]!}${scrubbedSibling.text.trimEnd()}`,
-            );
+          if (emitSink) {
+            emitSink(`[REDACTED:SECRET]${siblingMatch[1]!}${scrubbedSibling.text.trimEnd()}`);
           }
           return;
         }
@@ -2725,8 +2966,8 @@ export class TunnelDiagnosticLog {
             pendingUnclosedQuote = scrubbedTail.unclosedQuote;
           }
         }
-        if (emit) {
-          this.appendRedactedLine("[REDACTED:SECRET]");
+        if (emitSink) {
+          emitSink("[REDACTED:SECRET]");
         }
         return;
       }
@@ -2743,8 +2984,8 @@ export class TunnelDiagnosticLog {
           pendingArraySecretValue = false;
           inArrayBlockComment = false;
           if (pendingSecretContinuation !== null) {
-            if (emit) {
-              this.appendRedactedLine("[REDACTED:PRIVATE_KEY]");
+            if (emitSink) {
+              emitSink("[REDACTED:PRIVATE_KEY]");
             }
           } else {
             const beforeBegin = afterSingleLineScrub.slice(0, remainingBegin.index);
@@ -2760,9 +3001,9 @@ export class TunnelDiagnosticLog {
             if (scrubbedPrefixResult?.unclosedQuote) {
               pendingUnclosedQuote = scrubbedPrefixResult.unclosedQuote;
             }
-            if (emit) {
+            if (emitSink) {
               const scrubbedPrefix = scrubbedPrefixResult ? scrubbedPrefixResult.text : "";
-              this.appendRedactedLine(`${scrubbedPrefix}[REDACTED:PRIVATE_KEY]`);
+              emitSink(`${scrubbedPrefix}[REDACTED:PRIVATE_KEY]`);
             }
           }
           return;
@@ -2776,8 +3017,8 @@ export class TunnelDiagnosticLog {
         if (isBlank) {
           return;
         }
-        if (emit) {
-          this.appendRedactedLine("[REDACTED:SECRET]");
+        if (emitSink) {
+          emitSink("[REDACTED:SECRET]");
         }
         return;
       }
@@ -2788,7 +3029,7 @@ export class TunnelDiagnosticLog {
         pendingArraySecretValue = arrayStep.keepPending;
         inArrayBlockComment = arrayStep.inBlockComment;
         if (arrayStep.keepPending) {
-          if (emit) {
+          if (emitSink) {
             const scrubbedComment = scrubDiagnosticLine(
               workingLine,
               this.workspaceRoot,
@@ -2797,7 +3038,7 @@ export class TunnelDiagnosticLog {
               this.hasOpaqueLiteralMasker,
             ).text.trimEnd();
             if (scrubbedComment.length > 0) {
-              this.appendRedactedLine(scrubbedComment);
+              emitSink(scrubbedComment);
             }
           }
           return;
@@ -2829,174 +3070,388 @@ export class TunnelDiagnosticLog {
         pendingArraySecretValue = true;
         inArrayBlockComment = scrubbedResult.inArrayBlockComment;
       }
-      if (!emit) {
+      if (!emitSink) {
         return;
       }
       const scrubbed = scrubbedResult.text.trimEnd();
       if (scrubbed.length === 0) {
         return;
       }
-      this.appendRedactedLine(scrubbed);
+      emitSink(scrubbed);
     };
 
-    const commitHeldEntry = (entry: HeldLineEntry) => {
-      if (!entry.multilineMasked && entry.origLines.length === 1) {
-        commitCompleteLine(entry.clean, true);
+    const commitLinesSlice = (
+      lines: readonly string[],
+      lineEnds: readonly number[],
+      sliceWithNl: string,
+      spans: readonly TextSpan[],
+      leadingMatch: ActiveCrossingMatch | null,
+      emitSink: (line: string) => void,
+    ) => {
+      if (lines.length === 0) {
         return;
       }
-      // Snapshot structural state before emitting the multiline-masked line, then replay the
-      // original lines without emission so cross-line structural continuations (quotes, YAML
-      // blocks, PEM blocks, CLI arrays) stay faithful to the original output.
-      const savedPem = inPrivateKeyBlock;
-      const savedQuote = pendingUnclosedQuote;
-      const savedCont = pendingSecretContinuation;
-      const savedArr = pendingArraySecretValue;
-      const savedArrComment = inArrayBlockComment;
+      if (spans.length === 0 && leadingMatch === null) {
+        for (const line of lines) {
+          commitCompleteLine(line, emitSink);
+        }
+        return;
+      }
 
-      commitCompleteLine(entry.clean, true);
+      let replaced: string;
+      if (leadingMatch !== null) {
+        // `spans[0]` starts at 0 and represents the continuation of `leadingMatch`.
+        let out = `${leadingMatch.leadingText}[REDACTED:ENV]`;
+        let pos = spans[0]!.end;
+        for (let i = 1; i < spans.length; i += 1) {
+          const s = spans[i]!;
+          out += `${sliceWithNl.slice(pos, s.start)}[REDACTED:ENV]`;
+          pos = s.end;
+        }
+        replaced = out + sliceWithNl.slice(pos);
+      } else {
+        replaced = applySpansReplacement(sliceWithNl, spans, "[REDACTED:ENV]");
+      }
 
-      inPrivateKeyBlock = savedPem;
-      pendingUnclosedQuote = savedQuote;
-      pendingSecretContinuation = savedCont;
-      pendingArraySecretValue = savedArr;
-      inArrayBlockComment = savedArrComment;
-      for (const origLine of entry.origLines) {
-        commitCompleteLine(origLine, false);
+      const finalNlIdx = sliceWithNl.length - 1;
+      const lastSpan = spans.length > 0 ? spans[spans.length - 1]! : null;
+      const finalNlConsumed =
+        lastSpan !== null && lastSpan.start <= finalNlIdx && finalNlIdx < lastSpan.end;
+      if (!finalNlConsumed && replaced.endsWith("\n")) {
+        replaced = replaced.slice(0, -1);
+      }
+      const replacedLines = replaced.split("\n");
+
+      const consumedBreak = new Array<boolean>(Math.max(0, lines.length - 1)).fill(false);
+      let sIdx = 0;
+      for (let k = 0; k < lines.length - 1; k += 1) {
+        const nlPos = lineEnds[k]!;
+        while (sIdx < spans.length && spans[sIdx]!.end <= nlPos) {
+          sIdx += 1;
+        }
+        if (sIdx < spans.length && spans[sIdx]!.start <= nlPos && nlPos < spans[sIdx]!.end) {
+          consumedBreak[k] = true;
+        }
+      }
+
+      const groups: number[][] = [];
+      let currGroup: number[] = [0];
+      for (let k = 0; k < lines.length - 1; k += 1) {
+        if (consumedBreak[k]) {
+          currGroup.push(k + 1);
+        } else {
+          groups.push(currGroup);
+          currGroup = [k + 1];
+        }
+      }
+      groups.push(currGroup);
+
+      for (let g = 0; g < groups.length; g += 1) {
+        const idxs = groups[g]!;
+        const newClean = replacedLines[g] ?? "";
+        if (g === 0 && leadingMatch !== null) {
+          // Emit the merged line with the structural state from before the crossing match began,
+          // then advance from the compacted replay state across the remaining original lines.
+          restoreState(leadingMatch.preState);
+          commitCompleteLine(newClean, emitSink);
+          restoreState(leadingMatch.replayedState);
+          for (const idx of idxs) {
+            commitCompleteLine(lines[idx]!, null);
+          }
+          continue;
+        }
+        if (idxs.length === 1 && newClean === lines[idxs[0]!]!) {
+          commitCompleteLine(newClean, emitSink);
+          continue;
+        }
+        // Snapshot structural state before emitting the multiline-masked line, then replay the
+        // original lines without emission so cross-line structural continuations (quotes, YAML
+        // blocks, PEM blocks, CLI arrays) stay faithful to the original output.
+        const saved = snapshotState();
+        commitCompleteLine(newClean, emitSink);
+        restoreState(saved);
+        for (const idx of idxs) {
+          commitCompleteLine(lines[idx]!, null);
+        }
       }
     };
+
+    const computeLineBounds = (lines: readonly string[]): { starts: number[]; ends: number[] } => {
+      const starts = new Array<number>(lines.length);
+      const ends = new Array<number>(lines.length);
+      let cursor = 0;
+      for (let i = 0; i < lines.length; i += 1) {
+        starts[i] = cursor;
+        cursor += lines[i]!.length;
+        ends[i] = cursor;
+        cursor += 1;
+      }
+      return { starts, ends };
+    };
+
+    const resolveFullyCoveredHeldWindow = (): {
+      rawWithNl: string;
+      lineEnds: number[];
+      spans: TextSpan[];
+    } | null => {
+      const matcher = this.multilineMatcher;
+      if (!matcher || streamSuppressed || heldLines.length === 0) {
+        return null;
+      }
+      const rawWithNl = `${heldLines.join("\n")}\n`;
+      const longestHoldLen = matcher.holdPrefixMatcher.findLongestSuffixLength(
+        heldLines,
+        heldChars,
+      );
+      const earliestHoldPos = rawWithNl.length - longestHoldLen;
+      const rawMatches = matcher.spanMatcher.findSpans(rawWithNl, { mergeAdjacent: true });
+      const spans = mergeWithActiveMatch(rawMatches, activeMatch);
+      if (spans.length === 0) {
+        return null;
+      }
+      const lastSpan = spans[spans.length - 1]!;
+      // Only release held lines at flush/format when every character of the held multiline-secret
+      // prefix is already completely covered by a shorter complete multiline secret match.
+      // Unmatched partial prefixes stay withheld so truncated secrets never leak.
+      if (lastSpan.start > earliestHoldPos || lastSpan.end < rawWithNl.length - 1) {
+        return null;
+      }
+      const { ends } = computeLineBounds(heldLines);
+      return { rawWithNl, lineEnds: ends, spans };
+    };
+
+    const flushHeld = () => {
+      const resolved = resolveFullyCoveredHeldWindow();
+      if (!resolved) {
+        return;
+      }
+      const toFlush = heldLines;
+      const leadingMatch = activeMatch;
+      heldLines = [];
+      heldChars = 0;
+      activeMatch = null;
+      commitLinesSlice(
+        toFlush,
+        resolved.lineEnds,
+        resolved.rawWithNl,
+        resolved.spans,
+        leadingMatch,
+        defaultSink,
+      );
+    };
+
+    if (this.multilineMatcher !== null) {
+      this.previewHeldLinesFns.push(() => {
+        const resolved = resolveFullyCoveredHeldWindow();
+        if (!resolved) {
+          return [];
+        }
+        const saved = snapshotState();
+        const preview: string[] = [];
+        try {
+          commitLinesSlice(
+            heldLines,
+            resolved.lineEnds,
+            resolved.rawWithNl,
+            resolved.spans,
+            activeMatch,
+            (line) => preview.push(line),
+          );
+        } finally {
+          restoreState(saved);
+        }
+        return preview;
+      });
+    }
 
     const processCleanLine = (cleanLine: string) => {
       const matcher = this.multilineMatcher;
       if (!matcher) {
-        commitCompleteLine(cleanLine, true);
+        commitCompleteLine(cleanLine, defaultSink);
         return;
       }
 
-      heldLines.push({ clean: cleanLine, origLines: [cleanLine], multilineMasked: false });
+      heldLines.push(cleanLine);
       heldChars += cleanLine.length + 1;
-      if (heldChars > maxHeldChars) {
-        suppressOversizedStream();
-        return;
-      }
 
-      // 1. Replace any complete multiline literal matches across held lines before retention.
-      const lineStarts: number[] = [];
-      const lineEnds: number[] = [];
-      let cursor = 0;
-      for (const entry of heldLines) {
-        lineStarts.push(cursor);
-        cursor += entry.clean.length;
-        lineEnds.push(cursor);
-        cursor += 1; // "\n"
-      }
-      const withTrailingNl = `${heldLines.map((e) => e.clean).join("\n")}\n`;
-      const matches = matcher.spanMatcher.findSpans(withTrailingNl, { mergeAdjacent: true });
+      // 1. Check against the UNREDACTED held lines whether the trailing suffix still matches any
+      // known multiline literal prefix before replacing completed shorter matches, so shorter
+      // matches (e.g. `alpha\nbravo`) never destroy the prefix of longer ones (`alpha\nbravo\ncharlie`).
+      const longestHoldLen = matcher.holdPrefixMatcher.findLongestSuffixLength(
+        heldLines,
+        heldChars,
+      );
+      const earliestHoldPos = heldChars - longestHoldLen;
 
-      if (matches.length > 0) {
-        const finalNlIdx = withTrailingNl.length - 1;
-        let finalNlConsumed = false;
-        const consumedBreak = new Array<boolean>(Math.max(0, heldLines.length - 1)).fill(false);
-
-        for (const m of matches) {
-          if (m.start <= finalNlIdx && finalNlIdx < m.end) {
-            finalNlConsumed = true;
-          }
-          for (let k = 0; k < heldLines.length - 1; k += 1) {
-            const nlPos = lineEnds[k]!;
-            if (m.start <= nlPos && nlPos < m.end) {
-              consumedBreak[k] = true;
-            }
-          }
+      if (longestHoldLen === 0) {
+        // Nothing at the end of `heldLines` can extend into a future multiline literal: flush all.
+        if (
+          heldLines.length === 1 &&
+          activeMatch === null &&
+          !matcher.hasSingleLineTrailingNewlineLiteral
+        ) {
+          const onlyLine = heldLines[0]!;
+          heldLines = [];
+          heldChars = 0;
+          commitCompleteLine(onlyLine, defaultSink);
+          return;
         }
-
-        const groups: number[][] = [];
-        let currGroup: number[] = [0];
-        for (let k = 0; k < heldLines.length - 1; k += 1) {
-          if (consumedBreak[k]) {
-            currGroup.push(k + 1);
-          } else {
-            groups.push(currGroup);
-            currGroup = [k + 1];
-          }
-        }
-        groups.push(currGroup);
-
-        let replaced = applySpansReplacement(withTrailingNl, matches, "[REDACTED:ENV]");
-        if (!finalNlConsumed && replaced.endsWith("\n")) {
-          replaced = replaced.slice(0, -1);
-        }
-        const replacedLines = replaced.split("\n");
-        const rebuilt: HeldLineEntry[] = [];
-        for (let g = 0; g < groups.length; g += 1) {
-          const idxs = groups[g]!;
-          const origLines: string[] = [];
-          let anyMasked = idxs.length > 1;
-          for (const idx of idxs) {
-            const entry = heldLines[idx]!;
-            for (const ol of entry.origLines) {
-              origLines.push(ol);
-            }
-            if (entry.multilineMasked) {
-              anyMasked = true;
-            }
-          }
-          const newClean = replacedLines[g] ?? "";
-          if (!anyMasked && idxs.length === 1 && newClean !== heldLines[idxs[0]!]!.clean) {
-            anyMasked = true;
-          }
-          rebuilt.push({ clean: newClean, origLines, multilineMasked: anyMasked });
-        }
-        heldLines = rebuilt;
-      }
-
-      // 2. Flush every leading line that cannot participate in a future multiline literal match;
-      // hold only the minimal trailing suffix matching a known multiline literal prefix.
-      const nextStarts: number[] = [];
-      let nextCursor = 0;
-      for (const entry of heldLines) {
-        nextStarts.push(nextCursor);
-        nextCursor += entry.clean.length + 1;
-      }
-      const nextWithNl = `${heldLines.map((e) => e.clean).join("\n")}\n`;
-      let earliestHoldPos = nextWithNl.length;
-      for (const prefix of matcher.holdPrefixes) {
-        if (nextWithNl.endsWith(prefix)) {
-          const startPos = nextWithNl.length - prefix.length;
-          if (startPos < earliestHoldPos) {
-            earliestHoldPos = startPos;
-          }
-        }
-      }
-
-      if (earliestHoldPos === nextWithNl.length) {
         const toFlush = heldLines;
+        const leadingMatch = activeMatch;
         heldLines = [];
         heldChars = 0;
-        for (const entry of toFlush) {
-          commitHeldEntry(entry);
-        }
+        activeMatch = null;
+        const { ends } = computeLineBounds(toFlush);
+        const rawWithNl = `${toFlush.join("\n")}\n`;
+        const rawMatches = matcher.spanMatcher.findSpans(rawWithNl, { mergeAdjacent: true });
+        const spans = mergeWithActiveMatch(rawMatches, leadingMatch);
+        commitLinesSlice(toFlush, ends, rawWithNl, spans, leadingMatch, defaultSink);
         return;
       }
 
+      const { starts: lineStarts, ends: lineEnds } = computeLineBounds(heldLines);
       let holdFromIdx = heldLines.length - 1;
       for (let k = heldLines.length - 1; k >= 0; k -= 1) {
-        if (nextStarts[k]! <= earliestHoldPos) {
+        if (lineStarts[k]! <= earliestHoldPos) {
           holdFromIdx = k;
           break;
         }
       }
 
-      if (holdFromIdx > 0) {
-        const toFlush = heldLines.slice(0, holdFromIdx);
-        heldLines = heldLines.slice(holdFromIdx);
-        for (const entry of toFlush) {
-          commitHeldEntry(entry);
+      if (holdFromIdx === 0) {
+        if ((activeMatch ? activeMatch.leadingText.length : 0) + heldChars > maxHeldChars) {
+          suppressOversizedStream();
         }
+        return;
+      }
+
+      // 2. Lines `0 .. holdFromIdx - 1` cannot start any future multiline literal match. Resolve
+      // completed multiline matches across the unredacted window, commit lines strictly before any
+      // match bridging `splitPos`, and compact any bridging match into O(1) crossing state while
+      // keeping `heldLines[holdFromIdx..]` unredacted for future longer matches.
+      const splitPos = lineStarts[holdFromIdx]!;
+      const rawWithNl = `${heldLines.join("\n")}\n`;
+      const rawMatches = matcher.spanMatcher.findSpans(rawWithNl, { mergeAdjacent: true });
+      const spans = mergeWithActiveMatch(rawMatches, activeMatch);
+
+      let crossingIdx = -1;
+      let beforeSplitSpanCount = 0;
+      for (let i = 0; i < spans.length; i += 1) {
+        const s = spans[i]!;
+        if (s.start >= splitPos) {
+          break;
+        }
+        if (s.end >= splitPos) {
+          crossingIdx = i;
+          break;
+        }
+        beforeSplitSpanCount = i + 1;
+      }
+
+      if (crossingIdx === -1) {
+        const toFlush = heldLines.slice(0, holdFromIdx);
+        const leadingMatch = activeMatch;
+        activeMatch = null;
+        heldLines = heldLines.slice(holdFromIdx);
+        commitLinesSlice(
+          toFlush,
+          lineEnds.slice(0, holdFromIdx),
+          rawWithNl.slice(0, splitPos),
+          spans.slice(0, beforeSplitSpanCount),
+          leadingMatch,
+          defaultSink,
+        );
+      } else {
+        const crossingSpan = spans[crossingIdx]!;
+        let groupStartIdx = holdFromIdx - 1;
+        while (groupStartIdx > 0 && lineStarts[groupStartIdx]! > crossingSpan.start) {
+          groupStartIdx -= 1;
+        }
+        for (let i = crossingIdx - 1; i >= 0; i -= 1) {
+          if (groupStartIdx === 0) {
+            break;
+          }
+          const prev = spans[i]!;
+          if (prev.end < lineStarts[groupStartIdx]!) {
+            break;
+          }
+          while (groupStartIdx > 0 && lineStarts[groupStartIdx]! > prev.start) {
+            groupStartIdx -= 1;
+          }
+        }
+
+        if (groupStartIdx > 0) {
+          const groupBase = lineStarts[groupStartIdx]!;
+          let beforeGroupSpanCount = 0;
+          for (let i = 0; i < crossingIdx; i += 1) {
+            if (spans[i]!.start >= groupBase) {
+              break;
+            }
+            beforeGroupSpanCount = i + 1;
+          }
+          const toFlush = heldLines.slice(0, groupStartIdx);
+          const leadingMatch = activeMatch;
+          activeMatch = null;
+          commitLinesSlice(
+            toFlush,
+            lineEnds.slice(0, groupStartIdx),
+            rawWithNl.slice(0, groupBase),
+            spans.slice(0, beforeGroupSpanCount),
+            leadingMatch,
+            defaultSink,
+          );
+        }
+
+        const groupBase = lineStarts[groupStartIdx]!;
+        const inheritingActive = groupStartIdx === 0 && activeMatch !== null;
+        const newPreState = inheritingActive ? activeMatch!.preState : snapshotState();
+
+        let newLeadingText: string;
+        if (inheritingActive && crossingIdx === 0) {
+          newLeadingText = activeMatch!.leadingText;
+        } else {
+          let out = "";
+          let pos = groupBase;
+          let sIdx = 0;
+          while (sIdx < crossingIdx && spans[sIdx]!.start < groupBase) {
+            sIdx += 1;
+          }
+          if (inheritingActive && sIdx === 0 && sIdx < crossingIdx) {
+            out = `${activeMatch!.leadingText}[REDACTED:ENV]`;
+            pos = spans[0]!.end;
+            sIdx = 1;
+          }
+          for (let i = sIdx; i < crossingIdx; i += 1) {
+            const s = spans[i]!;
+            out += `${rawWithNl.slice(pos, s.start)}[REDACTED:ENV]`;
+            pos = s.end;
+          }
+          newLeadingText = out + rawWithNl.slice(pos, crossingSpan.start);
+        }
+
+        if (inheritingActive) {
+          restoreState(activeMatch!.replayedState);
+        }
+        for (let i = groupStartIdx; i < holdFromIdx; i += 1) {
+          commitCompleteLine(heldLines[i]!, null);
+        }
+        const newReplayedState = snapshotState();
+
+        activeMatch = {
+          leadingText: newLeadingText,
+          coveredChars: crossingSpan.end - splitPos,
+          preState: newPreState,
+          replayedState: newReplayedState,
+        };
+        heldLines = heldLines.slice(holdFromIdx);
       }
 
       heldChars = 0;
-      for (const entry of heldLines) {
-        heldChars += entry.clean.length + 1;
+      for (const line of heldLines) {
+        heldChars += line.length + 1;
+      }
+      if ((activeMatch ? activeMatch.leadingText.length : 0) + heldChars > maxHeldChars) {
+        suppressOversizedStream();
       }
     };
 
@@ -3027,6 +3482,9 @@ export class TunnelDiagnosticLog {
           pos = nlIdx + 1;
         }
       },
+      flush: () => {
+        flushHeld();
+      },
     };
   }
 
@@ -3043,6 +3501,30 @@ export class TunnelDiagnosticLog {
   }
 
   format(): string {
-    return this.redactedLines.join("\n").trim();
+    if (this.previewHeldLinesFns.length === 0) {
+      return this.redactedLines.join("\n").trim();
+    }
+    const previewLines: string[] = [];
+    for (const getPreview of this.previewHeldLinesFns) {
+      for (const line of getPreview()) {
+        previewLines.push(line);
+      }
+    }
+    if (previewLines.length === 0) {
+      return this.redactedLines.join("\n").trim();
+    }
+    const combined = [...this.redactedLines];
+    let total = this.totalChars;
+    for (const line of previewLines) {
+      const bounded = boundRedactedLine(line, this.maxLineChars);
+      const addedChars = bounded.length + (combined.length > 0 ? 1 : 0);
+      combined.push(bounded);
+      total += addedChars;
+      while (combined.length > 1 && total > this.maxTotalChars) {
+        const removed = combined.shift()!;
+        total -= removed.length + 1;
+      }
+    }
+    return combined.join("\n").trim();
   }
 }
