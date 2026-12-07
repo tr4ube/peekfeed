@@ -182,7 +182,7 @@ beforeEach(() => {
   otherWorkspaceDir = join(root, "repo-beta");
   claudeDir = join(root, "claude-projects");
   codexDir = join(root, "codex-sessions");
-  mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+  mkdirSync(join(workspaceDir, ".git"), { recursive: true, mode: 0o755 });
   mkdirSync(join(workspaceDir, "sub"), { recursive: true });
   mkdirSync(join(otherWorkspaceDir, ".git"), { recursive: true });
 });
@@ -908,7 +908,7 @@ describe("launcher shared history + live parser state", () => {
   test("from_now suppresses a crossing incomplete trailing record while preserving parser state, tracking, and drift containment", async () => {
     // Part 1: Timestamp-less Generic JSONL record written WITHOUT trailing '\n' before from_now start.
     const genericPath = join(workspaceDir, ".peekfeed", "crossing-generic.jsonl");
-    mkdirSync(dirname(genericPath), { recursive: true });
+    mkdirSync(dirname(genericPath), { mode: 0o700 });
     const preCutoffGenericMarker = "PRE_CUTOFF_CROSSING_GENERIC_6142";
     const liveGenericMarker = "LIVE_AFTER_CROSSING_GENERIC_6143";
     // Write WITHOUT '\n' so consumedOffset (0) < snapshotSize
@@ -8519,7 +8519,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
 
   test("Generic JSONL live stream pauses with workspace_drift on malformed non-array extraPaths (object or string)", async () => {
     const genericDir = join(workspaceDir, ".peekfeed");
-    mkdirSync(genericDir, { recursive: true });
+    mkdirSync(genericDir, { mode: 0o700 });
     for (const [label, extraPaths] of [
       ["object", { path: "/outside/secret.txt" }],
       ["string-outside", "/outside/secret.txt"],
@@ -14604,6 +14604,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
 
     // 2. End-to-end launcher: generic transcript with out-of-workspace attachment sourcePath triggers workspace_drift pause
     const genericDir = join(workspaceDir, ".peekfeed");
+    mkdirSync(genericDir, { mode: 0o700 });
     const genericPath = writeJsonl(
       join(genericDir, "stream.jsonl"),
       now,

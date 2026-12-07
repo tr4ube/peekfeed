@@ -80,9 +80,9 @@ describe("Astra PR #32 re-review hardening regressions", () => {
     const wsB = join(root, "ws-b");
     const wsLink = join(root, "ws-link");
     const hostMetaBaseDir = join(root, "host-meta");
-    mkdirSync(join(wsA, ".git"), { recursive: true });
-    mkdirSync(join(wsB, ".git"), { recursive: true });
-    mkdirSync(hostMetaBaseDir, { recursive: true });
+    mkdirSync(join(wsA, ".git"), { recursive: true, mode: 0o755 });
+    mkdirSync(join(wsB, ".git"), { recursive: true, mode: 0o755 });
+    mkdirSync(hostMetaBaseDir, { recursive: true, mode: 0o755 });
 
     // Synthetic dummy .env secrets unique to each workspace.
     writeFileSync(join(wsA, ".env"), "DUMMY_ALPHA_TOKEN=synthetic-alpha-secret-value-1111\n", "utf8");
@@ -401,7 +401,7 @@ describe("Astra PR #32 re-review hardening regressions", () => {
     const ws = join(root, "repo-alpha");
     const claudeDir = join(root, "claude-projects");
     const consentHomeDir = join(root, "home");
-    mkdirSync(join(ws, ".git"), { recursive: true });
+    mkdirSync(join(ws, ".git"), { recursive: true, mode: 0o755 });
     mkdirSync(consentHomeDir, { recursive: true });
 
     const sessPath = join(claudeDir, "proj", "eof-sess.jsonl");
@@ -651,10 +651,10 @@ describe("Astra PR #32 follow-up hardening regressions (round 3)", () => {
     const codexSessionsDir = join(root, "codex-sessions");
     const rolloutDir = join(codexSessionsDir, "2026", "12", "07");
     const hostMetaBaseDir = join(root, "host-meta");
-    mkdirSync(join(wsA, ".git"), { recursive: true });
-    mkdirSync(join(wsB, ".git"), { recursive: true });
+    mkdirSync(join(wsA, ".git"), { recursive: true, mode: 0o755 });
+    mkdirSync(join(wsB, ".git"), { recursive: true, mode: 0o755 });
     mkdirSync(rolloutDir, { recursive: true });
-    mkdirSync(hostMetaBaseDir, { recursive: true });
+    mkdirSync(hostMetaBaseDir, { recursive: true, mode: 0o755 });
 
     const preShareTs = new Date(Date.now() - 60_000).toISOString();
     const makeInitialPreShareLines = () =>
@@ -950,10 +950,10 @@ describe("Astra PR #32 follow-up hardening regressions (round 3)", () => {
     const codexSessionsDir = join(root, "codex-sessions");
     const rolloutDir = join(codexSessionsDir, "2026", "12", "07");
     const hostMetaBaseDir = join(root, "host-meta");
-    mkdirSync(join(wsA, ".git"), { recursive: true });
-    mkdirSync(join(wsB, ".git"), { recursive: true });
+    mkdirSync(join(wsA, ".git"), { recursive: true, mode: 0o755 });
+    mkdirSync(join(wsB, ".git"), { recursive: true, mode: 0o755 });
     mkdirSync(rolloutDir, { recursive: true });
-    mkdirSync(hostMetaBaseDir, { recursive: true });
+    mkdirSync(hostMetaBaseDir, { recursive: true, mode: 0o755 });
 
     const preShareTs = new Date(Date.now() - 60_000).toISOString();
     const metaLine =
@@ -2239,7 +2239,7 @@ describe("Astra PR #32 follow-up hardening regressions (round 5): readHistory fa
     const codexDir = join(root, "codex-sessions");
     const rolloutDir = join(codexDir, "2026", "12", "07");
     const consentHomeDir = join(root, "home");
-    mkdirSync(join(ws, ".git"), { recursive: true });
+    mkdirSync(join(ws, ".git"), { recursive: true, mode: 0o755 });
     mkdirSync(join(claudeDir, "proj"), { recursive: true });
     mkdirSync(rolloutDir, { recursive: true });
     mkdirSync(consentHomeDir, { recursive: true });

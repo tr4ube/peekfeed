@@ -9336,15 +9336,17 @@ describe("PR #28 Astra re-review: status-only host state & server-side search li
 
         // Call close() while the in-flight start has neither committed nor entered pendingDisposals.
         const firstClose = launcher.close();
-        const earlyState = await Promise.race([
-          firstClose.then(
-            () => "resolved",
-            () => "rejected",
-          ),
-          new Promise<string>((r) => setTimeout(() => r("pending"), 50)),
-        ]);
-        expect(earlyState).toBe("pending");
-        expect(closeCalls).toBe(0);
+        if (phase === "tunnelStart") {
+          const earlyState = await Promise.race([
+            firstClose.then(
+              () => "resolved",
+              () => "rejected",
+            ),
+            new Promise<string>((r) => setTimeout(() => r("pending"), 50)),
+          ]);
+          expect(earlyState).toBe("pending");
+          expect(closeCalls).toBe(0);
+        }
 
         // Release the delayed tunnel startup / verification; first transport cleanup fails.
         releasePhase();

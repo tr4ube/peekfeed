@@ -908,6 +908,21 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(multiWord.text).toContain("next_key: visible");
   });
 
+  test("scrubs PGP private key blocks and 4-dash SSH2 encrypted private keys without false-positiving signatures", () => {
+    const sample = [
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nSYNTHETIC_PGP_BODY\n-----END PGP PRIVATE KEY BLOCK-----",
+      "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nSYNTHETIC_SSH2_BODY\n---- END SSH2 ENCRYPTED PRIVATE KEY ----",
+      "-----BEGIN PGP SIGNATURE-----\nVISIBLE_SIGNATURE_LINE\n-----END PGP SIGNATURE-----",
+    ].join("\n");
+
+    const res = scrubSecretsAndPii(sample, { redactHighEntropy: false });
+    expect(res.text).not.toContain("SYNTHETIC_PGP_BODY");
+    expect(res.text).not.toContain("SYNTHETIC_SSH2_BODY");
+    expect(res.text).toContain("[REDACTED:PRIVATE_KEY]");
+    expect(res.text).toContain("VISIBLE_SIGNATURE_LINE");
+    expect(res.categories).toContain("private_key");
+  });
+
   test("redacts explicit YAML mapping keys (? key / : value) across block, flow, quoted, indented, and multiline forms", () => {
     const cases: Array<{ label: string; input: string; preserve?: string[] }> = [
       {

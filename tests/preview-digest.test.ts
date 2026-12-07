@@ -40,6 +40,7 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "peekfeed-preview-digest-"));
   workspaceDir = join(root, "repo-alpha");
   claudeDir = join(root, "claude-projects");
+  mkdirSync(workspaceDir, { mode: 0o755 });
   mkdirSync(join(workspaceDir, ".git"), { recursive: true });
 });
 
