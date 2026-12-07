@@ -11,7 +11,7 @@ import {
 } from "../core/model.ts";
 import { PathSourceBlocklist, type BlocklistOptions } from "./blocklist.ts";
 import { EnvLiteralMasker } from "./env-masker.ts";
-import { scrubLocalPaths, scrubSecretsAndPii } from "./scrubber.ts";
+import { scrubSecretsAndPii } from "./scrubber.ts";
 
 export interface RedactionPipelineOptions {
   envLiterals?: readonly string[];
@@ -403,7 +403,6 @@ export class RedactionPipeline {
             ? undefined
             : this.redactIdentifier(rawEvent.parentChildId, disclosure, acc);
         const safeParentEventId = this.redactIdentifier(rawEvent.parentEventId, disclosure, acc);
-
         const isTrackExpanded =
           disclosure.includeSubagentLogs ||
           (ctx.expandedSubagentIds?.has(rawEvent.childId) ?? false) ||

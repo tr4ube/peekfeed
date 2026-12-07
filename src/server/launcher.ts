@@ -2026,6 +2026,7 @@ export class PeekfeedLauncherServer {
             matched: true,
             pin: matched.candidate.pin,
             id: matched.candidate.session.id,
+            identityHash: matched.candidate.identityHash,
           });
           return;
         } catch (err) {

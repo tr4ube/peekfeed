@@ -177,6 +177,34 @@ function isLikelySecretHighEntropy(token: string): boolean {
   return shannonEntropy(token) >= 3.8;
 }
 
+export function scrubPii(input: string): ScrubResult {
+  if (!input) {
+    return { text: input, count: 0, categories: [] };
+  }
+
+  let text = input;
+  let count = 0;
+  const categories = new Set<RedactionCategory>();
+
+  text = text.replace(EMAIL_RE, () => {
+    count += 1;
+    categories.add("pii_email");
+    return "[REDACTED:EMAIL]";
+  });
+
+  text = text.replace(PHONE_RE, () => {
+    count += 1;
+    categories.add("pii_phone");
+    return "[REDACTED:PHONE]";
+  });
+
+  return {
+    text,
+    count,
+    categories: Array.from(categories),
+  };
+}
+
 export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): ScrubResult {
   if (!input) {
     return { text: input, count: 0, categories: [] };
@@ -272,15 +300,14 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
   }
 
   if (redactPii) {
-    text = text.replace(EMAIL_RE, () => {
-      record("pii_email");
-      return "[REDACTED:EMAIL]";
-    });
-
-    text = text.replace(PHONE_RE, () => {
-      record("pii_phone");
-      return "[REDACTED:PHONE]";
-    });
+    const pii = scrubPii(text);
+    text = pii.text;
+    if (pii.count > 0) {
+      count += pii.count;
+      for (const category of pii.categories) {
+        categories.add(category);
+      }
+    }
   }
 
   if (redactHighEntropy) {

@@ -331,10 +331,22 @@ function matchFenceOpen(line) {
 }
 
 function isFenceClose(line, fenceChar, fenceLen) {
-  var trimmed = line.replace(/^[ \t]{0,3}/, "").replace(/[ \t]+$/, "");
-  if (trimmed.length < fenceLen) return false;
-  for (var i = 0; i < trimmed.length; i += 1) {
-    if (trimmed.charAt(i) !== fenceChar) return false;
+  var len = line.length;
+  var start = 0;
+  while (start < len && start < 3) {
+    var ch = line.charCodeAt(start);
+    if (ch !== 32 && ch !== 9) break;
+    start += 1;
+  }
+  var end = len;
+  while (end > start) {
+    var ech = line.charCodeAt(end - 1);
+    if (ech !== 32 && ech !== 9) break;
+    end -= 1;
+  }
+  if (end - start < fenceLen) return false;
+  for (var i = start; i < end; i += 1) {
+    if (line.charAt(i) !== fenceChar) return false;
   }
   return true;
 }
@@ -344,10 +356,50 @@ function isHorizontalRule(line) {
 }
 
 function matchHeading(line) {
-  var m = /^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*$/.exec(line);
-  if (!m) return null;
-  var text = m[2].replace(/[ \t]+#+$/, "");
-  return { level: m[1].length, text: text };
+  var len = line.length;
+  var i = 0;
+  while (i < len && i < 3) {
+    var ch = line.charCodeAt(i);
+    if (ch !== 32 && ch !== 9) break;
+    i += 1;
+  }
+  var hashStart = i;
+  while (i < len && line.charCodeAt(i) === 35) {
+    i += 1;
+  }
+  var level = i - hashStart;
+  if (level < 1 || level > 6) return null;
+  var spaceStart = i;
+  while (i < len) {
+    var sch = line.charCodeAt(i);
+    if (sch !== 32 && sch !== 9) break;
+    i += 1;
+  }
+  if (i === spaceStart) return null;
+  var end = len;
+  while (end > i) {
+    var ech = line.charCodeAt(end - 1);
+    if (ech !== 32 && ech !== 9) break;
+    end -= 1;
+  }
+  if (end <= i) return null;
+  var hashEnd = end;
+  while (hashEnd > i && line.charCodeAt(hashEnd - 1) === 35) {
+    hashEnd -= 1;
+  }
+  if (hashEnd < end && hashEnd > i) {
+    var prev = line.charCodeAt(hashEnd - 1);
+    if (prev === 32 || prev === 9) {
+      var trimmedEnd = hashEnd;
+      while (trimmedEnd > i) {
+        var tch = line.charCodeAt(trimmedEnd - 1);
+        if (tch !== 32 && tch !== 9) break;
+        trimmedEnd -= 1;
+      }
+      end = trimmedEnd;
+    }
+  }
+  return { level: level, text: line.slice(i, end) };
 }
 
 function isBlockquoteLine(line) {

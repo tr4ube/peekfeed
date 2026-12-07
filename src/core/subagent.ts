@@ -242,7 +242,11 @@ export class SubagentTracker {
     const roots: MutableSubagentNode[] = [];
 
     for (const node of this.nodes.values()) {
-      if (node.parentChildId && this.nodes.has(node.parentChildId)) {
+      if (
+        node.parentChildId &&
+        node.parentChildId !== node.childId &&
+        this.nodes.has(node.parentChildId)
+      ) {
         const list = childrenByParent.get(node.parentChildId) ?? [];
         list.push(node);
         childrenByParent.set(node.parentChildId, list);
@@ -251,14 +255,19 @@ export class SubagentTracker {
       }
     }
 
-    const build = (node: MutableSubagentNode): SubagentTrack => {
-      const childNodes = (childrenByParent.get(node.childId) ?? []).sort(
-        (a, b) => a.startedAt - b.startedAt,
+    const build = (node: MutableSubagentNode, ancestors: Set<string>): SubagentTrack => {
+      const nextAncestors = new Set(ancestors);
+      nextAncestors.add(node.childId);
+      const childNodes = (childrenByParent.get(node.childId) ?? [])
+        .filter((child) => !nextAncestors.has(child.childId))
+        .sort((a, b) => a.startedAt - b.startedAt);
+      return this.toSnapshot(
+        node,
+        childNodes.map((child) => build(child, nextAncestors)),
       );
-      return this.toSnapshot(node, childNodes.map(build));
     };
 
-    return roots.sort((a, b) => a.startedAt - b.startedAt).map(build);
+    return roots.sort((a, b) => a.startedAt - b.startedAt).map((root) => build(root, new Set()));
   }
 
   private toSnapshot(node: MutableSubagentNode, children: SubagentTrack[]): SubagentTrack {

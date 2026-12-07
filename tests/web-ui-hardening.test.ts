@@ -1,0 +1,4956 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SharedStreamSession } from "../src/core/stream.ts";
+import { PeekfeedSidecarServer } from "../src/server/http.ts";
+import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
+import { renderSafeMarkdown } from "../src/web/markdown.ts";
+import { renderLauncherPickerHtml } from "../src/web/picker-ui.ts";
+import { renderGuestUiHtml } from "../src/web/ui.ts";
+
+function extractScriptBlocks(html: string): string[] {
+  return Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), (m) => m[1] ?? "");
+}
+
+interface FakeEl {
+  id: string;
+  tagName: string;
+  type: string;
+  className: string;
+  textContent: string;
+  innerHTML: string;
+  value: string;
+  title: string;
+  href: string;
+  disabled: boolean;
+  dataset: Record<string, string>;
+  attrs: Record<string, string>;
+  children: FakeEl[];
+  listeners: Map<string, Array<(e: unknown) => void>>;
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  classList: {
+    add: (...cls: string[]) => void;
+    remove: (...cls: string[]) => void;
+    toggle: (c: string, force?: boolean) => void;
+    contains: (c: string) => boolean;
+  };
+  setAttribute: (k: string, v: string) => void;
+  removeAttribute: (k: string) => void;
+  getAttribute: (k: string) => string | null;
+  addEventListener: (type: string, fn: (e: unknown) => void) => void;
+  appendChild: (child: FakeEl) => FakeEl;
+  replaceChildren: (...nodes: FakeEl[]) => void;
+  querySelectorAll: (sel: string) => FakeEl[];
+  closest: (sel: string) => FakeEl | null;
+  focus: () => void;
+  click: () => void;
+}
+
+function makeFakeEl(tagName = "div", id = ""): FakeEl {
+  const clsSet = new Set<string>();
+  const attrs: Record<string, string> = {};
+  const listeners = new Map<string, Array<(e: unknown) => void>>();
+  const el: FakeEl = {
+    id,
+    tagName: tagName.toUpperCase(),
+    type: "",
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    href: "",
+    disabled: false,
+    dataset: {},
+    attrs,
+    children: [],
+    listeners,
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 100,
+    classList: {
+      add: (...cls: string[]) => cls.forEach((c) => clsSet.add(c)),
+      remove: (...cls: string[]) => cls.forEach((c) => clsSet.delete(c)),
+      toggle: (c: string, force?: boolean) => {
+        if (force === undefined) {
+          if (clsSet.has(c)) clsSet.delete(c);
+          else clsSet.add(c);
+        } else if (force) clsSet.add(c);
+        else clsSet.delete(c);
+      },
+      contains: (c: string) => clsSet.has(c),
+    },
+    setAttribute: (k: string, v: string) => {
+      attrs[k] = String(v);
+    },
+    removeAttribute: (k: string) => {
+      delete attrs[k];
+    },
+    getAttribute: (k: string) => (k in attrs ? attrs[k]! : null),
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    appendChild: (child: FakeEl) => {
+      el.children.push(child);
+      return child;
+    },
+    replaceChildren: (...nodes: FakeEl[]) => {
+      el.children.length = 0;
+      el.children.push(...nodes);
+    },
+    querySelectorAll: () => [],
+    closest: (sel: string) => {
+      const m = /^\[([a-z0-9-]+)\]$/i.exec(sel);
+      if (m && m[1]! in attrs) return el;
+      return null;
+    },
+    focus: () => {},
+    click: () => {
+      const hs = listeners.get("click") ?? [];
+      for (const fn of hs) fn({ currentTarget: el, target: el });
+    },
+  };
+  return el;
+}
+
+function findDescendants(el: FakeEl, pred: (node: FakeEl) => boolean): FakeEl[] {
+  const out: FakeEl[] = [];
+  if (pred(el)) out.push(el);
+  for (const ch of el.children) out.push(...findDescendants(ch, pred));
+  return out;
+}
+
+interface PickerHarnessOptions {
+  html: string;
+  hash?: string;
+  useFakeTimeouts?: boolean;
+  fetchImpl: (url: string, init?: RequestInit) => Promise<{
+    ok: boolean;
+    status: number;
+    json: () => Promise<unknown>;
+  }>;
+}
+
+function createPickerHarness(opts: PickerHarnessOptions) {
+  const scriptBody = extractScriptBlocks(opts.html)[0]!;
+  const elements = new Map<string, FakeEl>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = makeFakeEl("div", id);
+      elements.set(id, el);
+    }
+    return el;
+  };
+  // Mirror initial HTML markup where both views start hidden before boot() runs.
+  getEl("knock-view").classList.add("hidden");
+  getEl("live-view").classList.add("hidden");
+  getEl("g-gap-notice").classList.add("hidden");
+
+  const bodyTagMatch = /<body\b([^>]*)>/i.exec(opts.html);
+  const bodyAttrsStr = bodyTagMatch?.[1] ?? "";
+  const dataset: Record<string, string> = {};
+  for (const m of bodyAttrsStr.matchAll(/data-([a-z0-9-]+)="([^"]*)"/gi)) {
+    const camel = m[1]!.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+    dataset[camel] = m[2]!;
+  }
+
+  const docListeners = new Map<string, Array<(e: unknown) => void>>();
+  const intervalCallbacks: Array<{ fn: () => void; ms: number }> = [];
+  const timeoutCallbacks = new Map<number, { fn: () => void; ms: number }>();
+  let nextIntervalId = 1;
+  let nextTimeoutId = 1;
+
+  const fakeDoc = {
+    visibilityState: "visible",
+    body: { dataset },
+    getElementById: (id: string) => getEl(id),
+    querySelectorAll: () => [],
+    createElement: (tag: string) => makeFakeEl(tag),
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = docListeners.get(type) ?? [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+  };
+
+  const fakeWin = {
+    location: { hash: opts.hash ?? "" },
+    history: { replaceState: () => {} },
+    scrollTo: () => {},
+  };
+
+  const api = new Function(
+    "window",
+    "document",
+    "navigator",
+    "fetch",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "URL",
+    "URLSearchParams",
+    "crypto",
+    `${scriptBody}
+    return {
+      fetchSessions,
+      fetchActiveShare,
+      refreshAll,
+      maybeRefreshBearer,
+      pollNonceBind,
+      stopNoncePolling,
+      selectCandidateExplicitly,
+      requestHistoryPreview,
+      startShare,
+      setBusy: (v) => { isBusy = v; },
+      setBearerExpiresAt: (v) => { bearerExpiresAt = v; },
+      setAuthState: (v) => { authState = v; },
+      setApprovedPreview: (id, shareAll) => { approvedPreviewId = id; selectedOptions.shareAll = shareAll; },
+      getState: () => ({
+        authState,
+        sessionBearer,
+        bearerExpiresAt,
+        isBusy,
+        activeShare,
+        pinnedSessionKey,
+        explicitlySelectedKey,
+        pinnedSessionObj,
+        pinnedSessionStale,
+        approvedPreviewId,
+        previewData,
+        previewGeneration,
+        selectedOptions,
+        nonceStatusText,
+        activeNonce,
+        bindGeneration,
+        noncePollTimer,
+        noncePollInFlightGen,
+      }),
+    };`,
+  )(
+    fakeWin,
+    fakeDoc,
+    { clipboard: { writeText: async () => {} } },
+    opts.fetchImpl,
+    opts.useFakeTimeouts
+      ? (fn: () => void, ms: number) => {
+          const id = nextTimeoutId++;
+          timeoutCallbacks.set(id, { fn, ms });
+          return id;
+        }
+      : setTimeout,
+    opts.useFakeTimeouts
+      ? (id: number) => {
+          timeoutCallbacks.delete(id);
+        }
+      : clearTimeout,
+    (fn: () => void, ms: number) => {
+      intervalCallbacks.push({ fn, ms });
+      return nextIntervalId++;
+    },
+    () => {},
+    URL,
+    URLSearchParams,
+    crypto,
+  ) as {
+    fetchSessions: () => Promise<boolean>;
+    fetchActiveShare: () => Promise<boolean>;
+    refreshAll: () => Promise<void>;
+    maybeRefreshBearer: () => Promise<void>;
+    pollNonceBind: () => Promise<void>;
+    stopNoncePolling: () => void;
+    selectCandidateExplicitly: (k: string) => void;
+    requestHistoryPreview: () => Promise<void>;
+    startShare: (target: unknown, key: string) => Promise<void>;
+    setBusy: (v: boolean) => void;
+    setBearerExpiresAt: (v: number) => void;
+    setAuthState: (v: string) => void;
+    setApprovedPreview: (id: string, shareAll: boolean) => void;
+    getState: () => {
+      authState: string;
+      sessionBearer: string;
+      bearerExpiresAt: number;
+      isBusy: boolean;
+      activeShare: Record<string, unknown> | null;
+      pinnedSessionKey: string;
+      explicitlySelectedKey: string;
+      pinnedSessionObj: Record<string, unknown> | null;
+      pinnedSessionStale: boolean;
+      approvedPreviewId: string;
+      previewData: Record<string, unknown> | null;
+      previewGeneration: number;
+      selectedOptions: Record<string, unknown>;
+      nonceStatusText: string;
+      activeNonce: string | null;
+      bindGeneration: number;
+      noncePollTimer: unknown;
+      noncePollInFlightGen: number | null;
+    };
+  };
+
+  return {
+    api,
+    getEl,
+    intervalCallbacks,
+    timeoutCallbacks,
+    dispatchDocClick: (target: FakeEl) => {
+      const hs = docListeners.get("click") ?? [];
+      for (const fn of hs) fn({ target });
+    },
+  };
+}
+
+interface GuestHarnessOptions {
+  fetchImpl: (url: string, init?: RequestInit) => Promise<{
+    ok: boolean;
+    status: number;
+    json: () => Promise<unknown>;
+  }>;
+  autoBoot?: boolean;
+}
+
+function createGuestHarness(opts: GuestHarnessOptions) {
+  const html = renderGuestUiHtml({ shareUrl: "https://guest.example.test" });
+  const scripts = extractScriptBlocks(html);
+  const appScript = scripts[0]!;
+
+  const elements = new Map<string, FakeEl>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = makeFakeEl("div", id);
+      elements.set(id, el);
+    }
+    return el;
+  };
+  // Mirror initial HTML markup where both views start hidden before boot() runs.
+  getEl("knock-view").classList.add("hidden");
+  getEl("live-view").classList.add("hidden");
+  getEl("g-gap-notice").classList.add("hidden");
+
+  const docListeners = new Map<string, Array<(e: unknown) => void>>();
+  const scheduledTimeouts: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
+  const scheduledIntervals: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
+  let nextTimerId = 1;
+
+  const fakeDoc = {
+    visibilityState: "visible",
+    body: { dataset: { shareUrl: "https://guest.example.test" } },
+    documentElement: { scrollHeight: 800 },
+    getElementById: (id: string) => getEl(id),
+    querySelectorAll: () => [],
+    createElement: (tag: string) => makeFakeEl(tag),
+    createTreeWalker: () => ({ nextNode: () => null }),
+    createDocumentFragment: () => makeFakeEl("fragment"),
+    createTextNode: (t: string) => ({ nodeValue: t }),
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = docListeners.get(type) ?? [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+  };
+
+  const fakeWin: Record<string, unknown> = {
+    location: { origin: "https://guest.example.test" },
+    innerHeight: 800,
+    scrollY: 0,
+    scrollTo: () => {},
+    addEventListener: () => {},
+  };
+
+  const createdEventSources: Array<{ url: string; closed: boolean; listeners: Map<string, Array<(e: unknown) => void>> }> = [];
+  class FakeEventSource {
+    url: string;
+    closed = false;
+    listeners = new Map<string, Array<(e: unknown) => void>>();
+    constructor(url: string) {
+      this.url = url;
+      createdEventSources.push(this);
+    }
+    addEventListener(type: string, fn: (e: unknown) => void) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  // Optionally suppress automatic boot() at the end of the script so tests control boot/live flow cleanly
+  const patchedAppScript = opts.autoBoot
+    ? appScript
+    : appScript.replace(/\bboot\(\);\s*$/, "");
+
+  const api = new Function(
+    "window",
+    "document",
+    "navigator",
+    "fetch",
+    "EventSource",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "Element",
+    "NodeFilter",
+    "requestAnimationFrame",
+    `${patchedAppScript}
+    return {
+      boot,
+      sendKnock,
+      pollApproval,
+      pollIncrementalEvents,
+      refreshStatus,
+      applyStatusSnapshot,
+      resyncAfterDisclosureChange,
+      fetchAuthorizedBacklog,
+      pruneClientStateForDisclosure,
+      addEventDedup,
+      upsertEventRecord,
+      enterLive,
+      setGuestAuth: (id, tok) => { guestId = id; guestToken = tok; },
+      setSseErrored: (v) => { sseErrored = v; },
+      setDisclosureLevel: (lvl) => { disclosureLevel = lvl; lastDisclosureLevel = lvl; },
+      getState: () => ({
+        streamState,
+        disclosureLevel,
+        currentDisclosureConfig,
+        currentDisclosureRevision,
+        lastSseDisclosureRevision,
+        lastDisclosureSignature,
+        disclosureResyncPending,
+        activeResyncLiveBuffer: activeResyncLiveBuffer ? activeResyncLiveBuffer.items.map((x) => x.ev) : [],
+        activeResyncLiveBufferOverflow: Boolean(activeResyncLiveBuffer && activeResyncLiveBuffer.overflowed),
+        feedGapNotice: feedGapNotice ? Object.assign({}, feedGapNotice) : null,
+        syncEpoch,
+        guestId,
+        guestToken,
+        liveStarted,
+        pollInFlight,
+        fallbackPollTimer,
+        received: received.slice(),
+        maxSeenSeq,
+      }),
+    };`,
+  )(
+    fakeWin,
+    fakeDoc,
+    { clipboard: { writeText: async () => {} } },
+    opts.fetchImpl,
+    FakeEventSource,
+    (fn: () => void, ms: number) => {
+      const id = nextTimerId++;
+      scheduledTimeouts.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    (id: number) => {
+      const t = scheduledTimeouts.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    },
+    (fn: () => void, ms: number) => {
+      const id = nextTimerId++;
+      scheduledIntervals.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    (id: number) => {
+      const t = scheduledIntervals.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    },
+    class {},
+    { SHOW_TEXT: 4 },
+    (fn: () => void) => fn(),
+  ) as {
+    boot: () => Promise<void>;
+    sendKnock: (name: string) => Promise<boolean>;
+    pollApproval: () => Promise<void>;
+    pollIncrementalEvents: (opts?: { waitMs?: number }) => Promise<void>;
+    refreshStatus: () => Promise<void>;
+    applyStatusSnapshot: (st: unknown, opts?: { fromResync?: boolean }) => void;
+    resyncAfterDisclosureChange: (epoch?: number) => Promise<void>;
+    fetchAuthorizedBacklog: (
+      epoch: number,
+      opts?: { replaceSameSeq?: boolean; rebuildSnapshot?: boolean },
+    ) => Promise<{ aborted: boolean; complete?: boolean; failed?: boolean; status?: number; totalAdded: number }>;
+    pruneClientStateForDisclosure: (level: string, opts?: { stripRevocable?: boolean }) => void;
+    addEventDedup: (ev: unknown, outcome?: unknown, opts?: { replaceSameSeq?: boolean }) => boolean;
+    upsertEventRecord: (
+      list: unknown[],
+      byId: Map<string, unknown>,
+      seenNoIdSeqs: Set<string>,
+      ev: unknown,
+      opts?: { replaceSameSeq?: boolean },
+    ) => { changed: boolean; isNew: boolean; latestSeq: number | null };
+    enterLive: () => void;
+    setGuestAuth: (id: string, tok: string) => void;
+    setSseErrored: (v: boolean) => void;
+    setDisclosureLevel: (lvl: string) => void;
+    getState: () => {
+      streamState: string;
+      disclosureLevel: string;
+      currentDisclosureConfig: Record<string, unknown> | null;
+      currentDisclosureRevision: string | null;
+      lastSseDisclosureRevision: string | null;
+      lastDisclosureSignature: string | null;
+      disclosureResyncPending: boolean;
+      activeResyncLiveBuffer: Array<Record<string, unknown>>;
+      activeResyncLiveBufferOverflow: boolean;
+      feedGapNotice: { fromSeq: number; toSeq: number; missingCount: number; reason: string } | null;
+      syncEpoch: number;
+      guestId: string | null;
+      guestToken: string | null;
+      liveStarted: boolean;
+      pollInFlight: boolean;
+      fallbackPollTimer: number | null;
+      received: Array<Record<string, unknown>>;
+      maxSeenSeq: number;
+    };
+  };
+
+  return {
+    api,
+    getEl,
+    scheduledTimeouts,
+    scheduledIntervals,
+    createdEventSources,
+  };
+}
+
+let tmpRoot: string | undefined;
+let activeLauncher: PeekfeedLauncherServer | undefined;
+
+afterEach(async () => {
+  try {
+    await activeLauncher?.close();
+  } catch {}
+  activeLauncher = undefined;
+  if (tmpRoot) {
+    rmSync(tmpRoot, { recursive: true, force: true });
+    tmpRoot = undefined;
+  }
+});
+
+describe("Web UI Hardening regressions", () => {
+  test("Bug 1 E2E: Live Adjust Drawer sends { mode } and { duration } and succeeds (200) against real PeekfeedLauncherServer", async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-web-ui-hardening-"));
+    const workspaceDir = join(tmpRoot, "repo-live-adjust");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+
+    activeLauncher = new PeekfeedLauncherServer({
+      workspaceDir,
+      renderHtml: renderLauncherPickerHtml,
+      disableControlFile: true,
+      consentConfigDir: join(tmpRoot, "consents-cfg"),
+      discoverOptions: {
+        claudeProjectsDir: join(tmpRoot, "empty-claude"),
+        codexSessionsDir: join(tmpRoot, "empty-codex"),
+        antigravityBrainDir: join(tmpRoot, "empty-agy"),
+      },
+    });
+    const addr = await activeLauncher.start();
+
+    const htmlRes = await fetch(`${addr.localUrl}/`);
+    expect(htmlRes.status).toBe(200);
+    const html = await htmlRes.text();
+
+    const observedResponses: Array<{ url: string; method: string; status: number; body?: Record<string, unknown> }> = [];
+    const h = createPickerHarness({
+      html,
+      hash: `#bootstrap=${encodeURIComponent(addr.bootstrapToken)}`,
+      fetchImpl: async (url, init) => {
+        const headers: Record<string, string> = {
+          Origin: addr.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+          ...((init?.headers as Record<string, string>) ?? {}),
+        };
+        const res = await fetch(`${addr.localUrl}${url}`, {
+          method: init?.method ?? "GET",
+          headers,
+          body: init?.body,
+        });
+        const data = await res.json();
+        observedResponses.push({
+          url,
+          method: init?.method ?? "GET",
+          status: res.status,
+          body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined,
+        });
+        return {
+          ok: res.ok,
+          status: res.status,
+          json: async () => data,
+        };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(h.api.getState().authState).toBe("ready");
+
+    // Explicitly force local-only mode so offline test runs never launch cloudflared
+    const localOnlyBtn = makeFakeEl("button");
+    localOnlyBtn.setAttribute("data-online", "false");
+    h.dispatchDocClick(localOnlyBtn);
+    expect(h.api.getState().selectedOptions.online).toBe(false);
+
+    // Start a synthetic demo share through the picker UI (local-only)
+    await h.api.startShare({ kind: "demo" }, "mode:demo");
+    const startCall = observedResponses.find((r) => r.url === "/api/launcher/start");
+    expect(startCall).toBeDefined();
+    expect(startCall!.status).toBe(200);
+    expect(startCall!.body?.online).toBe(false);
+    const activeBefore = h.api.getState().activeShare;
+    expect(activeBefore).not.toBeNull();
+    const shareId = String(activeBefore!.shareId);
+    expect(shareId).toBeTruthy();
+
+    // Click Live Adjust Drawer [data-admission="auto"] -> POST /api/host/shares/:shareId/admission { mode: "auto" }
+    const admBtn = makeFakeEl("button");
+    admBtn.setAttribute("data-admission", "auto");
+    h.dispatchDocClick(admBtn);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const admCall = observedResponses.find((r) => r.url === `/api/host/shares/${shareId}/admission`);
+    expect(admCall).toBeDefined();
+    expect(admCall!.status).toBe(200);
+    expect(admCall!.body).toEqual({ mode: "auto" });
+    expect(h.api.getState().activeShare?.admissionMode).toBe("auto");
+
+    // Click Live Adjust Drawer [data-ttl="1h"] -> POST /api/host/shares/:shareId/ttl { duration: "1h" }
+    const ttlBtn = makeFakeEl("button");
+    ttlBtn.setAttribute("data-ttl", "1h");
+    h.dispatchDocClick(ttlBtn);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const ttlCall = observedResponses.find((r) => r.url === `/api/host/shares/${shareId}/ttl`);
+    expect(ttlCall).toBeDefined();
+    expect(ttlCall!.status).toBe(200);
+    expect(ttlCall!.body).toEqual({ duration: "1h" });
+    const updatedExpiresAt = Number(h.api.getState().activeShare?.expiresAt ?? 0);
+    const remainingMs = updatedExpiresAt - Date.now();
+    expect(remainingMs).toBeGreaterThan(50 * 60 * 1000);
+    expect(remainingMs).toBeLessThanOrEqual(61 * 60 * 1000);
+  });
+
+  test("Bug 2: 10s interval serializes maybeRefreshBearer() strictly before refreshAll() and prevents 401 lockout", async () => {
+    const html = renderLauncherPickerHtml({
+      bootstrapMode: true,
+      workspaceName: "peekfeed",
+      tunnelAvailable: true,
+    });
+
+    let activeBearer = "bearer_v1";
+    let refreshCount = 0;
+    const callOrder: Array<{ url: string; auth: string; status: number }> = [];
+    let releaseRefresh!: () => void;
+    const refreshHold = new Promise<void>((r) => {
+      releaseRefresh = r;
+    });
+
+    const h = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_tok_1",
+      fetchImpl: async (url, init) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        const auth = hdrs["Authorization"] ?? "";
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: activeBearer, expiresAt: Date.now() + 60_000 }),
+          };
+        }
+        if (auth !== `Bearer ${activeBearer}`) {
+          callOrder.push({ url, auth, status: 401 });
+          return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+        }
+        if (url === "/api/launcher/refresh") {
+          refreshCount += 1;
+          // Server immediately rotates single active bearer hash
+          activeBearer = `bearer_v${refreshCount + 1}`;
+          if (refreshCount === 1) {
+            await refreshHold;
+          }
+          callOrder.push({ url, auth, status: 200 });
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: activeBearer, expiresAt: Date.now() + 900_000 }),
+          };
+        }
+        callOrder.push({ url, auth, status: 200 });
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/sessions") return { ok: true, status: 200, json: async () => ({ sessions: [] }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(h.api.getState().authState).toBe("ready");
+    expect(h.api.getState().sessionBearer).toBe("bearer_v1");
+
+    const tick = h.intervalCallbacks.find((c) => c.ms === 10000);
+    expect(tick).toBeDefined();
+    callOrder.length = 0;
+
+    // While isBusy is true, the interval must skip maybeRefreshBearer() and refreshAll()
+    h.api.setBusy(true);
+    tick!.fn();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(refreshCount).toBe(0);
+    expect(callOrder.length).toBe(0);
+    h.api.setBusy(false);
+
+    // Trigger two overlapping ticks while refresh is in-flight:
+    // intervalInFlight must block the second tick, and refreshAll must NOT start until refresh finishes
+    tick!.fn();
+    tick!.fn();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(refreshCount).toBe(1);
+    expect(callOrder.length).toBe(0); // refreshAll has NOT started with the invalidated bearer!
+
+    releaseRefresh();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(h.api.getState().authState).toBe("ready");
+    expect(h.api.getState().sessionBearer).toBe("bearer_v2");
+    expect(callOrder.some((c) => c.status === 401)).toBe(false);
+    expect(callOrder[0]!.url).toBe("/api/launcher/refresh");
+    expect(callOrder[0]!.auth).toBe("Bearer bearer_v1");
+    const pollCalls = callOrder.slice(1);
+    expect(pollCalls.length).toBe(3);
+    for (const c of pollCalls) {
+      expect(c.auth).toBe("Bearer bearer_v2");
+      expect(c.status).toBe(200);
+    }
+
+    // Re-check authState before writing sessionBearer: if reauth occurs mid-refresh, do not resurrect bearer
+    let releaseSecondRefresh!: () => void;
+    const secondHold = new Promise<void>((r) => {
+      releaseSecondRefresh = r;
+    });
+    const h2 = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_tok_2",
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: "b1", expiresAt: Date.now() + 10_000 }),
+          };
+        }
+        if (url === "/api/launcher/refresh") {
+          await secondHold;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: "b2_resurrected", expiresAt: Date.now() + 900_000 }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ active: false, sessions: [], consents: [] }) };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const p = h2.api.maybeRefreshBearer();
+    h2.api.setAuthState("reauth_needed");
+    releaseSecondRefresh();
+    await p;
+    expect(h2.api.getState().authState).toBe("reauth_needed");
+    expect(h2.api.getState().sessionBearer).not.toBe("b2_resurrected");
+  });
+
+  test("Bug 3A: reconcilePinnedSelection adopts refreshed sameInode pin, preserves radio highlight, invalidates previewId, and still rejects inode change", async () => {
+    const html = renderLauncherPickerHtml({
+      launcherToken: "legacy-tok",
+      workspaceName: "peekfeed",
+      tunnelAvailable: true,
+    });
+
+    let gen = 1;
+    let identHash = "ident_same_inode_abc";
+    const startBodies: Array<Record<string, unknown>> = [];
+
+    const h = createPickerHarness({
+      html,
+      fetchImpl: async (url, init) => {
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: true,
+              ambiguousPins: [`pin_a_gen${gen}`, `pin_b_gen${gen}`],
+              sessions: [
+                {
+                  id: "sess_a",
+                  pin: `pin_a_gen${gen}`,
+                  identityHash: identHash,
+                  agent: "claude",
+                  title: `Alpha gen ${gen}`,
+                  updatedAt: Date.now() - 2000,
+                  matchesWorkspace: true,
+                },
+                {
+                  id: "sess_b",
+                  pin: `pin_b_gen${gen}`,
+                  identityHash: "ident_other_xyz",
+                  agent: "codex",
+                  title: "Beta",
+                  updatedAt: Date.now() - 5000,
+                  matchesWorkspace: true,
+                },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/start") {
+          startBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return { ok: true, status: 200, json: async () => ({ share: { shareId: "sh_rot", shareUrl: "https://ex.test" } }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    h.api.selectCandidateExplicitly("pin_a_gen1");
+    h.api.setApprovedPreview("prev_pin_a_gen1", true);
+    expect(h.api.getState().pinnedSessionKey).toBe("pin_a_gen1");
+    expect(h.api.getState().explicitlySelectedKey).toBe("pin_a_gen1");
+    expect(h.api.getState().approvedPreviewId).toBe("prev_pin_a_gen1");
+
+    // Rotate snapshot pin 4 times (past the server's 3-generation cap!)
+    for (gen = 2; gen <= 5; gen += 1) {
+      await h.api.fetchSessions();
+      expect(h.api.getState().pinnedSessionKey).toBe(`pin_a_gen${gen}`);
+      expect(h.api.getState().explicitlySelectedKey).toBe(`pin_a_gen${gen}`);
+      expect(h.api.getState().pinnedSessionStale).toBe(false);
+      // Pin-bound previewId must be cleared when pin rotates
+      expect(h.api.getState().approvedPreviewId).toBe("");
+      expect(h.api.getState().selectedOptions.shareAll).toBe(false);
+
+      // Radio highlight must remain on the adopted candidate
+      const candBtns = findDescendants(
+        h.getEl("ambiguous-candidates-list"),
+        (el) => el.getAttribute("data-select-candidate") === `pin_a_gen${gen}`,
+      );
+      expect(candBtns.length).toBe(1);
+      expect(candBtns[0]!.getAttribute("aria-pressed")).toBe("true");
+      expect(candBtns[0]!.className).toContain("selected");
+    }
+
+    // Starting share uses the fresh gen5 pin, never stale gen1
+    h.getEl("btn-ambiguous-start").click();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(startBodies.length).toBe(1);
+    expect(startBodies[0]!.target).toEqual({ kind: "discovered", id: "sess_a", pin: "pin_a_gen5" });
+    expect(startBodies[0]!.previewId).toBeUndefined();
+
+    // H6 invariant: if identityHash changes (different inode), MUST mark stale rather than adopt
+    gen = 6;
+    identHash = "ident_DIFFERENT_INODE";
+    await h.api.fetchSessions();
+    expect(h.api.getState().pinnedSessionStale).toBe(true);
+    expect(h.api.getState().pinnedSessionKey).toBe("pin_a_gen5");
+  });
+
+  test("Bug 3B: pollNonceBind requires verified identityHash when pin rotates and rejects same-ID different-inode replacements", async () => {
+    const html = renderLauncherPickerHtml({
+      launcherToken: "legacy-tok",
+      workspaceName: "peekfeed",
+      tunnelAvailable: true,
+    });
+
+    // Scenario 1: currentSessions already rotated to pin_b_g2 with the SAME identityHash while bind returns old pin_b_g1 + identityHash
+    let sessionsGen = 1;
+    const h = createPickerHarness({
+      html,
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: true,
+              ambiguousPins: [`pin_a_g${sessionsGen}`, `pin_b_g${sessionsGen}`],
+              sessions: [
+                {
+                  id: "sess_a",
+                  pin: `pin_a_g${sessionsGen}`,
+                  identityHash: "ident_a_inode_1",
+                  agent: "claude",
+                  title: "Alpha",
+                  updatedAt: Date.now() - 2000,
+                  matchesWorkspace: true,
+                },
+                {
+                  id: "sess_b",
+                  pin: `pin_b_g${sessionsGen}`,
+                  identityHash: "ident_b_inode_1",
+                  agent: "codex",
+                  title: "Beta",
+                  updatedAt: Date.now() - 3000,
+                  matchesWorkspace: true,
+                },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          return { ok: true, status: 200, json: async () => ({ nonce: "pf-bind-rot", command: "echo pf-bind-rot" }) };
+        }
+        if (url === "/api/launcher/bind/pf-bind-rot") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              matched: true,
+              status: "matched",
+              pin: "pin_b_g1",
+              id: "sess_b",
+              identityHash: "ident_b_inode_1",
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    h.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Background refresh rotates pins to gen2 (same inode / identityHash) before bind poll returns gen1 pin
+    sessionsGen = 2;
+    await h.api.fetchSessions();
+
+    await h.api.pollNonceBind();
+    expect(h.api.getState().explicitlySelectedKey).toBe("pin_b_g2");
+    expect(h.api.getState().pinnedSessionKey).toBe("pin_b_g2");
+    expect(h.getEl("btn-ambiguous-start").disabled).toBe(false);
+    expect(h.getEl("nonce-status-text").textContent).toBe("対象セッションを特定しました。");
+
+    // Scenario 2: matched session is not in currentSessions yet -> awaits fetchSessions() then matches by verified identityHash
+    let fetchSessionsCalls = 0;
+    const h2 = createPickerHarness({
+      html,
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          fetchSessionsCalls += 1;
+          if (fetchSessionsCalls === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ambiguous: true,
+                ambiguousPins: ["pin_a_old", "pin_x_old"],
+                sessions: [
+                  {
+                    id: "sess_a",
+                    pin: "pin_a_old",
+                    identityHash: "ident_a_old",
+                    agent: "claude",
+                    title: "Alpha",
+                    updatedAt: Date.now() - 2000,
+                    matchesWorkspace: true,
+                  },
+                ],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: false,
+              focus: "pin_c_fresh",
+              sessions: [
+                {
+                  id: "sess_c",
+                  pin: "pin_c_fresh",
+                  identityHash: "ident_c_inode_1",
+                  agent: "codex",
+                  title: "Charlie",
+                  updatedAt: Date.now() - 1000,
+                  matchesWorkspace: true,
+                },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          return { ok: true, status: 200, json: async () => ({ nonce: "pf-bind-refetch", command: "echo pf-bind-refetch" }) };
+        }
+        if (url === "/api/launcher/bind/pf-bind-refetch") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              matched: true,
+              status: "matched",
+              pin: "pin_c_old",
+              id: "sess_c",
+              identityHash: "ident_c_inode_1",
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    h2.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 25));
+    await h2.api.pollNonceBind();
+    expect(fetchSessionsCalls).toBe(2);
+    expect(h2.api.getState().explicitlySelectedKey).toBe("pin_c_fresh");
+    expect(h2.api.getState().pinnedSessionKey).toBe("pin_c_fresh");
+
+    // Scenario 3 (Astra Finding 1): same-ID replacement transcript with a DIFFERENT identityHash MUST NOT be adopted
+    let swapGen = 1;
+    let swapIdentB = "ident_b_orig_inode";
+    const h3 = createPickerHarness({
+      html,
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: true,
+              ambiguousPins: [`pin_a_s${swapGen}`, `pin_b_s${swapGen}`],
+              sessions: [
+                {
+                  id: "sess_a",
+                  pin: `pin_a_s${swapGen}`,
+                  identityHash: "ident_a_orig_inode",
+                  agent: "claude",
+                  title: "Alpha",
+                  updatedAt: Date.now() - 2000,
+                  matchesWorkspace: true,
+                },
+                {
+                  id: "sess_b",
+                  pin: `pin_b_s${swapGen}`,
+                  identityHash: swapIdentB,
+                  agent: "codex",
+                  title: "Beta",
+                  updatedAt: Date.now() - 3000,
+                  matchesWorkspace: true,
+                },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          return { ok: true, status: 200, json: async () => ({ nonce: "pf-bind-swap", command: "echo pf-bind-swap" }) };
+        }
+        if (url === "/api/launcher/bind/pf-bind-swap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              matched: true,
+              status: "matched",
+              pin: "pin_b_s1",
+              id: "sess_b",
+              identityHash: "ident_b_orig_inode",
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    h3.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Replacement transcript keeps id "sess_b" while rotating pin and changing inode (identityHash)
+    swapGen = 2;
+    swapIdentB = "ident_b_DIFFERENT_INODE";
+    await h3.api.fetchSessions();
+
+    await h3.api.pollNonceBind();
+    expect(h3.api.getState().explicitlySelectedKey).toBe("");
+    expect(h3.api.getState().pinnedSessionKey).toBe("");
+    expect(h3.getEl("btn-ambiguous-start").disabled).toBe(true);
+    expect(h3.getEl("nonce-status-text").textContent).not.toBe("対象セッションを特定しました。");
+    expect(h3.getEl("nonce-status-text").textContent).toContain("変更または消失");
+  });
+
+  test("Astra 2: manual refresh button and nonce poll coordinate with in-flight bearer rotation without 401 lockout", async () => {
+    const html = renderLauncherPickerHtml({
+      bootstrapMode: true,
+      workspaceName: "peekfeed",
+      tunnelAvailable: true,
+    });
+
+    // Window A: manual refresh + nonce poll triggered WHILE /api/launcher/refresh is already in flight
+    let activeBearer = "bearer_v1";
+    let releaseRefresh!: () => void;
+    const refreshHold = new Promise<void>((r) => {
+      releaseRefresh = r;
+    });
+    const observedCalls: Array<{ url: string; auth: string; status: number }> = [];
+
+    const h = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_astra_2a",
+      fetchImpl: async (url, init) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        const auth = hdrs["Authorization"] ?? "";
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: activeBearer, expiresAt: Date.now() + 60_000 }),
+          };
+        }
+        if (auth !== `Bearer ${activeBearer}`) {
+          observedCalls.push({ url, auth, status: 401 });
+          return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+        }
+        if (url === "/api/launcher/refresh") {
+          activeBearer = "bearer_v2";
+          await refreshHold;
+          observedCalls.push({ url, auth, status: 200 });
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: activeBearer, expiresAt: Date.now() + 900_000 }),
+          };
+        }
+        observedCalls.push({ url, auth, status: 200 });
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: true,
+              ambiguousPins: ["pin_1", "pin_2"],
+              sessions: [
+                { id: "s1", pin: "pin_1", identityHash: "id_1", agent: "claude", title: "One", updatedAt: Date.now(), matchesWorkspace: true },
+                { id: "s2", pin: "pin_2", identityHash: "id_2", agent: "codex", title: "Two", updatedAt: Date.now(), matchesWorkspace: true },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          return { ok: true, status: 200, json: async () => ({ nonce: "pf-bind-2a", command: "echo pf-bind-2a" }) };
+        }
+        if (url === "/api/launcher/bind/pf-bind-2a") {
+          return { ok: true, status: 200, json: async () => ({ matched: false, status: "pending" }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(h.api.getState().authState).toBe("ready");
+    h.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(h.api.getState().activeNonce).toBe("pf-bind-2a");
+
+    observedCalls.length = 0;
+
+    // Start bearer rotation -> server immediately invalidates bearer_v1 while response is held
+    const refreshPromise = h.api.maybeRefreshBearer();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Fire manual refresh button AND nonce poll during the rotation window
+    h.getEl("btn-refresh").click();
+    const noncePollPromise = h.api.pollNonceBind();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Neither manual refresh nor nonce poll should have sent stale bearer_v1 while refresh is in flight
+    expect(observedCalls.length).toBe(0);
+
+    releaseRefresh();
+    await Promise.all([refreshPromise, noncePollPromise]);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(h.api.getState().authState).toBe("ready");
+    expect(h.api.getState().sessionBearer).toBe("bearer_v2");
+    expect(observedCalls.some((c) => c.status === 401)).toBe(false);
+    const bindCall = observedCalls.find((c) => c.url === "/api/launcher/bind/pf-bind-2a");
+    expect(bindCall).toBeDefined();
+    expect(bindCall!.auth).toBe("Bearer bearer_v2");
+    expect(bindCall!.status).toBe(200);
+    const manualSessions = observedCalls.find((c) => c.url === "/api/launcher/sessions");
+    expect(manualSessions).toBeDefined();
+    expect(manualSessions!.auth).toBe("Bearer bearer_v2");
+    expect(manualSessions!.status).toBe(200);
+    h.api.stopNoncePolling();
+
+    // Window B: manual refresh / nonce poll ALREADY in flight with bearer_v1 when rotation happens ->
+    // stale-token 401 must NOT clear auth or discard rotated bearer_v2, and must retry cleanly with bearer_v2
+    let activeBearerB = "bearer_b1";
+    let releaseStaleSessions!: () => void;
+    const staleSessionsHold = new Promise<void>((r) => {
+      releaseStaleSessions = r;
+    });
+    let releaseRefreshB!: () => void;
+    const refreshHoldB = new Promise<void>((r) => {
+      releaseRefreshB = r;
+    });
+    let sessionsAttempts = 0;
+    let sawFirstSessionsInFlight = false;
+
+    const hB = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_astra_2b",
+      fetchImpl: async (url, init) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        const auth = hdrs["Authorization"] ?? "";
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: activeBearerB, expiresAt: Date.now() + 60_000 }),
+          };
+        }
+        if (url === "/api/launcher/sessions") {
+          sessionsAttempts += 1;
+          if (sessionsAttempts === 2) {
+            // Manual refresh already in flight with bearer_b1 before rotation starts
+            sawFirstSessionsInFlight = true;
+            await staleSessionsHold;
+          }
+        }
+        if (url === "/api/launcher/refresh") {
+          if (auth !== `Bearer ${activeBearerB}`) {
+            return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+          }
+          activeBearerB = "bearer_b2";
+          await refreshHoldB;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: activeBearerB, expiresAt: Date.now() + 900_000 }),
+          };
+        }
+        if (auth !== `Bearer ${activeBearerB}`) {
+          return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+        }
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          return { ok: true, status: 200, json: async () => ({ sessions: [] }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(hB.api.getState().authState).toBe("ready");
+
+    // 1. Start manual fetchSessions() with bearer_b1 (paused mid-flight)
+    const manualFetchPromise = hB.api.fetchSessions();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sawFirstSessionsInFlight).toBe(true);
+
+    // 2. Start bearer rotation (server rotates activeBearerB -> bearer_b2, response held)
+    const refreshBPromise = hB.api.maybeRefreshBearer();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 3. Stale manual fetchSessions() receives 401 WHILE refresh is still in flight
+    releaseStaleSessions();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(hB.api.getState().authState).toBe("ready");
+
+    // 4. Refresh completes with bearer_b2; stale request retries with bearer_b2 and succeeds
+    releaseRefreshB();
+    const [manualOk] = await Promise.all([manualFetchPromise, refreshBPromise]);
+    expect(manualOk).toBe(true);
+    expect(hB.api.getState().authState).toBe("ready");
+    expect(hB.api.getState().sessionBearer).toBe("bearer_b2");
+    expect(sessionsAttempts).toBe(3);
+  });
+
+  test("Bug 4: Guest long-poll handles HTTP 410 stream termination and avoids 50ms retry storm on 5xx / network errors", async () => {
+    // 4A: HTTP 410 stream_expired -> transitions to expired, updates g-wait, stops polling
+    const hExpired = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url.startsWith("/api/stream/events")) {
+          return { ok: false, status: 410, json: async () => ({ error: "stream_expired", reason: "stream_expired" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [] }) };
+      },
+    });
+    hExpired.api.setGuestAuth("g1", "tok1");
+    hExpired.api.enterLive();
+    hExpired.api.setSseErrored(true);
+    hExpired.scheduledTimeouts.length = 0;
+
+    await hExpired.api.pollIncrementalEvents({ waitMs: 20000 });
+    expect(hExpired.api.getState().streamState).toBe("expired");
+    expect(hExpired.getEl("g-status-text").textContent).toBe("EXPIRED");
+    expect(hExpired.getEl("g-wait").textContent).toBe("共有期限が終了しました");
+    expect(hExpired.scheduledTimeouts.filter((t) => t.ms === 50).length).toBe(0);
+    expect(hExpired.api.getState().fallbackPollTimer).toBeNull();
+
+    // 4B: HTTP 410 stream_stopped -> transitions to stopped, updates g-wait, stops polling
+    const hStopped = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url.startsWith("/api/stream/events")) {
+          return { ok: false, status: 410, json: async () => ({ error: "share_replaced", reason: "share_replaced" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [] }) };
+      },
+    });
+    hStopped.api.setGuestAuth("g2", "tok2");
+    hStopped.api.enterLive();
+    hStopped.api.setSseErrored(true);
+    hStopped.scheduledTimeouts.length = 0;
+
+    await hStopped.api.pollIncrementalEvents({ waitMs: 20000 });
+    expect(hStopped.api.getState().streamState).toBe("stopped");
+    expect(hStopped.getEl("g-status-text").textContent).toBe("STOPPED");
+    expect(hStopped.getEl("g-wait").textContent).toBe("共有が終了しました");
+    expect(hStopped.scheduledTimeouts.filter((t) => t.ms === 50).length).toBe(0);
+
+    // 4C: HTTP 503 and network errors do NOT schedule 50ms immediate re-arm; HTTP 200 DOES
+    let pollMode: "503" | "network" | "200" = "503";
+    const hErr = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          if (pollMode === "503") {
+            return { ok: false, status: 503, json: async () => ({ error: "unavailable" }) };
+          }
+          if (pollMode === "network") {
+            throw new Error("synthetic network disconnect");
+          }
+          return { ok: true, status: 200, json: async () => ({ events: [], nextCursor: 0 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+      },
+    });
+    hErr.api.setGuestAuth("g3", "tok3");
+    hErr.api.enterLive();
+    hErr.api.setSseErrored(true);
+    hErr.scheduledTimeouts.length = 0;
+
+    await hErr.api.pollIncrementalEvents({ waitMs: 20000 });
+    expect(hErr.api.getState().streamState).toBe("active");
+    expect(hErr.scheduledTimeouts.filter((t) => t.ms === 50).length).toBe(0);
+
+    pollMode = "network";
+    await hErr.api.pollIncrementalEvents({ waitMs: 20000 });
+    expect(hErr.scheduledTimeouts.filter((t) => t.ms === 50).length).toBe(0);
+
+    pollMode = "200";
+    await hErr.api.pollIncrementalEvents({ waitMs: 20000 });
+    expect(hErr.scheduledTimeouts.filter((t) => t.ms === 50).length).toBe(1);
+  });
+
+  test("Bug 5: resyncAfterDisclosureChange replaces server-updated payloads on existing seqs while normal dedup still skips duplicates", async () => {
+    let serverWidened = false;
+    const h = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat" },
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          const events = serverWidened
+            ? [
+                // Older revision of sub_1 (seq 2) must NOT overwrite latest revision (seq 5)
+                { id: "sub_1", seq: 2, kind: "subagent_summary", ts: 200, payload: { title: "old rev" }, redactions: [] },
+                // Latest revision of sub_1 (seq 5) now has widened transcript + updated redactions
+                {
+                  id: "sub_1",
+                  seq: 5,
+                  kind: "subagent_summary",
+                  ts: 500,
+                  payload: { title: "Worker", transcript: "Full approved transcript" },
+                  redactions: [{ kind: "token", count: 1 }],
+                },
+                // Attachment on chat event (seq 6) approved with url
+                {
+                  id: "chat_att",
+                  seq: 6,
+                  kind: "chat",
+                  ts: 600,
+                  payload: {
+                    role: "assistant",
+                    text: "Screenshot",
+                    attachments: [{ id: "att_1", name: "shot.png", url: "/api/stream/attachments/att_1" }],
+                  },
+                  redactions: [],
+                },
+                // No-id event at seq 7 with updated payload
+                {
+                  seq: 7,
+                  kind: "activity",
+                  ts: 700,
+                  payload: { summary: "Updated no-id summary", detail: "revealed" },
+                  redactions: [{ kind: "env", count: 2 }],
+                },
+              ]
+            : [];
+          return { ok: true, status: 200, json: async () => ({ events, nextCursor: 7 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    h.api.setGuestAuth("g5", "tok5");
+    h.api.setDisclosureLevel("activity_plus_chat");
+
+    // Seed initial client state with older/restricted payloads at seq 5, 6, 7
+    expect(
+      h.api.addEventDedup({
+        id: "sub_1",
+        seq: 5,
+        kind: "subagent_summary",
+        ts: 500,
+        payload: { title: "Worker" },
+        redactions: [],
+      }),
+    ).toBe(true);
+    expect(
+      h.api.addEventDedup({
+        id: "chat_att",
+        seq: 6,
+        kind: "chat",
+        ts: 600,
+        payload: { role: "assistant", text: "Screenshot", attachments: [{ id: "att_1", name: "shot.png" }] },
+        redactions: [],
+      }),
+    ).toBe(true);
+    expect(
+      h.api.addEventDedup({
+        seq: 7,
+        kind: "activity",
+        ts: 700,
+        payload: { summary: "Initial no-id summary" },
+        redactions: [],
+      }),
+    ).toBe(true);
+
+    // Normal SSE/poll dedup (replaceSameSeq = false) MUST still drop same-seq updates
+    expect(
+      h.api.addEventDedup({
+        id: "sub_1",
+        seq: 5,
+        kind: "subagent_summary",
+        ts: 500,
+        payload: { title: "Should be ignored on normal dedup" },
+        redactions: [],
+      }),
+    ).toBe(false);
+    expect(
+      h.api.addEventDedup({
+        seq: 7,
+        kind: "activity",
+        ts: 700,
+        payload: { summary: "Should be ignored on normal dedup" },
+        redactions: [],
+      }),
+    ).toBe(false);
+
+    // Now run resyncAfterDisclosureChange -> MUST replace same-seq payloads & redactions
+    serverWidened = true;
+    await h.api.resyncAfterDisclosureChange();
+
+    const recs = h.api.getState().received;
+    expect(recs.length).toBe(3);
+
+    const sub = recs.find((e) => e.id === "sub_1")!;
+    expect((sub.payload as Record<string, unknown>).title).toBe("Worker");
+    expect((sub.payload as Record<string, unknown>).transcript).toBe("Full approved transcript");
+    expect(sub.redactions).toEqual([{ kind: "token", count: 1 }]);
+
+    const chat = recs.find((e) => e.id === "chat_att")!;
+    const atts = (chat.payload as { attachments: Array<Record<string, unknown>> }).attachments;
+    expect(atts[0]!.url).toBe("/api/stream/attachments/att_1");
+
+    const noId = recs.find((e) => e.id == null)!;
+    expect((noId.payload as Record<string, unknown>).summary).toBe("Updated no-id summary");
+    expect((noId.payload as Record<string, unknown>).detail).toBe("revealed");
+    expect(noId.redactions).toEqual([{ kind: "env", count: 2 }]);
+  });
+
+  test("Astra 3: disclosure resync fails closed when a backlog page fails after page 1 succeeds and commits only after a complete authorized snapshot", async () => {
+    const page1Events = Array.from({ length: 500 }, (_, idx) => ({
+      id: `p1_${idx + 1}`,
+      seq: idx + 1,
+      kind: "activity",
+      ts: 1000 + idx,
+      payload: { toolName: "bash", summary: `Page 1 step ${idx + 1}`, suppressedFields: ["rawStdout"] },
+      redactions: { count: 0, categories: [] },
+    }));
+
+    const page2Sanitized = [
+      {
+        id: "p2_raw_act",
+        seq: 501,
+        kind: "activity",
+        ts: 2501,
+        payload: { toolName: "bash", summary: "Ran tests", suppressedFields: ["rawStdout", "rawFileContent"] },
+        redactions: { count: 0, categories: [] },
+      },
+      {
+        id: "p2_raw_fc",
+        seq: 502,
+        kind: "file_change",
+        ts: 2502,
+        payload: { filePath: "src/app.ts", changeType: "modify", diffSummary: "+1 -0", suppressedFields: ["rawFileContent"] },
+        redactions: { count: 0, categories: [] },
+      },
+      {
+        id: "p2_sub",
+        seq: 503,
+        kind: "subagent_summary",
+        ts: 2503,
+        payload: { childId: "c1", title: "Sub", status: "done", touchedFiles: [], logsHidden: true },
+        redactions: { count: 0, categories: [] },
+      },
+      {
+        id: "p2_chat_att",
+        seq: 504,
+        kind: "chat",
+        ts: 2504,
+        payload: {
+          role: "assistant",
+          text: "Attached file",
+          attachments: [{ id: "att_rev", name: "shot.png", shared: false }],
+        },
+        redactions: { count: 0, categories: [] },
+      },
+    ];
+
+    let failPage2 = true;
+    const h = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false, includeRawFileContent: false, includeSubagentLogs: false },
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: ["src/app.ts"],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          if (url.includes("afterSeq=0")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ events: page1Events, nextCursor: 500, disclosureLevel: "activity_plus_chat" }),
+            };
+          }
+          if (url.includes("afterSeq=500")) {
+            if (failPage2) {
+              return { ok: false, status: 503, json: async () => ({ error: "temporary_unavailable" }) };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ events: page2Sanitized, nextCursor: 504, disclosureLevel: "activity_plus_chat" }),
+            };
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    h.api.setGuestAuth("g_astra3", "tok_astra3");
+    h.api.setDisclosureLevel("activity_plus_chat");
+
+    // Seed previously cached events including raw output / transcripts / attachment URLs on page 2 (seq 501..504)
+    expect(
+      h.api.addEventDedup({
+        id: "p2_raw_act",
+        seq: 501,
+        kind: "activity",
+        ts: 2501,
+        payload: {
+          toolName: "bash",
+          summary: "Ran tests",
+          rawStdout: "SYNTHETIC_REVOKED_RAW_STDOUT",
+          rawFileContent: "SYNTHETIC_REVOKED_RAW_FILE",
+          suppressedFields: [],
+        },
+        redactions: { count: 0, categories: [] },
+      }),
+    ).toBe(true);
+    expect(
+      h.api.addEventDedup({
+        id: "p2_raw_fc",
+        seq: 502,
+        kind: "file_change",
+        ts: 2502,
+        payload: {
+          filePath: "src/app.ts",
+          changeType: "modify",
+          rawFileContent: "SYNTHETIC_REVOKED_FC_CONTENT",
+          suppressedFields: [],
+        },
+        redactions: { count: 0, categories: [] },
+      }),
+    ).toBe(true);
+    expect(
+      h.api.addEventDedup({
+        id: "p2_sub",
+        seq: 503,
+        kind: "subagent_summary",
+        ts: 2503,
+        payload: {
+          childId: "c1",
+          title: "Sub",
+          status: "done",
+          touchedFiles: [],
+          logsHidden: false,
+          transcript: "SYNTHETIC_REVOKED_TRANSCRIPT",
+          toolLog: "SYNTHETIC_REVOKED_TOOLLOG",
+        },
+        redactions: { count: 0, categories: [] },
+      }),
+    ).toBe(true);
+    expect(
+      h.api.addEventDedup({
+        id: "p2_chat_att",
+        seq: 504,
+        kind: "chat",
+        ts: 2504,
+        payload: {
+          role: "assistant",
+          text: "Attached file",
+          attachments: [{ id: "att_rev", name: "shot.png", shared: true, url: "/api/stream/attachments/att_rev" }],
+        },
+        redactions: { count: 0, categories: [] },
+      }),
+    ).toBe(true);
+
+    // Direct pruneClientStateForDisclosure with stripRevocable also clears revocable fields fail-closed
+    h.api.pruneClientStateForDisclosure("activity_plus_chat", { stripRevocable: true });
+    const stripped = h.api.getState().received;
+    expect((stripped.find((e) => e.id === "p2_raw_act")!.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+    expect((stripped.find((e) => e.id === "p2_raw_act")!.payload as Record<string, unknown>).rawFileContent).toBeUndefined();
+    expect((stripped.find((e) => e.id === "p2_raw_fc")!.payload as Record<string, unknown>).rawFileContent).toBeUndefined();
+    expect((stripped.find((e) => e.id === "p2_sub")!.payload as Record<string, unknown>).transcript).toBeUndefined();
+    expect((stripped.find((e) => e.id === "p2_sub")!.payload as Record<string, unknown>).toolLog).toBeUndefined();
+    expect(
+      ((stripped.find((e) => e.id === "p2_chat_att")!.payload as { attachments: Array<Record<string, unknown>> }).attachments[0]!).url,
+    ).toBeUndefined();
+
+    // Re-seed cached raw payloads so we test resyncAfterDisclosureChange end-to-end when page 2 fails
+    expect(
+      h.api.addEventDedup(
+        {
+          id: "p2_raw_act",
+          seq: 501,
+          kind: "activity",
+          ts: 2501,
+          payload: {
+            toolName: "bash",
+            summary: "Ran tests",
+            rawStdout: "SYNTHETIC_REVOKED_RAW_STDOUT",
+            rawFileContent: "SYNTHETIC_REVOKED_RAW_FILE",
+            suppressedFields: [],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+        null,
+        { replaceSameSeq: true },
+      ),
+    ).toBe(true);
+
+    h.scheduledTimeouts.length = 0;
+
+    // Resync where page 1 (500 events) succeeds and page 2 fails (503)
+    await h.api.resyncAfterDisclosureChange();
+
+    // Fail-closed: cached payloads AND partial page-1 snapshot are NOT retained/committed
+    expect(h.api.getState().received.length).toBe(0);
+    expect(h.api.getState().disclosureResyncPending).toBe(true);
+    expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_REVOKED_RAW_STDOUT");
+    expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_REVOKED_TRANSCRIPT");
+
+    // Verify fetchAuthorizedBacklog explicitly reports failure (complete: false, failed: true)
+    const directRes = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch, {
+      rebuildSnapshot: true,
+      replaceSameSeq: true,
+    });
+    expect(directRes.aborted).toBe(false);
+    expect(directRes.complete).toBe(false);
+    expect(directRes.failed).toBe(true);
+    expect(h.api.getState().received.length).toBe(0);
+
+    // Retry timeout was scheduled (300ms bounded exponential backoff); once page 2 recovers, full authorized snapshot commits cleanly
+    const retryTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 300);
+    expect(retryTimer).toBeDefined();
+    failPage2 = false;
+    retryTimer!.fn();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(h.api.getState().disclosureResyncPending).toBe(false);
+    expect(h.api.getState().received.length).toBe(504);
+    const refreshedAct = h.api.getState().received.find((e) => e.id === "p2_raw_act")!;
+    expect((refreshedAct.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+    expect((refreshedAct.payload as Record<string, unknown>).rawFileContent).toBeUndefined();
+    const refreshedSub = h.api.getState().received.find((e) => e.id === "p2_sub")!;
+    expect((refreshedSub.payload as Record<string, unknown>).transcript).toBeUndefined();
+    expect((refreshedSub.payload as Record<string, unknown>).toolLog).toBeUndefined();
+    const refreshedChat = h.api.getState().received.find((e) => e.id === "p2_chat_att")!;
+    expect(
+      ((refreshedChat.payload as { attachments: Array<Record<string, unknown>> }).attachments[0]!).url,
+    ).toBeUndefined();
+  });
+
+  test("Bug 6: sendKnock disables #btn-knock before fetch (no double-submit) and pollApproval retries 5xx/network errors and handles terminal 403/404", async () => {
+    // 6A: Double-click guard + network error recovery on sendKnock
+    let knockCalls = 0;
+    let releaseKnock!: () => void;
+    const knockHold = new Promise<void>((r) => {
+      releaseKnock = r;
+    });
+    let failKnock = true;
+
+    const h1 = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/knock") {
+          knockCalls += 1;
+          if (knockCalls === 1) await knockHold;
+          if (failKnock) throw new Error("synthetic network failure");
+          return { ok: true, status: 200, json: async () => ({ guestId: "g_k1", guestToken: "t_k1", state: "pending" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "pending", streamState: "active" }) };
+      },
+    });
+
+    const p1 = h1.api.sendKnock("Alice");
+    // Button is disabled immediately BEFORE fetch resolves, so second call is a no-op
+    expect(h1.getEl("btn-knock").disabled).toBe(true);
+    const p2 = h1.api.sendKnock("Alice");
+    releaseKnock();
+    await Promise.all([p1, p2]);
+    expect(knockCalls).toBe(1);
+    // Network failure re-enables button and displays error
+    expect(h1.getEl("btn-knock").disabled).toBe(false);
+    expect(h1.getEl("knock-msg").textContent).toContain("接続できませんでした");
+
+    // 6B: pollApproval retries 503 and network errors with 2000ms backoff, then enters live on approval
+    let statusStep = 0;
+    const h2 = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/knock/g_retry/status") {
+          statusStep += 1;
+          if (statusStep === 1) return { ok: false, status: 503, json: async () => ({ error: "busy" }) };
+          if (statusStep === 2) throw new Error("transient disconnect");
+          return { ok: true, status: 200, json: async () => ({ state: "approved", streamState: "active" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+      },
+    });
+    h2.api.setGuestAuth("g_retry", "t_retry");
+    h2.getEl("btn-knock").disabled = true;
+
+    // Step 1: 503 -> schedules 2000ms retry
+    await h2.api.pollApproval();
+    expect(h2.scheduledTimeouts.length).toBe(1);
+    expect(h2.scheduledTimeouts[0]!.ms).toBe(2000);
+    expect(h2.api.getState().liveStarted).toBe(false);
+
+    // Step 2: network error -> schedules 2000ms retry
+    await h2.api.pollApproval();
+    expect(h2.scheduledTimeouts.length).toBe(2);
+    expect(h2.scheduledTimeouts[1]!.ms).toBe(2000);
+    expect(h2.api.getState().liveStarted).toBe(false);
+
+    // Step 3: 200 approved -> enters live!
+    await h2.api.pollApproval();
+    expect(h2.api.getState().liveStarted).toBe(true);
+
+    // 6C: pollApproval on terminal 403 and 404 shows error, re-enables #btn-knock, and stops polling
+    for (const terminalStatus of [403, 404] as const) {
+      const hTerm = createGuestHarness({
+        fetchImpl: async () => ({ ok: false, status: terminalStatus, json: async () => ({ error: "denied" }) }),
+      });
+      hTerm.api.setGuestAuth("g_term", "t_term");
+      hTerm.getEl("btn-knock").disabled = true;
+      await hTerm.api.pollApproval();
+      expect(hTerm.getEl("btn-knock").disabled).toBe(false);
+      expect(hTerm.getEl("knock-msg").textContent).toContain(String(terminalStatus));
+      expect(hTerm.scheduledTimeouts.length).toBe(0);
+    }
+  });
+
+  test("Bug 7: markdown isFenceClose and matchHeading run in linear O(n) time without ReDoS on 100KB adversarial inputs", () => {
+    const headingAdversarial = "# a" + " ".repeat(99990) + "b";
+    const headingTrailingHashAdversarial = "# a" + " ".repeat(99990) + "###";
+    const fenceAdversarial = "```\n" + "a" + " ".repeat(99990) + "b\n```";
+    const fenceSpacesAdversarial = "```\n" + " ".repeat(99990) + "\n```";
+
+    const t0 = performance.now();
+    const hOut = renderSafeMarkdown(headingAdversarial);
+    const hMs = performance.now() - t0;
+    expect(hMs).toBeLessThan(150);
+    expect(hOut).toContain("<h1>a");
+    expect(hOut).toContain("b</h1>");
+
+    const t1 = performance.now();
+    const hHashOut = renderSafeMarkdown(headingTrailingHashAdversarial);
+    const hHashMs = performance.now() - t1;
+    expect(hHashMs).toBeLessThan(150);
+    expect(hHashOut).toContain("<h1>a</h1>");
+
+    const t2 = performance.now();
+    const fOut = renderSafeMarkdown(fenceAdversarial);
+    const fMs = performance.now() - t2;
+    expect(fMs).toBeLessThan(150);
+    expect(fOut).toContain("<pre");
+    expect(fOut).toContain("b</code></pre>");
+
+    const t3 = performance.now();
+    const fSpacesOut = renderSafeMarkdown(fenceSpacesAdversarial);
+    const fSpacesMs = performance.now() - t3;
+    expect(fSpacesMs).toBeLessThan(150);
+    expect(fSpacesOut).toContain("<pre");
+
+    // Edge cases preserve exact heading & fence semantics
+    expect(renderSafeMarkdown("# C#")).toContain("<h1>C#</h1>");
+    expect(renderSafeMarkdown("   ### Foo   ###   ")).toContain("<h3>Foo</h3>");
+    expect(renderSafeMarkdown("# ###")).toContain("<h1>###</h1>");
+    expect(renderSafeMarkdown("####### Not a heading")).not.toContain("<h");
+    expect(renderSafeMarkdown("    # Four leading spaces")).not.toContain("<h1>");
+    expect(renderSafeMarkdown("```\ncode\n   ```   ")).toContain("code</code></pre>");
+    expect(renderSafeMarkdown("```\ncode\n    ```\nstill inside\n```")).toContain("still inside");
+  });
+
+  test("Astra Re-review 1: bind response omitting identityHash MUST NOT adopt a rotated pin via start-time cached hashes", async () => {
+    const html = renderLauncherPickerHtml({
+      launcherToken: "legacy-tok",
+      workspaceName: "peekfeed",
+      tunnelAvailable: false,
+    });
+
+    let sessionsGen = 1;
+    let bindOmitIdentity = true;
+    const h = createPickerHarness({
+      html,
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: true,
+              ambiguousPins: [`pin_a_r${sessionsGen}`, `pin_b_r${sessionsGen}`],
+              sessions: [
+                {
+                  id: "sess_a",
+                  pin: `pin_a_r${sessionsGen}`,
+                  identityHash: "ident_a_hash",
+                  agent: "claude",
+                  title: "Alpha",
+                  updatedAt: Date.now() - 2000,
+                  matchesWorkspace: true,
+                },
+                {
+                  id: "sess_b",
+                  pin: `pin_b_r${sessionsGen}`,
+                  identityHash: "ident_b_hash",
+                  agent: "codex",
+                  title: "Beta",
+                  updatedAt: Date.now() - 3000,
+                  matchesWorkspace: true,
+                },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          return { ok: true, status: 200, json: async () => ({ nonce: "pf-bind-omit", command: "echo pf-bind-omit" }) };
+        }
+        if (url === "/api/launcher/bind/pf-bind-omit") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              bindOmitIdentity
+                ? { matched: true, status: "matched", pin: "pin_b_r1", id: "sess_b" }
+                : { matched: true, status: "matched", pin: "pin_b_r1", id: "sess_b", identityHash: "ident_b_hash" },
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    // Start bind while currentSessions has pin_b_r1 -> ident_b_hash
+    h.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(h.api.getState().activeNonce).toBe("pf-bind-omit");
+
+    // Rotate pins to r2 (keeping the same identityHash on sess_b) before bind resolves
+    sessionsGen = 2;
+    await h.api.fetchSessions();
+
+    // Bind response omits identityHash -> MUST NOT fall back to start-time cached map to adopt pin_b_r2
+    await h.api.pollNonceBind();
+    expect(h.api.getState().explicitlySelectedKey).toBe("");
+    expect(h.api.getState().pinnedSessionKey).toBe("");
+    expect(h.api.getState().activeNonce).toBeNull();
+    expect(h.getEl("btn-ambiguous-start").disabled).toBe(true);
+    expect(h.getEl("nonce-status-text").textContent).toContain("変更または消失");
+
+    // Control: when bind endpoint directly returns non-empty identityHash, rotated pin IS adopted
+    bindOmitIdentity = false;
+    h.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 25));
+    await h.api.pollNonceBind();
+    expect(h.api.getState().explicitlySelectedKey).toBe("pin_b_r2");
+    expect(h.api.getState().pinnedSessionKey).toBe("pin_b_r2");
+  });
+
+  test("Astra Re-review 2: explicit user selection invalidates activeNonce and bindGeneration so in-flight bind poll or post-match refetch cannot overwrite selection", async () => {
+    const html = renderLauncherPickerHtml({
+      launcherToken: "legacy-tok",
+      workspaceName: "peekfeed",
+      tunnelAvailable: false,
+    });
+
+    // Case A: User selects session A while GET /api/launcher/bind/:nonce is in flight
+    let releaseBindPoll!: () => void;
+    const bindPollHold = new Promise<void>((r) => {
+      releaseBindPoll = r;
+    });
+    const hA = createPickerHarness({
+      html,
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: true,
+              ambiguousPins: ["pin_a", "pin_b"],
+              sessions: [
+                { id: "sess_a", pin: "pin_a", identityHash: "ident_a", agent: "claude", title: "Alpha", updatedAt: Date.now() - 1000, matchesWorkspace: true },
+                { id: "sess_b", pin: "pin_b", identityHash: "ident_b", agent: "codex", title: "Beta", updatedAt: Date.now() - 2000, matchesWorkspace: true },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          return { ok: true, status: 200, json: async () => ({ nonce: "pf-bind-race-a", command: "echo pf-bind-race-a" }) };
+        }
+        if (url === "/api/launcher/bind/pf-bind-race-a") {
+          await bindPollHold;
+          return { ok: true, status: 200, json: async () => ({ matched: true, status: "matched", pin: "pin_b", identityHash: "ident_b" }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    hA.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 25));
+    const genBeforeSelect = hA.api.getState().bindGeneration;
+    expect(hA.api.getState().activeNonce).toBe("pf-bind-race-a");
+
+    const inflightPoll = hA.api.pollNonceBind();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // User explicitly selects session A while bind poll is in flight
+    hA.api.selectCandidateExplicitly("pin_a");
+    expect(hA.api.getState().activeNonce).toBeNull();
+    expect(hA.api.getState().bindGeneration).toBeGreaterThan(genBeforeSelect);
+    expect(hA.api.getState().explicitlySelectedKey).toBe("pin_a");
+
+    // In-flight bind poll now resolves with pin_b -> MUST NOT overwrite user's pin_a
+    releaseBindPoll();
+    await inflightPoll;
+    expect(hA.api.getState().explicitlySelectedKey).toBe("pin_a");
+    expect(hA.api.getState().pinnedSessionKey).toBe("pin_a");
+
+    // Case B: User selects session A while post-match fetchSessions() refetch is in flight
+    let releaseRefetch!: () => void;
+    const refetchHold = new Promise<void>((r) => {
+      releaseRefetch = r;
+    });
+    let sessionFetchCount = 0;
+    const hB = createPickerHarness({
+      html,
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          sessionFetchCount += 1;
+          if (sessionFetchCount === 2) {
+            await refetchHold;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ambiguous: true,
+                ambiguousPins: ["pin_a", "pin_c_fresh"],
+                sessions: [
+                  { id: "sess_a", pin: "pin_a", identityHash: "ident_a", agent: "claude", title: "Alpha", updatedAt: Date.now() - 1000, matchesWorkspace: true },
+                  { id: "sess_c", pin: "pin_c_fresh", identityHash: "ident_c", agent: "codex", title: "Charlie", updatedAt: Date.now() - 500, matchesWorkspace: true },
+                ],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: true,
+              ambiguousPins: ["pin_a", "pin_b"],
+              sessions: [
+                { id: "sess_a", pin: "pin_a", identityHash: "ident_a", agent: "claude", title: "Alpha", updatedAt: Date.now() - 1000, matchesWorkspace: true },
+                { id: "sess_b", pin: "pin_b", identityHash: "ident_b", agent: "codex", title: "Beta", updatedAt: Date.now() - 2000, matchesWorkspace: true },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          return { ok: true, status: 200, json: async () => ({ nonce: "pf-bind-race-b", command: "echo pf-bind-race-b" }) };
+        }
+        if (url === "/api/launcher/bind/pf-bind-race-b") {
+          return { ok: true, status: 200, json: async () => ({ matched: true, status: "matched", pin: "pin_c_old", identityHash: "ident_c" }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    hB.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Poll matches pin_c_old/ident_c (not yet in currentSessions), triggering fetchSessions() #2
+    const inflightRefetchPoll = hB.api.pollNonceBind();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(sessionFetchCount).toBe(2);
+
+    // User explicitly selects session A while the post-match fetchSessions() is in flight
+    hB.api.selectCandidateExplicitly("pin_a");
+    expect(hB.api.getState().explicitlySelectedKey).toBe("pin_a");
+
+    // Post-match fetchSessions() resolves with pin_c_fresh -> MUST NOT overwrite user's pin_a
+    releaseRefetch();
+    await inflightRefetchPoll;
+    expect(hB.api.getState().explicitlySelectedKey).toBe("pin_a");
+    expect(hB.api.getState().pinnedSessionKey).toBe("pin_a");
+  });
+
+  test("Astra Re-review 3: same-level disclosure toggle (rawStdout: true -> false) between backlog pages or via status refresh rejects mixed snapshot and resyncs cleanly", async () => {
+    // 3A: Real server /api/stream/events includes full disclosure config and incrementing disclosureRevision
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat", includeRawStdout: true },
+    });
+    const sidecar = new PeekfeedSidecarServer({ session });
+    const { localUrl } = await sidecar.start();
+    try {
+      const knockRes = await fetch(`${localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "Viewer" }),
+      });
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+      const res1 = await fetch(`${localUrl}/api/stream/events?afterSeq=0&limit=50`, {
+        headers: { Authorization: `Bearer ${guestToken}` },
+      });
+      const body1 = (await res1.json()) as { disclosure: Record<string, unknown>; disclosureRevision: number };
+      expect(body1.disclosure.includeRawStdout).toBe(true);
+      const rev1 = body1.disclosureRevision;
+
+      session.setDisclosure({ includeRawStdout: false });
+      const res2 = await fetch(`${localUrl}/api/stream/events?afterSeq=0&limit=50`, {
+        headers: { Authorization: `Bearer ${guestToken}` },
+      });
+      const body2 = (await res2.json()) as { disclosure: Record<string, unknown>; disclosureRevision: number };
+      expect(body2.disclosure.level).toBe("activity_plus_chat");
+      expect(body2.disclosure.includeRawStdout).toBe(false);
+      expect(body2.disclosureRevision).toBeGreaterThan(rev1);
+    } finally {
+      await sidecar.close();
+    }
+
+    // 3B: Same-level toggle (includeRawStdout: true -> false) occurs BETWEEN page 1 and page 2 during resync
+    const page1WithRaw = Array.from({ length: 500 }, (_, idx) => ({
+      id: `ev_${idx + 1}`,
+      seq: idx + 1,
+      kind: "activity",
+      ts: 1000 + idx,
+      payload: { toolName: "bash", summary: `Step ${idx + 1}`, rawStdout: `SYNTHETIC_LEAKED_STDOUT_${idx + 1}` },
+      redactions: { count: 0, categories: [] },
+    }));
+    const page1Restricted = Array.from({ length: 500 }, (_, idx) => ({
+      id: `ev_${idx + 1}`,
+      seq: idx + 1,
+      kind: "activity",
+      ts: 1000 + idx,
+      payload: { toolName: "bash", summary: `Step ${idx + 1}`, suppressedFields: ["rawStdout"] },
+      redactions: { count: 0, categories: [] },
+    }));
+    const page2Restricted = [
+      {
+        id: "ev_501",
+        seq: 501,
+        kind: "activity",
+        ts: 2501,
+        payload: { toolName: "bash", summary: "Final step", suppressedFields: ["rawStdout"] },
+        redactions: { count: 0, categories: [] },
+      },
+    ];
+
+    let rawStdoutEnabled = true;
+    let rev = 1;
+    let page1Requests = 0;
+
+    const h = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: rawStdoutEnabled, redactPii: false },
+              disclosureRevision: rev,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          if (url.includes("afterSeq=0")) {
+            page1Requests += 1;
+            const snapRaw = rawStdoutEnabled;
+            const snapRev = rev;
+            if (page1Requests === 1) {
+              // Host disables includeRawStdout at the SAME disclosure level right after page 1 is built!
+              rawStdoutEnabled = false;
+              rev = 2;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: snapRaw ? page1WithRaw : page1Restricted,
+                nextCursor: 500,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: snapRaw, redactPii: false },
+                disclosureRevision: snapRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          if (url.includes("afterSeq=500")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page2Restricted,
+                nextCursor: 501,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: rawStdoutEnabled, redactPii: false },
+                disclosureRevision: rev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    h.api.setGuestAuth("g_same_lvl", "tok_same_lvl");
+    h.api.setDisclosureLevel("activity_plus_chat");
+
+    await h.api.resyncAfterDisclosureChange();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Must have retried cleanly (2 page-1 fetches), committed 501 events, and zero rawStdout leaked
+    expect(page1Requests).toBe(2);
+    expect(h.api.getState().disclosureResyncPending).toBe(false);
+    expect(h.api.getState().received.length).toBe(501);
+    for (const ev of h.api.getState().received) {
+      expect((ev.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+    }
+    expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_LEAKED_STDOUT_");
+
+    // 3C: Same-level status refresh (redactPii: false -> true) triggers resync even though level stays "activity_plus_chat"
+    let statusRedacted = false;
+    let statusRev = 10;
+    let resyncEventsFetched = 0;
+    const hStatus = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: !statusRedacted, redactPii: statusRedacted },
+              disclosureRevision: statusRev,
+              latestSeq: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          resyncEventsFetched += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [
+                {
+                  id: "ev_pii",
+                  seq: 1,
+                  kind: "activity",
+                  ts: 1001,
+                  payload: { toolName: "bash", summary: statusRedacted ? "Redacted [EMAIL]" : "Unredacted" },
+                  redactions: { count: statusRedacted ? 1 : 0, categories: [] },
+                },
+              ],
+              nextCursor: 1,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: !statusRedacted, redactPii: statusRedacted },
+              disclosureRevision: statusRev,
+              latestSeq: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    hStatus.api.setGuestAuth("g_st", "tok_st");
+    await hStatus.api.refreshStatus();
+    hStatus.api.addEventDedup({
+      id: "ev_pii",
+      seq: 1,
+      kind: "activity",
+      ts: 1001,
+      payload: { toolName: "bash", summary: "Unredacted", rawStdout: "SYNTHETIC_RAW_BEFORE_TOGGLE" },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(resyncEventsFetched).toBe(0);
+
+    // Same-level toggle on server -> refreshStatus() MUST detect full signature change and resync
+    statusRedacted = true;
+    statusRev = 11;
+    await hStatus.api.refreshStatus();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(resyncEventsFetched).toBe(1);
+    expect(hStatus.api.getState().disclosureResyncPending).toBe(false);
+    const updatedEv = hStatus.api.getState().received.find((e) => e.id === "ev_pii")!;
+    expect((updatedEv.payload as Record<string, unknown>).summary).toBe("Redacted [EMAIL]");
+    expect((updatedEv.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+
+    // 3D: Even if /api/stream/events omits `disclosure` and `disclosureRevision`, trailing /api/stream/status
+    // catches a same-level toggle (rawStdout: true -> false) between page 1 and page 2 before committing!
+    let omitRawEnabled = true;
+    let omitPage1Count = 0;
+    const hOmit = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: omitRawEnabled },
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          if (url.includes("afterSeq=0")) {
+            omitPage1Count += 1;
+            const snapRaw = omitRawEnabled;
+            if (omitPage1Count === 1) {
+              omitRawEnabled = false;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: snapRaw ? page1WithRaw : page1Restricted,
+                nextCursor: 500,
+                disclosureLevel: "activity_plus_chat",
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: page2Restricted,
+              nextCursor: 501,
+              disclosureLevel: "activity_plus_chat",
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    hOmit.api.setGuestAuth("g_omit", "tok_omit");
+    hOmit.api.setDisclosureLevel("activity_plus_chat");
+    await hOmit.api.resyncAfterDisclosureChange();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(omitPage1Count).toBe(2);
+    expect(hOmit.api.getState().disclosureResyncPending).toBe(false);
+    expect(hOmit.api.getState().received.length).toBe(501);
+    for (const ev of hOmit.api.getState().received) {
+      expect((ev.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+    }
+  });
+
+  test("Astra Re-review 4: SSE events arriving while the final backlog page is in flight are buffered and merged atomically without gaps", async () => {
+    let releaseFinalPage!: () => void;
+    const finalPageHold = new Promise<void>((r) => {
+      releaseFinalPage = r;
+    });
+    let finalPageStarted = false;
+
+    const h = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 3,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          finalPageStarted = true;
+          await finalPageHold;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [
+                { id: "bk_1", seq: 1, kind: "activity", ts: 1001, payload: { toolName: "bash", summary: "Backlog 1" }, redactions: { count: 0, categories: [] } },
+                { id: "bk_2", seq: 2, kind: "activity", ts: 1002, payload: { toolName: "bash", summary: "Backlog 2" }, redactions: { count: 0, categories: [] } },
+              ],
+              nextCursor: 2,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 3,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    h.api.setGuestAuth("g_sse_buf", "tok_sse_buf");
+    h.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    const es = h.createdEventSources[0]!;
+    const emitSse = (type: string, data: unknown) => {
+      const fns = es.listeners.get(type) ?? [];
+      for (const fn of fns) fn({ data: JSON.stringify(data) });
+    };
+    // Confirm SSE disclosure revision 3 (matching real server replaySseBacklog)
+    emitSse("disclosure", {
+      level: "activity_plus_chat",
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+      disclosureRevision: 3,
+    });
+
+    // Start resync; hold the final backlog page in flight
+    finalPageStarted = false;
+    const resyncPromise = h.api.resyncAfterDisclosureChange();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(finalPageStarted).toBe(true);
+    expect(h.api.getState().disclosureResyncPending).toBe(true);
+
+    // While final backlog page (seq 1..2) is in flight:
+    // - SSE seq 2 (duplicate <= cursor) arrives -> should not duplicate
+    // - SSE seq 3 (> cursor, with rawStdout) arrives -> MUST be buffered, sanitized under target disclosure, and merged on commit
+    emitSse("stream_event", {
+      id: "bk_2",
+      seq: 2,
+      kind: "activity",
+      ts: 1002,
+      payload: { toolName: "bash", summary: "Backlog 2 SSE dup" },
+      redactions: { count: 0, categories: [] },
+    });
+    emitSse("stream_event", {
+      id: "live_3",
+      seq: 3,
+      kind: "activity",
+      ts: 1003,
+      payload: { toolName: "bash", summary: "Live event during resync", rawStdout: "SYNTHETIC_SHOULD_STRIP" },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(h.api.getState().activeResyncLiveBuffer.length).toBe(2);
+
+    // Release final backlog page -> commits seq 1, 2, AND buffered seq 3 atomically!
+    releaseFinalPage();
+    await resyncPromise;
+
+    expect(h.api.getState().disclosureResyncPending).toBe(false);
+    expect(h.api.getState().activeResyncLiveBuffer.length).toBe(0);
+    expect(h.api.getState().received.map((e) => e.id)).toEqual(["bk_1", "bk_2", "live_3"]);
+    expect(h.api.getState().maxSeenSeq).toBe(3);
+    const live3 = h.api.getState().received.find((e) => e.id === "live_3")!;
+    expect((live3.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+
+    // Subsequent SSE seq 4 arrives after commit -> appends cleanly without any gap (1, 2, 3, 4)
+    emitSse("stream_event", {
+      id: "live_4",
+      seq: 4,
+      kind: "activity",
+      ts: 1004,
+      payload: { toolName: "bash", summary: "After commit" },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(h.api.getState().received.map((e) => e.id)).toEqual(["bk_1", "bk_2", "live_3", "live_4"]);
+    expect(h.api.getState().maxSeenSeq).toBe(4);
+
+    // 4B: Also verify live SSE event arriving while the final page's eventsRes.json() is pending
+    let releaseJsonParse!: () => void;
+    const jsonParseHold = new Promise<void>((r) => {
+      releaseJsonParse = r;
+    });
+    let jsonParseStarted = false;
+    const hJson = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 4,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => {
+              jsonParseStarted = true;
+              await jsonParseHold;
+              return {
+                events: [
+                  { id: "jp_1", seq: 1, kind: "activity", ts: 2001, payload: { toolName: "bash", summary: "Backlog 1" }, redactions: { count: 0, categories: [] } },
+                  { id: "jp_2", seq: 2, kind: "activity", ts: 2002, payload: { toolName: "bash", summary: "Backlog 2" }, redactions: { count: 0, categories: [] } },
+                ],
+                nextCursor: 2,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 4,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              };
+            },
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    hJson.api.setGuestAuth("g_sse_json", "tok_sse_json");
+    hJson.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    const esJson = hJson.createdEventSources[0]!;
+    const emitSseJson = (type: string, data: unknown) => {
+      const fns = esJson.listeners.get(type) ?? [];
+      for (const fn of fns) fn({ data: JSON.stringify(data) });
+    };
+    // Confirm SSE disclosure revision 4 (matching real server replaySseBacklog)
+    emitSseJson("disclosure", {
+      level: "activity_plus_chat",
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+      disclosureRevision: 4,
+    });
+
+    jsonParseStarted = false;
+    const resyncJsonPromise = hJson.api.resyncAfterDisclosureChange();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(jsonParseStarted).toBe(true);
+    expect(hJson.api.getState().disclosureResyncPending).toBe(true);
+
+    // Emit live SSE seq 3 specifically while eventsRes.json() is pending
+    emitSseJson("stream_event", {
+      id: "jp_live_3",
+      seq: 3,
+      kind: "activity",
+      ts: 2003,
+      payload: { toolName: "bash", summary: "Live during json()", rawStdout: "SYNTHETIC_STRIP_JSON" },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(hJson.api.getState().activeResyncLiveBuffer.length).toBe(1);
+
+    releaseJsonParse();
+    await resyncJsonPromise;
+
+    expect(hJson.api.getState().disclosureResyncPending).toBe(false);
+    expect(hJson.api.getState().received.map((e) => e.id)).toEqual(["jp_1", "jp_2", "jp_live_3"]);
+    expect(hJson.api.getState().maxSeenSeq).toBe(3);
+    const jpLive3 = hJson.api.getState().received.find((e) => e.id === "jp_live_3")!;
+    expect((jpLive3.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+  });
+
+  test("Astra Re-review 5: static 5,000-event and >5,000-event (5,500) backlogs paginate to completion and render the feed", async () => {
+    for (const { totalEvents, expectedPages } of [
+      { totalEvents: 5000, expectedPages: 11 },
+      { totalEvents: 5500, expectedPages: 12 },
+    ]) {
+      let pagesRequested = 0;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            pagesRequested += 1;
+            const m = /afterSeq=(\d+)/.exec(url);
+            const afterSeq = m ? Number(m[1]) : 0;
+            const count = Math.max(0, Math.min(500, totalEvents - afterSeq));
+            const events = Array.from({ length: count }, (_, idx) => {
+              const seq = afterSeq + idx + 1;
+              return {
+                id: `ev_${seq}`,
+                seq,
+                kind: "activity",
+                ts: 10000 + seq,
+                payload: { toolName: "bash", summary: `Step ${seq}` },
+                redactions: { count: 0, categories: [] },
+              };
+            });
+            const nextCursor = count > 0 ? afterSeq + count : afterSeq;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth(`g_${totalEvents}`, `tok_${totalEvents}`);
+      h.api.setDisclosureLevel("activity_plus_chat");
+
+      await h.api.resyncAfterDisclosureChange();
+
+      expect(pagesRequested).toBe(expectedPages);
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(h.api.getState().received.length).toBe(totalEvents);
+      expect(h.api.getState().maxSeenSeq).toBe(totalEvents);
+      expect(h.getEl("g-feed").innerHTML).toContain(`${totalEvents} steps`);
+      expect(h.scheduledTimeouts.filter((t) => !t.cleared && t.ms === 2000).length).toBe(0);
+    }
+  });
+
+  test("Astra Re-review 6: terminal 401/403/410 during resync status or backlog fetch clears disclosureResyncPending, stops retries, and applies terminal UI state", async () => {
+    const cases: Array<{
+      name: string;
+      failOn: "status" | "events";
+      statusCode: 401 | 403 | 410;
+      body: Record<string, unknown>;
+      infoState?: string;
+      expectedStreamState: "expired" | "stopped";
+      expectedHeaderText: "EXPIRED" | "STOPPED";
+      expectedWaitContains: string;
+    }> = [
+      {
+        name: "status 403 STREAM_EXPIRED",
+        failOn: "status",
+        statusCode: 403,
+        body: { error: "Stream has expired", code: "STREAM_EXPIRED" },
+        expectedStreamState: "expired",
+        expectedHeaderText: "EXPIRED",
+        expectedWaitContains: "期限",
+      },
+      {
+        name: "status 403 GUEST_NOT_APPROVED (revoked)",
+        failOn: "status",
+        statusCode: 403,
+        body: { error: "Guest revoked", code: "GUEST_NOT_APPROVED" },
+        expectedStreamState: "stopped",
+        expectedHeaderText: "STOPPED",
+        expectedWaitContains: "切断",
+      },
+      {
+        name: "status 410 stream_stopped",
+        failOn: "status",
+        statusCode: 410,
+        body: { error: "stream_stopped", reason: "stream_stopped" },
+        expectedStreamState: "stopped",
+        expectedHeaderText: "STOPPED",
+        expectedWaitContains: "終了",
+      },
+      {
+        name: "events 403 STREAM_STOPPED",
+        failOn: "events",
+        statusCode: 403,
+        body: { error: "Stream has been stopped", code: "STREAM_STOPPED" },
+        expectedStreamState: "stopped",
+        expectedHeaderText: "STOPPED",
+        expectedWaitContains: "終了",
+      },
+      {
+        name: "events 403 generic revoked (info active)",
+        failOn: "events",
+        statusCode: 403,
+        body: { error: "Approved guest token required" },
+        infoState: "active",
+        expectedStreamState: "stopped",
+        expectedHeaderText: "STOPPED",
+        expectedWaitContains: "切断",
+      },
+      {
+        name: "events 410 stream_expired",
+        failOn: "events",
+        statusCode: 410,
+        body: { error: "stream_expired", reason: "stream_expired" },
+        expectedStreamState: "expired",
+        expectedHeaderText: "EXPIRED",
+        expectedWaitContains: "期限",
+      },
+      {
+        name: "events 401 unauthorized",
+        failOn: "events",
+        statusCode: 401,
+        body: { error: "unauthorized" },
+        infoState: "active",
+        expectedStreamState: "stopped",
+        expectedHeaderText: "STOPPED",
+        expectedWaitContains: "切断",
+      },
+    ];
+
+    for (const tc of cases) {
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/info") {
+            return { ok: true, status: 200, json: async () => ({ state: tc.infoState ?? "active" }) };
+          }
+          if (url === "/api/stream/status") {
+            if (tc.failOn === "status") {
+              return { ok: false, status: tc.statusCode, json: async () => tc.body };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat" },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (tc.failOn === "events") {
+              return { ok: false, status: tc.statusCode, json: async () => tc.body };
+            }
+            return { ok: true, status: 200, json: async () => ({ events: [], nextCursor: 0 }) };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_term", "tok_term");
+      h.api.setDisclosureLevel("activity_plus_chat");
+      h.scheduledTimeouts.length = 0;
+
+      await h.api.resyncAfterDisclosureChange();
+
+      expect(h.api.getState().disclosureResyncPending, tc.name).toBe(false);
+      expect(h.api.getState().streamState, tc.name).toBe(tc.expectedStreamState);
+      expect(h.getEl("g-status-text").textContent, tc.name).toBe(tc.expectedHeaderText);
+      expect(h.getEl("g-wait").textContent, tc.name).toContain(tc.expectedWaitContains);
+      expect(h.scheduledTimeouts.filter((t) => !t.cleared && t.ms >= 300 && t.ms <= 5000).length, tc.name).toBe(0);
+    }
+  });
+
+  test("Astra Re-review 7: auto-admission boot() reveals knock-view and keeps retry button enabled after network/HTTP failure", async () => {
+    // 7A: Network rejection during auto-admission boot() reveals #knock-view and allows clicking #btn-knock to recover
+    let knockAttempt = 0;
+    const hNet = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/info") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+          };
+        }
+        if (url === "/api/knock") {
+          knockAttempt += 1;
+          if (knockAttempt === 1) {
+            throw new Error("synthetic network failure");
+          }
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({ guestId: "g_retry", guestToken: "tok_retry", state: "approved" }),
+          };
+        }
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              admissionMode: "auto",
+              disclosure: { level: "activity_plus_chat" },
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ events: [], nextCursor: 0, disclosureLevel: "activity_plus_chat" }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    // Both views start hidden before boot(), matching renderGuestUiHtml markup
+    expect(hNet.getEl("knock-view").classList.contains("hidden")).toBe(true);
+    expect(hNet.getEl("live-view").classList.contains("hidden")).toBe(true);
+
+    await hNet.api.boot();
+
+    expect(knockAttempt).toBe(1);
+    expect(hNet.api.getState().liveStarted).toBe(false);
+    expect(hNet.getEl("knock-view").classList.contains("hidden")).toBe(false);
+    expect(hNet.getEl("live-view").classList.contains("hidden")).toBe(true);
+    expect(hNet.getEl("btn-knock").disabled).toBe(false);
+    expect(hNet.getEl("knock-msg").textContent).toContain("通信エラー");
+
+    // Clicking the visible retry button recovers and enters live-view
+    hNet.getEl("btn-knock").click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(knockAttempt).toBe(2);
+    expect(hNet.api.getState().liveStarted).toBe(true);
+    expect(hNet.getEl("knock-view").classList.contains("hidden")).toBe(true);
+    expect(hNet.getEl("live-view").classList.contains("hidden")).toBe(false);
+
+    // 7B: Non-2xx /api/knock response during auto-admission boot() also reveals #knock-view and enables retry
+    const h500 = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/info") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+          };
+        }
+        if (url === "/api/knock") {
+          return { ok: false, status: 503, json: async () => ({ error: "temporarily unavailable" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    await h500.api.boot();
+    expect(h500.api.getState().liveStarted).toBe(false);
+    expect(h500.getEl("knock-view").classList.contains("hidden")).toBe(false);
+    expect(h500.getEl("btn-knock").disabled).toBe(false);
+    expect(h500.getEl("knock-msg").textContent).toContain("接続できませんでした");
+
+    // 7C: If host switched from auto -> manual between /api/info and /api/knock (pending state), #knock-view is revealed
+    const hPending = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/info") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+          };
+        }
+        if (url === "/api/knock") {
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({ guestId: "g_pend", guestToken: "tok_pend", state: "pending" }),
+          };
+        }
+        if (url === "/api/knock/g_pend/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ state: "pending", streamState: "active" }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    await hPending.api.boot();
+    expect(hPending.api.getState().liveStarted).toBe(false);
+    expect(hPending.getEl("knock-view").classList.contains("hidden")).toBe(false);
+    expect(hPending.getEl("knock-msg").textContent).toContain("承認を待っています");
+  });
+
+  test("Astra Re-review R2-1: Guest UI preserves explicitly expanded child toolLog+transcript while stripping both transcript and toolLog when unauthorized or revoked", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "claude" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: true },
+    });
+    const guest = session.knock({ guestName: "GuestSub" });
+    const now = Date.now();
+    session.ingest({
+      id: "sub_expanded",
+      ts: now,
+      kind: "subagent_event",
+      parentEventId: "root_1",
+      childId: "child-expanded",
+      title: "Expanded Worker",
+      status: "done",
+      summary: "Expanded summary",
+      rawTranscript: "SYNTHETIC_EXPANDED_TRANSCRIPT",
+      rawToolLog: "SYNTHETIC_EXPANDED_TOOLLOG",
+    });
+    session.ingest({
+      id: "sub_collapsed",
+      ts: now + 1,
+      kind: "subagent_event",
+      parentEventId: "root_1",
+      childId: "child-collapsed",
+      title: "Collapsed Worker",
+      status: "done",
+      summary: "Collapsed summary",
+      rawTranscript: "SYNTHETIC_COLLAPSED_TRANSCRIPT",
+      rawToolLog: "SYNTHETIC_COLLAPSED_TOOLLOG",
+    });
+
+    const createSessionBackedHarness = () =>
+      createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => session.getStatusForGuest(guest.guestId),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            const events = session.getRecentEventsForGuest(guest.guestId, {
+              afterSeq,
+              limit,
+              direction: "forward",
+            });
+            const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+            const st = session.getStatusForGuest(guest.guestId);
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                disclosureLevel: st.disclosure.level,
+                disclosure: st.disclosure,
+                disclosureRevision: st.disclosureRevision,
+                allowedGuestViews: st.allowedGuestViews,
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+    // Phase 1: Initial share with includeSubagentLogs: true -> both children show transcript + toolLog
+    const h = createSessionBackedHarness();
+    h.api.setGuestAuth(guest.guestId, "tok_r2_2");
+    h.api.enterLive();
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(h.api.getState().received).toHaveLength(2);
+    const initExp = h.api.getState().received.find((e) => e.id === "sub_expanded")!.payload as Record<string, unknown>;
+    const initCol = h.api.getState().received.find((e) => e.id === "sub_collapsed")!.payload as Record<string, unknown>;
+    expect(initExp.transcript).toBe("SYNTHETIC_EXPANDED_TRANSCRIPT");
+    expect(initExp.toolLog).toBe("SYNTHETIC_EXPANDED_TOOLLOG");
+    expect(initCol.transcript).toBe("SYNTHETIC_COLLAPSED_TRANSCRIPT");
+    expect(initCol.toolLog).toBe("SYNTHETIC_COLLAPSED_TOOLLOG");
+
+    // Phase 2: Host disables global includeSubagentLogs and explicitly expands ONLY child-expanded
+    session.setDisclosure({ includeSubagentLogs: false });
+    session.expandSubagent("child-expanded");
+    await h.api.resyncAfterDisclosureChange();
+
+    const expAfter = h.api.getState().received.find((e) => e.id === "sub_expanded")!.payload as Record<string, unknown>;
+    const colAfter = h.api.getState().received.find((e) => e.id === "sub_collapsed")!.payload as Record<string, unknown>;
+    expect(expAfter.logsHidden).toBe(false);
+    expect(expAfter.transcript).toBe("SYNTHETIC_EXPANDED_TRANSCRIPT");
+    expect(expAfter.toolLog).toBe("SYNTHETIC_EXPANDED_TOOLLOG");
+    expect(colAfter.logsHidden).toBe(true);
+    expect(colAfter.transcript).toBeUndefined();
+    expect(colAfter.toolLog).toBeUndefined();
+
+    // Client-side defense-in-depth: an event with logsHidden !== false (omitted or true) under includeSubagentLogs=false
+    // must strip BOTH transcript and toolLog (never leaving transcript behind).
+    h.api.addEventDedup({
+      id: "sub_unauth_direct",
+      seq: 99,
+      kind: "subagent_summary",
+      ts: now + 99,
+      payload: {
+        parentEventId: "root_1",
+        childId: "child-unauth",
+        title: "Unauth Worker",
+        status: "done",
+        touchedFiles: [],
+        transcript: "SYNTHETIC_UNAUTH_TRANSCRIPT",
+        toolLog: "SYNTHETIC_UNAUTH_TOOLLOG",
+      },
+      redactions: { count: 0, categories: [] },
+    });
+    const unauthPayload = h.api.getState().received.find((e) => e.id === "sub_unauth_direct")!.payload as Record<
+      string,
+      unknown
+    >;
+    expect(unauthPayload.logsHidden).toBe(true);
+    expect(unauthPayload.transcript).toBeUndefined();
+    expect(unauthPayload.toolLog).toBeUndefined();
+
+    // Phase 3: Fresh guest booting while includeSubagentLogs=false and child-expanded is expanded
+    // must keep child-expanded's authorized transcript+toolLog even when stricterOnBoot fires!
+    const hFresh = createSessionBackedHarness();
+    hFresh.api.setGuestAuth(guest.guestId, guest.token);
+    hFresh.api.enterLive();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const freshExp = hFresh.api.getState().received.find((e) => e.id === "sub_expanded")!.payload as Record<
+      string,
+      unknown
+    >;
+    const freshCol = hFresh.api.getState().received.find((e) => e.id === "sub_collapsed")!.payload as Record<
+      string,
+      unknown
+    >;
+    expect(freshExp.logsHidden).toBe(false);
+    expect(freshExp.transcript).toBe("SYNTHETIC_EXPANDED_TRANSCRIPT");
+    expect(freshExp.toolLog).toBe("SYNTHETIC_EXPANDED_TOOLLOG");
+    expect(freshCol.logsHidden).toBe(true);
+    expect(freshCol.transcript).toBeUndefined();
+    expect(freshCol.toolLog).toBeUndefined();
+
+    // Phase 4: Host collapses child-expanded -> reload strips BOTH transcript and toolLog
+    session.collapseSubagent("child-expanded");
+    await hFresh.api.resyncAfterDisclosureChange();
+    const freshExpCollapsed = hFresh.api.getState().received.find((e) => e.id === "sub_expanded")!.payload as Record<
+      string,
+      unknown
+    >;
+    expect(freshExpCollapsed.logsHidden).toBe(true);
+    expect(freshExpCollapsed.transcript).toBeUndefined();
+    expect(freshExpCollapsed.toolLog).toBeUndefined();
+  });
+
+  test("Astra Re-review R2-2: idle connected Guest UI immediately resyncs on attachment approval and revocation via SSE disclosure push", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat", attachmentPolicy: "per_item_approve" },
+    });
+    const guest = session.knock({ guestName: "IdleGuest" });
+    const ingested = session.ingest({
+      id: "msg_att",
+      ts: Date.now(),
+      kind: "message",
+      role: "assistant",
+      text: "Synthetic diagram attached",
+      attachments: [
+        {
+          id: "att-raw-1",
+          name: "diagram.png",
+          mimeType: "image/png",
+          kind: "image",
+          summary: "Synthetic diagram",
+          dataBase64: Buffer.from("synthetic-png-bytes").toString("base64"),
+        },
+      ],
+    });
+    if (ingested.status !== "emitted" || ingested.event.kind !== "chat") {
+      throw new Error("Expected emitted chat event");
+    }
+    const attId = ingested.event.payload.attachments![0]!.id;
+
+    let pollRequests = 0;
+    const h = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => session.getStatusForGuest(guest.guestId),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          if (url.includes("waitMs=")) pollRequests += 1;
+          const afterMatch = /afterSeq=(\d+)/.exec(url);
+          const limitMatch = /limit=(\d+)/.exec(url);
+          const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+          const limit = limitMatch ? Number(limitMatch[1]) : 500;
+          const events = session.getRecentEventsForGuest(guest.guestId, {
+            afterSeq,
+            limit,
+            direction: "forward",
+          });
+          const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+          const st = session.getStatusForGuest(guest.guestId);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events,
+              nextCursor,
+              disclosureLevel: st.disclosure.level,
+              disclosure: st.disclosure,
+              disclosureRevision: st.disclosureRevision,
+              allowedGuestViews: st.allowedGuestViews,
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    h.api.setGuestAuth(guest.guestId, "tok_r2_2");
+    h.api.enterLive();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const es = h.createdEventSources[0]!;
+    const emitSse = (type: string, data: unknown) => {
+      const fns = es.listeners.get(type) ?? [];
+      for (const fn of fns) fn({ data: JSON.stringify(data) });
+    };
+
+    // Simulate initial SSE disclosure + healthy ping heartbeat (keeps fallback polling completely idle)
+    const initialStatus = session.getStatusForGuest(guest.guestId);
+    emitSse("disclosure", {
+      level: initialStatus.disclosure.level,
+      allowedGuestViews: initialStatus.allowedGuestViews,
+      disclosureRevision: initialStatus.disclosureRevision,
+    });
+    emitSse("ping", {
+      state: initialStatus.state,
+      remainingMs: initialStatus.remainingMs,
+      expiresAt: initialStatus.expiresAt,
+    });
+
+    // Subscribe to real SharedStreamSession disclosure listener exactly like PeekfeedSidecarServer does
+    const unsubscribe = session.subscribeDisclosure((level) => {
+      const st = session.getStatusForGuest(guest.guestId);
+      emitSse("disclosure", {
+        level,
+        allowedGuestViews: st.allowedGuestViews,
+        disclosureRevision: st.disclosureRevision,
+      });
+    });
+
+    try {
+      const getAtt = () => {
+        const msg = h.api.getState().received.find((e) => e.id === "msg_att")!;
+        return ((msg.payload as { attachments?: Array<{ id: string; shared: boolean; url?: string }> }).attachments ??
+          [])[0]!;
+      };
+
+      expect(getAtt().shared).toBe(false);
+      expect(getAtt().url).toBeUndefined();
+
+      // Direction 1: Approve attachment while viewer is idle -> SSE disclosure fires -> immediate resync
+      expect(session.approveAttachment(attId)).toBe(true);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(getAtt().shared).toBe(true);
+      expect(getAtt().url).toBe(`/api/stream/attachments/${attId}`);
+
+      // Direction 2: Revoke attachment while viewer is idle -> SSE disclosure fires -> immediate resync
+      session.revokeAttachment(attId);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(getAtt().shared).toBe(false);
+      expect(getAtt().url).toBeUndefined();
+
+      // Fallback long-polling never ran because SSE remained healthy and pushed disclosure directly
+      expect(pollRequests).toBe(0);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("Astra Re-review R2-3 / R3-2: resync live SSE buffer overflow preserves buffered prefix across server eviction without dropping any events (including chained overflow)", async () => {
+    const SERVER_RETENTION_LIMIT = 1000;
+    let releaseFinalPage!: () => void;
+    const finalPageHold = new Promise<void>((r) => {
+      releaseFinalPage = r;
+    });
+    let finalPageStarted = false;
+    let totalServerEvents = 2;
+    const requestedAfterSeqs: number[] = [];
+
+    let releaseSecondCatchUpTrigger!: () => void;
+    const secondCatchUpHold = new Promise<void>((r) => {
+      releaseSecondCatchUpTrigger = r;
+    });
+    let secondOverflowTriggered = false;
+    let triggerChainedOverflow = false;
+
+    const makeEvent = (seq: number, extraPayload: Record<string, unknown> = {}) => ({
+      id: `ov_ev_${seq}`,
+      seq,
+      kind: "activity",
+      ts: 50_000 + seq,
+      payload: { toolName: "bash", summary: `Overflow event ${seq}`, ...extraPayload },
+      redactions: { count: 0, categories: [] },
+    });
+
+    const h = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 9,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          const afterMatch = /afterSeq=(\d+)/.exec(url);
+          const limitMatch = /limit=(\d+)/.exec(url);
+          const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+          const limit = limitMatch ? Number(limitMatch[1]) : 500;
+          requestedAfterSeqs.push(afterSeq);
+
+          if (afterSeq === 0 && !finalPageStarted) {
+            finalPageStarted = true;
+            await finalPageHold;
+            // Final backlog response was formed with only seq 1..2 BEFORE the 5,010-event burst!
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [makeEvent(1), makeEvent(2)],
+                nextCursor: 2,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 9,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+
+          // Freeze snapshotTotal BEFORE awaiting so pass 1 genuinely ends at 1402 while pass 2
+          // catches up 1403..2802! Enforce the 1,000-event server retention window:
+          // anything older than (responseTotal - 1000 + 1) has already been evicted on the server.
+          const responseTotal = totalServerEvents;
+          if (triggerChainedOverflow && afterSeq === 1002 && !secondOverflowTriggered) {
+            secondOverflowTriggered = true;
+            await secondCatchUpHold;
+          }
+
+          const minRetainedSeq = Math.max(1, responseTotal - SERVER_RETENTION_LIMIT + 1);
+          const effectiveStart = Math.max(afterSeq + 1, minRetainedSeq);
+          const available = Math.max(0, responseTotal - effectiveStart + 1);
+          const count = Math.min(limit, available);
+          const events = Array.from({ length: count }, (_, idx) => makeEvent(effectiveStart + idx));
+          const nextCursor = count > 0 ? effectiveStart + count - 1 : afterSeq;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events,
+              nextCursor,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 9,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    h.api.setGuestAuth("g_ovf", "tok_ovf");
+    h.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    const es = h.createdEventSources[0]!;
+    const emitSse = (type: string, data: unknown) => {
+      const fns = es.listeners.get(type) ?? [];
+      for (const fn of fns) fn({ data: JSON.stringify(data) });
+    };
+    // Confirm SSE disclosure revision 9 (matching real server replaySseBacklog)
+    emitSse("disclosure", {
+      level: "activity_plus_chat",
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+      disclosureRevision: 9,
+    });
+
+    // Start resync; hold final backlog page (seq 1..2) in flight
+    finalPageStarted = false;
+    requestedAfterSeqs.length = 0;
+    triggerChainedOverflow = true;
+    const resyncPromise = h.api.resyncAfterDisclosureChange();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(finalPageStarted).toBe(true);
+    expect(h.api.getState().disclosureResyncPending).toBe(true);
+
+    // Burst 1: 1,400 live SSE events (seq 3..1402) arrive while final backlog page (seq 1..2) is in flight.
+    // Server now retains ONLY seq 403..1402 (3..402 are evicted on the server!), so the viewer MUST
+    // preserve & merge its bounded 1,000-event buffered prefix (3..1002) and fetch only the tail after 1002.
+    totalServerEvents = 1402;
+    for (let seq = 3; seq <= 1402; seq += 1) {
+      const extra = seq === 3 ? { rawStdout: "SYNTHETIC_EVICTED_PREFIX_RAW_STDOUT" } : {};
+      emitSse("stream_event", makeEvent(seq, extra));
+    }
+    expect(h.api.getState().activeResyncLiveBuffer.length).toBe(1000);
+    expect(h.api.getState().activeResyncLiveBufferOverflow).toBe(true);
+
+    // Release final backlog page -> catch-up pass 1 merges 3..1002, requests afterSeq=1002, and pauses
+    releaseFinalPage();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(secondOverflowTriggered).toBe(true);
+    expect(h.api.getState().disclosureResyncPending).toBe(true);
+
+    // Burst 2 (chained overflow DURING catch-up pass 1!): 1,400 more SSE events (seq 1403..2802) arrive.
+    // Server evicts everything before 1803, retaining ONLY 1803..2802!
+    for (let seq = 1403; seq <= 2802; seq += 1) {
+      const extra = seq === 1403 ? { rawStdout: "SYNTHETIC_CHAINED_PREFIX_RAW_STDOUT" } : {};
+      emitSse("stream_event", makeEvent(seq, extra));
+    }
+    expect(h.api.getState().activeResyncLiveBuffer.length).toBe(1000);
+    expect(h.api.getState().activeResyncLiveBufferOverflow).toBe(true);
+
+    // Make server have up to 2802 (retaining only 1803..2802) for catch-up pass 2, release pass 1
+    totalServerEvents = 2802;
+    releaseSecondCatchUpTrigger();
+
+    await resyncPromise;
+
+    expect(h.api.getState().disclosureResyncPending).toBe(false);
+    expect(h.api.getState().activeResyncLiveBuffer.length).toBe(0);
+    expect(h.api.getState().activeResyncLiveBufferOverflow).toBe(false);
+    // Catch-up started from the highest contiguous preserved cursor (1002 and 2402), NOT 2 or 1402
+    expect(requestedAfterSeqs).toContain(1002);
+    expect(requestedAfterSeqs).toContain(2402);
+    expect(requestedAfterSeqs).not.toContain(2);
+    expect(h.api.getState().received.length).toBe(2802);
+    expect(h.api.getState().maxSeenSeq).toBe(2802);
+    // Verify zero gaps across every single sequence number 1..2802 (including 3..402 and 1403..1802 evicted on server!)
+    const receivedSeqs = h.api.getState().received.map((e) => e.seq);
+    expect(receivedSeqs[0]).toBe(1);
+    expect(receivedSeqs[2]).toBe(3);
+    expect(receivedSeqs[401]).toBe(402);
+    expect(receivedSeqs[1002]).toBe(1003);
+    expect(receivedSeqs[1401]).toBe(1402);
+    expect(receivedSeqs[1801]).toBe(1802);
+    expect(receivedSeqs[2801]).toBe(2802);
+    for (let i = 0; i < receivedSeqs.length; i += 1) {
+      if (receivedSeqs[i] !== i + 1) {
+        throw new Error(`Gap detected at index ${i}: expected seq ${i + 1}, got ${receivedSeqs[i]}`);
+      }
+    }
+    // Preserved overflow-prefix events were sanitized under includeRawStdout: false
+    expect((h.api.getState().received[2]!.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+    expect((h.api.getState().received[1402]!.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+
+    // Subsequent live SSE event seq 2803 appends cleanly with zero gaps and strips rawStdout
+    emitSse("stream_event", makeEvent(2803, { rawStdout: "SYNTHETIC_POST_OVERFLOW_STRIP" }));
+    expect(h.api.getState().received.length).toBe(2803);
+    expect(h.api.getState().maxSeenSeq).toBe(2803);
+    const lastEv = h.api.getState().received[2802]!;
+    expect(lastEv.seq).toBe(2803);
+    expect((lastEv.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+  });
+
+  test("Astra Re-review R3-1: boot-time same-level subagent collapse between initial history and SSE connect purges revoked logs (with revision mismatch, missing SSE revision, and multi-page initial history drift)", async () => {
+    const setupSessionWithExpandedChild = () => {
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        admissionMode: "auto",
+        disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+      });
+      const guest = session.knock({ guestName: "BootRaceGuest" });
+      session.expandSubagent("child_boot_1");
+      session.ingest({
+        id: "sub_boot_1",
+        ts: Date.now(),
+        kind: "subagent_event",
+        parentEventId: "root_boot",
+        childId: "child_boot_1",
+        title: "Synthetic worker",
+        status: "running",
+        summary: "Inspecting synthetic fixture",
+        touchedFiles: ["src/demo.ts"],
+        rawTranscript: "SYNTHETIC_BOOT_TRANSCRIPT_SECRET",
+        rawToolLog: "SYNTHETIC_BOOT_TOOL_SECRET",
+      });
+      return { session, guest };
+    };
+
+    // Case 1A: Initial history returns rev 1 (expanded child); host collapses child (rev 2, SAME disclosure level)
+    // before SSE connects. First SSE `disclosure` frame carries rev 2 -> viewer reconciles revision and purges logs.
+    {
+      const { session, guest } = setupSessionWithExpandedChild();
+      let releaseStatus!: () => void;
+      const statusHold = new Promise<void>((r) => {
+        releaseStatus = r;
+      });
+      let statusCalls = 0;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              // Hold initial status request until after SSE triggers resync so SSE is the one catching the drift
+              await statusHold;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => session.getStatusForGuest(guest.guestId),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            const events = session.getRecentEventsForGuest(guest.guestId, {
+              afterSeq,
+              limit,
+              direction: "forward",
+            });
+            const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+            const st = session.getStatusForGuest(guest.guestId);
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                disclosureLevel: st.disclosure.level,
+                disclosure: st.disclosure,
+                disclosureRevision: st.disclosureRevision,
+                allowedGuestViews: st.allowedGuestViews,
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth(guest.guestId, "tok_r2_2");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Confirm initial history loaded the expanded child logs at rev 1
+      const beforeRow = h.api.getState().received.find((e) => e.id === "sub_boot_1")!;
+      expect((beforeRow.payload as Record<string, unknown>).transcript).toBe("SYNTHETIC_BOOT_TRANSCRIPT_SECRET");
+      expect((beforeRow.payload as Record<string, unknown>).toolLog).toBe("SYNTHETIC_BOOT_TOOL_SECRET");
+      expect((beforeRow.payload as Record<string, unknown>).logsHidden).toBe(false);
+
+      // Host collapses child at the SAME disclosure level ("activity_plus_chat") BEFORE SSE connects
+      session.collapseSubagent("child_boot_1");
+      const afterCollapseStatus = session.getStatusForGuest(guest.guestId);
+      const sanitizedReplay = session.getRecentEventsForGuest(guest.guestId, { afterSeq: 0 })[0]!;
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      // SSE connects: emits initial `disclosure` frame (same level, rev 2) + replays sanitized row at same seq
+      emitSse("disclosure", {
+        level: afterCollapseStatus.disclosure.level,
+        allowedGuestViews: afterCollapseStatus.allowedGuestViews,
+        disclosureRevision: afterCollapseStatus.disclosureRevision,
+      });
+      emitSse("stream_event", sanitizedReplay);
+      releaseStatus();
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      const afterRow = h.api.getState().received.find((e) => e.id === "sub_boot_1")!;
+      expect((afterRow.payload as Record<string, unknown>).logsHidden).toBe(true);
+      expect((afterRow.payload as Record<string, unknown>).transcript).toBeUndefined();
+      expect((afterRow.payload as Record<string, unknown>).toolLog).toBeUndefined();
+      expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_BOOT_TRANSCRIPT_SECRET");
+      expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_BOOT_TOOL_SECRET");
+    }
+
+    // Case 1B: Same boot race, EXCEPT the first SSE `disclosure` frame omits `disclosureRevision`
+    // -> viewer fails closed and triggers a verified resync, purging revoked logs.
+    {
+      const { session, guest } = setupSessionWithExpandedChild();
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => session.getStatusForGuest(guest.guestId),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            const events = session.getRecentEventsForGuest(guest.guestId, {
+              afterSeq,
+              limit,
+              direction: "forward",
+            });
+            const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+            const st = session.getStatusForGuest(guest.guestId);
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                disclosureLevel: st.disclosure.level,
+                disclosure: st.disclosure,
+                disclosureRevision: st.disclosureRevision,
+                allowedGuestViews: st.allowedGuestViews,
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth(guest.guestId, "tok_r2_2");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(
+        (h.api.getState().received.find((e) => e.id === "sub_boot_1")!.payload as Record<string, unknown>).transcript,
+      ).toBe("SYNTHETIC_BOOT_TRANSCRIPT_SECRET");
+
+      session.collapseSubagent("child_boot_1");
+      const st = session.getStatusForGuest(guest.guestId);
+      const sanitizedReplay = session.getRecentEventsForGuest(guest.guestId, { afterSeq: 0 })[0]!;
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      // First SSE disclosure frame has NO disclosureRevision field at all
+      emitSse("disclosure", {
+        level: st.disclosure.level,
+        allowedGuestViews: st.allowedGuestViews,
+      });
+      emitSse("stream_event", sanitizedReplay);
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      const afterRow = h.api.getState().received.find((e) => e.id === "sub_boot_1")!;
+      expect((afterRow.payload as Record<string, unknown>).logsHidden).toBe(true);
+      expect((afterRow.payload as Record<string, unknown>).transcript).toBeUndefined();
+      expect((afterRow.payload as Record<string, unknown>).toolLog).toBeUndefined();
+      expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_BOOT_TRANSCRIPT_SECRET");
+      expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_BOOT_TOOL_SECRET");
+    }
+
+    // Case 1C: Multi-page initial history where page 1 returns rev 1 (expanded child) and host collapses
+    // child before page 2 (rev 2) -> initial history detects page revision mismatch and resyncs cleanly.
+    {
+      let expanded = true;
+      let rev = 1;
+      let page1Fetches = 0;
+      const makePage1 = (withLogs: boolean) =>
+        Array.from({ length: 500 }, (_, i) =>
+          i === 0
+            ? {
+                id: "sub_page1",
+                seq: 1,
+                kind: "subagent_summary",
+                ts: 1000,
+                payload: withLogs
+                  ? {
+                      childId: "child_p1",
+                      title: "Paged child",
+                      status: "running",
+                      summary: "Paged summary",
+                      touchedFiles: [],
+                      logsHidden: false,
+                      transcript: "SYNTHETIC_PAGED_BOOT_TRANSCRIPT",
+                      toolLog: "SYNTHETIC_PAGED_BOOT_TOOLLOG",
+                    }
+                  : {
+                      childId: "child_p1",
+                      title: "Paged child",
+                      status: "running",
+                      summary: "Paged summary",
+                      touchedFiles: [],
+                      logsHidden: true,
+                    },
+                redactions: { count: 0, categories: [] },
+              }
+            : {
+                id: `p1_ev_${i + 1}`,
+                seq: i + 1,
+                kind: "activity",
+                ts: 1000 + i,
+                payload: { toolName: "bash", summary: `Item ${i + 1}` },
+                redactions: { count: 0, categories: [] },
+              },
+        );
+      const page2 = [
+        {
+          id: "p2_ev_501",
+          seq: 501,
+          kind: "activity",
+          ts: 2000,
+          payload: { toolName: "bash", summary: "Item 501" },
+          redactions: { count: 0, categories: [] },
+        },
+      ];
+
+      let releaseStatus!: () => void;
+      const statusHold = new Promise<void>((r) => {
+        releaseStatus = r;
+      });
+      let statusCalls = 0;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            statusCalls += 1;
+            if (statusCalls === 1) await statusHold;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+                disclosureRevision: rev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (url.includes("afterSeq=0")) {
+              page1Fetches += 1;
+              const snapExpanded = expanded;
+              const snapRev = rev;
+              if (page1Fetches === 1) {
+                // Host collapses child at the SAME disclosure level between initial history page 1 and page 2
+                expanded = false;
+                rev = 2;
+              }
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: makePage1(snapExpanded),
+                  nextCursor: 500,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+                  disclosureRevision: snapRev,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page2,
+                nextCursor: 501,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+                disclosureRevision: rev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_paged_boot", "tok_paged_boot");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 30));
+      releaseStatus();
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(page1Fetches).toBeGreaterThanOrEqual(2);
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(h.api.getState().received.length).toBe(501);
+      const row = h.api.getState().received.find((e) => e.id === "sub_page1")!;
+      expect((row.payload as Record<string, unknown>).logsHidden).toBe(true);
+      expect((row.payload as Record<string, unknown>).transcript).toBeUndefined();
+      expect((row.payload as Record<string, unknown>).toolLog).toBeUndefined();
+      expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_PAGED_BOOT_TRANSCRIPT");
+      expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_PAGED_BOOT_TOOLLOG");
+    }
+  });
+
+  test("Astra Re-review R3-3: terminal SSE revocation/closure while resync or initial history page is pending invalidates syncEpoch and prevents late response from repopulating feed or overwriting stopped state", async () => {
+    // Case 3A: Terminal SSE `revoked` arrives while final resync history page is pending
+    {
+      let releaseResyncPage!: () => void;
+      const resyncPageHold = new Promise<void>((r) => {
+        releaseResyncPage = r;
+      });
+      let resyncPageInFlight = false;
+      let holdNextEventsFetch = false;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 5,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (holdNextEventsFetch) {
+              resyncPageInFlight = true;
+              await resyncPageHold;
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: [
+                    {
+                      id: "late_goal",
+                      seq: 1,
+                      kind: "goal_update",
+                      ts: 90_000,
+                      payload: { goal: "LATE_GOAL_MUST_NOT_APPLY" },
+                      redactions: { count: 0, categories: [] },
+                    },
+                    {
+                      id: "late_chat",
+                      seq: 2,
+                      kind: "chat",
+                      ts: 90_001,
+                      payload: { role: "assistant", text: "LATE_RESYNC_BODY_MUST_NOT_REPOPULATE" },
+                      redactions: { count: 0, categories: [] },
+                    },
+                  ],
+                  nextCursor: 2,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 5,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [],
+                nextCursor: 0,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 5,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_rev_race", "tok_rev_race");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 15));
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      // Begin disclosure resync and hold the final /api/stream/events page in flight
+      holdNextEventsFetch = true;
+      const resyncPromise = h.api.resyncAfterDisclosureChange();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(resyncPageInFlight).toBe(true);
+      expect(h.api.getState().disclosureResyncPending).toBe(true);
+      const epochBeforeRevoke = h.api.getState().syncEpoch;
+
+      // Deliver terminal SSE `revoked` event while the final resync page is still pending
+      emitSse("revoked", { reason: "revoked" });
+
+      expect(h.api.getState().streamState).toBe("stopped");
+      expect(h.api.getState().syncEpoch).toBeGreaterThan(epochBeforeRevoke);
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(es.closed).toBe(true);
+      expect(h.getEl("g-status-text").textContent).toBe("STOPPED");
+      expect(h.getEl("g-wait").textContent).toBe("切断されました");
+
+      // Now let the late HTTP 200 resync page resolve
+      releaseResyncPage();
+      await resyncPromise;
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Late response MUST NOT repopulate received, DOM feed, goal, or overwrite stopped state
+      expect(h.api.getState().streamState).toBe("stopped");
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(h.api.getState().received.length).toBe(0);
+      expect(h.getEl("g-feed").innerHTML).not.toContain("LATE_RESYNC_BODY_MUST_NOT_REPOPULATE");
+      expect(h.getEl("g-goal").innerHTML).not.toContain("LATE_GOAL_MUST_NOT_APPLY");
+      expect(h.getEl("g-status-text").textContent).toBe("STOPPED");
+      expect(h.getEl("g-wait").textContent).toBe("切断されました");
+    }
+
+    // Case 3B: Terminal SSE `closed` (expired) arrives while initial history page is pending
+    {
+      let releaseInitialPage!: () => void;
+      const initialPageHold = new Promise<void>((r) => {
+        releaseInitialPage = r;
+      });
+      let initialPageInFlight = false;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat" },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            initialPageInFlight = true;
+            await initialPageHold;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [
+                  {
+                    id: "late_init_ev",
+                    seq: 1,
+                    kind: "chat",
+                    ts: 91_000,
+                    payload: { role: "assistant", text: "LATE_INITIAL_HISTORY_MUST_NOT_COMMIT" },
+                    redactions: { count: 0, categories: [] },
+                  },
+                ],
+                nextCursor: 1,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat" },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_exp_race", "tok_exp_race");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(initialPageInFlight).toBe(true);
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+      const epochBeforeClose = h.api.getState().syncEpoch;
+
+      emitSse("closed", { reason: "stream_expired" });
+
+      expect(h.api.getState().streamState).toBe("expired");
+      expect(h.api.getState().syncEpoch).toBeGreaterThan(epochBeforeClose);
+      expect(h.getEl("g-status-text").textContent).toBe("EXPIRED");
+      expect(h.getEl("g-wait").textContent).toBe("共有が終了しました");
+
+      releaseInitialPage();
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(h.api.getState().streamState).toBe("expired");
+      expect(h.api.getState().received.length).toBe(0);
+      expect(h.getEl("g-feed").innerHTML).not.toContain("LATE_INITIAL_HISTORY_MUST_NOT_COMMIT");
+      expect(h.getEl("g-status-text").textContent).toBe("EXPIRED");
+    }
+  });
+
+  test("Astra Re-review R4-1: delayed SSE stream_event from stale or unconfirmed disclosure revision is dropped after HTTP resync commits revision 2", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+    });
+    const guest = session.knock({ guestName: "DelayedSseGuest" });
+    session.expandSubagent("child_r4_1");
+    session.ingest({
+      id: "sub_r4_1",
+      ts: Date.now(),
+      kind: "subagent_event",
+      parentEventId: "root_r4_1",
+      childId: "child_r4_1",
+      title: "Synthetic child worker",
+      status: "running",
+      summary: "Working on synthetic fixture",
+      touchedFiles: ["src/demo.ts"],
+      rawTranscript: "SYNTHETIC_REVOKED_TRANSCRIPT_R4_1",
+      rawToolLog: "SYNTHETIC_REVOKED_TOOLLOG_R4_1",
+    });
+
+    const h = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => session.getStatusForGuest(guest.guestId),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          const afterMatch = /afterSeq=(\d+)/.exec(url);
+          const limitMatch = /limit=(\d+)/.exec(url);
+          const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+          const limit = limitMatch ? Number(limitMatch[1]) : 500;
+          const events = session.getRecentEventsForGuest(guest.guestId, {
+            afterSeq,
+            limit,
+            direction: "forward",
+          });
+          const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+          const st = session.getStatusForGuest(guest.guestId);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events,
+              nextCursor,
+              disclosureLevel: st.disclosure.level,
+              disclosure: st.disclosure,
+              disclosureRevision: st.disclosureRevision,
+              allowedGuestViews: st.allowedGuestViews,
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    h.api.setGuestAuth(guest.guestId, "tok_r4_1");
+    h.api.enterLive();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const es = h.createdEventSources[0]!;
+    const emitSse = (type: string, data: unknown) => {
+      const fns = es.listeners.get(type) ?? [];
+      for (const fn of fns) fn({ data: JSON.stringify(data) });
+    };
+
+    const rev1Status = session.getStatusForGuest(guest.guestId);
+    const rev1Str = String(rev1Status.disclosureRevision);
+    // SSE initially confirms rev 1
+    emitSse("disclosure", {
+      level: rev1Status.disclosure.level,
+      allowedGuestViews: rev1Status.allowedGuestViews,
+      disclosureRevision: rev1Status.disclosureRevision,
+    });
+    expect(h.api.getState().currentDisclosureRevision).toBe(rev1Str);
+    expect(h.api.getState().lastSseDisclosureRevision).toBe(rev1Str);
+    expect(
+      (h.api.getState().received.find((e) => e.id === "sub_r4_1")!.payload as Record<string, unknown>).transcript,
+    ).toBe("SYNTHETIC_REVOKED_TRANSCRIPT_R4_1");
+
+    // Host collapses child_r4_1 (bumps revision to rev 2).
+    // HTTP status refresh discovers rev 2 and completes resync BEFORE SSE delivers rev 2 disclosure.
+    session.collapseSubagent("child_r4_1");
+    const rev2Status = session.getStatusForGuest(guest.guestId);
+    const rev2Str = String(rev2Status.disclosureRevision);
+    expect(rev2Status.disclosureRevision).toBeGreaterThan(rev1Status.disclosureRevision!);
+
+    await h.api.refreshStatus();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(h.api.getState().disclosureResyncPending).toBe(false);
+    expect(h.api.getState().currentDisclosureRevision).toBe(rev2Str);
+    expect(h.api.getState().lastSseDisclosureRevision).toBe(rev1Str);
+    const collapsedRow = h.api.getState().received.find((e) => e.id === "sub_r4_1")!;
+    expect((collapsedRow.payload as Record<string, unknown>).logsHidden).toBe(true);
+    expect((collapsedRow.payload as Record<string, unknown>).transcript).toBeUndefined();
+    expect((collapsedRow.payload as Record<string, unknown>).toolLog).toBeUndefined();
+    expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_REVOKED_TRANSCRIPT_R4_1");
+
+    // Case A: Delayed SSE stream_event from the rev-1 connection carrying logsHidden: false + revoked transcript
+    // (both updating the existing subagent at a higher seq AND adding a new subagent card) MUST be dropped!
+    emitSse("stream_event", {
+      id: "sub_r4_1",
+      seq: 50,
+      kind: "subagent_summary",
+      ts: Date.now(),
+      payload: {
+        childId: "child_r4_1",
+        title: "Synthetic child worker",
+        status: "running",
+        summary: "Delayed rev-1 update",
+        touchedFiles: ["src/demo.ts"],
+        logsHidden: false,
+        transcript: "SYNTHETIC_REVOKED_TRANSCRIPT_R4_1",
+        toolLog: "SYNTHETIC_REVOKED_TOOLLOG_R4_1",
+      },
+      redactions: { count: 0, categories: [] },
+    });
+    emitSse("stream_event", {
+      id: "sub_r4_delayed_new",
+      seq: 51,
+      kind: "subagent_summary",
+      ts: Date.now(),
+      payload: {
+        childId: "child_r4_1",
+        title: "Delayed rev-1 card",
+        status: "completed",
+        summary: "Must be dropped",
+        touchedFiles: [],
+        logsHidden: false,
+        transcript: "SYNTHETIC_DELAYED_NEW_TRANSCRIPT_R4_1",
+      },
+      redactions: { count: 0, categories: [] },
+    });
+
+    const afterDelayedRow = h.api.getState().received.find((e) => e.id === "sub_r4_1")!;
+    expect((afterDelayedRow.payload as Record<string, unknown>).logsHidden).toBe(true);
+    expect((afterDelayedRow.payload as Record<string, unknown>).transcript).toBeUndefined();
+    expect((afterDelayedRow.payload as Record<string, unknown>).toolLog).toBeUndefined();
+    expect(h.api.getState().received.find((e) => e.id === "sub_r4_delayed_new")).toBeUndefined();
+    expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_REVOKED_TRANSCRIPT_R4_1");
+    expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_DELAYED_NEW_TRANSCRIPT_R4_1");
+
+    // Case B: Delayed stale SSE disclosure frame at rev 1 must NOT downgrade currentDisclosureRevision,
+    // closes the stale EventSource immediately, clears lastSseDisclosureRevision, and schedules reconnect.
+    const epochBeforeStaleDisc = h.api.getState().syncEpoch;
+    emitSse("disclosure", {
+      level: rev1Status.disclosure.level,
+      allowedGuestViews: rev1Status.allowedGuestViews,
+      disclosureRevision: rev1Status.disclosureRevision,
+    });
+    expect(es.closed).toBe(true);
+    expect(h.api.getState().currentDisclosureRevision).toBe(rev2Str);
+    expect(h.api.getState().lastSseDisclosureRevision).toBeNull();
+    expect(h.api.getState().syncEpoch).toBe(epochBeforeStaleDisc);
+
+    // Fire the scheduled 250ms SSE reconnect to get a fresh unconfirmed EventSource
+    const reconnectTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 250);
+    expect(reconnectTimer).toBeDefined();
+    reconnectTimer!.fn();
+    expect(h.createdEventSources.length).toBeGreaterThanOrEqual(2);
+    const es2 = h.createdEventSources[h.createdEventSources.length - 1]!;
+    const emitSse2 = (type: string, data: unknown) => {
+      const fns = es2.listeners.get(type) ?? [];
+      for (const fn of fns) fn({ data: JSON.stringify(data) });
+    };
+
+    // Case C: Unconfirmed SSE connection (lastSseDisclosureRevision === null)
+    // MUST also drop unconfirmed live stream_event frames carrying logsHidden: false + transcript!
+    for (const fn of es2.listeners.get("error") ?? []) fn({});
+    expect(h.api.getState().lastSseDisclosureRevision).toBeNull();
+    emitSse2("stream_event", {
+      id: "sub_r4_1",
+      seq: 52,
+      kind: "subagent_summary",
+      ts: Date.now(),
+      payload: {
+        childId: "child_r4_1",
+        title: "Unconfirmed SSE frame",
+        status: "running",
+        summary: "Must be dropped while unconfirmed",
+        touchedFiles: [],
+        logsHidden: false,
+        transcript: "SYNTHETIC_UNCONFIRMED_TRANSCRIPT_R4_1",
+      },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(h.getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_UNCONFIRMED_TRANSCRIPT_R4_1");
+    expect(
+      (h.api.getState().received.find((e) => e.id === "sub_r4_1")!.payload as Record<string, unknown>).logsHidden,
+    ).toBe(true);
+
+    // Case D: Once SSE delivers a disclosure frame confirming rev 2, live rev-2 stream_events are accepted again.
+    emitSse2("disclosure", {
+      level: rev2Status.disclosure.level,
+      allowedGuestViews: rev2Status.allowedGuestViews,
+      disclosureRevision: rev2Status.disclosureRevision,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(h.api.getState().lastSseDisclosureRevision).toBe(rev2Str);
+    expect(h.api.getState().currentDisclosureRevision).toBe(rev2Str);
+    expect(h.api.getState().disclosureResyncPending).toBe(false);
+
+    emitSse2("stream_event", {
+      id: "live_rev2_ok",
+      seq: 60,
+      kind: "chat",
+      ts: Date.now(),
+      payload: { role: "assistant", text: "Confirmed rev-2 live event" },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(h.api.getState().received.find((e) => e.id === "live_rev2_ok")).toBeDefined();
+    expect(h.getEl("g-feed").innerHTML).toContain("Confirmed rev-2 live event");
+  });
+
+  test("Astra Re-review R4-2: single-burst overflow exceeding combined 7,000-event capacity detects unrecoverable server-eviction gap and surfaces explicit truncation notice", async () => {
+    const SERVER_RETENTION_LIMIT = 2000;
+    const makeEvent = (seq: number, extraPayload: Record<string, unknown> = {}) => ({
+      id: `gap_ev_${seq}`,
+      seq,
+      kind: "activity",
+      ts: 60_000 + seq,
+      payload: { toolName: "bash", summary: `Burst event ${seq}`, ...extraPayload },
+      redactions: { count: 0, categories: [] },
+    });
+
+    const runSingleBurstCase = async (burstSize: number) => {
+      let releaseFinalPage!: () => void;
+      const finalPageHold = new Promise<void>((r) => {
+        releaseFinalPage = r;
+      });
+      let holdNextInitialPage = false;
+      let initialPageHeld = false;
+      let totalServerEvents = 2;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 12,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+
+            if (afterSeq === 0 && holdNextInitialPage && !initialPageHeld) {
+              initialPageHeld = true;
+              await finalPageHold;
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: [makeEvent(1), makeEvent(2)],
+                  nextCursor: 2,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 12,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+
+            const minRetainedSeq = Math.max(1, totalServerEvents - SERVER_RETENTION_LIMIT + 1);
+            const effectiveStart = Math.max(afterSeq + 1, minRetainedSeq);
+            const available = Math.max(0, totalServerEvents - effectiveStart + 1);
+            const count = Math.min(limit, available);
+            const events = Array.from({ length: count }, (_, idx) => makeEvent(effectiveStart + idx));
+            const nextCursor = count > 0 ? effectiveStart + count - 1 : afterSeq;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 12,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth(`g_burst_${burstSize}`, `tok_burst_${burstSize}`);
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+      emitSse("disclosure", {
+        level: "activity_plus_chat",
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        disclosureRevision: 12,
+      });
+
+      holdNextInitialPage = true;
+      const resyncPromise = h.api.resyncAfterDisclosureChange();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(initialPageHeld).toBe(true);
+      expect(h.api.getState().disclosureResyncPending).toBe(true);
+
+      // Single burst of `burstSize` events (seq 3 .. 2 + burstSize) while initial snapshot (seq 1..2) is in flight
+      const lastSeq = 2 + burstSize;
+      totalServerEvents = lastSeq;
+      for (let seq = 3; seq <= lastSeq; seq += 1) {
+        const extra = seq === 3 ? { rawStdout: "SYNTHETIC_BURST_STRIP" } : {};
+        emitSse("stream_event", makeEvent(seq, extra));
+      }
+
+      releaseFinalPage();
+      await resyncPromise;
+      return h;
+    };
+
+    // Case 2A: Exact Astra finding — snapshot at seq 2 + single burst of 3,001 events (seq 3..3003).
+    // Browser buffers seq 3..1002 (1,000 cap); server retains ONLY seq 1004..3003 (2,000 cap).
+    // seq 1003 is permanently lost -> MUST detect and visibly surface the gap (NO silent incomplete commit!).
+    {
+      const h = await runSingleBurstCase(3001);
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(h.api.getState().received.length).toBe(3002); // 1..1002 + 1004..3003
+      expect(h.api.getState().maxSeenSeq).toBe(3003);
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1003,
+        toSeq: 1003,
+        missingCount: 1,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-from")).toBe("1003");
+      expect(gapBar.getAttribute("data-gap-to")).toBe("1003");
+      expect(gapBar.getAttribute("data-gap-count")).toBe("1");
+      expect(h.getEl("g-gap-notice-text").textContent).toContain("1003");
+      expect(h.getEl("g-gap-notice-text").textContent).toContain("1件");
+      expect((h.api.getState().received[2]!.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+    }
+
+    // Case 2B: Multi-event server eviction gap — single burst of 3,050 events (seq 3..3052).
+    // Browser buffers 3..1002; server retains 1053..3052 -> exact 50-event gap (1003..1052) surfaced.
+    {
+      const h = await runSingleBurstCase(3050);
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1003,
+        toSeq: 1052,
+        missingCount: 50,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-from")).toBe("1003");
+      expect(gapBar.getAttribute("data-gap-to")).toBe("1052");
+      expect(gapBar.getAttribute("data-gap-count")).toBe("50");
+      expect(h.getEl("g-gap-notice-text").textContent).toContain("1003〜1052");
+      expect(h.getEl("g-gap-notice-text").textContent).toContain("50件");
+    }
+
+    // Case 2C: Control — single burst of exactly 3,000 events (seq 3..3002).
+    // Browser buffers 3..1002; server retains 1003..3002 -> ZERO events lost, NO gap notice shown!
+    {
+      const h = await runSingleBurstCase(3000);
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(h.api.getState().received.length).toBe(3002);
+      expect(h.api.getState().maxSeenSeq).toBe(3002);
+      expect(h.api.getState().feedGapNotice).toBeNull();
+      expect(h.getEl("g-gap-notice").classList.contains("hidden")).toBe(true);
+    }
+  });
+
+  test("Astra Re-review R4-3: level-only SSE disclosure frame matching revision preserves full disclosure signature and prevents destructive resync on subsequent HTTP status poll", async () => {
+    const fullDisclosure = {
+      level: "activity_plus_chat",
+      includeRawStdout: false,
+      includeRawFileContent: false,
+      includeSubagentLogs: false,
+      attachmentPolicy: "per_item_approve",
+      redactPii: true,
+    };
+    const revision = 4;
+    let eventsFetches = 0;
+    let serverEvictedEarlyHistory = false;
+
+    const h = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: fullDisclosure,
+              disclosureRevision: revision,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: ["src/app.ts"],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          eventsFetches += 1;
+          // If a destructive resync ever occurs after initial boot, the early item would be lost!
+          const events = serverEvictedEarlyHistory
+            ? [
+                {
+                  id: "ev_recent_only",
+                  seq: 2,
+                  kind: "activity",
+                  ts: 2002,
+                  payload: { toolName: "bash", summary: "Recent item" },
+                  redactions: { count: 0, categories: [] },
+                },
+              ]
+            : [
+                {
+                  id: "ev_evicted_from_server",
+                  seq: 1,
+                  kind: "chat",
+                  ts: 2001,
+                  payload: { role: "assistant", text: "SYNTHETIC_RETAINED_HISTORY_ITEM" },
+                  redactions: { count: 0, categories: [] },
+                },
+                {
+                  id: "ev_recent_only",
+                  seq: 2,
+                  kind: "activity",
+                  ts: 2002,
+                  payload: { toolName: "bash", summary: "Recent item" },
+                  redactions: { count: 0, categories: [] },
+                },
+              ];
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events,
+              nextCursor: 2,
+              disclosureLevel: fullDisclosure.level,
+              disclosure: fullDisclosure,
+              disclosureRevision: revision,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    // Step 1: HTTP /api/stream/status and initial backlog arrive BEFORE the first SSE disclosure frame
+    h.api.setGuestAuth("g_sig_preserve", "tok_sig_preserve");
+    h.api.enterLive();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const sigAfterHttp = h.api.getState().lastDisclosureSignature;
+    expect(sigAfterHttp).toContain('"includeSubagentLogs":false');
+    expect(sigAfterHttp).toContain('"redactPii":true');
+    expect(sigAfterHttp).toContain("|rev:4");
+    expect(h.api.getState().received.map((e) => e.id)).toEqual(["ev_evicted_from_server", "ev_recent_only"]);
+
+    const syncEpochBefore = h.api.getState().syncEpoch;
+    const eventsFetchesBefore = eventsFetches;
+    // Simulate server evicting seq 1 from its bounded window
+    serverEvictedEarlyHistory = true;
+
+    // Step 2: First SSE disclosure frame arrives carrying ONLY { level, allowedGuestViews, disclosureRevision: 4 }
+    const es = h.createdEventSources[0]!;
+    const emitSse = (type: string, data: unknown) => {
+      const fns = es.listeners.get(type) ?? [];
+      for (const fn of fns) fn({ data: JSON.stringify(data) });
+    };
+    emitSse("disclosure", {
+      level: fullDisclosure.level,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+      disclosureRevision: revision,
+    });
+
+    // Full disclosure signature MUST be preserved (NOT downgraded to level-only)
+    expect(h.api.getState().lastDisclosureSignature).toBe(sigAfterHttp);
+    expect(h.api.getState().syncEpoch).toBe(syncEpochBefore);
+    expect(h.api.getState().disclosureResyncPending).toBe(false);
+
+    // Step 3: Second identical HTTP /api/stream/status poll arrives -> MUST NOT trigger destructive resync!
+    await h.api.refreshStatus();
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(h.api.getState().syncEpoch).toBe(syncEpochBefore);
+    expect(eventsFetches).toBe(eventsFetchesBefore);
+    expect(h.api.getState().disclosureResyncPending).toBe(false);
+    expect(h.api.getState().received.map((e) => e.id)).toEqual(["ev_evicted_from_server", "ev_recent_only"]);
+    expect(h.getEl("g-feed").innerHTML).toContain("SYNTHETIC_RETAINED_HISTORY_ITEM");
+  });
+
+  test("Astra R5-2: disclosure resync merges revision-verified buffered SSE events evicted before the first backlog page without overflow and preserves overflow gap detection", async () => {
+    const SERVER_RETENTION_LIMIT = 2000;
+
+    // Case A: >server-retention events arrive while /api/stream/status is pending (no browser buffer overflow, 801 < 1,000).
+    // Server evicts seq 101..500 before the first backlog page (501..900).
+    // Browser MUST merge revision-verified buffered events 101..500 by membership instead of dropping <= snapshotMaxSeq!
+    {
+      const CASE_A_RETENTION = 400;
+      let holdResyncStatus = false;
+      let statusHeld = false;
+      let releaseResyncStatus!: () => void;
+      const resyncStatusHold = new Promise<void>((r) => {
+        releaseResyncStatus = r;
+      });
+      let currentRev = 1;
+      let serverMaxSeq = 100;
+
+      const makeEv = (seq: number, opts?: { summaryOverride?: string; rawStdout?: string; goalText?: string }) => {
+        if (opts?.goalText) {
+          return {
+            id: `ev_pre_evict_${seq}`,
+            seq,
+            kind: "goal_update",
+            ts: 50_000 + seq,
+            payload: { goal: opts.goalText },
+            redactions: { count: 0, categories: [] },
+          };
+        }
+        return {
+          id: `ev_pre_evict_${seq}`,
+          seq,
+          kind: "activity",
+          ts: 50_000 + seq,
+          payload: {
+            toolName: "bash",
+            summary: opts?.summaryOverride ?? `Pre-eviction event ${seq}`,
+            ...(opts?.rawStdout ? { rawStdout: opts.rawStdout } : {}),
+          },
+          redactions: { count: 0, categories: [] },
+        };
+      };
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            if (holdResyncStatus && !statusHeld) {
+              statusHeld = true;
+              await resyncStatusHold;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            if (currentRev === 1) {
+              const evs = afterSeq < 100 ? [makeEv(100)] : [];
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: evs,
+                  nextCursor: 100,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            // Server only retains the latest 400 events (seq 501..900 when serverMaxSeq = 900)
+            const minRetained = Math.max(101, serverMaxSeq - CASE_A_RETENTION + 1);
+            const start = Math.max(afterSeq + 1, minRetained);
+            const available = Math.max(0, serverMaxSeq - start + 1);
+            const count = Math.min(limit, available);
+            const events = Array.from({ length: count }, (_, idx) => {
+              const seq = start + idx;
+              if (seq === 600) return makeEv(seq, { summaryOverride: "AUTHORITATIVE_SNAPSHOT_600" });
+              if (seq === 850) return makeEv(seq, { goalText: "LATEST_SNAPSHOT_GOAL_850" });
+              return makeEv(seq);
+            });
+            const nextCursor = count > 0 ? start + count - 1 : afterSeq;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_pre_evict", "tok_pre_evict");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+      emitSse("disclosure", {
+        level: "activity_plus_chat",
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        disclosureRevision: 1,
+      });
+
+      // Trigger disclosure resync for rev 2 via SSE disclosure event and hold /api/stream/status
+      currentRev = 2;
+      holdResyncStatus = true;
+      emitSse("disclosure", {
+        level: "activity_plus_chat",
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(statusHeld).toBe(true);
+      expect(h.api.getState().disclosureResyncPending).toBe(true);
+
+      // Stale rev-1 tagged event inside buffer MUST be rejected by revision verification
+      emitSse("stream_event", {
+        ...makeEv(99, { summaryOverride: "STALE_REV1_MUST_DROP" }),
+        disclosureRevision: 1,
+      });
+
+      // Deliver 800 rev-2 events (seq 101..900) via SSE while /api/stream/status is still pending!
+      // Browser buffer holds all 800 without overflow (cap is 1,000), while server evicts seq 101..500.
+      serverMaxSeq = 900;
+      for (let seq = 101; seq <= 900; seq += 1) {
+        if (seq === 105) {
+          emitSse("stream_event", makeEv(seq, { rawStdout: "SYNTHETIC_UNAUTHORIZED_STDOUT" }));
+        } else if (seq === 120) {
+          emitSse("stream_event", makeEv(seq, { goalText: "OLDER_EVICTED_GOAL_120" }));
+        } else if (seq === 600) {
+          emitSse("stream_event", makeEv(seq, { summaryOverride: "SSE_DUPLICATE_600" }));
+        } else if (seq === 850) {
+          emitSse("stream_event", makeEv(seq, { goalText: "LATEST_SNAPSHOT_GOAL_850" }));
+        } else {
+          emitSse("stream_event", makeEv(seq));
+        }
+      }
+      // Also buffer one post-snapshot live event at seq 901
+      emitSse("stream_event", makeEv(901));
+
+      releaseResyncStatus();
+      for (let i = 0; i < 40 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      const state = h.api.getState();
+      expect(state.disclosureResyncPending).toBe(false);
+      expect(state.feedGapNotice).toBeNull();
+      expect(state.maxSeenSeq).toBe(901);
+      // All 801 rev-2 events (seq 101..901) MUST be preserved in strict order!
+      expect(state.received.length).toBe(801);
+      expect(state.received[0]!.seq).toBe(101);
+      expect(state.received[399]!.seq).toBe(500);
+      expect(state.received[400]!.seq).toBe(501);
+      expect(state.received[800]!.seq).toBe(901);
+      // Stale rev-1 event 99 MUST NOT be present
+      expect(state.received.find((e) => e.id === "ev_pre_evict_99")).toBeUndefined();
+      // Evicted buffered event 105 MUST still be sanitized under current disclosure config
+      const ev105 = state.received.find((e) => e.id === "ev_pre_evict_105")!;
+      expect((ev105.payload as Record<string, unknown>).rawStdout).toBeUndefined();
+      // Existing snapshot event 600 MUST keep snapshot's authoritative payload
+      const ev600 = state.received.find((e) => e.id === "ev_pre_evict_600")!;
+      expect((ev600.payload as Record<string, unknown>).summary).toBe("AUTHORITATIVE_SNAPSHOT_600");
+      // Older evicted goal_update (seq 120) MUST NOT overwrite newer snapshot goal_update (seq 850)
+      expect(h.getEl("g-goal").innerHTML).toContain("LATEST_SNAPSHOT_GOAL_850");
+      expect(h.getEl("g-goal").innerHTML).not.toContain("OLDER_EVICTED_GOAL_120");
+    }
+
+    // Case B: >3,000 events arrive while resync backlog page 1 is pending -> browser buffer overflows at 1,000
+    // (101..1100), overflow buckets record 1101..1300, and server only retains 1201..3200.
+    // Buffered prefix 101..1100 MUST be preserved AND unrecoverable pre-snapshot gap 1101..1200 MUST be surfaced!
+    {
+      let holdFirstBacklogPage = false;
+      let backlogHeld = false;
+      let releaseFirstBacklogPage!: () => void;
+      const backlogPageHold = new Promise<void>((r) => {
+        releaseFirstBacklogPage = r;
+      });
+      let currentRev = 1;
+      let serverMaxSeq = 100;
+
+      const makeEv = (seq: number) => ({
+        id: `ev_pre_ov_${seq}`,
+        seq,
+        kind: "activity",
+        ts: 70_000 + seq,
+        payload: { toolName: "bash", summary: `Pre-overflow event ${seq}` },
+        redactions: { count: 0, categories: [] },
+      });
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            if (currentRev === 1) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: afterSeq < 100 ? [makeEv(100)] : [],
+                  nextCursor: 100,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            if (holdFirstBacklogPage && !backlogHeld && afterSeq === 0) {
+              backlogHeld = true;
+              await backlogPageHold;
+            }
+            const minRetained = Math.max(101, serverMaxSeq - SERVER_RETENTION_LIMIT + 1);
+            const start = Math.max(afterSeq + 1, minRetained);
+            const available = Math.max(0, serverMaxSeq - start + 1);
+            const count = Math.min(limit, available);
+            const events = Array.from({ length: count }, (_, idx) => makeEv(start + idx));
+            const nextCursor = count > 0 ? start + count - 1 : afterSeq;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_pre_ov", "tok_pre_ov");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      currentRev = 2;
+      holdFirstBacklogPage = true;
+      emitSse("disclosure", {
+        level: "activity_plus_chat",
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(backlogHeld).toBe(true);
+
+      // Browser buffers 101..1100 (1,000), overflows 1101..1300; server advances to 3200 (retaining 1201..3200)
+      serverMaxSeq = 3200;
+      for (let seq = 101; seq <= 1300; seq += 1) {
+        emitSse("stream_event", makeEv(seq));
+      }
+
+      releaseFirstBacklogPage();
+      for (let i = 0; i < 40 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      const state = h.api.getState();
+      expect(state.disclosureResyncPending).toBe(false);
+      // 101..1100 (1,000 buffered) + 1201..3200 (2,000 snapshot) = 3,000 retained
+      expect(state.received.length).toBe(3000);
+      expect(state.received[0]!.seq).toBe(101);
+      expect(state.received[999]!.seq).toBe(1100);
+      expect(state.received[1000]!.seq).toBe(1201);
+      expect(state.received[2999]!.seq).toBe(3200);
+      // Exact 100-event gap 1101..1200 surfaced!
+      expect(state.feedGapNotice).toEqual({
+        fromSeq: 1101,
+        toSeq: 1200,
+        missingCount: 100,
+        reason: "resync_overflow_gap",
+      });
+      expect(h.getEl("g-gap-notice").classList.contains("hidden")).toBe(false);
+    }
+  });
+
+  test("Astra R5-3: delayed history-preview response cannot restore an invalidated previewId after pin rotation or disclosure change", async () => {
+    const html = renderLauncherPickerHtml({
+      launcherToken: "legacy-tok",
+      workspaceName: "peekfeed",
+      tunnelAvailable: false,
+    });
+
+    let sessionsGen = 1;
+    let holdPreview = true;
+    let releaseStalePreview!: () => void;
+    const stalePreviewHold = new Promise<void>((r) => {
+      releaseStalePreview = r;
+    });
+    const previewRequests: Array<Record<string, unknown>> = [];
+    const startRequests: Array<Record<string, unknown>> = [];
+
+    const h = createPickerHarness({
+      html,
+      fetchImpl: async (url, init) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: false,
+              focus: `pin_prev_g${sessionsGen}`,
+              sessions: [
+                {
+                  id: "sess_prev_race",
+                  pin: `pin_prev_g${sessionsGen}`,
+                  identityHash: "ident_prev_race_1",
+                  agent: "claude",
+                  title: "Preview Race Session",
+                  updatedAt: Date.now() - 1000,
+                  matchesWorkspace: true,
+                },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/preview") {
+          previewRequests.push(body ?? {});
+          if (holdPreview) {
+            holdPreview = false;
+            await stalePreviewHold;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                previewId: "prev_stale_g1",
+                maxEventCount: 15,
+                redactedSample: "stale sample from pin_prev_g1",
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              previewId: "prev_fresh_g2",
+              maxEventCount: 18,
+              redactedSample: "fresh sample from pin_prev_g2",
+            }),
+          };
+        }
+        if (url === "/api/launcher/start") {
+          startRequests.push(body ?? {});
+          if (body?.previewId === "prev_stale_g1") {
+            return { ok: false, status: 409, json: async () => ({ error: "preview_mismatch" }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ share: { shareId: "sh_prev_ok", shareUrl: "http://127.0.0.1:4321" } }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(h.api.getState().pinnedSessionKey).toBe("pin_prev_g1");
+
+    // 1. Issue preview request for pin_prev_g1 (held in flight)
+    const genBeforeReq = h.api.getState().previewGeneration;
+    const stalePreviewPromise = h.api.requestHistoryPreview();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(previewRequests).toHaveLength(1);
+    expect(previewRequests[0]!.pin).toBe("pin_prev_g1");
+
+    // 2. While preview is pending, sessions refresh rotates pin_prev_g1 -> pin_prev_g2 (same inode)
+    //    and invalidates history preview, advancing previewGeneration.
+    sessionsGen = 2;
+    await h.api.fetchSessions();
+    expect(h.api.getState().pinnedSessionKey).toBe("pin_prev_g2");
+    expect(h.api.getState().previewGeneration).toBeGreaterThan(genBeforeReq);
+    expect(h.api.getState().approvedPreviewId).toBe("");
+
+    // 3. Delayed preview response for pin_prev_g1 resolves -> MUST be discarded!
+    releaseStalePreview();
+    await stalePreviewPromise;
+
+    expect(h.api.getState().approvedPreviewId).toBe("");
+    expect(h.api.getState().previewData).toBeNull();
+    expect(h.api.getState().selectedOptions.shareAll).toBe(false);
+    expect(h.api.getState().isBusy).toBe(false);
+
+    // 4. Subsequent preview request for pin_prev_g2 succeeds and starts cleanly without 409 preview_mismatch
+    await h.api.requestHistoryPreview();
+    expect(previewRequests).toHaveLength(2);
+    expect(previewRequests[1]!.pin).toBe("pin_prev_g2");
+    expect(h.api.getState().approvedPreviewId).toBe("prev_fresh_g2");
+    expect(h.api.getState().previewData).not.toBeNull();
+
+    const applyBtn = makeFakeEl("button");
+    applyBtn.setAttribute("data-apply-preview", "1");
+    h.dispatchDocClick(applyBtn);
+    expect(h.api.getState().selectedOptions.shareAll).toBe(true);
+
+    await h.api.startShare({ kind: "discovered", id: "sess_prev_race", pin: "pin_prev_g2" }, "shutter");
+    expect(startRequests).toHaveLength(1);
+    expect(startRequests[0]!.previewId).toBe("prev_fresh_g2");
+    expect(h.api.getState().activeShare?.shareId).toBe("sh_prev_ok");
+  });
+
+  test("Astra R5-4: bind polling allows only one outstanding request per nonce and schedules next poll only after settlement so a 404 cannot race a pending match", async () => {
+    const html = renderLauncherPickerHtml({
+      launcherToken: "legacy-tok",
+      workspaceName: "peekfeed",
+      tunnelAvailable: false,
+    });
+
+    let bindPollCount = 0;
+    let nonceConsumed = false;
+    let releasePoll1!: () => void;
+    const poll1Hold = new Promise<void>((r) => {
+      releasePoll1 = r;
+    });
+    let releasePoll2!: () => void;
+    const poll2Hold = new Promise<void>((r) => {
+      releasePoll2 = r;
+    });
+
+    const h = createPickerHarness({
+      html,
+      useFakeTimeouts: true,
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+        if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ambiguous: true,
+              ambiguousPins: ["pin_a", "pin_b"],
+              sessions: [
+                { id: "sess_a", pin: "pin_a", identityHash: "ident_a", agent: "claude", title: "Alpha", updatedAt: Date.now() - 1000, matchesWorkspace: true },
+                { id: "sess_b", pin: "pin_b", identityHash: "ident_b", agent: "codex", title: "Beta", updatedAt: Date.now() - 2000, matchesWorkspace: true },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          return { ok: true, status: 200, json: async () => ({ nonce: "pf-bind-serial", command: "echo pf-bind-serial" }) };
+        }
+        if (url === "/api/launcher/bind/pf-bind-serial") {
+          bindPollCount += 1;
+          // Server consumes the nonce on match; any concurrent poll after consumption returns 404!
+          if (nonceConsumed) {
+            return { ok: false, status: 404, json: async () => ({ error: "nonce_not_found" }) };
+          }
+          if (bindPollCount === 1) {
+            await poll1Hold;
+            return { ok: true, status: 200, json: async () => ({ matched: false, status: "pending" }) };
+          }
+          // Poll #2 consumes the nonce on the server immediately, then response is delayed in transit
+          nonceConsumed = true;
+          await poll2Hold;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ matched: true, status: "matched", pin: "pin_b", identityHash: "ident_b" }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    const intervalsBeforeBind = h.intervalCallbacks.length;
+    h.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Must schedule via chained setTimeout (1500ms), NOT setInterval!
+    expect(h.intervalCallbacks.length).toBe(intervalsBeforeBind);
+    expect(h.api.getState().activeNonce).toBe("pf-bind-serial");
+    const bindTimers1 = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 1500);
+    expect(bindTimers1).toHaveLength(1);
+    expect(h.getEl("nonce-wait-badge").classList.contains("hidden")).toBe(false);
+
+    // Fire timeout #1 -> starts poll #1 (held pending)
+    const [timerId1, timerEntry1] = bindTimers1[0]!;
+    h.timeoutCallbacks.delete(timerId1);
+    timerEntry1.fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(bindPollCount).toBe(1);
+    expect(h.api.getState().noncePollInFlightGen).toBe(h.api.getState().bindGeneration);
+    // While poll #1 is pending, NO next 1500ms timeout is scheduled yet!
+    expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(0);
+    // Calling pollNonceBind() again while poll #1 is in flight MUST be ignored (single outstanding poll)
+    await h.api.pollNonceBind();
+    expect(bindPollCount).toBe(1);
+
+    // Settle poll #1 (pending) -> NOW next 1500ms timeout is scheduled!
+    releasePoll1();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h.api.getState().noncePollInFlightGen).toBeNull();
+    const bindTimers2 = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 1500);
+    expect(bindTimers2).toHaveLength(1);
+
+    // Fire timeout #2 -> starts poll #2 which consumes the nonce on the server and is delayed in transit
+    const [timerId2, timerEntry2] = bindTimers2[0]!;
+    h.timeoutCallbacks.delete(timerId2);
+    timerEntry2.fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(bindPollCount).toBe(2);
+    expect(nonceConsumed).toBe(true);
+    // No next timeout scheduled AND concurrent poll attempt is blocked -> no 404 can race poll #2!
+    expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(0);
+    await h.api.pollNonceBind();
+    expect(bindPollCount).toBe(2);
+
+    // Release poll #2's valid match -> cleanly adopts pin_b, stops polling, schedules no further timer
+    releasePoll2();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.api.getState().explicitlySelectedKey).toBe("pin_b");
+    expect(h.api.getState().pinnedSessionKey).toBe("pin_b");
+    expect(h.api.getState().activeNonce).toBeNull();
+    expect(h.api.getState().noncePollInFlightGen).toBeNull();
+    expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(0);
+    expect(h.getEl("nonce-status-text").textContent).toBe("対象セッションを特定しました。");
+  });
+});
