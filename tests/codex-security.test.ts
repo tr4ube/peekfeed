@@ -2154,6 +2154,55 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
     },
   );
 
+  test("post-cutoff completion after clone resolves its file against a relative cwd once", () => {
+    const root = mkdtempSync(join(tmpdir(), "peekfeed-codex-relative-cutoff-"));
+    const workspace = join(root, "workspace");
+    const resultPath = join(workspace, "src", "result.ts");
+    try {
+      mkdirSync(join(workspace, "src"), { recursive: true });
+      writeFileSync(resultPath, "synthetic result");
+      const parser = new CodexSessionParser({ sinceTs: 1_000 });
+      feed(parser, {
+        type: "event_msg",
+        timestamp: 999,
+        payload: { type: "exec_command_begin", call_id: "relative-cutoff", cwd: "src", file_path: "prior.ts" },
+      });
+      const end = {
+        type: "event_msg",
+        timestamp: 1_001,
+        payload: { type: "exec_command_end", call_id: "relative-cutoff", file_path: "result.ts", stdout: "Synthetic result" },
+      };
+      const [completion] = feed(parser.clone(), end);
+      expect(completion).toMatchObject({
+        kind: "tool_call",
+        filePath: "result.ts",
+        context: { repoPath: "src" },
+      });
+      expect(completion!.context?.extraPaths).toContain(join("src", "prior.ts"));
+      expect(verifyEventWorkspaceContainment(completion!, workspace)).toEqual({ allowed: true });
+
+      const outside = join(root, "outside.ts");
+      writeFileSync(outside, "synthetic outside target");
+      rmSync(resultPath);
+      symlinkSync(outside, resultPath);
+      expect(verifyEventWorkspaceContainment(completion!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join("src", "result.ts"),
+      });
+
+      // The older workspace-relative evidence still matters when it matches the new display path.
+      const [sameSpelling] = feed(parser.clone(), {
+        ...end,
+        payload: { ...end.payload, file_path: "src/prior.ts" },
+      });
+      expect(sameSpelling).toMatchObject({ kind: "tool_call", filePath: "src/prior.ts" });
+      expect(sameSpelling!.context?.extraPaths).toContain(join("src", "prior.ts"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("withheld pre-cutoff commands are enforced against session extraDenyPatterns via context.extraCommands and never projected to guests", () => {
     const sinceTs = 1_000;
     const parser = new CodexSessionParser({ sinceTs });

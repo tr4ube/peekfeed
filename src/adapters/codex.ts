@@ -2387,7 +2387,10 @@ export class CodexSessionParser {
       recordObserved(track, track.observedFiles, primary);
       if (provenance.files.includes(rawPath)) {
         track.primaryFile ??= primary;
-        if (eligibleForMirror) track.eligibleFilePath ??= primary;
+        // The drift guard anchors a relative filePath against repoPath.
+        if (eligibleForMirror) {
+          track.eligibleFilePath ??= fileBase !== undefined && isAbsolute(fileBase) ? primary : rawPath;
+        }
       }
       if (!isAbsolute(rawPath)) {
         for (const base of fileBases) {
@@ -2460,9 +2463,15 @@ export class CodexSessionParser {
           emittedFilePath !== call.filePath
         ? `${formatToolCallSummary(emittedName, emittedCommand, emittedFilePath)} (completed)`
         : `${call.summary} (completed)`;
+    // A relative filePath is checked against repoPath, while extraPaths are also checked
+    // against the workspace root. Keep matching relative evidence when the bases can differ.
+    const redundantExtraPath =
+      emittedFilePath !== undefined && (repoPath === undefined || isAbsolute(emittedFilePath))
+        ? emittedFilePath
+        : undefined;
     const extraPathSet = new Set<string>();
     for (const existing of context.extraPaths ?? []) {
-      if (existing !== repoPath && existing !== emittedFilePath) {
+      if (existing !== repoPath && existing !== redundantExtraPath) {
         extraPathSet.add(existing);
       }
     }
@@ -2470,7 +2479,7 @@ export class CodexSessionParser {
       if (observed !== repoPath) extraPathSet.add(observed);
     }
     for (const observed of track.observedFiles) {
-      if (observed !== emittedFilePath) extraPathSet.add(observed);
+      if (observed !== redundantExtraPath) extraPathSet.add(observed);
     }
     if (rawFilePath !== undefined && rawFilePath !== emittedFilePath) {
       extraPathSet.add(rawFilePath);
