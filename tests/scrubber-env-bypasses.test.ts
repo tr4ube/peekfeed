@@ -264,6 +264,124 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
     expect(credAndQuery.categories).toEqual(["connection_string"]);
     expect(credAndQuery.count).toBe(1);
   });
+
+  test("redacts credentials containing ^ or | in userinfo while keeping pipe-separated URLs bounded", () => {
+    const singleCredCases = [
+      {
+        input: "https://demo:dummy^value@host/db",
+        expected: "https://[REDACTED:CREDENTIALS]@host/db",
+        leaks: ["dummy^value", "dummy", "value"],
+      },
+      {
+        input: "https://demo:dummy|value@host/db",
+        expected: "https://[REDACTED:CREDENTIALS]@host/db",
+        leaks: ["dummy|value", "dummy", "value"],
+      },
+      {
+        input: "https://demo:dummy^val|more@host/db",
+        expected: "https://[REDACTED:CREDENTIALS]@host/db",
+        leaks: ["dummy^val|more", "dummy", "more"],
+      },
+      {
+        input: "https://user|1:pass^2@host/db",
+        expected: "https://[REDACTED:CREDENTIALS]@host/db",
+        leaks: ["user|1", "pass^2"],
+      },
+      {
+        input: "https://u:p@ss|word@host/db",
+        expected: "https://[REDACTED:CREDENTIALS]@host/db",
+        leaks: ["p@ss|word", "word"],
+      },
+      {
+        input: "https://u:p@ss^word@host/db",
+        expected: "https://[REDACTED:CREDENTIALS]@host/db",
+        leaks: ["p@ss^word", "word"],
+      },
+      {
+        input: "'https://demo:dummy^value@host/db'",
+        expected: "'https://[REDACTED:CREDENTIALS]@host/db'",
+        leaks: ["dummy^value"],
+      },
+      {
+        input: "'https://demo:dummy|value@host/db'",
+        expected: "'https://[REDACTED:CREDENTIALS]@host/db'",
+        leaks: ["dummy|value"],
+      },
+      {
+        input: "postgres://demo:dummy^value@localhost:5432/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost:5432/db",
+        leaks: ["dummy^value"],
+      },
+      {
+        input: "postgres://demo:dummy|value@localhost:5432/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost:5432/db",
+        leaks: ["dummy|value"],
+      },
+      {
+        input: "https://a.example:8443|https://u2:DummyPass2@b.example",
+        expected: "https://a.example:8443|https://[REDACTED:CREDENTIALS]@b.example",
+        leaks: ["DummyPass2"],
+      },
+      {
+        input: "https://u1:DummyPass1@a.example|'alice@example.com'",
+        expected: "https://[REDACTED:CREDENTIALS]@a.example|'alice@example.com'",
+        leaks: ["DummyPass1"],
+      },
+    ];
+
+    for (const { input, expected, leaks } of singleCredCases) {
+      const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["connection_string"]);
+      for (const secret of leaks) {
+        expect(res.text).not.toContain(secret);
+      }
+      const again = scrubSecretsAndPii(res.text, { redactPii: false, redactHighEntropy: false });
+      expect(again.text).toBe(expected);
+      expect(again.count).toBe(0);
+    }
+
+    const multiPipeCases = [
+      {
+        input: "https://u1:p1@a.example/x|https://u2:p2@b.example/y",
+        expected: "https://[REDACTED:CREDENTIALS]@a.example/x|https://[REDACTED:CREDENTIALS]@b.example/y",
+        leaks: ["u1:p1", "u2:p2"],
+      },
+      {
+        input: "https://demo:dummy|value@a.example|https://demo2:dummy2^value2@b.example/db",
+        expected: "https://[REDACTED:CREDENTIALS]@a.example|https://[REDACTED:CREDENTIALS]@b.example/db",
+        leaks: ["dummy|value", "dummy2^value2"],
+      },
+    ];
+
+    for (const { input, expected, leaks } of multiPipeCases) {
+      const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(2);
+      expect(res.categories).toEqual(["connection_string"]);
+      for (const secret of leaks) {
+        expect(res.text).not.toContain(secret);
+      }
+      const again = scrubSecretsAndPii(res.text, { redactPii: false, redactHighEntropy: false });
+      expect(again.text).toBe(expected);
+      expect(again.count).toBe(0);
+    }
+
+    const nonCredentialPipeCases = [
+      "https://a.example/x|https://b.example/y",
+      "https://a.example/x|https://b.example/y contact@example.invalid",
+      "url=https://example.com:8443|'alice@example.com'",
+      "'https://example.com:8443'|'alice@example.com'",
+    ];
+
+    for (const safe of nonCredentialPipeCases) {
+      const res = scrubSecretsAndPii(safe, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(safe);
+      expect(res.count).toBe(0);
+      expect(res.categories).toEqual([]);
+    }
+  });
 });
 
 describe("Scrubber regression: apostrophe home paths and Windows user prose boundary", () => {
@@ -536,7 +654,44 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
     const manyLower = "a\u2019".repeat(45) + "a";
     const manyUpper = "A\u2019".repeat(45) + "A";
     const manyLong = "a\u2019".repeat(200) + "a";
+    const manyDigitLong = "2\u2019".repeat(200) + "2";
     const cases = [
+      {
+        input: "/home/team2\u2019Synthetic/docs",
+        expected: "[REDACTED:HOME]/docs",
+      },
+      {
+        input: "C:\\Users\\team2\u2019Synthetic\\docs",
+        expected: "[REDACTED:HOME]/docs",
+      },
+      {
+        input: "/home/team2'Synthetic/docs",
+        expected: "[REDACTED:HOME]/docs",
+      },
+      {
+        input: "C:\\Users\\team2'Synthetic\\docs",
+        expected: "[REDACTED:HOME]/docs",
+      },
+      {
+        input: "/home/user\u20192/docs",
+        expected: "[REDACTED:HOME]/docs",
+      },
+      {
+        input: "/home/2\u20192/docs",
+        expected: "[REDACTED:HOME]/docs",
+      },
+      {
+        input: "'/home/team2'Synthetic/docs'",
+        expected: "'[REDACTED:HOME]/docs'",
+      },
+      {
+        input: "'/home/team2''Synthetic/docs'",
+        expected: "'[REDACTED:HOME]/docs'",
+      },
+      {
+        input: "\u2018C:\\Users\\team2\u2019",
+        expected: "\u2018[REDACTED:HOME]\u2019",
+      },
       {
         input: `C:\\Users\\${manyLower}`,
         expected: "[REDACTED:HOME]",
@@ -570,6 +725,18 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
         expected: "[REDACTED:HOME]",
       },
       {
+        input: `C:\\Users\\${manyDigitLong}`,
+        expected: "[REDACTED:HOME]",
+      },
+      {
+        input: `C:\\Users\\${manyDigitLong} wrote code`,
+        expected: "[REDACTED:HOME] wrote code",
+      },
+      {
+        input: `/home/${manyDigitLong}/docs`,
+        expected: "[REDACTED:HOME]/docs",
+      },
+      {
         input: "\u2018C:\\Users\\Carol Smith\u2019",
         expected: "\u2018[REDACTED:HOME]\u2019",
       },
@@ -583,7 +750,87 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       expect(res.categories).toEqual(["local_path"]);
       expect(res.text).not.toContain("a\u2019a");
       expect(res.text).not.toContain("A\u2019A");
+      expect(res.text).not.toContain("2\u20192");
+      expect(res.text).not.toContain("team2");
+      expect(res.text).not.toContain("Synthetic");
     }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
+  test("redacts quoted multi-separator home paths and avoids quadratic backtracking on unterminated quoted separator runs", () => {
+    const multiSepQuoted = [
+      {
+        input: String.raw`"C:\Users\Alice\\\\docs"`,
+        expected: '"[REDACTED:HOME]/docs"',
+      },
+      {
+        input: "`C:\\Users\\Alice\\\\\\\\docs`",
+        expected: "`[REDACTED:HOME]/docs`",
+      },
+      {
+        input: String.raw`'C:\Users\Alice\\\\docs'`,
+        expected: "'[REDACTED:HOME]/docs'",
+      },
+      {
+        input: '"/home/alice///docs"',
+        expected: '"[REDACTED:HOME]/docs"',
+      },
+    ];
+
+    for (const { input, expected } of multiSepQuoted) {
+      const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["local_path"]);
+    }
+
+    const scrubOpts = { redactPii: false, redactHighEntropy: false };
+    // Warm up regexes before timing
+    scrubSecretsAndPii('"C:\\Users\\Alice\\\\', scrubOpts);
+    scrubSecretsAndPii("'/home/alice//", scrubOpts);
+
+    const unterminatedCases = [
+      {
+        input: '"C:\\Users\\Alice' + "\\".repeat(10_000),
+        expected: '"[REDACTED:HOME]/',
+      },
+      {
+        input: '"/home/alice' + "/".repeat(10_000),
+        expected: '"[REDACTED:HOME]/',
+      },
+      {
+        input: "`C:\\Users\\Alice" + "\\".repeat(10_000),
+        expected: "`[REDACTED:HOME]/",
+      },
+      {
+        input: "`/home/alice" + "/".repeat(10_000),
+        expected: "`[REDACTED:HOME]/",
+      },
+      {
+        input: "'C:\\Users\\Alice" + "\\".repeat(10_000),
+        expected: "'[REDACTED:HOME]/",
+      },
+      {
+        input: "'/home/alice" + "/".repeat(10_000),
+        expected: "'[REDACTED:HOME]/",
+      },
+    ];
+
+    const start = performance.now();
+    for (const { input, expected } of unterminatedCases) {
+      const res = scrubSecretsAndPii(input, scrubOpts);
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["local_path"]);
+    }
+    const standaloneInput = "C:\\Users\\Alice" + "\\".repeat(10_000) + "\nnext";
+    const standaloneRes = scrubSecretsAndPii(standaloneInput, {
+      ...scrubOpts,
+      standalonePath: true,
+    });
+    expect(standaloneRes.text).toBe("[REDACTED:HOME]/\nnext");
+    expect(standaloneRes.count).toBe(1);
     const elapsedMs = performance.now() - start;
     expect(elapsedMs).toBeLessThan(250);
   });

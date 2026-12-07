@@ -107,9 +107,10 @@ function isClosingSingleQuoteAfterSep(input: string, quoteIdx: number): boolean 
  * locates `<scheme>://`, scans strictly within the URI authority (never crossing `/`, `?`, `#`,
  * whitespace, control chars, or a matching outer closing quote), finds the last `@` inside that
  * authority (ignoring any closed single-quoted token after a separator when unquoted), verifies
- * `user:pass` (allowing RFC 3986 userinfo characters including `'`, `,`, and `;`), and replaces
- * `userinfo@` with `[REDACTED:CREDENTIALS]@` while preserving outer quotes, host, port, path,
- * query, and fragment.
+ * `user:pass` (allowing userinfo characters accepted by standard URL parsers including `'`, `,`,
+ * `;`, `^`, and `|`, while `/` in any following `<scheme>://` still bounds pipe-separated URLs),
+ * and replaces `userinfo@` with `[REDACTED:CREDENTIALS]@` while preserving outer quotes, host,
+ * port, path, query, and fragment.
  */
 function scrubConnectionStrings(input: string): { text: string; count: number } {
   if (!input.includes("://") || !input.includes("@")) {
@@ -137,6 +138,8 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
       const ch = input[authorityEnd]!;
       const code = ch.charCodeAt(0);
       // Hard authority terminators: path, query, fragment, whitespace/control, and non-URI delimiters.
+      // Allow `^` and `|` in userinfo before `@` (accepted by standard URL parsers); pipe-separated
+      // URLs remain bounded because the following `<scheme>://` terminates on `/`.
       if (
         ch === "/" ||
         ch === "?" ||
@@ -147,9 +150,7 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
         ch === "<" ||
         ch === ">" ||
         ch === "{" ||
-        ch === "}" ||
-        ch === "|" ||
-        ch === "^"
+        ch === "}"
       ) {
         break;
       }
@@ -1367,7 +1368,7 @@ const PATH_START = String.raw`(?<![\p{L}\p{N}_.@~/\\-])(?:[Ff][Ii][Ll][Ee]://(?:
 const PATH_SEPARATOR = String.raw`[/\\]+`;
 const PATH_SEGMENT_CHAR = String.raw`[^\s/\\'"\u2019\x60<>()\[\]{},;:|]`;
 const PATH_TAIL = String.raw`[^\s'"\x60<>()\[\]{},;:|]*`;
-const APOSTROPHE_IN_NAME = String.raw`(?<=\p{L})\\?['\u2019](?=\p{L})`;
+const APOSTROPHE_IN_NAME = String.raw`(?<=[\p{L}\p{N}])\\?['\u2019](?=[\p{L}\p{N}])`;
 const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|${APOSTROPHE_IN_NAME})+`;
 // For bare Windows home paths without a trailing separator, consume space-separated:
 // 1. Title Case, initial, or all-uppercase surname tokens (e.g. `Carol Smith`, `Carol SMITH`,
@@ -1399,27 +1400,28 @@ const HOME_PATH_RE = new RegExp(
   "gu",
 );
 const STANDALONE_HOME_PATH_RE =
-  /^(?:file:\/\/(?:\/(?=[A-Za-z]:))?)?(?:[A-Za-z]:[/\\]+Users[/\\]+[^/\\\r\n]+|[/\\]+(?:home|Users)[/\\]+[^/\\\r\n]+)([/\\]+[^\r\n]*)?$/i;
+  /^(?:file:\/\/(?:\/(?=[A-Za-z]:))?)?(?:[A-Za-z]:[/\\]+Users[/\\]+[^/\\\r\n]+|[/\\]+(?:home|Users)[/\\]+[^/\\\r\n]+)([/\\][^\r\n]*)?$/i;
 
 const QUOTED_HOME_PREFIX_START = String.raw`(?:file://(?:/(?=[A-Za-z]:))?)?`;
-const SQ_USER_SEGMENT = String.raw`(?:\\'(?=[\p{L}\p{N}])|(?<=\p{L})''?(?=\p{L})|[^/\\'\r\n])+`;
-const SQ_REST_CHAR = String.raw`\\'(?=[\p{L}\p{N}])|(?<=\p{L})''?(?=\p{L})|[^'\r\n]`;
+const SQ_USER_SEGMENT = String.raw`(?:\\'(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])''?(?=[\p{L}\p{N}])|[^/\\'\r\n])+`;
+const SQ_REST_CHAR = String.raw`\\'(?=[\p{L}\p{N}])|\\(?!'(?=[\p{L}\p{N}]))|(?<=[\p{L}\p{N}])''?(?=[\p{L}\p{N}])|[^\\'\r\n]`;
 const QUOTED_HOME_PATH_PATTERNS: readonly RegExp[] = [
   // Double-quoted paths: allow spaces and apostrophes freely inside "...".
+  // Consume a single separator before the tail so unterminated quotes cannot backtrack O(N^2) across separator runs.
   new RegExp(
-    `(")(${QUOTED_HOME_PREFIX_START}(?:[A-Za-z]:[/\\\\]+Users[/\\\\]+[^/\\\\"\\r\\n]+|[/\\\\]+(?:home|Users)[/\\\\]+[^/\\\\"\\r\\n]+))((?:[/\\\\]+[^"\\r\\n]*)?)(")`,
+    `(")(${QUOTED_HOME_PREFIX_START}(?:[A-Za-z]:[/\\\\]+Users[/\\\\]+[^/\\\\"\\r\\n]+|[/\\\\]+(?:home|Users)[/\\\\]+[^/\\\\"\\r\\n]+))((?:[/\\\\][^"\\r\\n]*)?)(")`,
     "giu",
   ),
   // Backtick-quoted paths: allow spaces and apostrophes freely inside `...`.
   new RegExp(
     "(`)" +
-      `(${QUOTED_HOME_PREFIX_START}(?:[A-Za-z]:[/\\\\]+Users[/\\\\]+[^/\\\\\`\\r\\n]+|[/\\\\]+(?:home|Users)[/\\\\]+[^/\\\\\`\\r\\n]+))((?:[/\\\\]+[^\`\\r\\n]*)?)` +
+      `(${QUOTED_HOME_PREFIX_START}(?:[A-Za-z]:[/\\\\]+Users[/\\\\]+[^/\\\\\`\\r\\n]+|[/\\\\]+(?:home|Users)[/\\\\]+[^/\\\\\`\\r\\n]+))((?:[/\\\\][^\`\\r\\n]*)?)` +
       "(`)",
     "giu",
   ),
-  // Single-quoted paths: allow spaces, escaped \', and internal letter'letter apostrophes.
+  // Single-quoted paths: allow spaces, escaped \', and internal alphanumeric'alphanumeric apostrophes.
   new RegExp(
-    `(')(${QUOTED_HOME_PREFIX_START}(?:[A-Za-z]:[/\\\\]+Users[/\\\\]+${SQ_USER_SEGMENT}|[/\\\\]+(?:home|Users)[/\\\\]+${SQ_USER_SEGMENT}))((?:[/\\\\]+(?:${SQ_REST_CHAR})*)?)(')`,
+    `(')(${QUOTED_HOME_PREFIX_START}(?:[A-Za-z]:[/\\\\]+Users[/\\\\]+${SQ_USER_SEGMENT}|[/\\\\]+(?:home|Users)[/\\\\]+${SQ_USER_SEGMENT}))((?:[/\\\\](?:${SQ_REST_CHAR})*)?)(')`,
     "giu",
   ),
 ];
