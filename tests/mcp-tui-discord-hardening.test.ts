@@ -4,6 +4,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
+import { fetchWatchEvents, knockAndWaitForApproval } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
   PeekfeedPublisherMcpServer,
@@ -12,17 +13,25 @@ import {
   servePublisherMcpOverStdio,
 } from "../src/mcp/publisher-server.ts";
 import {
+  buildEndpointUrl,
   handleMcpJsonRpcRequest,
+  MAX_MCP_TOOL_OUTPUT_BYTES,
   MAX_REMOTE_ERROR_BYTES,
   MAX_REMOTE_RESPONSE_BYTES,
   readBoundedResponseText,
   RemoteHttpStreamClient,
   ResponseTooLargeError,
+  serializeBoundedCompactJson,
   serveMcpOverStdio,
   type ReadOnlyStreamClient,
 } from "../src/mcp/server.ts";
+import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 import { HostTerminalTui } from "../src/tui/host-tui.ts";
-import { formatDiscordShareMessage, renderOpenGraphMetaTags } from "../src/web/discord.ts";
+import {
+  deriveDefaultContextUrl,
+  formatDiscordShareMessage,
+  renderOpenGraphMetaTags,
+} from "../src/web/discord.ts";
 
 async function startTempServer(
   handler: Parameters<typeof createServer>[0],
@@ -858,11 +867,67 @@ describe("RemoteHttpStreamClient hardening", () => {
         expect(result?.structuredContent?.events).toEqual([
           {
             seq: 7,
+            id: "evt_7",
             ts: 1_700_000_000_700,
             kind: "goal_update",
             payload: { goal: "Minimal compatible goal" },
+            redactions: { count: 0, categories: [] },
           },
         ]);
+        const normalizedEvent = result?.structuredContent?.events?.[0] as {
+          id?: unknown;
+          redactions?: { count?: unknown; categories?: unknown };
+        };
+        expect(typeof normalizedEvent.id).toBe("string");
+        expect((normalizedEvent.id as string).length).toBeGreaterThan(0);
+        expect(typeof normalizedEvent.redactions?.count).toBe("number");
+        expect(Array.isArray(normalizedEvent.redactions?.categories)).toBe(true);
+      }
+
+      // Invalid explicit id or redactions must still be rejected strictly.
+      const badMetaCases: unknown[][] = [
+        [
+          {
+            seq: 8,
+            id: "",
+            ts: 1_700_000_000_800,
+            kind: "goal_update",
+            payload: { goal: "Empty id" },
+          },
+        ],
+        [
+          {
+            seq: 9,
+            id: "ev-9",
+            ts: 1_700_000_000_900,
+            kind: "goal_update",
+            payload: { goal: "Negative count" },
+            redactions: { count: -1, categories: [] },
+          },
+        ],
+        [
+          {
+            seq: 10,
+            id: "ev-10",
+            ts: 1_700_000_001_000,
+            kind: "goal_update",
+            payload: { goal: "Bad redactions" },
+            redactions: { count: 0 },
+          },
+        ],
+      ];
+      for (const badEvents of badMetaCases) {
+        currentEvents = badEvents;
+        const badResp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: "bad-meta",
+            method: "tools/call",
+            params: { name: "peek_recent_events", arguments: {} },
+          },
+          client,
+        );
+        expect((badResp?.result as { isError?: boolean })?.isError).toBe(true);
       }
     } finally {
       await close();
@@ -942,6 +1007,8 @@ describe("RemoteHttpStreamClient hardening", () => {
       const text = result?.content?.[0]?.text ?? "";
       expect(text).not.toContain(token);
       expect(text).not.toContain("leakedToken");
+      expect(text).not.toContain("\n  ");
+      expect(JSON.parse(text)).toEqual(result?.structuredContent);
 
       let current = result?.structuredContent?.subagents?.[0];
       let observedLevels = 0;
@@ -958,6 +1025,495 @@ describe("RemoteHttpStreamClient hardening", () => {
         current = children[0];
       }
       expect(observedLevels).toBe(depth);
+    } finally {
+      await close();
+    }
+  });
+
+  test("keeps peek_status MCP JSON-RPC output compact and bounded for deep and oversized subagent trees", async () => {
+    // 1. Deep 1,500-level nested tree (< 2 MiB wire payload) must serialize compactly without
+    // quadratic pretty-print blowup or stack overflow across both RPC and stdio.
+    const deepLevels = 1500;
+    let nestedChildren: Record<string, unknown>[] = [];
+    for (let i = deepLevels - 1; i >= 0; i -= 1) {
+      nestedChildren = [
+        {
+          childId: `d-${i}`,
+          parentEventId: "root",
+          title: `D${i}`,
+          status: "done",
+          touchedFiles: [],
+          startedAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          children: nestedChildren,
+        },
+      ];
+    }
+    const deepStatus = {
+      ...VALID_STATUS_SNAPSHOT,
+      allowedGuestViews: [...VALID_STATUS_SNAPSHOT.allowedGuestViews],
+      subagents: nestedChildren,
+    };
+    const deepWire = serializeBoundedCompactJson(deepStatus, MAX_REMOTE_RESPONSE_BYTES);
+    expect(Buffer.byteLength(deepWire, "utf8")).toBeLessThan(512 * 1024);
+
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.startsWith("/api/stream/status")) {
+        res.end(deepWire);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, "DUMMY_DEEP_TOKEN");
+      const resp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "deep-1500",
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        },
+        client,
+      );
+      const result = resp?.result as {
+        isError?: boolean;
+        content?: Array<{ type: string; text: string }>;
+        structuredContent?: { subagents?: Array<Record<string, unknown>> };
+      };
+      expect(result?.isError).toBe(false);
+      const compactText = result?.content?.[0]?.text ?? "";
+      expect(compactText).not.toContain("\n  ");
+      // Compact output stays linear (< 512 KiB) instead of ~25+ MiB with 2-space indentation.
+      expect(Buffer.byteLength(compactText, "utf8")).toBeLessThan(512 * 1024);
+
+      let depthCount = 0;
+      let cursor = result?.structuredContent?.subagents?.[0];
+      while (cursor) {
+        depthCount += 1;
+        cursor = (cursor.children as Array<Record<string, unknown>>)[0];
+      }
+      expect(depthCount).toBe(deepLevels);
+
+      // Verify full stdio framing path also handles the 1,500-deep tree cleanly.
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let stdioOut = "";
+      output.on("data", (chunk) => {
+        stdioOut += chunk.toString("utf8");
+      });
+      const handle = serveMcpOverStdio(client, input, output);
+      input.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: "stdio-deep",
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        })}\n`,
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      handle.close();
+      const stdioResp = JSON.parse(stdioOut.trim()) as {
+        id: string;
+        result?: { isError?: boolean; content?: Array<{ text: string }> };
+      };
+      expect(stdioResp.id).toBe("stdio-deep");
+      expect(stdioResp.result?.isError).toBe(false);
+      expect(Buffer.byteLength(stdioResp.result?.content?.[0]?.text ?? "", "utf8")).toBeLessThan(
+        512 * 1024,
+      );
+    } finally {
+      await close();
+    }
+
+    // 2. Oversized output exceeding MAX_MCP_TOOL_OUTPUT_BYTES fails closed cleanly with isError: true.
+    const oversizedClient: ReadOnlyStreamClient = {
+      ...dummyClient,
+      getStatus: () => ({
+        ...VALID_STATUS_SNAPSHOT,
+        allowedGuestViews: [...VALID_STATUS_SNAPSHOT.allowedGuestViews],
+        currentGoal: "G".repeat(MAX_MCP_TOOL_OUTPUT_BYTES + 1024),
+      }),
+    };
+    const oversizedResp = await handleMcpJsonRpcRequest(
+      {
+        jsonrpc: "2.0",
+        id: "oversized-status",
+        method: "tools/call",
+        params: { name: "peek_status", arguments: {} },
+      },
+      oversizedClient,
+    );
+    const oversizedResult = oversizedResp?.result as {
+      isError?: boolean;
+      content?: Array<{ text: string }>;
+    };
+    expect(oversizedResult?.isError).toBe(true);
+    expect(oversizedResult?.content?.[0]?.text).toMatch(/exceeded.*limit/i);
+  });
+
+  test("scrubs echoed guest bearer token from successful MCP status, events, diff, and search responses", async () => {
+    const token = "DUMMY_ECHOED_GUEST_BEARER_888999";
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.startsWith("/api/stream/status")) {
+        res.end(
+          JSON.stringify({
+            ...VALID_STATUS_SNAPSHOT,
+            title: `Session using ${token}`,
+            currentGoal: `Reflected currentGoal Bearer ${token}`,
+            activeFiles: [`src/${token}.ts`],
+            subagents: [
+              {
+                childId: `child-${token}`,
+                parentEventId: "ev-1",
+                title: `Worker ${token}`,
+                status: "running",
+                touchedFiles: [`lib/${token}.ts`],
+                finalSummary: `Done with ${token}`,
+                startedAt: 1_700_000_000_000,
+                updatedAt: 1_700_000_000_100,
+                children: [],
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/api/stream/events") || req.url?.startsWith("/api/stream/search")) {
+        res.end(
+          JSON.stringify({
+            events: [
+              {
+                seq: 1,
+                id: `ev-${token}`,
+                ts: 1_700_000_000_100,
+                kind: "goal_update",
+                payload: { goal: `Reflected goal ${token}` },
+                redactions: { count: 0, categories: [] },
+              },
+              {
+                seq: 2,
+                id: "ev-2",
+                ts: 1_700_000_000_200,
+                kind: "chat",
+                payload: {
+                  role: "assistant",
+                  speaker: { name: `Bot ${token}`, kind: "agent" },
+                  text: `Echoed ${token} in chat`,
+                },
+                redactions: { count: 0, categories: [] },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/api/stream/diff")) {
+        res.end(
+          JSON.stringify({
+            files: [
+              {
+                filePath: `src/${token}.ts`,
+                lastChangeType: "modify",
+                touchCount: 1,
+                lastUpdatedAt: 1_700_000_000_300,
+                lastDiffSummary: `Updated ${token}`,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, token);
+      const calls: Array<[string, Record<string, unknown>]> = [
+        ["peek_status", {}],
+        ["peek_recent_events", {}],
+        ["peek_diff_summary", {}],
+        ["peek_search", { query: "Reflected" }],
+      ];
+      for (const [toolName, args] of calls) {
+        const resp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: `scrub-${toolName}`,
+            method: "tools/call",
+            params: { name: toolName, arguments: args },
+          },
+          client,
+        );
+        const result = resp?.result as {
+          isError?: boolean;
+          content?: Array<{ type: string; text: string }>;
+          structuredContent?: unknown;
+        };
+        expect(result?.isError).toBe(false);
+        const contentText = result?.content?.[0]?.text ?? "";
+        const structuredText = JSON.stringify(result?.structuredContent);
+        expect(contentText).not.toContain(token);
+        expect(structuredText).not.toContain(token);
+        expect(contentText).toContain("[REDACTED:TOKEN]");
+        expect(structuredText).toContain("[REDACTED:TOKEN]");
+      }
+    } finally {
+      await close();
+    }
+  });
+});
+
+describe("CLI admission and watch hardening", () => {
+  test("preserves query-routed share URLs across knock, approval polling, watch, and MCP CLI without --token", async () => {
+    const seenRequests: Array<{ method: string; url: string }> = [];
+    let pollCount = 0;
+    const guestId = "guest-q-1";
+    const guestToken = "DUMMY_ADMISSION_QUERY_TOKEN_111222";
+
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      const url = req.url ?? "";
+      seenRequests.push({ method: req.method ?? "GET", url });
+      res.setHeader("Content-Type", "application/json");
+      const parsed = new URL(url, "http://127.0.0.1");
+      if (parsed.searchParams.get("route") !== "eu1") {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: "missing route=eu1" }));
+        return;
+      }
+      if (req.method === "POST" && parsed.pathname === "/share/api/knock") {
+        res.end(JSON.stringify({ guestId, guestToken, state: "pending" }));
+        return;
+      }
+      if (req.method === "GET" && parsed.pathname === `/share/api/knock/${guestId}/status`) {
+        pollCount += 1;
+        res.end(
+          JSON.stringify({
+            state: pollCount >= 2 ? "approved" : "pending",
+            streamState: "active",
+          }),
+        );
+        return;
+      }
+      if (req.method === "GET" && parsed.pathname === "/share/api/stream/events") {
+        res.end(
+          JSON.stringify({
+            events: [
+              { seq: 1, id: "e-1", ts: 1_700_000_000_001, kind: "goal_update", payload: { goal: "g1" } },
+              { seq: 2, id: "e-2", ts: 1_700_000_000_002, kind: "goal_update", payload: { goal: "g2" } },
+              { seq: 3, id: "e-3", ts: 1_700_000_000_003, kind: "goal_update", payload: { goal: "g3" } },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "GET" && parsed.pathname === "/share/api/stream/status") {
+        res.end(JSON.stringify(VALID_STATUS_SNAPSHOT));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const shareUrl = `${baseUrl}/share?route=eu1#frag`;
+      expect(buildEndpointUrl(shareUrl, "/api/knock")).toBe(`${baseUrl}/share/api/knock?route=eu1`);
+
+      const approved = await knockAndWaitForApproval(
+        shareUrl,
+        "Query Guest",
+        "test-agent",
+        () => {},
+        { pollIntervalMs: 10 },
+      );
+      expect(approved).toEqual({ guestId, guestToken });
+
+      // Watch preserves route=eu1 and caps returned events at the requested limit.
+      const events = await fetchWatchEvents(shareUrl, guestToken, { afterSeq: 0, limit: 2 });
+      expect(events).toHaveLength(2);
+
+      expect(seenRequests).toEqual([
+        { method: "POST", url: "/share/api/knock?route=eu1" },
+        { method: "GET", url: `/share/api/knock/${guestId}/status?route=eu1` },
+        { method: "GET", url: `/share/api/knock/${guestId}/status?route=eu1` },
+        { method: "GET", url: "/share/api/stream/events?route=eu1&afterSeq=0&limit=2" },
+      ]);
+
+      // End-to-end CLI `mcp` invocation WITHOUT --token against a query-routed share URL.
+      seenRequests.length = 0;
+      pollCount = 1; // approve on first poll so CLI finishes promptly
+      const proc = Bun.spawn(["bun", "run", "src/cli.ts", "mcp", shareUrl], {
+        cwd: resolve(import.meta.dir, ".."),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      proc.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: "cli-mcp-status",
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        })}\n`,
+      );
+      proc.stdin.end();
+
+      const stdout = await new Response(proc.stdout).text();
+      await proc.exited;
+      const rpcLine = stdout
+        .split("\n")
+        .map((l) => l.trim())
+        .find((l) => l.startsWith("{"));
+      expect(rpcLine).toBeDefined();
+      const rpcResp = JSON.parse(rpcLine!) as {
+        id: string;
+        result?: { isError?: boolean; structuredContent?: { streamId?: string } };
+      };
+      expect(rpcResp.id).toBe("cli-mcp-status");
+      expect(rpcResp.result?.isError).toBe(false);
+      expect(rpcResp.result?.structuredContent?.streamId).toBe("s-1");
+      expect(seenRequests).toEqual([
+        { method: "POST", url: "/share/api/knock?route=eu1" },
+        { method: "GET", url: `/share/api/knock/${guestId}/status?route=eu1` },
+        { method: "GET", url: "/share/api/stream/status?route=eu1" },
+      ]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("rejects oversized knock, approval poll, and watch HTTP bodies without buffering", async () => {
+    type Mode =
+      | "knock_ok_oversized"
+      | "knock_err_oversized"
+      | "poll_ok_oversized"
+      | "poll_err_oversized"
+      | "watch_ok_oversized"
+      | "watch_err_oversized";
+    let mode: Mode = "knock_ok_oversized";
+
+    const streamOversized = (
+      res: import("node:http").ServerResponse,
+      statusCode: number,
+      targetBytes: number,
+    ) => {
+      res.statusCode = statusCode;
+      res.setHeader("Content-Type", "application/json");
+      const block = "x".repeat(32 * 1024);
+      let written = 0;
+      const push = () => {
+        while (written < targetBytes && !res.destroyed && !res.writableEnded) {
+          written += block.length;
+          if (!res.write(block)) {
+            res.once("drain", push);
+            return;
+          }
+        }
+        if (!res.destroyed && !res.writableEnded) {
+          res.end();
+        }
+      };
+      push();
+    };
+
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (parsed.pathname === "/api/knock") {
+        if (mode === "knock_ok_oversized") {
+          streamOversized(res, 200, MAX_REMOTE_RESPONSE_BYTES + 1024 * 1024);
+          return;
+        }
+        if (mode === "knock_err_oversized") {
+          streamOversized(res, 500, MAX_REMOTE_ERROR_BYTES + 128 * 1024);
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            guestId: "g-oversized",
+            guestToken: "DUMMY_OVERSIZED_TOKEN",
+            state: "pending",
+          }),
+        );
+        return;
+      }
+      if (parsed.pathname === "/api/knock/g-oversized/status") {
+        if (mode === "poll_ok_oversized") {
+          streamOversized(res, 200, MAX_REMOTE_RESPONSE_BYTES + 1024 * 1024);
+          return;
+        }
+        streamOversized(res, 502, MAX_REMOTE_ERROR_BYTES + 128 * 1024);
+        return;
+      }
+      if (parsed.pathname === "/api/stream/events") {
+        if (mode === "watch_ok_oversized") {
+          streamOversized(res, 200, MAX_REMOTE_RESPONSE_BYTES + 1024 * 1024);
+          return;
+        }
+        streamOversized(res, 500, MAX_REMOTE_ERROR_BYTES + 128 * 1024);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      mode = "knock_ok_oversized";
+      await expect(
+        knockAndWaitForApproval(baseUrl, "Guest", "Agent", () => {}, {
+          pollIntervalMs: 10,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/exceeded size limit/i);
+
+      mode = "knock_err_oversized";
+      await expect(
+        knockAndWaitForApproval(baseUrl, "Guest", "Agent", () => {}, {
+          pollIntervalMs: 10,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/exceeded size limit/i);
+
+      mode = "poll_ok_oversized";
+      await expect(
+        knockAndWaitForApproval(baseUrl, "Guest", "Agent", () => {}, {
+          pollIntervalMs: 10,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/exceeded size limit/i);
+
+      mode = "poll_err_oversized";
+      await expect(
+        knockAndWaitForApproval(baseUrl, "Guest", "Agent", () => {}, {
+          pollIntervalMs: 10,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/exceeded size limit/i);
+
+      mode = "watch_ok_oversized";
+      await expect(
+        fetchWatchEvents(baseUrl, "DUMMY_OVERSIZED_TOKEN", {
+          afterSeq: 0,
+          limit: 50,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/exceeded size limit/i);
+
+      mode = "watch_err_oversized";
+      await expect(
+        fetchWatchEvents(baseUrl, "DUMMY_OVERSIZED_TOKEN", {
+          afterSeq: 0,
+          limit: 50,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/exceeded size limit/i);
     } finally {
       await close();
     }
@@ -1752,5 +2308,137 @@ describe("formatDiscordShareMessage hardening", () => {
     expect(html).toContain('<meta property="og:title" content="peekfeed — Pairing Session" />');
     expect(html).toContain('<meta property="og:description" content="Check status with team" />');
     expect(html).toContain('<meta property="og:url" content="https://live.example.test" />');
+  });
+
+  test("rejects backtick and markdown-unsafe hostnames in Discord URL formatters", () => {
+    const unsafeHostUrls = [
+      "https://bad`host.example/share",
+      "https://bad`host.example",
+      "https://bad_host.example/share",
+      "https://bad*host.example/share",
+      "https://bad~host.example/share",
+      "https://[not-ipv6]:4321/share",
+    ];
+    for (const bad of unsafeHostUrls) {
+      expect(() => deriveDefaultContextUrl(bad)).toThrow(/hostname|valid http/i);
+      expect(() =>
+        formatDiscordShareMessage({ shareUrl: bad, admissionMode: "auto", state: "active" }),
+      ).toThrow(/hostname|valid http/i);
+      expect(() =>
+        formatDiscordShareMessage({ shareUrl: bad, admissionMode: "manual", state: "active" }),
+      ).toThrow(/hostname|valid http/i);
+      expect(() =>
+        renderOpenGraphMetaTags({ shareUrl: bad, admissionMode: "auto", state: "active" }),
+      ).toThrow(/hostname|valid http/i);
+    }
+
+    // Valid DNS, IPv4, IDN (punycode), and bracketed IPv6 hostnames continue to work.
+    expect(deriveDefaultContextUrl("https://tunnel.example.test/share?route=eu1")).toBe(
+      "https://tunnel.example.test/share/context.md?route=eu1",
+    );
+    expect(deriveDefaultContextUrl("http://127.0.0.1:4321/s?route=eu1")).toBe(
+      "http://127.0.0.1:4321/s/context.md?route=eu1",
+    );
+    expect(deriveDefaultContextUrl("http://[::1]:4321/s?route=eu1")).toBe(
+      "http://[::1]:4321/s/context.md?route=eu1",
+    );
+  });
+
+  test("production launcher and L1 share state preserve query-routed share URLs in contextUrl and discordShareText", async () => {
+    const tmpBase = mkdtempSync(resolve(tmpdir(), "peekfeed-discord-query-"));
+    const queryTunnelUrl = "https://tunnel.example.test/share?route=eu1";
+    const expectedContextUrl = "https://tunnel.example.test/share/context.md?route=eu1";
+    let capturedStreamId = "";
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: tmpBase,
+      renderHtml: () => "",
+      disableControlFile: true,
+      consentConfigDir: join(tmpBase, "consent"),
+      verifyRetryDelayMs: 0,
+      discoverOptions: {
+        workspaceDir: tmpBase,
+        includeDefaultAgentDirs: false,
+      },
+      tunnelFactory: async ({ streamId }) => {
+        capturedStreamId = streamId;
+        return {
+          mode: "local_tunnel",
+          publicUrl: queryTunnelUrl,
+          close: async () => {},
+        };
+      },
+      publicInfoFetcher: async () =>
+        new Response(JSON.stringify({ streamId: capturedStreamId }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+
+    try {
+      const started = await launcher.start();
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bootstrapRes.status).toBe(200);
+      const { sessionBearer } = (await bootstrapRes.json()) as {
+        sessionBearer: string;
+      };
+      const getHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Sec-Fetch-Site": "same-origin",
+      };
+      const postHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      };
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "11111111-1111-4111-8111-111111111111",
+          target: { kind: "demo" },
+          admissionMode: "auto",
+          online: true,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const startShare = (await startRes.json()) as {
+        shareId: string;
+        shareUrl: string;
+        contextUrl: string;
+        discordShareText: string | null;
+      };
+      expect(startShare.shareUrl).toBe(queryTunnelUrl);
+      expect(startShare.contextUrl).toBe(expectedContextUrl);
+      expect(startShare.discordShareText).toContain(expectedContextUrl);
+      expect(startShare.discordShareText).not.toContain("?route=eu1/context.md");
+
+      const stateRes = await fetch(
+        `${started.localUrl}/api/host/shares/${startShare.shareId}/state`,
+        {
+          headers: getHeaders,
+        },
+      );
+      expect(stateRes.status).toBe(200);
+      const stateBody = (await stateRes.json()) as {
+        shareUrl: string;
+        discordShareText: string | null;
+      };
+      expect(stateBody.shareUrl).toBe(queryTunnelUrl);
+      expect(stateBody.discordShareText).toContain(expectedContextUrl);
+      expect(stateBody.discordShareText).not.toContain("?route=eu1/context.md");
+    } finally {
+      await launcher.close();
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

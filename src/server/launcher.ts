@@ -33,7 +33,7 @@ import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { CloudflareTunnelAdapter, resolveCloudflaredBinary } from "../transport/cloudflare.ts";
 import type { TransportHandle } from "../transport/types.ts";
-import { formatDiscordShareMessage } from "../web/discord.ts";
+import { deriveDefaultContextUrl, formatDiscordShareMessage } from "../web/discord.ts";
 import type { LauncherPickerUiOptions } from "../web/picker-ui.ts";
 import {
   defaultLauncherControlFilePath,
@@ -479,7 +479,7 @@ function summarizeShare(share: RunningShare, launcherLocalUrl: string): ActiveSh
   const tunnelActive = transport !== undefined;
   const shareUrl = sidecar.shareUrl;
   const localUrl = sidecar.localUrl;
-  const contextUrl = `${shareUrl}/context.md`;
+  const contextUrl = deriveDefaultContextUrl(shareUrl);
   const ingestUrl = `${launcherLocalUrl}/api/host/ingest`;
   const pendingKnocks: PendingKnockSummary[] = sidecar.session.listPendingKnocks().map((guest) => ({
     id: guest.guestId,

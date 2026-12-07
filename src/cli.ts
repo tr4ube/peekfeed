@@ -26,7 +26,15 @@ import {
   resolveLocalHostConnection,
   servePublisherMcpOverStdio,
 } from "./mcp/publisher-server.ts";
-import { RemoteHttpStreamClient, serveMcpOverStdio } from "./mcp/server.ts";
+import {
+  buildEndpointUrl,
+  MAX_REMOTE_ERROR_BYTES,
+  MAX_REMOTE_RESPONSE_BYTES,
+  readBoundedResponseText,
+  RemoteHttpStreamClient,
+  ResponseTooLargeError,
+  serveMcpOverStdio,
+} from "./mcp/server.ts";
 import { loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
 import {
   defaultLauncherControlFilePath,
@@ -49,7 +57,7 @@ import {
   type TransportHandle,
 } from "./transport/index.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
-import { formatDiscordShareMessage } from "./web/discord.ts";
+import { deriveDefaultContextUrl, formatDiscordShareMessage } from "./web/discord.ts";
 import { renderLauncherPickerHtml } from "./web/picker-ui.ts";
 
 export function formatBindAnnouncement(bound: { agent: string; title: string }): string {
@@ -258,26 +266,81 @@ Commands:
 `);
 }
 
-async function knockAndWaitForApproval(
+export async function knockAndWaitForApproval(
   baseUrl: string,
   guestName: string,
   agentName: string,
   log: (msg: string) => void,
+  options?: { pollIntervalMs?: number; timeoutMs?: number },
 ): Promise<{ guestId: string; guestToken: string }> {
-  const cleanBase = baseUrl.replace(/\/+$/, "");
-  const knockRes = await fetch(`${cleanBase}/api/knock`, {
+  const timeoutMs =
+    typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 15_000;
+  const pollIntervalMs =
+    typeof options?.pollIntervalMs === "number" &&
+    Number.isFinite(options.pollIntervalMs) &&
+    options.pollIntervalMs >= 0
+      ? Math.floor(options.pollIntervalMs)
+      : 1000;
+
+  const knockUrl = buildEndpointUrl(baseUrl, "/api/knock");
+  const knockRes = await fetch(knockUrl, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ guestName, agentName }),
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!knockRes.ok) {
-    throw new Error(`Knock failed: ${knockRes.status} ${sanitizeTerminalText(await knockRes.text())}`);
+    let errDetail = knockRes.statusText;
+    try {
+      errDetail = await readBoundedResponseText(knockRes, MAX_REMOTE_ERROR_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`Knock failed: ${knockRes.status} response body exceeded size limit`);
+      }
+      // ignore body read failure
+    }
+    throw new Error(`Knock failed: ${knockRes.status} ${sanitizeTerminalText(errDetail)}`);
   }
-  const { guestId, guestToken, state } = (await knockRes.json()) as {
+
+  let knockText: string;
+  try {
+    knockText = await readBoundedResponseText(knockRes, MAX_REMOTE_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new Error(`Knock response exceeded size limit (${knockRes.status})`);
+    }
+    throw new Error(`Invalid JSON response from peekfeed host (${knockRes.status})`);
+  }
+
+  let knockBody: unknown;
+  try {
+    knockBody = JSON.parse(knockText);
+  } catch {
+    throw new Error(`Invalid JSON response from peekfeed host (${knockRes.status})`);
+  }
+  if (
+    !knockBody ||
+    typeof knockBody !== "object" ||
+    Array.isArray(knockBody) ||
+    typeof (knockBody as { guestId?: unknown }).guestId !== "string" ||
+    !(knockBody as { guestId: string }).guestId ||
+    typeof (knockBody as { guestToken?: unknown }).guestToken !== "string" ||
+    !(knockBody as { guestToken: string }).guestToken ||
+    typeof (knockBody as { state?: unknown }).state !== "string"
+  ) {
+    throw new Error("Invalid JSON response from peekfeed host");
+  }
+  const { guestId, guestToken, state } = knockBody as {
     guestId: string;
     guestToken: string;
     state: string;
   };
+  const scrub = (value: string) =>
+    guestToken ? value.split(guestToken).join("[REDACTED]") : value;
+
   if (state === "approved") {
     log(`[peekfeed] Auto-approved! Connected as "${sanitizeTerminalText(guestName)}".`);
     return { guestId, guestToken };
@@ -286,30 +349,83 @@ async function knockAndWaitForApproval(
     `[peekfeed] Knocked as "${sanitizeTerminalText(guestName)}" (${sanitizeTerminalText(agentName)}). Waiting for host approval...`,
   );
 
+  const statusUrl = buildEndpointUrl(baseUrl, `/api/knock/${encodeURIComponent(guestId)}/status`);
   while (true) {
-    const statusRes = await fetch(`${cleanBase}/api/knock/${encodeURIComponent(guestId)}/status`, {
-      headers: { Authorization: `Bearer ${guestToken}` },
-    });
+    let statusRes: Response;
+    try {
+      statusRes = await fetch(statusUrl, {
+        headers: { Authorization: `Bearer ${guestToken}`, Accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (err instanceof Error) {
+        if (guestToken && err.message.includes(guestToken)) {
+          throw new Error(scrub(err.message));
+        }
+        throw err;
+      }
+      throw new Error(scrub(String(err)));
+    }
     if (!statusRes.ok) {
+      try {
+        await readBoundedResponseText(statusRes, MAX_REMOTE_ERROR_BYTES);
+      } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+          throw new Error(
+            `Approval check failed: ${statusRes.status} response body exceeded size limit`,
+          );
+        }
+        // ignore body read failure
+      }
       throw new Error(`Approval check failed: ${statusRes.status}`);
     }
-    const status = (await statusRes.json()) as {
+    let statusText: string;
+    try {
+      statusText = await readBoundedResponseText(statusRes, MAX_REMOTE_RESPONSE_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`Approval status response exceeded size limit (${statusRes.status})`);
+      }
+      throw new Error(`Invalid JSON response from peekfeed host (${statusRes.status})`);
+    }
+    let statusBody: unknown;
+    try {
+      statusBody = JSON.parse(statusText);
+    } catch {
+      throw new Error(`Invalid JSON response from peekfeed host (${statusRes.status})`);
+    }
+    if (
+      !statusBody ||
+      typeof statusBody !== "object" ||
+      Array.isArray(statusBody) ||
+      typeof (statusBody as { state?: unknown }).state !== "string" ||
+      typeof (statusBody as { streamState?: unknown }).streamState !== "string"
+    ) {
+      throw new Error("Invalid JSON response from peekfeed host");
+    }
+    const status = statusBody as {
       state: string;
       streamState: string;
-      reason?: string;
+      reason?: unknown;
     };
     if (status.state === "approved") {
       log(`[peekfeed] Approved by host!`);
       return { guestId, guestToken };
     }
     if (status.state === "denied" || status.state === "revoked") {
-      const safeReason = status.reason ? sanitizeTerminalText(status.reason) : "";
-      throw new Error(`Access ${sanitizeTerminalText(status.state)}${safeReason ? `: ${safeReason}` : ""}`);
+      const safeReason =
+        typeof status.reason === "string" && status.reason
+          ? sanitizeTerminalText(scrub(status.reason))
+          : "";
+      throw new Error(
+        `Access ${sanitizeTerminalText(scrub(status.state))}${safeReason ? `: ${safeReason}` : ""}`,
+      );
     }
     if (status.streamState !== "active") {
-      throw new Error(`Stream is ${sanitizeTerminalText(status.streamState)}`);
+      throw new Error(`Stream is ${sanitizeTerminalText(scrub(status.streamState))}`);
     }
-    await new Promise((r) => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
 }
 
@@ -747,7 +863,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
 
-  const contextUrl = `${shareUrl}/context.md`;
+  const contextUrl = deriveDefaultContextUrl(shareUrl);
   const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
   const discordShareText = formatDiscordShareMessage({
     shareUrl,
@@ -910,39 +1026,40 @@ async function runT3Ingest(flags: Record<string, string | boolean>): Promise<voi
   if (!response.ok) process.exitCode = 1;
 }
 
-async function fetchWatchEvents(
+export async function fetchWatchEvents(
   baseUrl: string,
   guestToken: string,
-  options: { afterSeq: number; limit: number },
+  options: { afterSeq: number; limit: number; timeoutMs?: number },
 ): Promise<unknown[]> {
-  let parsed: URL;
-  try {
-    parsed = new URL(baseUrl);
-  } catch {
-    throw new Error("peekfeed remote baseUrl is not a valid URL");
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("peekfeed remote baseUrl must use http or https");
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("peekfeed remote baseUrl must not contain credentials");
-  }
-  const cleanBase = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
-  const scrub = (text: string) => (guestToken ? text.split(guestToken).join("[REDACTED]") : text);
-  const params = new URLSearchParams({
-    afterSeq: String(options.afterSeq),
-    limit: String(options.limit),
+  const afterSeq =
+    typeof options.afterSeq === "number" && Number.isFinite(options.afterSeq)
+      ? Math.max(0, Math.floor(options.afterSeq))
+      : 0;
+  const limit =
+    typeof options.limit === "number" && Number.isFinite(options.limit)
+      ? Math.min(200, Math.max(1, Math.floor(options.limit)))
+      : 50;
+  const timeoutMs =
+    typeof options.timeoutMs === "number" &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 15_000;
+  const requestUrl = buildEndpointUrl(baseUrl, "/api/stream/events", {
+    afterSeq: String(afterSeq),
+    limit: String(limit),
   });
+  const scrub = (text: string) => (guestToken ? text.split(guestToken).join("[REDACTED]") : text);
 
   let res: Response;
   try {
-    res = await fetch(`${cleanBase}/api/stream/events?${params.toString()}`, {
+    res = await fetch(requestUrl, {
       headers: {
         Authorization: `Bearer ${guestToken}`,
         Accept: "application/json",
       },
       redirect: "error",
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     if (err instanceof Error) {
@@ -957,19 +1074,33 @@ async function fetchWatchEvents(
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
     try {
-      const body = (await res.json()) as { error?: unknown };
+      const rawErrorText = await readBoundedResponseText(res, MAX_REMOTE_ERROR_BYTES);
+      const body = JSON.parse(rawErrorText) as { error?: unknown };
       if (typeof body?.error === "string" && body.error) {
         detail = body.error;
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`peekfeed remote error (${res.status}): response body exceeded size limit`);
+      }
       // ignore body parse failure
     }
     throw new Error(`peekfeed remote error (${res.status}): ${scrub(detail)}`);
   }
 
+  let rawText: string;
+  try {
+    rawText = await readBoundedResponseText(res, MAX_REMOTE_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new Error(`Response from peekfeed host exceeded size limit (${res.status})`);
+    }
+    throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+  }
+
   let body: unknown;
   try {
-    body = await res.json();
+    body = JSON.parse(rawText);
   } catch {
     throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
   }
@@ -981,7 +1112,7 @@ async function fetchWatchEvents(
   ) {
     throw new Error("Invalid JSON response from peekfeed host");
   }
-  return (body as { events: unknown[] }).events;
+  return (body as { events: unknown[] }).events.slice(0, limit);
 }
 
 async function runWatch(

@@ -37,14 +37,6 @@ export function publishHostMetadata(
     if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
       throw new Error(`Refusing to write host metadata into non-directory or symlink: ${directory}`);
     }
-    if (typeof process.getuid === "function") {
-      if (existingDir.uid !== process.getuid()) {
-        throw new Error(`Refusing to write host metadata into directory not owned by current user: ${directory}`);
-      }
-      if ((existingDir.mode & 0o022) !== 0) {
-        chmodSync(directory, 0o700);
-      }
-    }
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
       throw err;

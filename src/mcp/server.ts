@@ -77,6 +77,8 @@ const MAX_REMOTE_TIMEOUT_MS = 2_147_483_647;
 const MAX_SUBAGENT_TREE_NODES = 50_000;
 export const MAX_REMOTE_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const MAX_REMOTE_ERROR_BYTES = 64 * 1024;
+export const MAX_MCP_TOOL_OUTPUT_BYTES = 2 * 1024 * 1024;
+const MAX_MCP_STDIO_FRAME_BYTES = MAX_MCP_TOOL_OUTPUT_BYTES * 3 + 64 * 1024;
 const MAX_RECENT_EVENTS_LIMIT = 200;
 const MAX_SEARCH_EVENTS = 200;
 const MAX_DIFF_FILES = 500;
@@ -91,6 +93,149 @@ export class ResponseTooLargeError extends Error {
     this.name = "ResponseTooLargeError";
     this.maxBytes = maxBytes;
   }
+}
+
+/**
+ * Iteratively serializes a value to compact JSON while enforcing an explicit UTF-8 byte cap.
+ * Uses an explicit stack (no JS call-stack recursion) so deeply nested trees cannot stack-overflow
+ * or expand quadratically via pretty-print indentation.
+ */
+export function serializeBoundedCompactJson(
+  value: unknown,
+  maxBytes: number = MAX_MCP_TOOL_OUTPUT_BYTES,
+): string {
+  const parts: string[] = [];
+  let totalBytes = 0;
+
+  const push = (fragment: string): void => {
+    totalBytes += Buffer.byteLength(fragment, "utf8");
+    if (totalBytes > maxBytes) {
+      throw new ResponseTooLargeError(maxBytes);
+    }
+    parts.push(fragment);
+  };
+
+  type Frame =
+    | { kind: "value"; value: unknown; resolvedToJson: boolean }
+    | { kind: "array"; items: unknown[]; index: number }
+    | {
+        kind: "object";
+        obj: Record<string, unknown>;
+        keys: string[];
+        index: number;
+        wroteAny: boolean;
+      };
+
+  const active = new Set<object>();
+  const stack: Frame[] = [{ kind: "value", value, resolvedToJson: false }];
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+
+    if (frame.kind === "value") {
+      stack.pop();
+      let current = frame.value;
+      if (
+        !frame.resolvedToJson &&
+        current !== null &&
+        (typeof current === "object" || typeof current === "function") &&
+        typeof (current as { toJSON?: unknown }).toJSON === "function"
+      ) {
+        current = (current as { toJSON: () => unknown }).toJSON();
+      }
+      if (current === null) {
+        push("null");
+      } else if (typeof current === "boolean") {
+        push(current ? "true" : "false");
+      } else if (typeof current === "number") {
+        push(Number.isFinite(current) ? String(current) : "null");
+      } else if (typeof current === "string") {
+        if (Buffer.byteLength(current, "utf8") + 2 > maxBytes - totalBytes) {
+          throw new ResponseTooLargeError(maxBytes);
+        }
+        push(JSON.stringify(current));
+      } else if (
+        typeof current === "undefined" ||
+        typeof current === "function" ||
+        typeof current === "symbol"
+      ) {
+        push("null");
+      } else if (typeof current === "bigint") {
+        throw new TypeError("Do not know how to serialize a BigInt");
+      } else if (Array.isArray(current)) {
+        if (active.has(current)) {
+          throw new TypeError("Converting circular structure to JSON");
+        }
+        active.add(current);
+        push("[");
+        stack.push({ kind: "array", items: current, index: 0 });
+      } else if (typeof current === "object") {
+        if (active.has(current)) {
+          throw new TypeError("Converting circular structure to JSON");
+        }
+        active.add(current);
+        push("{");
+        const obj = current as Record<string, unknown>;
+        stack.push({ kind: "object", obj, keys: Object.keys(obj), index: 0, wroteAny: false });
+      }
+      continue;
+    }
+
+    if (frame.kind === "array") {
+      if (frame.index >= frame.items.length) {
+        active.delete(frame.items);
+        stack.pop();
+        push("]");
+        continue;
+      }
+      if (frame.index > 0) {
+        push(",");
+      }
+      const item = frame.items[frame.index++];
+      stack.push({ kind: "value", value: item, resolvedToJson: false });
+      continue;
+    }
+
+    let pushedProp = false;
+    while (frame.index < frame.keys.length) {
+      const key = frame.keys[frame.index++]!;
+      let propVal = frame.obj[key];
+      let resolvedToJson = false;
+      if (
+        propVal !== null &&
+        (typeof propVal === "object" || typeof propVal === "function") &&
+        typeof (propVal as { toJSON?: unknown }).toJSON === "function"
+      ) {
+        propVal = (propVal as { toJSON: (k?: string) => unknown }).toJSON(key);
+        resolvedToJson = true;
+      }
+      if (
+        propVal === undefined ||
+        typeof propVal === "function" ||
+        typeof propVal === "symbol"
+      ) {
+        continue;
+      }
+      if (frame.wroteAny) {
+        push(",");
+      }
+      frame.wroteAny = true;
+      if (Buffer.byteLength(key, "utf8") + 3 > maxBytes - totalBytes) {
+        throw new ResponseTooLargeError(maxBytes);
+      }
+      push(`${JSON.stringify(key)}:`);
+      stack.push({ kind: "value", value: propVal, resolvedToJson });
+      pushedProp = true;
+      break;
+    }
+    if (!pushedProp) {
+      active.delete(frame.obj);
+      stack.pop();
+      push("}");
+    }
+  }
+
+  return parts.join("");
 }
 
 export async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
@@ -222,28 +367,40 @@ const REDACTION_CATEGORIES: ReadonlySet<RedactionCategory> = new Set([
   "blocked_path",
 ]);
 
+type StringScrubber = (value: string) => string;
+
+const IDENTITY_SCRUBBER: StringScrubber = (value) => value;
+
 function invalidRemoteResponse(): never {
   throw new Error(INVALID_REMOTE_RESPONSE_MSG);
 }
 
-function expectString(value: unknown): string {
+function expectString(value: unknown, scrub: StringScrubber = IDENTITY_SCRUBBER): string {
   if (typeof value !== "string") invalidRemoteResponse();
-  return value;
+  return scrub(value);
 }
 
-function expectNonEmptyString(value: unknown): string {
+function expectNonEmptyString(value: unknown, scrub: StringScrubber = IDENTITY_SCRUBBER): string {
   if (typeof value !== "string" || value.length === 0) invalidRemoteResponse();
-  return value;
+  return scrub(value);
 }
 
-function expectOptionalString(value: unknown): string | undefined {
+function expectOptionalString(
+  value: unknown,
+  scrub: StringScrubber = IDENTITY_SCRUBBER,
+): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "string") invalidRemoteResponse();
-  return value;
+  return scrub(value);
 }
 
 function expectFiniteNumber(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) invalidRemoteResponse();
+  return value;
+}
+
+function expectNonNegativeFiniteNumber(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) invalidRemoteResponse();
   return value;
 }
 
@@ -269,11 +426,11 @@ function expectEnum<T extends string>(value: unknown, allowed: ReadonlySet<T>): 
   return value as T;
 }
 
-function expectStringArray(value: unknown): string[] {
+function expectStringArray(value: unknown, scrub: StringScrubber = IDENTITY_SCRUBBER): string[] {
   if (!Array.isArray(value)) invalidRemoteResponse();
   const out: string[] = [];
   for (const item of value) {
-    out.push(expectString(item));
+    out.push(expectString(item, scrub));
   }
   return out;
 }
@@ -287,7 +444,10 @@ function expectEnumArray<T extends string>(value: unknown, allowed: ReadonlySet<
   return out;
 }
 
-function parseSubagentTrackList(raw: unknown): SubagentTrack[] {
+function parseSubagentTrackList(
+  raw: unknown,
+  scrub: StringScrubber = IDENTITY_SCRUBBER,
+): SubagentTrack[] {
   if (!Array.isArray(raw)) invalidRemoteResponse();
 
   const roots: SubagentTrack[] = [];
@@ -314,18 +474,18 @@ function parseSubagentTrackList(raw: unknown): SubagentTrack[] {
 
     const children: SubagentTrack[] = [];
     const track: SubagentTrack = {
-      childId: expectString(item.childId),
-      parentEventId: expectString(item.parentEventId),
-      title: expectString(item.title),
+      childId: expectString(item.childId, scrub),
+      parentEventId: expectString(item.parentEventId, scrub),
+      title: expectString(item.title, scrub),
       status: expectEnum(item.status, SUBAGENT_STATUSES),
-      touchedFiles: expectStringArray(item.touchedFiles),
+      touchedFiles: expectStringArray(item.touchedFiles, scrub),
       startedAt: expectFiniteNumber(item.startedAt),
       updatedAt: expectFiniteNumber(item.updatedAt),
       children,
     };
-    const parentChildId = expectOptionalString(item.parentChildId);
+    const parentChildId = expectOptionalString(item.parentChildId, scrub);
     if (parentChildId !== undefined) track.parentChildId = parentChildId;
-    const finalSummary = expectOptionalString(item.finalSummary);
+    const finalSummary = expectOptionalString(item.finalSummary, scrub);
     if (finalSummary !== undefined) track.finalSummary = finalSummary;
 
     frame.target.push(track);
@@ -337,16 +497,19 @@ function parseSubagentTrackList(raw: unknown): SubagentTrack[] {
   return roots;
 }
 
-function parseStreamStatusSnapshot(raw: unknown): StreamStatusSnapshot {
+function parseStreamStatusSnapshot(
+  raw: unknown,
+  scrub: StringScrubber = IDENTITY_SCRUBBER,
+): StreamStatusSnapshot {
   if (!isPlainObject(raw)) invalidRemoteResponse();
 
   if (!isPlainObject(raw.publisher)) invalidRemoteResponse();
   const publisher: StreamPublisher = {
     kind: expectEnum(raw.publisher.kind, PUBLISHER_KINDS),
   };
-  const sessionId = expectOptionalString(raw.publisher.sessionId);
+  const sessionId = expectOptionalString(raw.publisher.sessionId, scrub);
   if (sessionId !== undefined) publisher.sessionId = sessionId;
-  const agentVersion = expectOptionalString(raw.publisher.agentVersion);
+  const agentVersion = expectOptionalString(raw.publisher.agentVersion, scrub);
   if (agentVersion !== undefined) publisher.agentVersion = agentVersion;
 
   if (!isPlainObject(raw.disclosure)) invalidRemoteResponse();
@@ -364,7 +527,7 @@ function parseStreamStatusSnapshot(raw: unknown): StreamStatusSnapshot {
     if (!isPlainObject(raw.freshness)) invalidRemoteResponse();
     freshness = {
       mode: expectEnum(raw.freshness.mode, STREAM_FRESHNESS_MODES),
-      label: expectString(raw.freshness.label),
+      label: expectString(raw.freshness.label, scrub),
     };
     const workspaceLive = expectOptionalBoolean(raw.freshness.workspaceLive);
     if (workspaceLive !== undefined) freshness.workspaceLive = workspaceLive;
@@ -375,7 +538,7 @@ function parseStreamStatusSnapshot(raw: unknown): StreamStatusSnapshot {
   }
 
   const status: StreamStatusSnapshot = {
-    streamId: expectNonEmptyString(raw.streamId),
+    streamId: expectNonEmptyString(raw.streamId, scrub),
     publisher,
     state: expectEnum(raw.state, STREAM_LIFECYCLE_STATES),
     admissionMode: expectEnum(raw.admissionMode, ADMISSION_MODES),
@@ -386,14 +549,14 @@ function parseStreamStatusSnapshot(raw: unknown): StreamStatusSnapshot {
     remainingMs: expectFiniteNumber(raw.remainingMs),
     viewerCount: expectFiniteNumber(raw.viewerCount),
     pendingKnockCount: expectFiniteNumber(raw.pendingKnockCount),
-    activeFiles: expectStringArray(raw.activeFiles).slice(0, MAX_ACTIVE_FILES),
-    subagents: parseSubagentTrackList(raw.subagents),
+    activeFiles: expectStringArray(raw.activeFiles, scrub).slice(0, MAX_ACTIVE_FILES),
+    subagents: parseSubagentTrackList(raw.subagents, scrub),
     latestSeq: expectFiniteNumber(raw.latestSeq),
   };
-  const title = expectOptionalString(raw.title);
+  const title = expectOptionalString(raw.title, scrub);
   if (title !== undefined) status.title = title;
   if (freshness !== undefined) status.freshness = freshness;
-  const currentGoal = expectOptionalString(raw.currentGoal);
+  const currentGoal = expectOptionalString(raw.currentGoal, scrub);
   if (currentGoal !== undefined) status.currentGoal = currentGoal;
   return status;
 }
@@ -401,141 +564,145 @@ function parseStreamStatusSnapshot(raw: unknown): StreamStatusSnapshot {
 function parseRedactionReport(raw: unknown): RedactionReport {
   if (!isPlainObject(raw)) invalidRemoteResponse();
   return {
-    count: expectFiniteNumber(raw.count),
+    count: expectNonNegativeFiniteNumber(raw.count),
     categories: expectEnumArray(raw.categories, REDACTION_CATEGORIES),
   };
 }
 
-function parseProjectedAttachment(raw: unknown): ProjectedAttachment {
+function parseProjectedAttachment(
+  raw: unknown,
+  scrub: StringScrubber = IDENTITY_SCRUBBER,
+): ProjectedAttachment {
   if (!isPlainObject(raw)) invalidRemoteResponse();
   const attachment: ProjectedAttachment = {
-    id: expectString(raw.id),
-    name: expectString(raw.name),
-    mimeType: expectString(raw.mimeType),
+    id: expectString(raw.id, scrub),
+    name: expectString(raw.name, scrub),
+    mimeType: expectString(raw.mimeType, scrub),
     kind: expectEnum(raw.kind, ATTACHMENT_KINDS),
     shared: expectBoolean(raw.shared),
   };
-  const summary = expectOptionalString(raw.summary);
+  const summary = expectOptionalString(raw.summary, scrub);
   if (summary !== undefined) attachment.summary = summary;
-  const url = expectOptionalString(raw.url);
+  const url = expectOptionalString(raw.url, scrub);
   if (url !== undefined) attachment.url = url;
   return attachment;
 }
 
-function parseProjectedStreamEvent(raw: unknown): ProjectedStreamEvent {
+function parseProjectedStreamEvent(
+  raw: unknown,
+  scrub: StringScrubber = IDENTITY_SCRUBBER,
+): ProjectedStreamEvent {
   if (!isPlainObject(raw) || typeof raw.kind !== "string" || !isPlainObject(raw.payload)) {
     invalidRemoteResponse();
   }
 
   const seq = expectFiniteNumber(raw.seq);
   const ts = expectFiniteNumber(raw.ts);
-  const id = expectOptionalString(raw.id);
-  const redactions =
-    raw.redactions !== undefined ? parseRedactionReport(raw.redactions) : undefined;
+  const id = raw.id !== undefined ? expectNonEmptyString(raw.id, scrub) : `evt_${seq}`;
+  const redactions: RedactionReport =
+    raw.redactions !== undefined
+      ? parseRedactionReport(raw.redactions)
+      : { count: 0, categories: [] };
   const p = raw.payload;
 
-  const base: {
-    seq: number;
-    ts: number;
-    id?: string;
-    redactions?: RedactionReport;
-  } = { seq, ts };
-  if (id !== undefined) base.id = id;
-  if (redactions !== undefined) base.redactions = redactions;
+  const base = { seq, id, ts, redactions };
 
   switch (raw.kind) {
     case "goal_update":
       return {
         ...base,
         kind: "goal_update",
-        payload: { goal: expectString(p.goal) },
-      } as ProjectedStreamEvent;
+        payload: { goal: expectString(p.goal, scrub) },
+      };
     case "activity": {
       const payload: Extract<ProjectedStreamEvent, { kind: "activity" }>["payload"] = {
-        toolName: expectString(p.toolName),
-        summary: expectString(p.summary),
+        toolName: expectString(p.toolName, scrub),
+        summary: expectString(p.summary, scrub),
         suppressedFields: expectEnumArray(p.suppressedFields, ACTIVITY_SUPPRESSED_FIELDS),
       };
-      const filePath = expectOptionalString(p.filePath);
+      const filePath = expectOptionalString(p.filePath, scrub);
       if (filePath !== undefined) payload.filePath = filePath;
-      const command = expectOptionalString(p.command);
+      const command = expectOptionalString(p.command, scrub);
       if (command !== undefined) payload.command = command;
-      const diffSummary = expectOptionalString(p.diffSummary);
+      const diffSummary = expectOptionalString(p.diffSummary, scrub);
       if (diffSummary !== undefined) payload.diffSummary = diffSummary;
-      const diffPatch = expectOptionalString(p.diffPatch);
+      const diffPatch = expectOptionalString(p.diffPatch, scrub);
       if (diffPatch !== undefined) payload.diffPatch = diffPatch;
-      const rawStdout = expectOptionalString(p.rawStdout);
+      const rawStdout = expectOptionalString(p.rawStdout, scrub);
       if (rawStdout !== undefined) payload.rawStdout = rawStdout;
-      const rawFileContent = expectOptionalString(p.rawFileContent);
+      const rawFileContent = expectOptionalString(p.rawFileContent, scrub);
       if (rawFileContent !== undefined) payload.rawFileContent = rawFileContent;
-      return { ...base, kind: "activity", payload } as ProjectedStreamEvent;
+      return { ...base, kind: "activity", payload };
     }
     case "file_change": {
       const payload: Extract<ProjectedStreamEvent, { kind: "file_change" }>["payload"] = {
-        filePath: expectString(p.filePath),
+        filePath: expectString(p.filePath, scrub),
         changeType: expectEnum(p.changeType, FILE_CHANGE_TYPES),
         suppressedFields: expectEnumArray(p.suppressedFields, FILE_CHANGE_SUPPRESSED_FIELDS),
       };
-      const diffSummary = expectOptionalString(p.diffSummary);
+      const diffSummary = expectOptionalString(p.diffSummary, scrub);
       if (diffSummary !== undefined) payload.diffSummary = diffSummary;
-      const diffPatch = expectOptionalString(p.diffPatch);
+      const diffPatch = expectOptionalString(p.diffPatch, scrub);
       if (diffPatch !== undefined) payload.diffPatch = diffPatch;
-      const rawFileContent = expectOptionalString(p.rawFileContent);
+      const rawFileContent = expectOptionalString(p.rawFileContent, scrub);
       if (rawFileContent !== undefined) payload.rawFileContent = rawFileContent;
-      return { ...base, kind: "file_change", payload } as ProjectedStreamEvent;
+      return { ...base, kind: "file_change", payload };
     }
     case "chat": {
       if (!isPlainObject(p.speaker)) invalidRemoteResponse();
       const speaker: EventSpeaker = {
-        name: expectString(p.speaker.name),
+        name: expectString(p.speaker.name, scrub),
         kind: expectEnum(p.speaker.kind, SPEAKER_KINDS),
       };
-      const speakerId = expectOptionalString(p.speaker.id);
+      const speakerId = expectOptionalString(p.speaker.id, scrub);
       if (speakerId !== undefined) speaker.id = speakerId;
       const payload: Extract<ProjectedStreamEvent, { kind: "chat" }>["payload"] = {
         role: expectEnum(p.role, CHAT_ROLES),
         speaker,
-        text: expectString(p.text),
+        text: expectString(p.text, scrub),
       };
       if (p.attachments !== undefined) {
         if (!Array.isArray(p.attachments)) invalidRemoteResponse();
-        payload.attachments = p.attachments.map(parseProjectedAttachment);
+        payload.attachments = p.attachments.map((att) => parseProjectedAttachment(att, scrub));
       }
-      return { ...base, kind: "chat", payload } as ProjectedStreamEvent;
+      return { ...base, kind: "chat", payload };
     }
     case "subagent_summary": {
       const payload: Extract<ProjectedStreamEvent, { kind: "subagent_summary" }>["payload"] = {
-        parentEventId: expectString(p.parentEventId),
-        childId: expectString(p.childId),
-        title: expectString(p.title),
+        parentEventId: expectString(p.parentEventId, scrub),
+        childId: expectString(p.childId, scrub),
+        title: expectString(p.title, scrub),
         status: expectEnum(p.status, SUBAGENT_STATUSES),
-        touchedFiles: expectStringArray(p.touchedFiles),
+        touchedFiles: expectStringArray(p.touchedFiles, scrub),
         logsHidden: expectBoolean(p.logsHidden),
       };
-      const parentChildId = expectOptionalString(p.parentChildId);
+      const parentChildId = expectOptionalString(p.parentChildId, scrub);
       if (parentChildId !== undefined) payload.parentChildId = parentChildId;
-      const summary = expectOptionalString(p.summary);
+      const summary = expectOptionalString(p.summary, scrub);
       if (summary !== undefined) payload.summary = summary;
-      const transcript = expectOptionalString(p.transcript);
+      const transcript = expectOptionalString(p.transcript, scrub);
       if (transcript !== undefined) payload.transcript = transcript;
-      const toolLog = expectOptionalString(p.toolLog);
+      const toolLog = expectOptionalString(p.toolLog, scrub);
       if (toolLog !== undefined) payload.toolLog = toolLog;
-      return { ...base, kind: "subagent_summary", payload } as ProjectedStreamEvent;
+      return { ...base, kind: "subagent_summary", payload };
     }
     default:
       invalidRemoteResponse();
   }
 }
 
-function parseDiffFileSummary(raw: unknown): DiffFileSummary {
+function parseDiffFileSummary(
+  raw: unknown,
+  scrub: StringScrubber = IDENTITY_SCRUBBER,
+): DiffFileSummary {
   if (!isPlainObject(raw)) invalidRemoteResponse();
   const summary: DiffFileSummary = {
-    filePath: expectString(raw.filePath),
+    filePath: expectString(raw.filePath, scrub),
     lastChangeType: expectEnum(raw.lastChangeType, DIFF_CHANGE_TYPES),
     touchCount: expectFiniteNumber(raw.touchCount),
     lastUpdatedAt: expectFiniteNumber(raw.lastUpdatedAt),
   };
-  const lastDiffSummary = expectOptionalString(raw.lastDiffSummary);
+  const lastDiffSummary = expectOptionalString(raw.lastDiffSummary, scrub);
   if (lastDiffSummary !== undefined) summary.lastDiffSummary = lastDiffSummary;
   return summary;
 }
@@ -544,7 +711,7 @@ export interface RemoteHttpStreamClientOptions {
   timeoutMs?: number;
 }
 
-function normalizeRemoteBaseUrl(raw: string): URL {
+export function normalizeRemoteBaseUrl(raw: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -562,10 +729,41 @@ function normalizeRemoteBaseUrl(raw: string): URL {
   return parsed;
 }
 
+export function buildEndpointUrl(
+  baseUrl: string | URL,
+  endpointPath: string,
+  query?: Record<string, string | undefined>,
+): string {
+  const url =
+    baseUrl instanceof URL ? new URL(baseUrl.toString()) : normalizeRemoteBaseUrl(baseUrl);
+  const [rawPath, rawEndpointQuery] = endpointPath.split("?", 2);
+  const basePath = url.pathname.replace(/\/+$/, "");
+  const cleanEndpointPath = rawPath!.startsWith("/") ? rawPath! : `/${rawPath!}`;
+  url.pathname = `${basePath}${cleanEndpointPath}`;
+  url.hash = "";
+  if (rawEndpointQuery) {
+    const endpointParams = new URLSearchParams(rawEndpointQuery);
+    for (const [key, value] of endpointParams.entries()) {
+      url.searchParams.set(key, value);
+    }
+  }
+  if (query) {
+    for (const [key, value] of Object.entries(query)) {
+      if (value === undefined) {
+        url.searchParams.delete(key);
+      } else {
+        url.searchParams.set(key, value);
+      }
+    }
+  }
+  return url.toString();
+}
+
 export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
   private readonly baseUrl: URL;
   private readonly guestToken: string;
   private readonly timeoutMs: number;
+  private readonly scrubValue: StringScrubber;
 
   constructor(
     baseUrl: string,
@@ -574,6 +772,9 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
   ) {
     this.baseUrl = normalizeRemoteBaseUrl(baseUrl);
     this.guestToken = guestToken;
+    this.scrubValue = guestToken
+      ? (value: string) => value.split(guestToken).join("[REDACTED:TOKEN]")
+      : IDENTITY_SCRUBBER;
     const rawTimeout = options?.timeoutMs;
     this.timeoutMs =
       typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
@@ -589,28 +790,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     endpointPath: string,
     query?: Record<string, string | undefined>,
   ): string {
-    const url = new URL(this.baseUrl.toString());
-    const [rawPath, rawEndpointQuery] = endpointPath.split("?", 2);
-    const basePath = url.pathname.replace(/\/+$/, "");
-    const cleanEndpointPath = rawPath!.startsWith("/") ? rawPath! : `/${rawPath!}`;
-    url.pathname = `${basePath}${cleanEndpointPath}`;
-    url.hash = "";
-    if (rawEndpointQuery) {
-      const endpointParams = new URLSearchParams(rawEndpointQuery);
-      for (const [key, value] of endpointParams.entries()) {
-        url.searchParams.set(key, value);
-      }
-    }
-    if (query) {
-      for (const [key, value] of Object.entries(query)) {
-        if (value === undefined) {
-          url.searchParams.delete(key);
-        } else {
-          url.searchParams.set(key, value);
-        }
-      }
-    }
-    return url.toString();
+    return buildEndpointUrl(this.baseUrl, endpointPath, query);
   }
 
   private async fetchJson<T>(
@@ -670,7 +850,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
 
   async getStatus(): Promise<StreamStatusSnapshot> {
     const res = await this.fetchJson<unknown>("/api/stream/status");
-    return parseStreamStatusSnapshot(res);
+    return parseStreamStatusSnapshot(res, this.scrubValue);
   }
 
   async getRecentEvents(options?: {
@@ -693,7 +873,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
       invalidRemoteResponse();
     }
     const maxEvents = limit ?? MAX_RECENT_EVENTS_LIMIT;
-    return res.events.slice(0, maxEvents).map(parseProjectedStreamEvent);
+    return res.events.slice(0, maxEvents).map((ev) => parseProjectedStreamEvent(ev, this.scrubValue));
   }
 
   async getDiffSummary(): Promise<DiffFileSummary[]> {
@@ -701,7 +881,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     if (!isPlainObject(res) || !Array.isArray(res.files)) {
       invalidRemoteResponse();
     }
-    return res.files.slice(0, MAX_DIFF_FILES).map(parseDiffFileSummary);
+    return res.files.slice(0, MAX_DIFF_FILES).map((item) => parseDiffFileSummary(item, this.scrubValue));
   }
 
   async searchEvents(query: string): Promise<ProjectedStreamEvent[]> {
@@ -709,7 +889,9 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     if (!isPlainObject(res) || !Array.isArray(res.events)) {
       invalidRemoteResponse();
     }
-    return res.events.slice(0, MAX_SEARCH_EVENTS).map(parseProjectedStreamEvent);
+    return res.events
+      .slice(0, MAX_SEARCH_EVENTS)
+      .map((ev) => parseProjectedStreamEvent(ev, this.scrubValue));
   }
 }
 
@@ -954,11 +1136,12 @@ export async function handleMcpJsonRpcRequest(
         }
       }
 
+      const serializedText = serializeBoundedCompactJson(data, MAX_MCP_TOOL_OUTPUT_BYTES);
       return reply({
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+          content: [{ type: "text", text: serializedText }],
           structuredContent: data,
           isError: false,
         },
@@ -967,9 +1150,11 @@ export async function handleMcpJsonRpcRequest(
       const message =
         err instanceof AccessDeniedError
           ? `Access denied (${err.code}): ${err.message}`
-          : err instanceof Error
-            ? err.message
-            : String(err);
+          : err instanceof ResponseTooLargeError
+            ? `MCP tool output exceeded ${err.maxBytes} byte limit`
+            : err instanceof Error
+              ? err.message
+              : String(err);
 
       return reply({
         jsonrpc: "2.0",
@@ -1021,7 +1206,7 @@ export function serveMcpOverStdio(
 
       const resp = await handleMcpJsonRpcRequest(req, client);
       if (resp) {
-        output.write(`${JSON.stringify(resp)}\n`);
+        output.write(`${serializeBoundedCompactJson(resp, MAX_MCP_STDIO_FRAME_BYTES)}\n`);
       }
     } catch {
       const isValidNotification =

@@ -1,3 +1,4 @@
+import { isIPv4, isIPv6 } from "node:net";
 import type { AdmissionMode, StreamLifecycleState } from "../core/model.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 
@@ -43,6 +44,23 @@ const DISCORD_URL_ENCODE_MAP: Record<string, string> = {
 };
 const DISCORD_URL_ENCODE_RE = /[@<>`[\]()\s]/g;
 
+const VALID_DNS_HOSTNAME_RE =
+  /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.?$/;
+
+function isSafeDiscordHostname(hostname: string): boolean {
+  if (!hostname) {
+    return false;
+  }
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    const inner = hostname.slice(1, -1);
+    return /^[0-9a-fA-F:.]+$/.test(inner) && isIPv6(inner);
+  }
+  if (isIPv4(hostname)) {
+    return true;
+  }
+  return VALID_DNS_HOSTNAME_RE.test(hostname);
+}
+
 function parseSafeHttpUrl(raw: string): URL {
   const cleaned = raw.replace(URL_STRIPPED_CHARS_RE, "").trim();
   let parsed: URL;
@@ -56,6 +74,9 @@ function parseSafeHttpUrl(raw: string): URL {
   }
   if (parsed.username || parsed.password) {
     throw new Error("Discord share URL must not contain credentials");
+  }
+  if (!isSafeDiscordHostname(parsed.hostname)) {
+    throw new Error("Discord share URL must have a valid hostname");
   }
   return parsed;
 }
@@ -82,7 +103,7 @@ function formatValidatedDiscordUrl(
   return `${parsed.origin}${pathPart}${search}${hash}`;
 }
 
-function deriveDefaultContextUrl(shareUrl: string): string {
+export function deriveDefaultContextUrl(shareUrl: string): string {
   const parsed = parseSafeHttpUrl(shareUrl);
   const basePath = parsed.pathname.replace(/\/+$/, "");
   const pathname = encodeDiscordUrlSegment(`${basePath}/context.md`);

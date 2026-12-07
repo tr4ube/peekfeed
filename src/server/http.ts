@@ -21,6 +21,7 @@ import {
   type JsonRpcRequest,
 } from "../mcp/server.ts";
 import {
+  deriveDefaultContextUrl,
   formatDiscordShareMessage,
   renderOpenGraphMetaTags,
 } from "../web/discord.ts";
@@ -1595,7 +1596,7 @@ export async function handleHostControlRoute(
         discordShareText: isOnline && shareUrl
           ? formatDiscordShareMessage({
               shareUrl,
-              contextUrl: `${shareUrl}/context.md`,
+              contextUrl: deriveDefaultContextUrl(shareUrl),
               goal: status.currentGoal,
               admissionMode: status.admissionMode,
               state: status.state,
