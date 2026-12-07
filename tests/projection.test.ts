@@ -1,12 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
-import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent, type RawAttachment } from "../src/core/model.ts";
+import { parseGenericEventLine } from "../src/adapters/generic.ts";
+import {
+  DEFAULT_DISCLOSURE_CONFIG,
+  type ProjectedStreamEvent,
+  type RawAgentEvent,
+  type RawAttachment,
+} from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { SubagentTracker } from "../src/core/subagent.ts";
+import { PathSourceBlocklist } from "../src/security/blocklist.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 
 describe("Stage 4: Projection Gate & Subagent Collapse", () => {
@@ -263,12 +270,13 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
   });
 
   test("blocks attachment path and filePath aliases pointing to .env under auto_share without invoking storage callback", () => {
-    const workspaceDir = mkdtempSync(join(tmpdir(), "peekfeed-att-alias-ws-"));
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-att-alias-ws-")));
     try {
-      // Create a synthetic in-workspace .env so workspace drift containment approves it while
-      // projection's blocklist must still deny and never store or auto-share its bytes.
+      // Create a synthetic in-workspace .env and a benign allowed file for positive control.
       writeFileSync(join(workspaceDir, ".env"), "DUMMY_SYNTHETIC_KEY=dummy-value\n", "utf8");
-      const dummyBase64 = Buffer.from("DUMMY_SYNTHETIC_KEY=dummy-value\n", "utf8").toString("base64");
+      writeFileSync(join(workspaceDir, "allowed.txt"), "SYNTHETIC_ALLOWED_BODY\n", "utf8");
+      const blockedBase64 = Buffer.from("DUMMY_SYNTHETIC_KEY=dummy-value\n", "utf8").toString("base64");
+      const allowedBase64 = Buffer.from("SYNTHETIC_ALLOWED_BODY\n", "utf8").toString("base64");
 
       for (const aliasField of ["path", "filePath"] as const) {
         for (const blockedTarget of [".env", join(workspaceDir, ".env"), "", null, 42]) {
@@ -278,9 +286,19 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
             mimeType: "text/plain",
             kind: "file" as const,
             summary: "Benign display metadata",
-            dataBase64: dummyBase64,
+            dataBase64: blockedBase64,
             [aliasField]: blockedTarget,
           } as unknown as RawAttachment;
+
+          const allowedAtt: RawAttachment = {
+            id: `att-allowed-${aliasField}`,
+            name: "allowed.txt",
+            mimeType: "text/plain",
+            kind: "file",
+            summary: "Allowed positive control",
+            sourcePath: join(workspaceDir, "allowed.txt"),
+            dataBase64: allowedBase64,
+          };
 
           const rawEvent: RawAgentEvent = {
             id: `msg-${aliasField}`,
@@ -316,12 +334,15 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
           expect(result.event.payload.attachments).toBeUndefined();
           expect(result.event.redactions.categories).toContain("blocked_path");
 
-          // Verify through SharedStreamSession under auto_share as well.
+          // Verify through SharedStreamSession under auto_share by observing actual stored IDs/count
+          // (not just raw input ID, because projection allocates fresh UUIDs), PLUS a positive-control
+          // allowed attachment proving storage captures accepted attachments while rejecting blocked aliases.
           const session = new SharedStreamSession({
             publisher: { kind: "custom" },
             admissionMode: "auto",
             scope: { kind: "session", cutoff: { mode: "all" } },
             disclosure: { attachmentPolicy: "auto_share" },
+            workspaceRoot: workspaceDir,
           });
           const { guestId } = session.knock();
           const ingested = session.ingest(rawEvent);
@@ -330,8 +351,50 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
             throw new Error("Expected emitted chat event from session");
           }
           expect(ingested.event.payload.attachments).toBeUndefined();
-          expect(session.getAttachmentForHost(attWithAlias.id)).toBeUndefined();
-          expect(session.getAttachmentForGuest(guestId, attWithAlias.id)).toBeUndefined();
+          expect(session.listStoredAttachmentIdsForHost()).toEqual([]);
+
+          // Positive control + mixed blocked alias in the same message: ONLY the allowed attachment is stored.
+          const mixedEvent: RawAgentEvent = {
+            ...rawEvent,
+            id: `msg-mixed-${aliasField}`,
+            attachments: [attWithAlias, allowedAtt],
+          };
+          const storedByCallback: string[] = [];
+          const mixedProjected = pipeline.project(
+            mixedEvent,
+            11,
+            { ...DEFAULT_DISCLOSURE_CONFIG, attachmentPolicy: "auto_share" },
+            {
+              onAttachment: (att) => {
+                storedByCallback.push(att.id);
+              },
+            },
+          );
+          expect(mixedProjected.status).toBe("emitted");
+          if (mixedProjected.status !== "emitted" || mixedProjected.event.kind !== "chat") {
+            throw new Error("Expected emitted mixed chat event");
+          }
+          expect(mixedProjected.event.payload.attachments).toHaveLength(1);
+          expect(storedByCallback).toEqual([mixedProjected.event.payload.attachments![0]!.id]);
+          expect(mixedProjected.event.payload.attachments![0]!.id).not.toBe(allowedAtt.id);
+          expect(mixedProjected.event.payload.attachments![0]!.name).toBe("allowed.txt");
+
+          const mixedIngested = session.ingest(mixedEvent);
+          expect(mixedIngested.status).toBe("emitted");
+          if (mixedIngested.status !== "emitted" || mixedIngested.event.kind !== "chat") {
+            throw new Error("Expected emitted mixed chat event from session");
+          }
+          expect(mixedIngested.event.payload.attachments).toHaveLength(1);
+          const storedId = mixedIngested.event.payload.attachments![0]!.id;
+          expect(storedId).not.toBe(allowedAtt.id);
+          expect(storedId).not.toBe(attWithAlias.id);
+          expect(session.listStoredAttachmentIdsForHost()).toEqual([storedId]);
+          expect(session.getAttachmentForHost(storedId)?.bytes.toString("utf8")).toBe(
+            "SYNTHETIC_ALLOWED_BODY\n",
+          );
+          expect(session.getAttachmentForGuest(guestId, storedId)?.bytes.toString("utf8")).toBe(
+            "SYNTHETIC_ALLOWED_BODY\n",
+          );
         }
       }
     } finally {
@@ -555,7 +618,7 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
   });
 
   test("blocks relative attachment aliases (sourcePath, path, filePath) and name combining with repoPath into .kube/config under auto_share", () => {
-    const workspaceDir = mkdtempSync(join(tmpdir(), "peekfeed-att-kube-ws-"));
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-att-kube-ws-")));
     try {
       const kubeDir = join(workspaceDir, ".kube");
       mkdirSync(kubeDir, { recursive: true });
@@ -609,22 +672,22 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
           expect(result.event.payload.attachments?.some((a) => a.shared) ?? false).toBe(false);
           expect(result.event.redactions.categories).toContain("blocked_path");
 
-          // Verify through SharedStreamSession under auto_share as well.
+          // Verify through SharedStreamSession under auto_share by observing stored IDs/count.
           const session = new SharedStreamSession({
             publisher: { kind: "custom" },
             admissionMode: "auto",
             scope: { kind: "session", cutoff: { mode: "all" } },
             disclosure: { attachmentPolicy: "auto_share" },
+            workspaceRoot: workspaceDir,
           });
-          const { guestId } = session.knock();
+          session.knock();
           const ingested = session.ingest(rawEvent);
           expect(ingested.status).toBe("emitted");
           if (ingested.status !== "emitted" || ingested.event.kind !== "chat") {
             throw new Error("Expected emitted chat event from session");
           }
           expect(ingested.event.payload.attachments).toBeUndefined();
-          expect(session.getAttachmentForHost(attWithAlias.id)).toBeUndefined();
-          expect(session.getAttachmentForGuest(guestId, attWithAlias.id)).toBeUndefined();
+          expect(session.listStoredAttachmentIdsForHost()).toEqual([]);
         }
 
         // Relative attachment `name: "config"` without path aliases is also blocked under `.kube`.
@@ -701,6 +764,425 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
       expect(benign.event.payload.attachments?.[0]?.shared).toBe(true);
     } finally {
       rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("blocks in-workspace symlinks pointing to blocked files (.env, credentials.json, .ssh) under auto_share", () => {
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-symlink-block-ws-")));
+    try {
+      const docsDir = join(workspaceDir, "docs");
+      const sshDir = join(workspaceDir, ".ssh");
+      mkdirSync(docsDir, { recursive: true });
+      mkdirSync(sshDir, { recursive: true });
+
+      writeFileSync(join(workspaceDir, ".env"), "DUMMY_SYMLINK_SECRET=synthetic-env-val\n", "utf8");
+      writeFileSync(join(workspaceDir, "credentials.json"), '{"dummy":"synthetic-cred"}\n', "utf8");
+      writeFileSync(join(sshDir, "config"), "Host synthetic-example\n", "utf8");
+      writeFileSync(join(workspaceDir, "README.md"), "# Synthetic Project\n", "utf8");
+
+      // In-workspace symlinks hiding blocked targets
+      symlinkSync("../.env", join(docsDir, "safe-note.txt"));
+      symlinkSync("../credentials.json", join(docsDir, "safe-creds.txt"));
+      symlinkSync("safe-note.txt", join(docsDir, "chained-note.txt"));
+      symlinkSync("../.env.local", join(docsDir, "dangling-env.txt"));
+      symlinkSync("../nonexistent-target.txt", join(docsDir, "dangling-unknown.txt"));
+      symlinkSync("../.ssh", join(docsDir, "safe-dir"));
+      // Benign in-workspace symlink positive control
+      symlinkSync("../README.md", join(docsDir, "safe-readme.txt"));
+
+      const blockedBytesB64 = Buffer.from("DUMMY_SYMLINK_SECRET=synthetic-env-val\n", "utf8").toString("base64");
+      const safeBytesB64 = Buffer.from("# Synthetic Project\n", "utf8").toString("base64");
+
+      const blockedSymlinkPaths = [
+        "docs/safe-note.txt",
+        join(workspaceDir, "docs/safe-note.txt"),
+        "docs/safe-creds.txt",
+        "docs/chained-note.txt",
+        "docs/dangling-env.txt",
+        "docs/dangling-unknown.txt",
+        "docs/safe-dir/config",
+      ];
+
+      const blocklist = new PathSourceBlocklist();
+      const wsPipeline = new RedactionPipeline({
+        workspaceRoot: workspaceDir,
+        envLiterals: ["DUMMY_SYMLINK_SECRET"],
+      });
+
+      // Confirm pure workspace containment allows in-workspace symlink to .env, while blocklist-aware
+      // containment and projection/session MUST block it.
+      const envSymlinkEvent: RawAgentEvent = {
+        id: "msg-env-symlink",
+        ts: Date.now(),
+        kind: "message",
+        role: "user",
+        text: "Note attached",
+        context: { repoPath: workspaceDir },
+        attachments: [
+          {
+            id: "att-env-link",
+            name: "safe-note.txt",
+            mimeType: "text/plain",
+            kind: "file",
+            sourcePath: "docs/safe-note.txt",
+            dataBase64: blockedBytesB64,
+          },
+        ],
+      };
+      expect(verifyEventWorkspaceContainment(envSymlinkEvent, workspaceDir)).toEqual({ allowed: true });
+      expect(verifyEventWorkspaceContainment(envSymlinkEvent, workspaceDir, { blocklist })).toEqual({
+        allowed: false,
+        reason: "blocked_path",
+        offendingPath: "docs/safe-note.txt",
+      });
+
+      for (const aliasField of ["sourcePath", "filePath", "path"] as const) {
+        for (const symPath of blockedSymlinkPaths) {
+          const rawEvent: RawAgentEvent = {
+            id: `msg-sym-${aliasField}`,
+            ts: Date.now(),
+            kind: "message",
+            role: "user",
+            text: "Attached benign-looking note",
+            context: { repoPath: workspaceDir },
+            attachments: [
+              {
+                id: "att-sym",
+                name: "safe-note.txt",
+                mimeType: "text/plain",
+                kind: "file",
+                dataBase64: blockedBytesB64,
+                [aliasField]: symPath,
+              } as unknown as RawAttachment,
+            ],
+          };
+
+          // Both workspace-configured pipeline AND no-workspaceRoot pipeline (relying on context.repoPath
+          // or absolute path) must reject the symlinked blocked attachment without calling onAttachment.
+          for (const activePipeline of [wsPipeline, pipeline]) {
+            let calls = 0;
+            const projected = activePipeline.project(
+              rawEvent,
+              20,
+              { ...DEFAULT_DISCLOSURE_CONFIG, attachmentPolicy: "auto_share" },
+              { onAttachment: () => { calls += 1; } },
+            );
+            expect(projected.status).toBe("emitted");
+            if (projected.status !== "emitted" || projected.event.kind !== "chat") {
+              throw new Error("Expected emitted chat event");
+            }
+            expect(calls).toBe(0);
+            expect(projected.event.payload.attachments).toBeUndefined();
+            expect(projected.event.redactions.categories).toContain("blocked_path");
+          }
+
+          // SharedStreamSession under auto_share must NEVER store or serve the blocked symlink attachment.
+          const session = new SharedStreamSession({
+            publisher: { kind: "custom" },
+            admissionMode: "auto",
+            scope: { kind: "session", cutoff: { mode: "all" } },
+            disclosure: { attachmentPolicy: "auto_share" },
+            workspaceRoot: workspaceDir,
+          });
+          const { guestId } = session.knock();
+          const ingested = session.ingest(rawEvent);
+          expect(ingested.status).toBe("emitted");
+          if (ingested.status !== "emitted" || ingested.event.kind !== "chat") {
+            throw new Error("Expected emitted chat event");
+          }
+          expect(ingested.event.payload.attachments).toBeUndefined();
+          expect(session.listStoredAttachmentIdsForHost()).toEqual([]);
+
+          // Positive control: benign symlink to README.md IS stored and served under auto_share.
+          const okIngested = session.ingest({
+            id: `msg-ok-sym-${aliasField}`,
+            ts: Date.now(),
+            kind: "message",
+            role: "user",
+            text: "Attached README link",
+            context: { repoPath: workspaceDir },
+            attachments: [
+              {
+                id: "att-readme-link",
+                name: "safe-readme.txt",
+                mimeType: "text/plain",
+                kind: "file",
+                dataBase64: safeBytesB64,
+                [aliasField]: "docs/safe-readme.txt",
+              } as unknown as RawAttachment,
+            ],
+          });
+          expect(okIngested.status).toBe("emitted");
+          if (okIngested.status !== "emitted" || okIngested.event.kind !== "chat") {
+            throw new Error("Expected emitted chat event for benign symlink");
+          }
+          expect(okIngested.event.payload.attachments).toHaveLength(1);
+          const storedId = okIngested.event.payload.attachments![0]!.id;
+          expect(session.listStoredAttachmentIdsForHost()).toEqual([storedId]);
+          expect(session.getAttachmentForHost(storedId)?.bytes.toString("utf8")).toBe(
+            "# Synthetic Project\n",
+          );
+          expect(session.getAttachmentForGuest(guestId, storedId)?.bytes.toString("utf8")).toBe(
+            "# Synthetic Project\n",
+          );
+        }
+      }
+
+      // Also verify non-attachment events pointing to docs/safe-note.txt -> ../.env are blocked.
+      expect(
+        wsPipeline.project(
+          {
+            id: "fc-sym",
+            ts: Date.now(),
+            kind: "file_change",
+            filePath: "docs/safe-note.txt",
+            changeType: "modify",
+          },
+          30,
+        ),
+      ).toEqual({ status: "dropped", reason: "blocked_path" });
+
+      expect(
+        wsPipeline.project(
+          {
+            id: "tc-sym",
+            ts: Date.now(),
+            kind: "tool_call",
+            toolName: "Read",
+            summary: "Read safe note",
+            filePath: "docs/safe-note.txt",
+          },
+          31,
+        ),
+      ).toEqual({ status: "dropped", reason: "blocked_path" });
+
+      const subProjected = wsPipeline.project(
+        {
+          id: "sub-sym",
+          ts: Date.now(),
+          kind: "subagent_event",
+          parentEventId: "p1",
+          childId: "c1",
+          title: "Inspect docs",
+          status: "done",
+          touchedFiles: ["README.md", "docs/safe-note.txt"],
+        },
+        32,
+      );
+      expect(subProjected.status).toBe("emitted");
+      if (subProjected.status !== "emitted" || subProjected.event.kind !== "subagent_summary") {
+        throw new Error("Expected subagent_summary");
+      }
+      expect(subProjected.event.payload.touchedFiles).toEqual(["README.md"]);
+      expect(subProjected.event.redactions.categories).toContain("blocked_path");
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("normalizes unchecked enum fields and prevents registered secret literals from leaking during initial projection and retained-event redaction", () => {
+    const SECRET = "DUMMY_ENUM_SECRET_LITERAL_999";
+    const secretPipeline = new RedactionPipeline({
+      envLiterals: [SECRET],
+    });
+    const secretValues: unknown[] = [SECRET, { leaked: SECRET, nested: [SECRET] }];
+
+    for (const badValue of secretValues) {
+      // 1. parseGenericEventLine + RedactionPipeline.project + SharedStreamSession.ingest
+      const rawLines = [
+        JSON.stringify({
+          id: "ev-msg",
+          ts: 1000,
+          kind: "message",
+          role: badValue,
+          text: "Hello guest",
+          speaker: { name: "Helper", kind: badValue },
+          attachments: [
+            {
+              id: "att-1",
+              name: "report.txt",
+              mimeType: "text/plain",
+              kind: badValue,
+              summary: "Summary",
+            },
+          ],
+        }),
+        JSON.stringify({
+          id: "ev-fc",
+          ts: 1001,
+          kind: "file_change",
+          filePath: "src/app.ts",
+          changeType: badValue,
+        }),
+        JSON.stringify({
+          id: "ev-sub",
+          ts: 1002,
+          kind: "subagent_event",
+          parentEventId: "p1",
+          childId: "c1",
+          title: "Check module",
+          status: badValue,
+        }),
+      ];
+
+      for (const line of rawLines) {
+        const parsed = parseGenericEventLine(line, 1);
+        expect(parsed).not.toBeNull();
+        expect(JSON.stringify(parsed)).not.toContain(SECRET);
+
+        const projected = secretPipeline.project(parsed!, 1, DEFAULT_DISCLOSURE_CONFIG);
+        expect(projected.status).toBe("emitted");
+        if (projected.status !== "emitted") throw new Error("Expected emitted event");
+        expect(JSON.stringify(projected.event)).not.toContain(SECRET);
+      }
+
+      // 2. Direct RedactionPipeline.project & SharedStreamSession.ingest (bypassing parseGenericEventLine)
+      const directEvents: RawAgentEvent[] = [
+        {
+          id: "direct-msg",
+          ts: 2000,
+          kind: "message",
+          role: badValue as unknown as "assistant",
+          text: "Direct message",
+          speaker: { name: "Worker", kind: badValue as unknown as "agent" },
+          attachments: [
+            {
+              id: "att-direct",
+              name: "notes.txt",
+              mimeType: "text/plain",
+              kind: badValue as unknown as "file",
+            },
+          ],
+        },
+        {
+          id: "direct-fc",
+          ts: 2001,
+          kind: "file_change",
+          filePath: "src/index.ts",
+          changeType: badValue as unknown as "modify",
+        },
+        {
+          id: "direct-sub",
+          ts: 2002,
+          kind: "subagent_event",
+          parentEventId: "p1",
+          childId: "child-direct",
+          title: "Run checks",
+          status: badValue as unknown as "running",
+        },
+      ];
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { redactPii: false },
+        envLiterals: [SECRET],
+      });
+      const { guestId } = session.knock();
+
+      for (let i = 0; i < directEvents.length; i += 1) {
+        const raw = directEvents[i]!;
+        const projected = secretPipeline.project(raw, i + 1, DEFAULT_DISCLOSURE_CONFIG);
+        expect(projected.status).toBe("emitted");
+        if (projected.status !== "emitted") throw new Error("Expected emitted event");
+        expect(JSON.stringify(projected.event)).not.toContain(SECRET);
+
+        if (projected.event.kind === "chat") {
+          expect(projected.event.payload.role).toBe("assistant");
+          expect(projected.event.payload.speaker.kind).toBe("agent");
+          expect(projected.event.payload.attachments?.[0]?.kind).toBe("file");
+        } else if (projected.event.kind === "file_change") {
+          expect(projected.event.payload.changeType).toBe("modify");
+        } else if (projected.event.kind === "subagent_summary") {
+          expect(projected.event.payload.status).toBe("running");
+        }
+
+        const ingested = session.ingest(raw);
+        expect(ingested.status).toBe("emitted");
+        expect(JSON.stringify(ingested)).not.toContain(SECRET);
+      }
+
+      // Toggle redactPii on to trigger retained-state rescrub and verify guest outputs stay clean.
+      session.setDisclosure({ redactPii: true });
+      const guestEvents = session.getRecentEventsForGuest(guestId);
+      const guestStatus = session.getStatusForGuest(guestId);
+      const markdown = session.renderMarkdownContext();
+      expect(JSON.stringify(guestEvents)).not.toContain(SECRET);
+      expect(JSON.stringify(guestStatus)).not.toContain(SECRET);
+      expect(markdown).not.toContain(SECRET);
+
+      // 3. Direct RedactionPipeline.redactProjectedEvent (retained-event redaction path)
+      //    with crafted projected events containing secret strings/objects in enum fields.
+      const craftedProjectedEvents: ProjectedStreamEvent[] = [
+        {
+          seq: 1,
+          id: "ret-chat",
+          ts: 3000,
+          kind: "chat",
+          payload: {
+            role: badValue as unknown as "assistant",
+            speaker: {
+              name: "Bot",
+              kind: badValue as unknown as "agent",
+            },
+            text: "Retained chat",
+            attachments: [
+              {
+                id: "ret-att-1",
+                name: "diagram.png",
+                mimeType: "image/png",
+                kind: badValue as unknown as "file",
+                shared: false,
+              },
+            ],
+          },
+          redactions: { count: 0, categories: [badValue as unknown as "env_literal"] },
+        },
+        {
+          seq: 2,
+          id: "ret-fc",
+          ts: 3001,
+          kind: "file_change",
+          payload: {
+            filePath: "src/a.ts",
+            changeType: badValue as unknown as "modify",
+            suppressedFields: [badValue as unknown as "rawFileContent"],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+        {
+          seq: 3,
+          id: "ret-sub",
+          ts: 3002,
+          kind: "subagent_summary",
+          payload: {
+            parentEventId: "p1",
+            childId: "c1",
+            title: "Retained worker",
+            status: badValue as unknown as "running",
+            touchedFiles: ["src/a.ts"],
+            logsHidden: true,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      ];
+
+      for (const retained of craftedProjectedEvents) {
+        const rescrubbed = secretPipeline.redactProjectedEvent(retained, DEFAULT_DISCLOSURE_CONFIG);
+        expect(JSON.stringify(rescrubbed)).not.toContain(SECRET);
+        if (rescrubbed.kind === "chat") {
+          expect(rescrubbed.payload.role).toBe("assistant");
+          expect(rescrubbed.payload.speaker.kind).toBe("agent");
+          expect(rescrubbed.payload.attachments?.[0]?.kind).toBe("file");
+          expect(rescrubbed.redactions.categories).toEqual([]);
+        } else if (rescrubbed.kind === "file_change") {
+          expect(rescrubbed.payload.changeType).toBe("modify");
+          expect(rescrubbed.payload.suppressedFields).toEqual([]);
+        } else if (rescrubbed.kind === "subagent_summary") {
+          expect(rescrubbed.payload.status).toBe("running");
+        }
+      }
     }
   });
 });

@@ -1,10 +1,23 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
+import type { PathSourceBlocklist } from "../security/blocklist.ts";
 
 export type DriftCheckResult =
   | { allowed: true }
   | { allowed: false; reason: "workspace_drift"; offendingPath: string };
+
+export type DriftAndBlocklistCheckResult =
+  | DriftCheckResult
+  | { allowed: false; reason: "blocked_path"; offendingPath: string };
+
+export interface WorkspaceContainmentOptions {
+  /**
+   * Optional path blocklist checked against BOTH supplied paths and their resolved
+   * canonical/symlink paths during containment verification.
+   */
+  blocklist?: PathSourceBlocklist;
+}
 
 /** Placeholder offending path reported when a call's observed-path list overflowed. */
 export const OVERFLOW_OFFENDING_PATH = "(observed paths overflow)";
@@ -68,7 +81,18 @@ function formatMalformedPath(value: unknown): string {
 export function verifyEventWorkspaceContainment(
   event: RawAgentEvent,
   canonicalWorkspaceRoot: string,
-): DriftCheckResult {
+): DriftCheckResult;
+export function verifyEventWorkspaceContainment(
+  event: RawAgentEvent,
+  canonicalWorkspaceRoot: string,
+  options: WorkspaceContainmentOptions,
+): DriftAndBlocklistCheckResult;
+export function verifyEventWorkspaceContainment(
+  event: RawAgentEvent,
+  canonicalWorkspaceRoot: string,
+  options?: WorkspaceContainmentOptions,
+): DriftAndBlocklistCheckResult {
+  const blocklist = options?.blocklist;
   const rawContext: unknown = event.context;
   if (rawContext !== undefined) {
     if (rawContext === null || typeof rawContext !== "object" || Array.isArray(rawContext)) {
@@ -103,6 +127,17 @@ export function verifyEventWorkspaceContainment(
       if (absolute || !escapesRelativeRoot(rawRepoPath)) {
         const canonicalRepoPath = canonicalizePath(target);
         if (isWithin(canonicalWorkspaceRoot, canonicalRepoPath)) {
+          if (
+            blocklist &&
+            (blocklist.isBlockedPath(rawRepoPath) ||
+              blocklist.isBlockedPath(canonicalRepoPath) ||
+              blocklist.isBlockedResolvedPath(rawRepoPath, {
+                baseDirs: [canonicalWorkspaceRoot],
+                failClosedOnUnresolvableSymlink: true,
+              }))
+          ) {
+            return { allowed: false, reason: "blocked_path", offendingPath: rawRepoPath };
+          }
           relativeBase = canonicalRepoPath;
         } else {
           return { allowed: false, reason: "workspace_drift", offendingPath: rawRepoPath };
@@ -219,8 +254,23 @@ export function verifyEventWorkspaceContainment(
       const target = absolute
         ? path
         : `${relativeBase}${relativeBase.endsWith(sep) ? "" : sep}${path}`;
-      if ((absolute || !escapesRelativeRoot(path, relativeBaseDepth)) &&
-          isWithin(canonicalWorkspaceRoot, canonicalizePath(target))) continue;
+      if (absolute || !escapesRelativeRoot(path, relativeBaseDepth)) {
+        const canonicalTarget = canonicalizePath(target);
+        if (isWithin(canonicalWorkspaceRoot, canonicalTarget)) {
+          if (
+            blocklist &&
+            (blocklist.isBlockedPath(path) ||
+              blocklist.isBlockedPath(canonicalTarget) ||
+              blocklist.isBlockedResolvedPath(path, {
+                baseDirs: [relativeBase, canonicalWorkspaceRoot],
+                failClosedOnUnresolvableSymlink: true,
+              }))
+          ) {
+            return { allowed: false, reason: "blocked_path", offendingPath: path };
+          }
+          continue;
+        }
+      }
     } catch {
       // Unverifiable paths fail closed.
     }

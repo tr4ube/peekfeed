@@ -1,6 +1,12 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, statSync, type Stats } from "node:fs";
 import { basename } from "node:path";
-import type { RawAgentEvent } from "../core/model.ts";
+import type { ChatRole, RawAgentEvent } from "../core/model.ts";
+import {
+  normalizeAttachmentKind,
+  normalizeFileChangeType,
+  normalizeSpeakerKind,
+  normalizeSubagentStatus,
+} from "../security/projection.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import {
   JsonlFileTailer,
@@ -15,6 +21,13 @@ const VALID_KINDS = new Set([
   "file_change",
   "message",
   "subagent_event",
+]);
+
+const VALID_CHAT_ROLES = new Set<ChatRole>([
+  "user",
+  "assistant",
+  "system",
+  "developer",
 ]);
 
 /** Maximum valid ECMAScript Date time value in milliseconds (±8.64e15). */
@@ -60,6 +73,50 @@ export function parseGenericEventLine(
   // Never allow untrusted JSONL input to spoof or clear the internal omission marker.
   const cleaned: Record<string, unknown> = { ...obj };
   delete cleaned.timestampOmitted;
+
+  if (cleaned.kind === "file_change") {
+    cleaned.changeType = normalizeFileChangeType(cleaned.changeType);
+  } else if (cleaned.kind === "subagent_event") {
+    cleaned.status = normalizeSubagentStatus(cleaned.status);
+  } else if (cleaned.kind === "message") {
+    const safeRole: ChatRole =
+      typeof cleaned.role === "string" && VALID_CHAT_ROLES.has(cleaned.role as ChatRole)
+        ? (cleaned.role as ChatRole)
+        : "assistant";
+    cleaned.role = safeRole;
+
+    if (Object.hasOwn(cleaned, "speaker") && cleaned.speaker !== undefined) {
+      if (
+        cleaned.speaker !== null &&
+        typeof cleaned.speaker === "object" &&
+        !Array.isArray(cleaned.speaker)
+      ) {
+        const rawSpeaker = cleaned.speaker as Record<string, unknown>;
+        const defaultName = safeRole === "user" ? "user" : "assistant";
+        const defaultKind = safeRole === "user" ? "human" : "agent";
+        cleaned.speaker = {
+          name: typeof rawSpeaker.name === "string" ? rawSpeaker.name : defaultName,
+          kind: normalizeSpeakerKind(rawSpeaker.kind, defaultKind),
+          ...(typeof rawSpeaker.id === "string" ? { id: rawSpeaker.id } : {}),
+        };
+      } else {
+        delete cleaned.speaker;
+      }
+    }
+
+    if (Array.isArray(cleaned.attachments)) {
+      cleaned.attachments = cleaned.attachments.map((att) => {
+        if (att !== null && typeof att === "object" && !Array.isArray(att)) {
+          const rec = att as Record<string, unknown>;
+          return {
+            ...rec,
+            kind: normalizeAttachmentKind(rec.kind),
+          };
+        }
+        return att;
+      });
+    }
+  }
 
   const id = typeof cleaned.id === "string" && cleaned.id ? cleaned.id : `generic-${fallbackSeq}`;
   let ts: number;

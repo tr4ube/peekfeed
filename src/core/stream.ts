@@ -429,6 +429,11 @@ export class SharedStreamSession {
     return this.storedAttachments.get(attachmentId)?.stored;
   }
 
+  listStoredAttachmentIdsForHost(): string[] {
+    this.syncLifecycle();
+    return Array.from(this.storedAttachments.keys());
+  }
+
   setAdmissionMode(mode: AdmissionMode): AdmissionMode {
     this.syncLifecycle();
     this.stream.admissionMode = this.admission.setMode(mode);
@@ -1133,6 +1138,7 @@ export class SharedStreamSession {
             entry.projected = att;
             entry.stored.name = att.name;
             entry.stored.mimeType = att.mimeType;
+            entry.stored.kind = att.kind;
           }
         }
       }
@@ -1215,6 +1221,11 @@ export class SharedStreamSession {
   }
 
   private storeAttachment(projected: ProjectedAttachment, bytes: Buffer): void {
+    if (this.pipeline.isBlockedAttachmentPath(projected.name)) {
+      projected.shared = false;
+      delete projected.url;
+      return;
+    }
     const { id, name, mimeType, kind } = projected;
     this.storedAttachments.set(id, { projected, stored: { id, name, mimeType, kind, bytes } });
     this.storedAttachmentBytes += bytes.length;

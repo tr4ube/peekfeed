@@ -1,5 +1,64 @@
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import { normalizePathForMatch } from "../core/scope.ts";
+
+const MAX_SYMLINK_HOPS = 40;
+
+export interface BlocklistResolveOptions {
+  basePath?: string;
+  baseDirs?: readonly string[];
+  /**
+   * When true (used for attachment paths), a dangling symlink or unreadable symlink/ancestor
+   * fails closed as blocked.
+   */
+  failClosedOnUnresolvableSymlink?: boolean;
+}
+
+export interface CheckEventOptions {
+  workspaceRoot?: string;
+}
+
+function isWithinDir(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function splitPathSegments(pathWithoutRoot: string): string[] {
+  return pathWithoutRoot
+    .split(sep === "/" ? "/" : /[/\\]/)
+    .filter((segment) => segment.length > 0 && segment !== ".");
+}
+
+export function collectBlocklistBaseDirs(
+  event: RawAgentEvent,
+  workspaceRoot?: string,
+): string[] {
+  const bases: string[] = [];
+  const pushUnique = (dir: string): void => {
+    if (dir && !bases.includes(dir)) {
+      bases.push(dir);
+    }
+  };
+  const trimmedWorkspaceRoot =
+    typeof workspaceRoot === "string" && workspaceRoot.trim().length > 0
+      ? workspaceRoot
+      : undefined;
+  const rawRepoPath: unknown = event.context?.repoPath;
+  if (typeof rawRepoPath === "string" && rawRepoPath.trim().length > 0) {
+    if (isAbsolute(rawRepoPath)) {
+      pushUnique(rawRepoPath);
+    } else if (trimmedWorkspaceRoot) {
+      pushUnique(
+        `${trimmedWorkspaceRoot}${trimmedWorkspaceRoot.endsWith(sep) ? "" : sep}${rawRepoPath}`,
+      );
+    }
+  }
+  if (trimmedWorkspaceRoot) {
+    pushUnique(trimmedWorkspaceRoot);
+  }
+  return bases;
+}
 
 export interface BlocklistOptions {
   extraDenyPatterns?: string[];
@@ -291,6 +350,211 @@ export class PathSourceBlocklist {
   }
 
   /**
+   * Checks BOTH the supplied path spelling AND its filesystem symlink/realpath resolution
+   * (including intermediate symlink targets, chained symlinks, and canonicalized workspace-relative
+   * forms) against the blocklist.
+   */
+  isBlockedResolvedPath(filePath: string, options: BlocklistResolveOptions = {}): boolean {
+    if (typeof filePath !== "string" || !filePath.trim()) {
+      return false;
+    }
+    if (this.isBlockedPath(filePath, options.basePath)) {
+      return true;
+    }
+
+    const baseDirs = (options.baseDirs ?? []).filter(
+      (dir): dir is string => typeof dir === "string" && dir.trim().length > 0,
+    );
+    const canonicalBases: string[] = [];
+    for (const base of baseDirs) {
+      const absBase = isAbsolute(base) ? base : resolve(base);
+      try {
+        const canonical = realpathSync.native(absBase);
+        if (!canonicalBases.includes(canonical)) {
+          canonicalBases.push(canonical);
+        }
+      } catch {
+        // Ignore unresolvable base dir here; target inspection handles it.
+      }
+    }
+
+    const isAnyCandidateBlocked = (candidate: string): boolean => {
+      if (this.isBlockedPath(candidate)) {
+        return true;
+      }
+      for (const cBase of canonicalBases) {
+        if (isWithinDir(cBase, candidate)) {
+          const rel = relative(cBase, candidate);
+          if (rel && this.isBlockedPath(rel)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const rawVariants = [filePath];
+    const trimmed = filePath.trim();
+    if (trimmed !== filePath) {
+      rawVariants.push(trimmed);
+    }
+
+    const targets: string[] = [];
+    const pushTarget = (t: string): void => {
+      if (t && !targets.includes(t)) {
+        targets.push(t);
+      }
+    };
+
+    for (const variant of rawVariants) {
+      if (isAbsolute(variant)) {
+        pushTarget(variant);
+      } else {
+        for (const base of baseDirs) {
+          const absBase = isAbsolute(base) ? base : resolve(base);
+          pushTarget(`${absBase}${absBase.endsWith(sep) ? "" : sep}${variant}`);
+        }
+      }
+    }
+
+    if (targets.length === 0) {
+      return false;
+    }
+
+    const failClosed = options.failClosedOnUnresolvableSymlink ?? false;
+
+    for (const target of targets) {
+      if (this.inspectTargetSymlinksAndRealpath(target, isAnyCandidateBlocked, failClosed)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private inspectTargetSymlinksAndRealpath(
+    target: string,
+    isAnyCandidateBlocked: (candidate: string) => boolean,
+    failClosedOnUnresolvableSymlink: boolean,
+  ): boolean {
+    const parsedRoot = parse(target).root;
+    const root = parsedRoot || (sep === "/" ? "/" : resolve("."));
+    let current = root;
+    const queue = splitPathSegments(parsedRoot ? target.slice(parsedRoot.length) : target);
+    let hops = 0;
+    let pendingLinkSegments = 0;
+    let brokeEarly = false;
+
+    while (queue.length > 0) {
+      const seg = queue.shift()!;
+      if (seg === "..") {
+        current = dirname(current);
+        if (pendingLinkSegments > 0) {
+          pendingLinkSegments -= 1;
+        }
+        continue;
+      }
+
+      const nextPath = current === root ? `${root}${seg}` : join(current, seg);
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(nextPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          const unresolvedFull = queue.length > 0 ? join(nextPath, ...queue) : nextPath;
+          if (isAnyCandidateBlocked(nextPath) || isAnyCandidateBlocked(unresolvedFull)) {
+            return true;
+          }
+          if (pendingLinkSegments > 0 && failClosedOnUnresolvableSymlink) {
+            return true;
+          }
+          brokeEarly = true;
+          break;
+        }
+        if (failClosedOnUnresolvableSymlink) {
+          return true;
+        }
+        brokeEarly = true;
+        break;
+      }
+
+      if (st.isSymbolicLink()) {
+        hops += 1;
+        if (hops > MAX_SYMLINK_HOPS) {
+          return true;
+        }
+        let linkTarget: string;
+        try {
+          linkTarget = readlinkSync(nextPath);
+        } catch {
+          if (failClosedOnUnresolvableSymlink) {
+            return true;
+          }
+          brokeEarly = true;
+          break;
+        }
+
+        if (this.isBlockedPath(linkTarget)) {
+          return true;
+        }
+        const hopDest = isAbsolute(linkTarget)
+          ? linkTarget
+          : resolve(dirname(nextPath), linkTarget);
+        if (isAnyCandidateBlocked(hopDest)) {
+          return true;
+        }
+        if (queue.length > 0) {
+          const fullThroughHop = join(hopDest, ...queue);
+          if (isAnyCandidateBlocked(fullThroughHop)) {
+            return true;
+          }
+        }
+
+        if (pendingLinkSegments > 0) {
+          pendingLinkSegments -= 1;
+        }
+        if (isAbsolute(linkTarget)) {
+          const linkRoot = parse(linkTarget).root || "/";
+          const linkSegs = splitPathSegments(linkTarget.slice(linkRoot.length));
+          current = linkRoot;
+          queue.unshift(...linkSegs);
+          pendingLinkSegments += linkSegs.length;
+        } else {
+          const linkSegs = splitPathSegments(linkTarget);
+          current = dirname(nextPath);
+          queue.unshift(...linkSegs);
+          pendingLinkSegments += linkSegs.length;
+        }
+        continue;
+      }
+
+      current = nextPath;
+      if (pendingLinkSegments > 0) {
+        pendingLinkSegments -= 1;
+      }
+    }
+
+    if (!brokeEarly && isAnyCandidateBlocked(current)) {
+      return true;
+    }
+
+    try {
+      const resolved = realpathSync.native(target);
+      if (isAnyCandidateBlocked(resolved)) {
+        return true;
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && failClosedOnUnresolvableSymlink) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
    * Scans freeform command/tool strings for tokens referencing blocked paths or artifacts.
    */
   containsBlockedPathReference(text: string, basePath?: string): boolean {
@@ -314,7 +578,10 @@ export class PathSourceBlocklist {
     return false;
   }
 
-  checkEvent(event: RawAgentEvent): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
+  checkEvent(
+    event: RawAgentEvent,
+    options: CheckEventOptions = {},
+  ): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
     const rawContext: unknown = event.context;
     if (
       rawContext !== undefined &&
@@ -325,20 +592,29 @@ export class PathSourceBlocklist {
     if (event.context?.observedPathsOverflowed) {
       return { blocked: true, reason: "blocked_path" };
     }
+    const workspaceBaseDirs =
+      typeof options.workspaceRoot === "string" && options.workspaceRoot.trim().length > 0
+        ? [options.workspaceRoot]
+        : [];
     const rawRepoPath: unknown = event.context?.repoPath;
     let eventRepoPath: string | undefined;
     if (rawRepoPath !== undefined) {
-      if (typeof rawRepoPath !== "string" || rawRepoPath.trim().length === 0 || this.isBlockedPath(rawRepoPath)) {
+      if (
+        typeof rawRepoPath !== "string" ||
+        rawRepoPath.trim().length === 0 ||
+        this.isBlockedResolvedPath(rawRepoPath, { baseDirs: workspaceBaseDirs })
+      ) {
         return { blocked: true, reason: "blocked_path" };
       }
       eventRepoPath = rawRepoPath;
     }
+    const baseDirs = collectBlocklistBaseDirs(event, options.workspaceRoot);
     const rawSourcePath: unknown = event.context?.sourcePath;
     if (rawSourcePath !== undefined) {
       if (
         typeof rawSourcePath !== "string" ||
         rawSourcePath.trim().length === 0 ||
-        this.isBlockedPath(rawSourcePath, eventRepoPath)
+        this.isBlockedResolvedPath(rawSourcePath, { basePath: eventRepoPath, baseDirs })
       ) {
         return { blocked: true, reason: "blocked_path" };
       }
@@ -353,7 +629,7 @@ export class PathSourceBlocklist {
         if (
           typeof path !== "string" ||
           path.trim().length === 0 ||
-          this.isBlockedPath(path, eventRepoPath)
+          this.isBlockedResolvedPath(path, { basePath: eventRepoPath, baseDirs })
         ) {
           return { blocked: true, reason: "blocked_path" };
         }
@@ -372,7 +648,7 @@ export class PathSourceBlocklist {
       if (
         typeof rawFilePath !== "string" ||
         rawFilePath.trim().length === 0 ||
-        this.isBlockedPath(rawFilePath, eventRepoPath)
+        this.isBlockedResolvedPath(rawFilePath, { basePath: eventRepoPath, baseDirs })
       ) {
         return { blocked: true, reason: "blocked_path" };
       }
@@ -385,7 +661,7 @@ export class PathSourceBlocklist {
         if (
           typeof rawFilePath !== "string" ||
           rawFilePath.trim().length === 0 ||
-          this.isBlockedPath(rawFilePath, eventRepoPath)
+          this.isBlockedResolvedPath(rawFilePath, { basePath: eventRepoPath, baseDirs })
         ) {
           return { blocked: true, reason: "blocked_path" };
         }
