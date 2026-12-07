@@ -1625,24 +1625,19 @@ describe("Viewer disclosure resync and backlog pagination hardening", () => {
       allowedGuestViews: ["all", "chat_only", "activity_only"],
     });
 
-    // BEFORE even awaiting network completion, fail-closed stripping has already removed cached revocable fields and re-rendered!
-    const immediateRevoked = api.getReceived().find((e) => e.id === "sub-revoked");
-    expect(immediateRevoked).toBeDefined();
-    expect(immediateRevoked!.payload.logsHidden).toBe(true);
-    expect("toolLog" in immediateRevoked!.payload).toBe(false);
-    expect("transcript" in immediateRevoked!.payload).toBe(false);
+    // BEFORE even awaiting network completion, fail-closed invalidation has already cleared cached unverified items and re-rendered!
+    expect(api.getReceived()).toHaveLength(0);
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
     expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_REVOKED_TOOLLOG_503");
     expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_REVOKED_TRANSCRIPT_503");
 
     await new Promise((r) => setTimeout(r, 25));
     expect(eventsRequests).toBeGreaterThan(reqsBefore503);
 
-    // After the 503 abort, revoked content remains stripped from both cache and rendered feed,
+    // After the 503 abort, fail-closed state persists with zero leaked items in cache or rendered feed,
     // and a short backoff retry timer (300ms) is scheduled.
-    const after503Revoked = api.getReceived().find((e) => e.id === "sub-revoked");
-    expect(after503Revoked!.payload.logsHidden).toBe(true);
-    expect("toolLog" in after503Revoked!.payload).toBe(false);
-    expect("transcript" in after503Revoked!.payload).toBe(false);
+    expect(api.getReceived()).toHaveLength(0);
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
     expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_REVOKED_TOOLLOG_503");
     expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_REVOKED_TRANSCRIPT_503");
     expect(timers.getPendingTimeouts().some((t) => t.ms === 300)).toBe(true);
@@ -1975,12 +1970,9 @@ describe("Viewer disclosure resync and backlog pagination hardening", () => {
     expect(eventsFetches - fetchesBefore).toBeGreaterThanOrEqual(2);
     // Critical invariant: global maxSeenSeq MUST NOT have been advanced to 500 by the aborted page 1!
     expect(api.getMaxSeq()).toBe(1);
-    expect(api.getReceived()).toHaveLength(1);
-    // Revoked fields remain stripped fail-closed.
-    const failedSub = api.getReceived().find((e) => e.id === "sub-mp-1");
-    expect(failedSub!.payload.logsHidden).toBe(true);
-    expect("toolLog" in failedSub!.payload).toBe(false);
-    expect("transcript" in failedSub!.payload).toBe(false);
+    // Fail-closed invalidation keeps cached state cleared until authoritative resync completes.
+    expect(api.getReceived()).toHaveLength(0);
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
     expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_MULTIPAGE_REVOKED_TOOLLOG");
     expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_MULTIPAGE_REVOKED_TRANSCRIPT");
     expect(timers.getPendingTimeouts().some((t) => t.ms === 300)).toBe(true);
@@ -2242,5 +2234,860 @@ describe("Timestamp bounds validation for JS Date range", () => {
     } finally {
       await sidecar.close();
     }
+  });
+});
+
+describe("Astra re-review hardening: PII fail-closed resync, identifier redaction, SSE opening revision, poll cursor, and outage recovery", () => {
+  test("Finding 1: cached PII across chat, goal, file chip, title, and subagent clears immediately on 503 resync and restores redacted snapshot on 200", async () => {
+    const dummyEmail = "pii.failclosed@example.test";
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: `Debug for ${dummyEmail}`,
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+
+    expect(
+      session.ingest({
+        id: "pii-fc-goal",
+        ts: 1_700_000_001_000,
+        kind: "goal_update",
+        goal: `Investigate login for ${dummyEmail}`,
+      }).status,
+    ).toBe("emitted");
+    expect(
+      session.ingest({
+        id: "pii-fc-chat",
+        ts: 1_700_000_002_000,
+        kind: "message",
+        role: "user",
+        speaker: { name: `Owner ${dummyEmail}`, kind: "human", id: dummyEmail },
+        text: `Contact ${dummyEmail} once build is green`,
+      }).status,
+    ).toBe("emitted");
+    expect(
+      session.ingest({
+        id: "pii-fc-file",
+        ts: 1_700_000_003_000,
+        kind: "file_change",
+        filePath: `reports/${dummyEmail}.md`,
+        changeType: "modify",
+        diffSummary: `Updated ${dummyEmail} report`,
+      }).status,
+    ).toBe("emitted");
+    expect(
+      session.ingest({
+        id: "pii-fc-sub",
+        ts: 1_700_000_004_000,
+        kind: "subagent_event",
+        parentEventId: "pii-fc-file",
+        childId: `worker-${dummyEmail}`,
+        title: `Audit for ${dummyEmail}`,
+        status: "done",
+        summary: `Checked ${dummyEmail}`,
+      }).status,
+    ).toBe("emitted");
+
+    let guestId = "";
+    let outage503 = false;
+
+    const { api, getEl, eventSources, timers } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "PiiResyncViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-pii-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        if (outage503) {
+          return { ok: false, status: 503, json: async () => ({ error: "status 503" }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        if (outage503) {
+          return { ok: false, status: 503, json: async () => ({ error: "events 503" }) };
+        }
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(eventSources.length).toBe(1);
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Sanity check: unredacted dummy email is visible across feed, goal, file chips, and title before redactPii is enabled.
+    expect(JSON.stringify(api.getReceived())).toContain(dummyEmail);
+    expect(getEl("g-feed").innerHTML).toContain(dummyEmail);
+    expect(getEl("g-goal").innerHTML).toContain(dummyEmail);
+    expect(getEl("g-files").innerHTML).toContain(dummyEmail);
+    expect(getEl("g-session-eyebrow").textContent).toContain(dummyEmail);
+
+    // Host enables redactPii: true while BOTH /api/stream/status and /api/stream/events return HTTP 503.
+    session.setDisclosure({ redactPii: true });
+    outage503 = true;
+
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: session.getDisclosureRevision(),
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // IMMEDIATELY (before even awaiting network failure), dummy email is completely absent from cached state and DOM!
+    expect(api.getReceived()).toHaveLength(0);
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
+    expect(getEl("g-feed").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-goal").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-goal").textContent).not.toContain(dummyEmail);
+    expect(getEl("g-files").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-session-eyebrow").textContent).not.toContain(dummyEmail);
+    expect(getEl("g-session-eyebrow").title).not.toContain(dummyEmail);
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    // After HTTP 503 failures, dummy email remains absent everywhere and retry timer is scheduled.
+    expect(api.getReceived()).toHaveLength(0);
+    expect(getEl("g-feed").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-goal").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-files").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-session-eyebrow").textContent).not.toContain(dummyEmail);
+    expect(timers.getPendingTimeouts().some((t) => t.ms === 300)).toBe(true);
+
+    // Server recovers (HTTP 200) -> retry restores the redacted snapshot cleanly!
+    outage503 = false;
+    expect(timers.runMatchingTimeout((ms) => ms === 300)).toBe(true);
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(api.getReceived().length).toBe(4);
+    expect(JSON.stringify(api.getReceived())).not.toContain(dummyEmail);
+    expect(JSON.stringify(api.getReceived())).toContain("[REDACTED:EMAIL]");
+    expect(getEl("g-feed").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-feed").innerHTML).toContain("REDACTED:EMAIL");
+    expect(getEl("g-goal").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-goal").innerHTML).toContain("REDACTED:EMAIL");
+    expect(getEl("g-files").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-files").innerHTML).toContain("REDACTED:EMAIL");
+    expect(getEl("g-session-eyebrow").textContent).not.toContain(dummyEmail);
+    expect(getEl("g-session-eyebrow").textContent).toContain("[REDACTED:EMAIL]");
+  });
+
+  test("Finding 2: guest-visible identifiers (childId, parentChildId, speaker.id, toolName) redact PII on both fresh projection and retroactive redactPii toggle while preserving tree and expand/collapse", async () => {
+    const parentEmail = "parent.id@example.test";
+    const childEmail = "child.id@example.test";
+    const speakerEmail = "speaker.id@example.test";
+    const toolEmail = "tool.id@example.test";
+    const allEmails = [parentEmail, childEmail, speakerEmail, toolEmail];
+
+    // Part A: Fresh projection with redactPii: true
+    const freshSession = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false, redactPii: true },
+    });
+    freshSession.expandSubagent(`child-${childEmail}`);
+
+    expect(
+      freshSession.ingest({
+        id: "f-msg",
+        ts: 1_700_000_001_000,
+        kind: "message",
+        role: "user",
+        speaker: { name: "Speaker", kind: "human", id: `usr-${speakerEmail}` },
+        text: "Hello",
+      }).status,
+    ).toBe("emitted");
+    expect(
+      freshSession.ingest({
+        id: "f-tool",
+        ts: 1_700_000_002_000,
+        kind: "tool_call",
+        toolName: `mcp_${toolEmail}`,
+        summary: "Ran tool",
+      }).status,
+    ).toBe("emitted");
+    expect(
+      freshSession.ingest({
+        id: "f-sub-parent",
+        ts: 1_700_000_003_000,
+        kind: "subagent_event",
+        parentEventId: "f-tool",
+        childId: `parent-${parentEmail}`,
+        title: "Parent Worker",
+        status: "running",
+      }).status,
+    ).toBe("emitted");
+    expect(
+      freshSession.ingest({
+        id: "f-sub-child",
+        ts: 1_700_000_004_000,
+        kind: "subagent_event",
+        parentEventId: "f-sub-parent",
+        parentChildId: `parent-${parentEmail}`,
+        childId: `child-${childEmail}`,
+        title: "Child Worker",
+        status: "done",
+        rawToolLog: "SYNTHETIC_FRESH_CHILD_LOG",
+      }).status,
+    ).toBe("emitted");
+
+    const freshSidecar = new PeekfeedSidecarServer({ session: freshSession, port: 0 });
+    const { localUrl: freshUrl } = await freshSidecar.start();
+    try {
+      const knockRes = await fetch(`${freshUrl}/api/knock`, { method: "POST" });
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+      const headers = { Authorization: `Bearer ${guestToken}` };
+
+      const statusText = await (await fetch(`${freshUrl}/api/stream/status`, { headers })).text();
+      const eventsText = await (
+        await fetch(`${freshUrl}/api/stream/events?afterSeq=0&limit=50`, { headers })
+      ).text();
+      const contextText = await (await fetch(`${freshUrl}/context.md`, { headers })).text();
+
+      for (const email of allEmails) {
+        expect(statusText).not.toContain(email);
+        expect(eventsText).not.toContain(email);
+        expect(contextText).not.toContain(email);
+      }
+      expect(statusText).toContain("[REDACTED:EMAIL]");
+      expect(eventsText).toContain("[REDACTED:EMAIL]");
+      expect(contextText).toContain("[REDACTED:EMAIL]");
+
+      // Nested parent-child tree linkage stays intact under deterministic redacted IDs!
+      const freshStatus = JSON.parse(statusText) as {
+        subagents: Array<{ childId: string; children: Array<{ childId: string; parentChildId?: string }> }>;
+      };
+      expect(freshStatus.subagents).toHaveLength(1);
+      expect(freshStatus.subagents[0]!.children).toHaveLength(1);
+      expect(freshStatus.subagents[0]!.children[0]!.parentChildId).toBe(
+        freshStatus.subagents[0]!.childId,
+      );
+
+      // Expanded subagent honored expandSubagent(rawChildId) AND collapses via rawChildId!
+      const freshEvents = JSON.parse(eventsText) as {
+        events: Array<{ id: string; payload: Record<string, unknown> }>;
+      };
+      const childEvBefore = freshEvents.events.find((e) => e.id === "f-sub-child")!;
+      expect(childEvBefore.payload.logsHidden).toBe(false);
+      expect(childEvBefore.payload.toolLog).toBe("SYNTHETIC_FRESH_CHILD_LOG");
+
+      freshSession.collapseSubagent(`child-${childEmail}`);
+      const eventsAfterCollapse = (await (
+        await fetch(`${freshUrl}/api/stream/events?afterSeq=0&limit=50`, { headers })
+      ).json()) as { events: Array<{ id: string; payload: Record<string, unknown> }> };
+      const childEvAfter = eventsAfterCollapse.events.find((e) => e.id === "f-sub-child")!;
+      expect(childEvAfter.payload.logsHidden).toBe(true);
+      expect("toolLog" in childEvAfter.payload).toBe(false);
+    } finally {
+      await freshSidecar.close();
+    }
+
+    // Part B: Retroactive setDisclosure({ redactPii: true }) after ingesting with redactPii: false
+    const retroSession = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false, redactPii: false },
+    });
+    retroSession.expandSubagent(`child-${childEmail}`);
+
+    expect(
+      retroSession.ingest({
+        id: "r-msg",
+        ts: 1_700_000_001_000,
+        kind: "message",
+        role: "user",
+        speaker: { name: "Speaker", kind: "human", id: `usr-${speakerEmail}` },
+        text: "Hello",
+      }).status,
+    ).toBe("emitted");
+    expect(
+      retroSession.ingest({
+        id: "r-tool",
+        ts: 1_700_000_002_000,
+        kind: "tool_call",
+        toolName: `mcp_${toolEmail}`,
+        summary: "Ran tool",
+      }).status,
+    ).toBe("emitted");
+    expect(
+      retroSession.ingest({
+        id: "r-sub-parent",
+        ts: 1_700_000_003_000,
+        kind: "subagent_event",
+        parentEventId: "r-tool",
+        childId: `parent-${parentEmail}`,
+        title: "Parent Worker",
+        status: "running",
+      }).status,
+    ).toBe("emitted");
+    expect(
+      retroSession.ingest({
+        id: "r-sub-child",
+        ts: 1_700_000_004_000,
+        kind: "subagent_event",
+        parentEventId: "r-sub-parent",
+        parentChildId: `parent-${parentEmail}`,
+        childId: `child-${childEmail}`,
+        title: "Child Worker",
+        status: "done",
+        rawToolLog: "SYNTHETIC_RETRO_CHILD_LOG",
+      }).status,
+    ).toBe("emitted");
+
+    // Toggle redactPii: true retroactively!
+    retroSession.setDisclosure({ redactPii: true });
+
+    const retroSidecar = new PeekfeedSidecarServer({ session: retroSession, port: 0 });
+    const { localUrl: retroUrl } = await retroSidecar.start();
+    try {
+      const knockRes = await fetch(`${retroUrl}/api/knock`, { method: "POST" });
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+      const headers = { Authorization: `Bearer ${guestToken}` };
+
+      const statusText = await (await fetch(`${retroUrl}/api/stream/status`, { headers })).text();
+      const eventsText = await (
+        await fetch(`${retroUrl}/api/stream/events?afterSeq=0&limit=50`, { headers })
+      ).text();
+      const contextText = await (await fetch(`${retroUrl}/context.md`, { headers })).text();
+
+      for (const email of allEmails) {
+        expect(statusText).not.toContain(email);
+        expect(eventsText).not.toContain(email);
+        expect(contextText).not.toContain(email);
+      }
+
+      // Parent-child tree linkage stays intact after rescrub!
+      const retroStatus = JSON.parse(statusText) as {
+        subagents: Array<{ childId: string; children: Array<{ childId: string; parentChildId?: string }> }>;
+      };
+      expect(retroStatus.subagents).toHaveLength(1);
+      expect(retroStatus.subagents[0]!.children).toHaveLength(1);
+      const redactedChildId = retroStatus.subagents[0]!.children[0]!.childId;
+      expect(retroStatus.subagents[0]!.children[0]!.parentChildId).toBe(
+        retroStatus.subagents[0]!.childId,
+      );
+
+      // Expanded subagent stays expanded across rescrub, and host can collapse using EITHER raw ID or redacted ID!
+      const eventsBefore = JSON.parse(eventsText) as {
+        events: Array<{ id: string; payload: Record<string, unknown> }>;
+      };
+      expect(eventsBefore.events.find((e) => e.id === "r-sub-child")!.payload.toolLog).toBe(
+        "SYNTHETIC_RETRO_CHILD_LOG",
+      );
+
+      // Collapse using raw ID -> works!
+      retroSession.collapseSubagent(`child-${childEmail}`);
+      const eventsCollapsed = (await (
+        await fetch(`${retroUrl}/api/stream/events?afterSeq=0&limit=50`, { headers })
+      ).json()) as { events: Array<{ id: string; payload: Record<string, unknown> }> };
+      expect(eventsCollapsed.events.find((e) => e.id === "r-sub-child")!.payload.logsHidden).toBe(true);
+      expect("toolLog" in eventsCollapsed.events.find((e) => e.id === "r-sub-child")!.payload).toBe(false);
+
+      // Re-expand using redacted ID (as host UI would pass from status.subagents) -> works!
+      retroSession.expandSubagent(redactedChildId);
+      const eventsReexpanded = (await (
+        await fetch(`${retroUrl}/api/stream/events?afterSeq=0&limit=50`, { headers })
+      ).json()) as { events: Array<{ id: string; payload: Record<string, unknown> }> };
+      expect(eventsReexpanded.events.find((e) => e.id === "r-sub-child")!.payload.logsHidden).toBe(false);
+    } finally {
+      await retroSidecar.close();
+    }
+  });
+
+  test("Finding 3: opening SSE disclosure frame includes disclosureRevision and reconciles a same-level revocation that happened between HTTP backlog and SSE connect", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+    });
+    session.expandSubagent("child-sse-race");
+    expect(
+      session.ingest({
+        id: "sub-sse-race",
+        ts: 1_700_000_001_000,
+        kind: "subagent_event",
+        parentEventId: "p-race",
+        childId: "child-sse-race",
+        title: "Opening SSE Race Worker",
+        status: "done",
+        summary: "Summary",
+        rawTranscript: "SYNTHETIC_OPENING_SSE_TRANSCRIPT",
+        rawToolLog: "SYNTHETIC_OPENING_SSE_TOOLLOG",
+      }).status,
+    ).toBe("emitted");
+
+    // Part A: Verify real HTTP SSE server includes disclosureRevision on opening AND subsequent disclosure frames.
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    const { localUrl } = await sidecar.start();
+    const abort = new AbortController();
+    try {
+      const knockRes = await fetch(`${localUrl}/api/knock`, { method: "POST" });
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+      const sseRes = await fetch(`${localUrl}/api/stream/sse?afterSeq=99`, {
+        headers: { Authorization: `Bearer ${guestToken}` },
+        signal: abort.signal,
+      });
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      const readNextDisclosure = async () => {
+        while (true) {
+          while (!buf.includes("\n\n")) {
+            const { value, done } = await reader.read();
+            if (done) throw new Error("SSE ended early");
+            buf += decoder.decode(value, { stream: true });
+          }
+          const idx = buf.indexOf("\n\n");
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          if (frame.startsWith("event: disclosure\ndata: ")) {
+            return JSON.parse(frame.slice("event: disclosure\ndata: ".length)) as {
+              level: string;
+              disclosureRevision: number;
+              allowedGuestViews: string[];
+            };
+          }
+        }
+      };
+
+      const openingFrame = await readNextDisclosure();
+      expect(openingFrame.level).toBe("activity_plus_chat");
+      expect(openingFrame.disclosureRevision).toBe(1);
+
+      session.collapseSubagent("child-sse-race");
+      const updateFrame = await readNextDisclosure();
+      expect(updateFrame.level).toBe("activity_plus_chat");
+      expect(updateFrame.disclosureRevision).toBe(2);
+    } finally {
+      abort.abort();
+      await sidecar.close();
+    }
+
+    // Re-expand for Part B (revision becomes 3).
+    session.expandSubagent("child-sse-race");
+    expect(session.getDisclosureRevision()).toBe(3);
+
+    // Part B: Runtime UI race — HTTP backlog captures expanded subagent at rev 3, host collapses to rev 4
+    // BEFORE the opening SSE disclosure frame arrives with same level ("activity_plus_chat") and rev 4!
+    let guestId = "";
+    const { api, getEl, eventSources } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "SseRaceViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-sse-race-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(eventSources.length).toBe(1);
+    const es = eventSources[0]!;
+
+    // HTTP backlog already captured expanded subagent at rev 3 BEFORE opening SSE frame arrives.
+    expect(api.getReceived().find((e) => e.id === "sub-sse-race")?.payload.toolLog).toBe(
+      "SYNTHETIC_OPENING_SSE_TOOLLOG",
+    );
+    expect(getEl("g-feed").innerHTML).toContain("SYNTHETIC_OPENING_SSE_TOOLLOG");
+
+    // Host collapses subagent (rev 3 -> 4) BEFORE opening SSE frame is delivered!
+    session.collapseSubagent("child-sse-race");
+    expect(session.getDisclosureRevision()).toBe(4);
+
+    // FIRST (opening!) SSE disclosure frame arrives with same level but disclosureRevision: 4!
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 4,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Immediate fail-closed invalidation removes stale logs synchronously.
+    expect(api.getReceived()).toHaveLength(0);
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_OPENING_SSE_TOOLLOG");
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_OPENING_SSE_TRANSCRIPT");
+
+    // Wait for authoritative resync to complete.
+    await new Promise((r) => setTimeout(r, 30));
+
+    const reconciled = api.getReceived().find((e) => e.id === "sub-sse-race");
+    expect(reconciled).toBeDefined();
+    expect(reconciled!.payload.logsHidden).toBe(true);
+    expect("toolLog" in reconciled!.payload).toBe(false);
+    expect("transcript" in reconciled!.payload).toBe(false);
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_OPENING_SSE_TOOLLOG");
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_OPENING_SSE_TRANSCRIPT");
+  });
+
+  test("Finding 4: pollIncrementalEvents checks disclosureRevision before advancing maxSeenSeq so widening chat_only -> activity_plus_chat never skips activity events", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "chat_only" },
+    });
+
+    expect(
+      session.ingest({
+        id: "chat-1",
+        ts: 1_700_000_001_000,
+        kind: "message",
+        role: "assistant",
+        text: "Initial chat under chat_only",
+      }).status,
+    ).toBe("emitted");
+
+    let guestId = "";
+    let failResyncWith503 = false;
+
+    const { api, getEl, eventSources, timers } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "CursorViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-cursor-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        if (failResyncWith503) {
+          return { ok: false, status: 503, json: async () => ({ error: "resync status 503" }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        // Let the incremental poll (afterSeq=1) succeed with the widened activity event,
+        // while the triggered authoritative resync (afterSeq=0) initially fails with 503!
+        if (failResyncWith503 && afterSeq === 0) {
+          return { ok: false, status: 503, json: async () => ({ error: "resync backlog 503" }) };
+        }
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        const level = session.getStream().disclosure.level;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews:
+              level === "chat_only" ? ["chat_only"] : ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(eventSources.length).toBe(1);
+    eventSources[0]!.emit("error"); // Force fallback polling
+
+    expect(api.getMaxSeq()).toBe(1);
+    expect(api.getReceived().map((e) => e.id)).toEqual(["chat-1"]);
+
+    // Host widens chat_only -> activity_plus_chat (rev 0 -> 1) and emits activity event at seq 2!
+    session.setDisclosure({ level: "activity_plus_chat" });
+    expect(
+      session.ingest({
+        id: "act-2",
+        ts: 1_700_000_002_000,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "SYNTHETIC_WIDENED_ACTIVITY_EVENT",
+      }).status,
+    ).toBe("emitted");
+
+    // Incremental poll sees act-2 + disclosureRevision 1, while ensuing resync fails with HTTP 503.
+    failResyncWith503 = true;
+    await api.pollIncrementalEvents();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Critical invariant: maxSeenSeq MUST NOT have been advanced past seq 1 by the stale-disclosure poll!
+    expect(api.getMaxSeq()).toBe(1);
+    expect(timers.getPendingTimeouts().some((t) => t.ms === 300)).toBe(true);
+
+    // Server recovers (HTTP 200) -> retry delivers both chat-1 and widened activity event act-2 cleanly!
+    failResyncWith503 = false;
+    expect(timers.runMatchingTimeout((ms) => ms === 300)).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(api.getMaxSeq()).toBe(2);
+    expect(api.getReceived().map((e) => e.id)).toEqual(["chat-1", "act-2"]);
+    expect(api.getReceived().find((e) => e.id === "act-2")?.payload.summary).toBe(
+      "SYNTHETIC_WIDENED_ACTIVITY_EVENT",
+    );
+  });
+
+  test("Finding 5: exhausting all 5 resync retries during a transient outage recovers automatically when a later status refresh or poll succeeds at the same disclosureRevision", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+    });
+    session.expandSubagent("child-outage");
+    expect(
+      session.ingest({
+        id: "sub-outage",
+        ts: 1_700_000_001_000,
+        kind: "subagent_event",
+        parentEventId: "p-outage",
+        childId: "child-outage",
+        title: "Outage Worker",
+        status: "done",
+        summary: "SYNTHETIC_OUTAGE_AUTHORIZED_SUMMARY",
+        rawToolLog: "SYNTHETIC_OUTAGE_REVOKED_LOG",
+      }).status,
+    ).toBe("emitted");
+
+    let guestId = "";
+    let failBacklog503 = false;
+
+    const { api, getEl, eventSources, timers } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "OutageViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-outage-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        if (failBacklog503) {
+          return { ok: false, status: 503, json: async () => ({ error: "outage 503" }) };
+        }
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(eventSources.length).toBe(1);
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    expect(api.getReceived().find((e) => e.id === "sub-outage")?.payload.toolLog).toBe(
+      "SYNTHETIC_OUTAGE_REVOKED_LOG",
+    );
+
+    // Part A: Collapse subagent (rev 1 -> 2), simulate prolonged 503 outage exhausting ALL 5 burst retries.
+    session.collapseSubagent("child-outage");
+    expect(session.getDisclosureRevision()).toBe(2);
+    failBacklog503 = true;
+
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 2,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    for (const delay of [300, 600, 1200, 2400, 4800]) {
+      expect(timers.runMatchingTimeout((ms) => ms === delay)).toBe(true);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    // Burst budget exhausted: no more retry timers scheduled, viewer stays fail-closed.
+    expect(timers.getPendingTimeouts().some((t) => t.ms >= 300 && t.ms !== 1200)).toBe(false);
+    expect(timers.getPendingTimeouts().filter((t) => t.ms === 1200).length).toBeLessThanOrEqual(1);
+    expect(api.getReceived()).toHaveLength(0);
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
+
+    // Outage ends! Backlog now returns 200, disclosureRevision is STILL 2 (unchanged).
+    // A subsequent refreshStatus() MUST detect reconciledDisclosureRevision (1) < observedDisclosureRevision (2) and recover!
+    failBacklog503 = false;
+    await api.refreshStatus();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const recoveredAfterStatus = api.getReceived().find((e) => e.id === "sub-outage");
+    expect(recoveredAfterStatus).toBeDefined();
+    expect(recoveredAfterStatus!.payload.logsHidden).toBe(true);
+    expect("toolLog" in recoveredAfterStatus!.payload).toBe(false);
+    expect(getEl("g-feed").innerHTML).toContain("SYNTHETIC_OUTAGE_AUTHORIZED_SUMMARY");
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_OUTAGE_REVOKED_LOG");
+
+    // Part B: Trigger another revision bump (rev 2 -> 3), exhaust all 5 retries again, then recover via pollIncrementalEvents()!
+    session.expandSubagent("child-outage");
+    expect(session.getDisclosureRevision()).toBe(3);
+    failBacklog503 = true;
+
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 3,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    for (const delay of [300, 600, 1200, 2400, 4800]) {
+      expect(timers.runMatchingTimeout((ms) => ms === delay)).toBe(true);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(timers.getPendingTimeouts().some((t) => t.ms >= 300 && t.ms !== 1200)).toBe(false);
+    expect(timers.getPendingTimeouts().filter((t) => t.ms === 1200).length).toBeLessThanOrEqual(1);
+    expect(api.getReceived()).toHaveLength(0);
+
+    // Outage ends and SSE is stale; pollIncrementalEvents() sees the unchanged rev 3 (<-> reconciled 2) and restarts resync!
+    failBacklog503 = false;
+    es.emit("error");
+    await api.pollIncrementalEvents();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const recoveredAfterPoll = api.getReceived().find((e) => e.id === "sub-outage");
+    expect(recoveredAfterPoll).toBeDefined();
+    expect(recoveredAfterPoll!.payload.logsHidden).toBe(false);
+    expect(recoveredAfterPoll!.payload.toolLog).toBe("SYNTHETIC_OUTAGE_REVOKED_LOG");
+    expect(getEl("g-feed").innerHTML).toContain("SYNTHETIC_OUTAGE_REVOKED_LOG");
   });
 });

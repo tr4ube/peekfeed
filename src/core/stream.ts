@@ -208,8 +208,9 @@ export class SharedStreamSession {
   private readonly events: ProjectedStreamEvent[] = [];
   private readonly fileSummaries = new Map<string, DiffFileSummary>();
   private readonly guestListeners = new Map<string, Set<GuestEventListener>>();
-  private readonly disclosureListeners = new Set<(level: DisclosureLevel) => void>();
+  private readonly disclosureListeners = new Set<(level: DisclosureLevel, disclosureRevision: number) => void>();
   private readonly expandedSubagentIds = new Set<string>();
+  private readonly subagentIdAliases = new Map<string, string>();
   private readonly approvedAttachmentIds = new Set<string>();
   private readonly revokedAttachmentIds = new Set<string>();
   private readonly storedAttachments = new Map<string, { stored: StoredAttachment; projected: ProjectedAttachment }>();
@@ -315,7 +316,9 @@ export class SharedStreamSession {
     return { ...this.stream.disclosure };
   }
 
-  subscribeDisclosure(listener: (level: DisclosureLevel) => void): () => void {
+  subscribeDisclosure(
+    listener: (level: DisclosureLevel, disclosureRevision: number) => void,
+  ): () => void {
     this.disclosureListeners.add(listener);
     return () => {
       this.disclosureListeners.delete(listener);
@@ -328,15 +331,19 @@ export class SharedStreamSession {
   }
 
   expandSubagent(childId: string): string[] {
-    if (!this.expandedSubagentIds.has(childId)) {
-      this.expandedSubagentIds.add(childId);
+    const resolvedId = this.resolveSubagentId(childId);
+    if (!this.expandedSubagentIds.has(resolvedId)) {
+      this.expandedSubagentIds.add(resolvedId);
       this.notifyDisclosureListeners();
     }
     return Array.from(this.expandedSubagentIds);
   }
 
   collapseSubagent(childId: string): string[] {
-    if (this.expandedSubagentIds.delete(childId)) {
+    const resolvedId = this.resolveSubagentId(childId);
+    const removedResolved = this.expandedSubagentIds.delete(resolvedId);
+    const removedRaw = resolvedId !== childId && this.expandedSubagentIds.delete(childId);
+    if (removedResolved || removedRaw) {
       this.notifyDisclosureListeners();
     }
     return Array.from(this.expandedSubagentIds);
@@ -605,6 +612,12 @@ export class SharedStreamSession {
     }
 
     const event = projection.event;
+    if (rawEvent.kind === "subagent_event" && event.kind === "subagent_summary") {
+      this.recordSubagentIdAlias(rawEvent.childId, event.payload.childId);
+      if (rawEvent.parentChildId && event.payload.parentChildId) {
+        this.recordSubagentIdAlias(rawEvent.parentChildId, event.payload.parentChildId);
+      }
+    }
     this.nextSeq += 1;
     if (this.stream.freshness && (event.kind === "chat" || event.kind === "goal_update")) {
       this.stream.freshness = {
@@ -828,11 +841,39 @@ export class SharedStreamSession {
 
   // --- Internal helpers ---
 
+  private recordSubagentIdAlias(previousId: string, nextId: string): void {
+    if (!previousId || !nextId || previousId === nextId) {
+      return;
+    }
+    this.subagentIdAliases.set(previousId, nextId);
+    for (const [alias, target] of this.subagentIdAliases.entries()) {
+      if (target === previousId) {
+        this.subagentIdAliases.set(alias, nextId);
+      }
+    }
+  }
+
+  private resolveSubagentId(childId: string): string {
+    const aliased = this.subagentIdAliases.get(childId);
+    if (aliased !== undefined) {
+      return aliased;
+    }
+    const scrubbed = this.pipeline.redactIdentifier(childId, this.stream.disclosure);
+    return this.subagentIdAliases.get(scrubbed) ?? scrubbed;
+  }
+
   private rescrubRetainedState(): void {
     const disclosure = this.stream.disclosure;
     for (let i = 0; i < this.events.length; i += 1) {
-      const scrubbed = this.pipeline.redactProjectedEvent(this.events[i]!, disclosure);
+      const prev = this.events[i]!;
+      const scrubbed = this.pipeline.redactProjectedEvent(prev, disclosure);
       this.events[i] = scrubbed;
+      if (prev.kind === "subagent_summary" && scrubbed.kind === "subagent_summary") {
+        this.recordSubagentIdAlias(prev.payload.childId, scrubbed.payload.childId);
+        if (prev.payload.parentChildId && scrubbed.payload.parentChildId) {
+          this.recordSubagentIdAlias(prev.payload.parentChildId, scrubbed.payload.parentChildId);
+        }
+      }
       if (scrubbed.kind === "chat" && scrubbed.payload.attachments) {
         for (const att of scrubbed.payload.attachments) {
           const entry = this.storedAttachments.get(att.id);
@@ -846,7 +887,25 @@ export class SharedStreamSession {
     if (this.currentGoal !== undefined) {
       this.currentGoal = this.redactForDisplay(this.currentGoal);
     }
-    this.subagents.rescrub((text) => this.redactForDisplay(text));
+    const remappedSubagents = this.subagents.rescrub(
+      (text) => this.redactForDisplay(text),
+      (id) => this.pipeline.redactIdentifier(id, disclosure),
+    );
+    for (const [oldId, newId] of remappedSubagents) {
+      this.recordSubagentIdAlias(oldId, newId);
+    }
+    const remappedExpanded = new Set<string>();
+    for (const id of this.expandedSubagentIds) {
+      const nextId = this.resolveSubagentId(id);
+      if (nextId !== id) {
+        this.recordSubagentIdAlias(id, nextId);
+      }
+      remappedExpanded.add(nextId);
+    }
+    this.expandedSubagentIds.clear();
+    for (const id of remappedExpanded) {
+      this.expandedSubagentIds.add(id);
+    }
     const rebuiltSummaries = new Map<string, DiffFileSummary>();
     for (const summary of this.fileSummaries.values()) {
       const safePath = this.redactForDisplay(summary.filePath);
@@ -881,7 +940,7 @@ export class SharedStreamSession {
   private notifyDisclosureListeners(): void {
     this.disclosureRevision += 1;
     for (const listener of this.disclosureListeners) {
-      listener(this.stream.disclosure.level);
+      listener(this.stream.disclosure.level, this.disclosureRevision);
     }
   }
 

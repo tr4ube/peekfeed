@@ -129,8 +129,12 @@ const SSE_HEARTBEAT_MS = 15_000;
 const SSE_MAX_BUFFERED_BYTES = 256 * 1024;
 const SSE_MAX_PENDING_FRAMES = 1024;
 
-function formatDisclosureEvent(level: DisclosureLevel): string {
-  const payload = { level, allowedGuestViews: allowedGuestViewsForDisclosure(level) };
+function formatDisclosureEvent(level: DisclosureLevel, disclosureRevision: number): string {
+  const payload = {
+    level,
+    disclosureRevision,
+    allowedGuestViews: allowedGuestViewsForDisclosure(level),
+  };
   return `event: disclosure\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
@@ -138,9 +142,13 @@ function formatStreamEvent(ev: ProjectedStreamEvent): string {
   return `id: ${ev.seq}\nevent: stream_event\ndata: ${JSON.stringify(ev)}\n\n`;
 }
 
-function* replaySseBacklog(backlog: ProjectedStreamEvent[], level: DisclosureLevel): Generator<string> {
+function* replaySseBacklog(
+  backlog: ProjectedStreamEvent[],
+  level: DisclosureLevel,
+  disclosureRevision: number,
+): Generator<string> {
   yield ": connected\nretry: 3000\n\n";
-  yield formatDisclosureEvent(level);
+  yield formatDisclosureEvent(level, disclosureRevision);
   for (const ev of backlog) yield formatStreamEvent(ev);
 }
 
@@ -612,12 +620,12 @@ export class PeekfeedSidecarServer {
           if (addr && typeof addr === "object") {
             this.boundPort = addr.port;
           }
-          this.unsubscribeDisclosure = this.session.subscribeDisclosure((level) => {
+          this.unsubscribeDisclosure = this.session.subscribeDisclosure((level, disclosureRevision) => {
             if (this.sseClients.size === 0) {
               return;
             }
             const approvedGuestIds = new Set(this.session.listApprovedGuests().map((g) => g.guestId));
-            const event = formatDisclosureEvent(level);
+            const event = formatDisclosureEvent(level, disclosureRevision);
             for (const client of this.sseClients) {
               if (approvedGuestIds.has(client.guestId)) {
                 client.writeDisclosure(event);
@@ -747,9 +755,10 @@ export class PeekfeedSidecarServer {
     res: ServerResponse,
     backlog: ProjectedStreamEvent[],
     level: DisclosureLevel,
+    disclosureRevision: number,
   ): void {
     // Keep a cursor over the session's bounded snapshot and serialize each event as it is sent.
-    let replay: Generator<string> | undefined = replaySseBacklog(backlog, level);
+    let replay: Generator<string> | undefined = replaySseBacklog(backlog, level, disclosureRevision);
     // Bound the live queue and the response buffer independently.
     const pending: Array<{ frame: string; bytes: number }> = [];
     let pendingBytes = 0;
@@ -1419,8 +1428,9 @@ export class PeekfeedSidecarServer {
           // Authorize & fetch backlog first
           const backlog = this.session.getRecentEventsForGuest(guestId, { afterSeq });
           const { level } = this.session.getStream().disclosure;
+          const disclosureRevision = this.session.getDisclosureRevision();
 
-          this.openSseClient(guestId, res, backlog, level);
+          this.openSseClient(guestId, res, backlog, level, disclosureRevision);
           return;
         }
       }

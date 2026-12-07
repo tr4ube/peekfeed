@@ -49,18 +49,61 @@ export class SubagentTracker {
     }
   }
 
-  rescrub(redact: (text: string) => string): void {
+  rescrub(
+    redact: (text: string) => string,
+    redactId: (id: string) => string = redact,
+  ): Map<string, string> {
+    const idMap = new Map<string, string>();
+    const rebuilt = new Map<string, MutableSubagentNode>();
     for (const node of this.nodes.values()) {
-      node.title = redact(node.title);
-      if (node.finalSummary !== undefined) {
-        node.finalSummary = redact(node.finalSummary);
+      const nextChildId = redactId(node.childId);
+      if (nextChildId !== node.childId) {
+        idMap.set(node.childId, nextChildId);
       }
+      const nextParentChildId =
+        node.parentChildId !== undefined ? redactId(node.parentChildId) : undefined;
+      const nextParentEventId = redactId(node.parentEventId);
+      const nextTitle = redact(node.title);
+      const nextFinalSummary =
+        node.finalSummary !== undefined ? redact(node.finalSummary) : undefined;
       const nextFiles = new Set<string>();
       for (const filePath of node.touchedFiles) {
         nextFiles.add(redact(filePath));
       }
-      node.touchedFiles = nextFiles;
+
+      const existing = rebuilt.get(nextChildId);
+      if (!existing) {
+        rebuilt.set(nextChildId, {
+          childId: nextChildId,
+          parentEventId: nextParentEventId,
+          parentChildId: nextParentChildId,
+          title: nextTitle,
+          status: node.status,
+          touchedFiles: nextFiles,
+          finalSummary: nextFinalSummary,
+          startedAt: node.startedAt,
+          updatedAt: node.updatedAt,
+        });
+      } else {
+        existing.startedAt = Math.min(existing.startedAt, node.startedAt);
+        for (const filePath of nextFiles) {
+          existing.touchedFiles.add(filePath);
+        }
+        if (node.updatedAt >= existing.updatedAt) {
+          existing.title = nextTitle || existing.title;
+          existing.status = node.status;
+          existing.updatedAt = node.updatedAt;
+          if (nextFinalSummary !== undefined) {
+            existing.finalSummary = nextFinalSummary;
+          }
+        }
+      }
     }
+    this.nodes.clear();
+    for (const [k, v] of rebuilt) {
+      this.nodes.set(k, v);
+    }
+    return idMap;
   }
 
   getTrack(childId: string): SubagentTrack | undefined {

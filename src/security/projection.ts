@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import {
   DEFAULT_DISCLOSURE_CONFIG,
   type DisclosureConfig,
@@ -79,6 +79,7 @@ export class RedactionPipeline {
   private readonly envMasker: EnvLiteralMasker;
   private readonly redactHighEntropy: boolean;
   private readonly workspaceRoot?: string;
+  private readonly identifierSalt = randomBytes(16);
 
   constructor(options: RedactionPipelineOptions = {}) {
     this.blocklist = new PathSourceBlocklist(options.blocklist);
@@ -113,6 +114,25 @@ export class RedactionPipeline {
     }
 
     return scrubbed.text;
+  }
+
+  redactIdentifier(
+    input: string,
+    disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
+    acc?: RedactionAccumulator,
+  ): string {
+    if (!input) {
+      return input;
+    }
+    const scrubbed = this.redactText(input, disclosure, acc);
+    if (scrubbed === input) {
+      return input;
+    }
+    const digest = createHmac("sha256", this.identifierSalt)
+      .update(input)
+      .digest("hex")
+      .slice(0, 8);
+    return `${scrubbed}-id${digest}`;
   }
 
   project(
@@ -193,7 +213,7 @@ export class RedactionPipeline {
             ts: rawEvent.ts,
             kind: "activity",
             payload: {
-              toolName: rawEvent.toolName,
+              toolName: this.redactText(rawEvent.toolName, disclosure, acc),
               summary: this.redactText(rawEvent.summary, disclosure, acc),
               filePath: rawEvent.filePath === undefined ? undefined : cleanPath(rawEvent.filePath),
               command: clean(rawEvent.command),
@@ -247,7 +267,7 @@ export class RedactionPipeline {
           ? {
               name: this.redactText(rawEvent.speaker.name, disclosure, acc),
               kind: rawEvent.speaker.kind,
-              id: rawEvent.speaker.id,
+              id: clean(rawEvent.speaker.id),
             }
           : {
               name: safeRole === "user" ? "user" : "assistant",
@@ -325,9 +345,17 @@ export class RedactionPipeline {
           }
         }
 
+        const safeChildId = this.redactIdentifier(rawEvent.childId, disclosure, acc);
+        const safeParentChildId =
+          rawEvent.parentChildId === undefined
+            ? undefined
+            : this.redactIdentifier(rawEvent.parentChildId, disclosure, acc);
+        const safeParentEventId = this.redactIdentifier(rawEvent.parentEventId, disclosure, acc);
+
         const isTrackExpanded =
           disclosure.includeSubagentLogs ||
-          (ctx.expandedSubagentIds?.has(rawEvent.childId) ?? false);
+          (ctx.expandedSubagentIds?.has(rawEvent.childId) ?? false) ||
+          (ctx.expandedSubagentIds?.has(safeChildId) ?? false);
         const logsHidden = !isTrackExpanded;
         // Never expose subagent conversation transcripts under activity_only (Logs only).
         const transcript =
@@ -344,9 +372,9 @@ export class RedactionPipeline {
             ts: rawEvent.ts,
             kind: "subagent_summary",
             payload: {
-              parentEventId: rawEvent.parentEventId,
-              parentChildId: rawEvent.parentChildId,
-              childId: rawEvent.childId,
+              parentEventId: safeParentEventId,
+              parentChildId: safeParentChildId,
+              childId: safeChildId,
               title: this.redactText(rawEvent.title, disclosure, acc),
               status: rawEvent.status,
               touchedFiles: safeTouchedFiles,
@@ -440,6 +468,12 @@ export class RedactionPipeline {
           ...event,
           payload: {
             ...event.payload,
+            parentEventId: this.redactIdentifier(event.payload.parentEventId, disclosure, acc),
+            parentChildId:
+              event.payload.parentChildId === undefined
+                ? undefined
+                : this.redactIdentifier(event.payload.parentChildId, disclosure, acc),
+            childId: this.redactIdentifier(event.payload.childId, disclosure, acc),
             title: cleanStr(event.payload.title),
             touchedFiles: event.payload.touchedFiles.map(cleanStr),
             summary: clean(event.payload.summary),

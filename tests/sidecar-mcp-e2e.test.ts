@@ -625,9 +625,15 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
           if (!hasEventOrData) {
             continue;
           }
-          expect(frame).toBe(
-            `event: disclosure\ndata: ${JSON.stringify({ level, allowedGuestViews })}`,
-          );
+          expect(frame.startsWith("event: disclosure\ndata: ")).toBe(true);
+          const payload = JSON.parse(frame.slice("event: disclosure\ndata: ".length)) as {
+            level: DisclosureLevel;
+            disclosureRevision: number;
+            allowedGuestViews: GuestViewMode[];
+          };
+          expect(payload.level).toBe(level);
+          expect(payload.allowedGuestViews).toEqual(allowedGuestViews);
+          expect(typeof payload.disclosureRevision).toBe("number");
           return;
         }
       };
