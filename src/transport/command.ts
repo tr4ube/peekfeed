@@ -10,7 +10,10 @@ import {
   type StreamTransportAdapter,
   type TransportHandle,
 } from "./types.ts";
-import { redactTunnelDiagnosticOutput } from "./redact.ts";
+import {
+  redactTunnelStreamDiagnostics,
+  type TunnelDiagnosticStream,
+} from "./redact.ts";
 
 export { TunnelTerminationError };
 
@@ -25,6 +28,10 @@ function isValidGenericHttpsUrl(candidate: string): boolean {
   if (EMPTY_PORT_AUTHORITY_RE.test(candidate)) {
     return false;
   }
+  const rawAuthority = candidate.slice("https://".length).split(/[/?#\\]/, 1)[0] ?? "";
+  if (rawAuthority.includes("@")) {
+    return false;
+  }
   let parsed: URL;
   try {
     parsed = new URL(candidate);
@@ -32,6 +39,9 @@ function isValidGenericHttpsUrl(candidate: string): boolean {
     return false;
   }
   if (parsed.protocol !== "https:") {
+    return false;
+  }
+  if (parsed.username || parsed.password) {
     return false;
   }
   const host = parsed.hostname;
@@ -92,11 +102,13 @@ function signalToPosixExitCode(signal: NodeJS.Signals | null | undefined): numbe
 function formatEarlyExitMessage(
   code: number | null,
   signal: NodeJS.Signals | null,
-  logs: string,
+  diagnostics: {
+    stdout: TunnelDiagnosticStream;
+    stderr: TunnelDiagnosticStream;
+  },
   explicitExitCode?: number | null,
-  logsTruncated = false,
 ): string {
-  const redactedLogs = redactTunnelDiagnosticOutput(logs, { truncated: logsTruncated });
+  const redactedLogs = redactTunnelStreamDiagnostics(diagnostics);
   const outputSuffix = redactedLogs ? ` Output:\n${redactedLogs}` : "";
   if (signal) {
     const derivedCode = explicitExitCode ?? signalToPosixExitCode(signal);
@@ -2084,8 +2096,14 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
-      let logs = "";
-      let logsTruncated = false;
+      let stdoutLogs = "";
+      let stdoutLogsTruncated = false;
+      let stderrLogs = "";
+      let stderrLogsTruncated = false;
+      const getDiagnostics = () => ({
+        stdout: { text: stdoutLogs, truncated: stdoutLogsTruncated },
+        stderr: { text: stderrLogs, truncated: stderrLogsTruncated },
+      });
       let stdoutEnded = !childStdout;
       let stderrEnded = !childStderr;
       let pendingPosixEarlyExit: PosixSupervisorExitInfo | undefined;
@@ -2116,9 +2134,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             formatEarlyExitMessage(
               pendingPosixEarlyExit.code,
               pendingPosixEarlyExit.signal,
-              logs,
+              getDiagnostics(),
               pendingPosixEarlyExit.exitCode,
-              logsTruncated,
             ),
           ),
         );
@@ -2151,10 +2168,17 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           if (settled) return;
           if (text.length === 0 && !streamEnded) return;
           if (text.length > 0) {
-            if (logs.length + text.length > URL_SCAN_TAIL_CHARS) {
-              logsTruncated = true;
+            if (kind === "stdout") {
+              if (stdoutLogs.length + text.length > URL_SCAN_TAIL_CHARS) {
+                stdoutLogsTruncated = true;
+              }
+              stdoutLogs = (stdoutLogs + text).slice(-URL_SCAN_TAIL_CHARS);
+            } else {
+              if (stderrLogs.length + text.length > URL_SCAN_TAIL_CHARS) {
+                stderrLogsTruncated = true;
+              }
+              stderrLogs = (stderrLogs + text).slice(-URL_SCAN_TAIL_CHARS);
             }
-            logs = (logs + text).slice(-URL_SCAN_TAIL_CHARS);
           }
           // Scan the full incoming chunk concatenated with the retained boundary suffix
           // BEFORE trimming the retained tail buffer for the next chunk, so a complete URL
@@ -2210,15 +2234,14 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
               formatEarlyExitMessage(
                 pendingPosixEarlyExit.code,
                 pendingPosixEarlyExit.signal,
-                logs,
+                getDiagnostics(),
                 pendingPosixEarlyExit.exitCode,
-                logsTruncated,
               ),
             ),
           );
           return;
         }
-        finish(new Error(formatEarlyExitMessage(code, signal, logs, undefined, logsTruncated)));
+        finish(new Error(formatEarlyExitMessage(code, signal, getDiagnostics())));
       };
 
       const finish = (err: Error | null, url?: string) => {
@@ -2282,7 +2305,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const timer = setTimeout(() => {
-        const redactedLogs = redactTunnelDiagnosticOutput(logs, { truncated: logsTruncated });
+        const redactedLogs = redactTunnelStreamDiagnostics(getDiagnostics());
         const outputSuffix = redactedLogs ? ` Output:\n${redactedLogs}` : "";
         finish(new Error(`Timed out after ${timeoutMs}ms waiting for tunnel URL.${outputSuffix}`));
       }, timeoutMs);
@@ -2313,9 +2336,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
                       formatEarlyExitMessage(
                         pendingPosixEarlyExit.code,
                         pendingPosixEarlyExit.signal,
-                        logs,
+                        getDiagnostics(),
                         pendingPosixEarlyExit.exitCode,
-                        logsTruncated,
                       ),
                     ),
                   );

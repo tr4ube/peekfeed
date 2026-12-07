@@ -39,7 +39,8 @@ const UNQUOTED_AUTH_HEADER_RE = new RegExp(
   "gi",
 );
 
-const URL_TOKEN_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s"'`<>)\]}]+)/gi;
+const URL_TOKEN_RE =
+  /\b([a-z][a-z0-9+.-]*:\/\/)((?:[^\s"'`<>)\]}?#/]*@)?\[[0-9a-f:.]+(?:%[0-9a-z._~+-]+)?\][^\s"'`<>)\]}]*|[^\s"'`<>)\]}]+)/gi;
 
 const RELATIVE_URL_QUERY_RE = /(^|[\s"'(\[])(\/[^\s"'`<>?#]*)\?([^\s"'`<>#)\]}]+)/g;
 
@@ -48,7 +49,13 @@ const SENSITIVE_KV_PARAM_RE =
 
 const SHORT_BEARER_RE = /\b(Bearer\s+)(?!\[REDACTED:)([^\s"'`,;}\])<>]+)/gi;
 
-const CLI_USER_CRED_RE = /(\s(?:-u|--user)(?:=|\s+))([^\s"'`]+)/g;
+const CLI_USER_CRED_RE =
+  /((?:^|[\s;|&(])(?:-u|--user)(?:=|\s+))(?:"(?:\\.|[^"\\\r\n])*"?|'[^'\r\n]*'?|`[^`\r\n]*`?|\\"(?:\\\\.|[^"\\\r\n])*(?:\\")?|[^\s"'`]+)|((?:^|[\s;|&(])-u)(?:"(?:\\.|[^"\\\r\n])*"?|'[^'\r\n]*'?|`[^`\r\n]*`?)|((?:^|[\s;|&(])"(?:-u|--user)=)(?:\\.|[^"\\\r\n])*("?)|((?:^|[\s;|&(])'(?:-u|--user)=)[^'\r\n]*('?)/g;
+
+export interface TunnelDiagnosticStream {
+  text: string;
+  truncated?: boolean;
+}
 
 export interface RedactTunnelOutputOptions {
   /**
@@ -119,7 +126,32 @@ export function redactTunnelDiagnosticOutput(
   text = text.replace(RELATIVE_URL_QUERY_RE, "$1$2?[REDACTED:QUERY]");
   text = text.replace(SENSITIVE_KV_PARAM_RE, "$1[REDACTED:SECRET]");
   text = text.replace(SHORT_BEARER_RE, "$1[REDACTED:BEARER]");
-  text = text.replace(CLI_USER_CRED_RE, "$1[REDACTED:CREDENTIALS]");
+  text = text.replace(
+    CLI_USER_CRED_RE,
+    (
+      _full,
+      spacedPrefix: string | undefined,
+      attachedShortPrefix: string | undefined,
+      dqOuterPrefix: string | undefined,
+      dqClose: string | undefined,
+      sqOuterPrefix: string | undefined,
+      sqClose: string | undefined,
+    ) => {
+      if (spacedPrefix !== undefined) {
+        return `${spacedPrefix}[REDACTED:CREDENTIALS]`;
+      }
+      if (attachedShortPrefix !== undefined) {
+        return `${attachedShortPrefix}[REDACTED:CREDENTIALS]`;
+      }
+      if (dqOuterPrefix !== undefined) {
+        return `${dqOuterPrefix}[REDACTED:CREDENTIALS]${dqClose ?? ""}`;
+      }
+      if (sqOuterPrefix !== undefined) {
+        return `${sqOuterPrefix}[REDACTED:CREDENTIALS]${sqClose ?? ""}`;
+      }
+      return "[REDACTED:CREDENTIALS]";
+    },
+  );
 
   text = scrubSecretsAndPii(text, {
     redactPii: true,
@@ -128,4 +160,33 @@ export function redactTunnelDiagnosticOutput(
   }).text;
 
   return text.trim();
+}
+
+/**
+ * Redacts captured stdout and stderr diagnostic buffers independently (using each stream's
+ * own truncation state) so interleaved chunks across streams can never split a header or
+ * credential across another stream's output, then combines the sanitized results.
+ */
+export function redactTunnelStreamDiagnostics(streams: {
+  stdout?: TunnelDiagnosticStream;
+  stderr?: TunnelDiagnosticStream;
+}): string {
+  const parts: string[] = [];
+  const redactedStdout = streams.stdout?.text
+    ? redactTunnelDiagnosticOutput(streams.stdout.text, {
+        truncated: streams.stdout.truncated,
+      })
+    : "";
+  const redactedStderr = streams.stderr?.text
+    ? redactTunnelDiagnosticOutput(streams.stderr.text, {
+        truncated: streams.stderr.truncated,
+      })
+    : "";
+  if (redactedStdout) {
+    parts.push(redactedStdout);
+  }
+  if (redactedStderr) {
+    parts.push(redactedStderr);
+  }
+  return parts.join("\n");
 }

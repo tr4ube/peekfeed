@@ -3723,6 +3723,332 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }
   });
 
+  test("publishHostMetadataAsync and launcher replacement run Windows ACL checks asynchronously without blocking active share HTTP requests, cancellation, or identity rechecks", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "peekfeed-win-async-acl-"));
+    const prevSystemRoot = process.env.SystemRoot;
+    const prevWindir = process.env.WINDIR;
+    process.env.SystemRoot = "C:\\Windows";
+    const userSid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+    const otherUserSid = "S-1-5-21-3623811015-3361044348-30300820-1099";
+    const WIN_FULL = 0x001f01ff;
+    const WIN_READ = 0x001200a9;
+
+    const makePrivateSd = (isDir: boolean) => ({
+      ownerSid: userSid,
+      protected: true,
+      aces: [
+        {
+          sid: userSid,
+          type: "Allow" as const,
+          rights: WIN_FULL,
+          inherited: false,
+          inheritanceFlags: isDir ? 3 : 0,
+          propagationFlags: 0,
+        },
+      ],
+    });
+    const makeAncestorSd = () => ({
+      ownerSid: userSid,
+      protected: true,
+      aces: [
+        {
+          sid: userSid,
+          type: "Allow" as const,
+          rights: WIN_FULL,
+          inherited: false,
+          inheritanceFlags: 3,
+          propagationFlags: 0,
+        },
+        {
+          sid: otherUserSid,
+          type: "Allow" as const,
+          rights: WIN_READ,
+          inherited: false,
+          inheritanceFlags: 3,
+          propagationFlags: 0,
+        },
+      ],
+    });
+
+    let launcher: PeekfeedLauncherServer | undefined;
+    let releaseGate: (() => void) | undefined;
+    try {
+      // 1. Launcher replacement + stop cleanup: active Share A guest HTTP request & launcher API
+      //    complete promptly while Share B's async Windows ACL inspection is pending.
+      const launcherWs = resolve(dir, "win-launcher-ws");
+      mkdirSync(launcherWs, { mode: 0o700 });
+      const launcherHostMetaPath = resolve(launcherWs, ".peekfeed", "host.json");
+      const lockedPaths = new Set<string>();
+
+      let pauseArmed = false;
+      let aclEntered = Promise.resolve();
+      let notifyAclEntered: (() => void) | undefined;
+      let aclGate = Promise.resolve();
+
+      const armAclDelay = () => {
+        pauseArmed = true;
+        aclEntered = new Promise<void>((res) => {
+          notifyAclEntered = res;
+        });
+        aclGate = new Promise<void>((res) => {
+          releaseGate = res;
+        });
+      };
+
+      const asyncWinExec = async (
+        cmd: string,
+        args: readonly string[],
+        opts: { env?: NodeJS.ProcessEnv },
+      ): Promise<string> => {
+        const lowerCmd = cmd.toLowerCase();
+        if (lowerCmd.endsWith("\\whoami.exe")) {
+          return `"TESTHOST\\\\devuser","${userSid}"\r\n`;
+        }
+        if (lowerCmd.endsWith("\\icacls.exe")) {
+          const target = args[0] ?? "";
+          lockedPaths.add(target);
+          return "processed 1 files\r\n";
+        }
+        if (lowerCmd.endsWith("\\powershell.exe")) {
+          const target = opts.env?.PEEKFEED_ACL_PATH ?? "";
+          if (pauseArmed && target === launcherWs) {
+            pauseArmed = false;
+            notifyAclEntered?.();
+            await aclGate;
+          }
+          const isDir = existsSync(target) ? lstatSync(target).isDirectory() : true;
+          if (lockedPaths.has(target) || target.includes(".peekfeed")) {
+            return JSON.stringify(makePrivateSd(isDir));
+          }
+          return JSON.stringify(makeAncestorSd());
+        }
+        throw new Error(`Unexpected Windows command: ${cmd}`);
+      };
+
+      launcher = new PeekfeedLauncherServer({
+        workspaceDir: launcherWs,
+        discoverOptions: {
+          workspaceDir: launcherWs,
+          includeDefaultAgentDirs: false,
+        },
+        renderHtml: () => "<!doctype html><html><body>picker</body></html>",
+        consentConfigDir: resolve(dir, "launcher-win-consents"),
+        controlFilePath: resolve(dir, "launcher-win-control.json"),
+        hostMetaOptions: {
+          platformOverride: "win32",
+          windowsExecFileAsync: asyncWinExec,
+        },
+      });
+
+      const started = await launcher.start();
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(bootstrapRes.status).toBe(200);
+      const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+      const getHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Sec-Fetch-Site": "same-origin",
+      };
+      const postHeaders = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+      };
+
+      const startARes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "demo", title: "Synthetic Win Share A" },
+          level: "activity_only",
+          admissionMode: "auto",
+          online: false,
+        }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(startARes.status).toBe(200);
+      const shareA = (await startARes.json()) as ActiveShareSummary;
+      expect(existsSync(launcherHostMetaPath)).toBe(true);
+
+      // Arm delayed async Windows ACL verification and start Share B replacement.
+      armAclDelay();
+      let startBSettled = false;
+      const startBPromise = fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "demo", title: "Synthetic Win Share B" },
+          level: "activity_only",
+          admissionMode: "auto",
+          online: false,
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).then((response) => {
+        startBSettled = true;
+        return response;
+      });
+
+      let shareBId = "";
+      try {
+        await aclEntered;
+        expect(startBSettled).toBe(false);
+
+        const reqStartedAt = Date.now();
+        const [sessionsRes, shareAInfoRes] = await Promise.all([
+          fetch(`${started.localUrl}/api/launcher/sessions`, {
+            headers: getHeaders,
+            signal: AbortSignal.timeout(500),
+          }),
+          fetch(`${shareA.localUrl}/api/info`, {
+            signal: AbortSignal.timeout(500),
+          }),
+        ]);
+        expect(sessionsRes.status).toBe(200);
+        expect(shareAInfoRes.status).toBe(200);
+        expect(Date.now() - reqStartedAt).toBeLessThan(350);
+        expect(startBSettled).toBe(false);
+
+        releaseGate?.();
+        const startBRes = await startBPromise;
+        expect(startBRes.status).toBe(200);
+        const shareB = (await startBRes.json()) as ActiveShareSummary;
+        shareBId = shareB.shareId;
+        expect(shareB.shareId).not.toBe(shareA.shareId);
+        expect(JSON.parse(readFileSync(launcherHostMetaPath, "utf8")).shareUrl).toBe(
+          shareB.shareUrl,
+        );
+      } finally {
+        releaseGate?.();
+        await startBPromise.catch(() => undefined);
+      }
+
+      // Stop cleanup must also keep the event loop responsive while Windows ACL verification awaits.
+      armAclDelay();
+      let stopSettled = false;
+      const stopPromise = fetch(
+        `${started.localUrl}/api/host/shares/${encodeURIComponent(shareBId)}/stop`,
+        {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({}),
+          signal: AbortSignal.timeout(4000),
+        },
+      ).then((response) => {
+        stopSettled = true;
+        return response;
+      });
+      try {
+        await aclEntered;
+        expect(stopSettled).toBe(false);
+        const stopCheckStarted = Date.now();
+        const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: getHeaders,
+          signal: AbortSignal.timeout(500),
+        });
+        expect(sessionsRes.status).toBe(200);
+        expect(Date.now() - stopCheckStarted).toBeLessThan(350);
+        expect(stopSettled).toBe(false);
+
+        releaseGate?.();
+        const stopRes = await stopPromise;
+        expect(stopRes.status).toBe(200);
+        expect(existsSync(launcherHostMetaPath)).toBe(false);
+      } finally {
+        releaseGate?.();
+        await stopPromise.catch(() => undefined);
+      }
+
+      // 2. Post-await identity recheck: swapping `.peekfeed` while async Windows ACL verification
+      //    is pending must fail closed and never publish host.json.
+      const wsSwap = resolve(dir, "win-swap-ws");
+      const peekfeedSwap = resolve(wsSwap, ".peekfeed");
+      mkdirSync(peekfeedSwap, { recursive: true, mode: 0o700 });
+      const swapReplacement = resolve(dir, "win-swap-replacement");
+      mkdirSync(swapReplacement, { mode: 0o700 });
+      let swapped = false;
+
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-win-swap", 46901), wsSwap, {
+          platformOverride: "win32",
+          verifyWindowsTrustedAncestorAsync: async () => {
+            await new Promise((r) => setTimeout(r, 5));
+          },
+          enforceWindowsPrivateAclAsync: async () => {},
+          verifyWindowsPrivateAclAsync: async (targetPath) => {
+            await new Promise((r) => setTimeout(r, 5));
+            if (!swapped && targetPath === peekfeedSwap) {
+              swapped = true;
+              rmSync(peekfeedSwap, { recursive: true, force: true });
+              renameSync(swapReplacement, peekfeedSwap);
+            }
+          },
+        }),
+      ).rejects.toThrow(/identity changed during Windows ACL verification/i);
+      expect(existsSync(resolve(peekfeedSwap, "host.json"))).toBe(false);
+
+      // 3. Cancellation while async Windows ACL check is pending aborts cleanly before staging/rename.
+      const wsCancel = resolve(dir, "win-cancel-ws");
+      mkdirSync(wsCancel, { mode: 0o700 });
+      const controller = new AbortController();
+      let cancelEntered!: () => void;
+      const cancelEnteredPromise = new Promise<void>((res) => {
+        cancelEntered = res;
+      });
+      let releaseCancelGate!: () => void;
+      const cancelGate = new Promise<void>((res) => {
+        releaseCancelGate = res;
+      });
+      let pausedCancel = false;
+      const cancelPublish = publishHostMetadataAsync(
+        sampleMeta("dummy-token-win-cancel", 46902),
+        wsCancel,
+        {
+          platformOverride: "win32",
+          signal: controller.signal,
+          verifyWindowsTrustedAncestorAsync: async (ancestorPath) => {
+            if (!pausedCancel && ancestorPath === wsCancel) {
+              pausedCancel = true;
+              cancelEntered();
+              await cancelGate;
+            }
+          },
+          enforceWindowsPrivateAclAsync: async () => {},
+          verifyWindowsPrivateAclAsync: async () => {},
+        },
+      );
+      await cancelEnteredPromise;
+      controller.abort();
+      releaseCancelGate();
+      await expect(cancelPublish).rejects.toThrow(/aborted/i);
+      expect(existsSync(resolve(wsCancel, ".peekfeed", "host.json"))).toBe(false);
+    } finally {
+      releaseGate?.();
+      await launcher?.close();
+      if (prevSystemRoot === undefined) {
+        delete process.env.SystemRoot;
+      } else {
+        process.env.SystemRoot = prevSystemRoot;
+      }
+      if (prevWindir === undefined) {
+        delete process.env.WINDIR;
+      } else {
+        process.env.WINDIR = prevWindir;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("root-owned sticky ancestors (e.g. /tmp) still undergo Darwin extended ACL validation and reject unsafe grants like writesecurity", async () => {
     if (process.platform === "win32" || typeof process.getuid !== "function") {
       return;

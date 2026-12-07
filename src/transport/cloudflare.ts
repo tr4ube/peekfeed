@@ -19,6 +19,7 @@ import {
   type Stats,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   createWindowsUserSidResolver,
   enforceWindowsPrivateAcl,
@@ -31,7 +32,7 @@ import {
   type StreamTransportAdapter,
   type TransportHandle,
 } from "./types.ts";
-import { redactTunnelDiagnosticOutput } from "./redact.ts";
+import { redactTunnelStreamDiagnostics } from "./redact.ts";
 
 export { TunnelTerminationError };
 
@@ -2230,10 +2231,74 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     };
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
 
+    const URL_SCAN_TAIL_CHARS = 4000;
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
-      let capturedLogs = "";
-      let capturedLogsTruncated = false;
+      let stdoutLogs = "";
+      let stdoutLogsTruncated = false;
+      let stderrLogs = "";
+      let stderrLogsTruncated = false;
+      const getDiagnostics = () => ({
+        stdout: { text: stdoutLogs, truncated: stdoutLogsTruncated },
+        stderr: { text: stderrLogs, truncated: stderrLogsTruncated },
+      });
+
+      interface StreamScanner {
+        onData: (chunk: Buffer | string) => void;
+        onEnd: () => void;
+        clear: () => void;
+      }
+
+      const scanners: StreamScanner[] = [];
+
+      const createStreamScanner = (kind: "stdout" | "stderr"): StreamScanner => {
+        const decoder = new StringDecoder("utf8");
+        let streamTail = "";
+        let ended = false;
+
+        const appendText = (text: string) => {
+          if (settled || text.length === 0) return;
+          if (kind === "stdout") {
+            if (stdoutLogs.length + text.length > URL_SCAN_TAIL_CHARS) {
+              stdoutLogsTruncated = true;
+            }
+            stdoutLogs = (stdoutLogs + text).slice(-URL_SCAN_TAIL_CHARS);
+          } else {
+            if (stderrLogs.length + text.length > URL_SCAN_TAIL_CHARS) {
+              stderrLogsTruncated = true;
+            }
+            stderrLogs = (stderrLogs + text).slice(-URL_SCAN_TAIL_CHARS);
+          }
+          const scanWindow = streamTail + text;
+          const found = extractTryCloudflareUrl(scanWindow);
+          if (found) {
+            streamTail = "";
+            finish(null, found);
+            return;
+          }
+          streamTail = scanWindow.slice(-URL_SCAN_TAIL_CHARS);
+        };
+
+        const scanner: StreamScanner = {
+          onData(chunk: Buffer | string) {
+            const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+            appendText(text);
+          },
+          onEnd() {
+            if (ended) return;
+            ended = true;
+            appendText(decoder.end());
+          },
+          clear() {
+            streamTail = "";
+          },
+        };
+        scanners.push(scanner);
+        return scanner;
+      };
+
+      const stdoutScanner = child.stdout ? createStreamScanner("stdout") : undefined;
+      const stderrScanner = child.stderr ? createStreamScanner("stderr") : undefined;
 
       const onAbort = () => {
         finish(new Error("Cloudflare tunnel startup aborted"));
@@ -2243,9 +2308,20 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        for (const scanner of scanners) {
+          scanner.clear();
+        }
         params.signal?.removeEventListener("abort", onAbort);
-        child.stdout?.off("data", onChunk);
-        child.stderr?.off("data", onChunk);
+        if (stdoutScanner) {
+          child.stdout?.off("data", stdoutScanner.onData);
+          child.stdout?.off("end", stdoutScanner.onEnd);
+          child.stdout?.off("close", stdoutScanner.onEnd);
+        }
+        if (stderrScanner) {
+          child.stderr?.off("data", stderrScanner.onData);
+          child.stderr?.off("end", stderrScanner.onEnd);
+          child.stderr?.off("close", stderrScanner.onEnd);
+        }
         if (err) {
           // Await child termination BEFORE rejecting so callers (e.g. SIGTERM shutdown)
           // never exit while the spawned tunnel process is still running.
@@ -2276,22 +2352,8 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         }
       };
 
-      const onChunk = (chunk: Buffer | string) => {
-        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        if (capturedLogs.length + text.length > 4000) {
-          capturedLogsTruncated = true;
-        }
-        capturedLogs = (capturedLogs + text).slice(-4000);
-        const found = extractTryCloudflareUrl(text) ?? extractTryCloudflareUrl(capturedLogs);
-        if (found) {
-          finish(null, found);
-        }
-      };
-
       const timer = setTimeout(() => {
-        const redactedLogs = redactTunnelDiagnosticOutput(capturedLogs, {
-          truncated: capturedLogsTruncated,
-        });
+        const redactedLogs = redactTunnelStreamDiagnostics(getDiagnostics());
         const outputSuffix = redactedLogs ? ` Output:\n${redactedLogs}` : "";
         finish(
           new Error(
@@ -2300,15 +2362,21 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         );
       }, timeoutMs);
 
-      child.stdout?.on("data", onChunk);
-      child.stderr?.on("data", onChunk);
+      if (stdoutScanner && child.stdout) {
+        child.stdout.on("data", stdoutScanner.onData);
+        child.stdout.once("end", stdoutScanner.onEnd);
+        child.stdout.once("close", stdoutScanner.onEnd);
+      }
+      if (stderrScanner && child.stderr) {
+        child.stderr.on("data", stderrScanner.onData);
+        child.stderr.once("end", stderrScanner.onEnd);
+        child.stderr.once("close", stderrScanner.onEnd);
+      }
       child.once("error", (err) => {
         finish(new Error(`Failed to launch cloudflared: ${err.message}`));
       });
       child.once("exit", (code, signal) => {
-        const redactedLogs = redactTunnelDiagnosticOutput(capturedLogs, {
-          truncated: capturedLogsTruncated,
-        });
+        const redactedLogs = redactTunnelStreamDiagnostics(getDiagnostics());
         const outputSuffix = redactedLogs ? ` Output:\n${redactedLogs}` : "";
         finish(
           new Error(

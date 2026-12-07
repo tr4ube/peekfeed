@@ -2772,4 +2772,320 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
     expect(jsonAndRel).not.toContain("shorttok");
     expect(jsonAndRel).toContain("GET /upload?[REDACTED:QUERY] HTTP/1.1");
   });
+
+  test("extractGenericHttpsUrl and CommandTunnelAdapter reject credentialed proxy URLs and keep scanning for real tunnel URL", async () => {
+    // 1. Direct unit checks: reject user:pass@, user@, :pass@, @, and :@ in authority, keep scanning
+    expect(
+      extractGenericHttpsUrl(
+        "proxy: https://build:dummy-pass@proxy.example.test:8443/connect\nready: https://tunnel-live.example.test:8443/view\n",
+        false,
+      ),
+    ).toBe("https://tunnel-live.example.test:8443/view");
+
+    expect(
+      extractGenericHttpsUrl(
+        [
+          "https://tokenonly@proxy.example.test",
+          "https://:dummy-pass@proxy.example.test",
+          "https://@proxy.example.test",
+          "https://:@proxy.example.test",
+          "https://real-share.example.test/@room",
+        ].join("\n") + "\n",
+        false,
+      ),
+    ).toBe("https://real-share.example.test/@room");
+
+    expect(
+      extractGenericHttpsUrl("https://build:dummy-pass@proxy.example.test:8443", true),
+    ).toBeUndefined();
+
+    // 2. End-to-end CommandTunnelAdapter: credentialed proxy line precedes valid tunnel URL
+    const fake = createFakeChild();
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2_000,
+      termGraceMs: 20,
+      killWaitMs: 20,
+      isWindows: false,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write(
+            "dialing via https://build:dummy-pass@proxy.example.test:8443/connect\n",
+          );
+          fake.stdout.write("public url: https://share-ok.example.test\n");
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "reject-proxy-creds" });
+    try {
+      expect(handle.publicUrl).toBe("https://share-ok.example.test");
+      expect(handle.publicUrl).not.toContain("dummy-pass");
+      expect(handle.publicUrl).not.toContain("proxy.example.test");
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("interleaved stdout and stderr never bypass credential redaction or splice URLs across streams", async () => {
+    const dummyCookie = "sid=dummy-cookie-9988";
+
+    // 1. CommandTunnelAdapter early exit with interleaved stderr/stdout chunks
+    {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        isWindows: false,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            stderr.write("Cookie: ");
+            stdout.write("waiting\n");
+            stderr.write(`${dummyCookie}\n`);
+            exitCode = 1;
+            proc.emit("exit", 1, null);
+          }, 10);
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "interleaved-cmd-exit" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).not.toContain(dummyCookie);
+      expect(msg).toContain("waiting");
+      expect(msg).toContain("Cookie: [REDACTED:AUTH]");
+    }
+
+    // 2. CloudflareTunnelAdapter early exit with interleaved stderr/stdout chunks
+    {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/usr/bin/cloudflared",
+        startupTimeoutMs: 2_000,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            stderr.write("Cookie: ");
+            stdout.write("waiting\n");
+            stderr.write(`${dummyCookie}\n`);
+            exitCode = 1;
+            proc.emit("exit", 1, null);
+          }, 10);
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "interleaved-cf-exit" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).not.toContain(dummyCookie);
+      expect(msg).toContain("waiting");
+      expect(msg).toContain("Cookie: [REDACTED:AUTH]");
+    }
+
+    // 3. CloudflareTunnelAdapter detects split URL on one stream despite interleaved output on the other
+    {
+      const fake = createFakeChild();
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/usr/bin/cloudflared",
+        startupTimeoutMs: 2_000,
+        termGraceMs: 20,
+        killWaitMs: 20,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            fake.stderr.write("https://interleaved-");
+            fake.stdout.write("waiting\n");
+            fake.stderr.write("ok.trycloudflare.com\n");
+          }, 10);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: "interleaved-cf-url-ok" });
+      try {
+        expect(handle.publicUrl).toBe("https://interleaved-ok.trycloudflare.com");
+      } finally {
+        await handle.close();
+      }
+    }
+
+    // 4. CloudflareTunnelAdapter never splices a URL split across stdout and stderr
+    {
+      const fake = createFakeChild();
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/usr/bin/cloudflared",
+        startupTimeoutMs: 80,
+        termGraceMs: 20,
+        killWaitMs: 20,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            fake.stdout.write("https://cross-stream-");
+            fake.stderr.write("splice.trycloudflare.com\n");
+          }, 10);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "interleaved-cf-no-splice" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain(
+        "Timed out after 80ms waiting for Cloudflare Quick Tunnel URL",
+      );
+    }
+
+    // 5. Independent per-stream truncation: flooding stdout does not lose intact single-line stderr redaction
+    {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        isWindows: false,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            stdout.write(`partial_secret_prefix_${"x".repeat(4200)}\nstdout_alive\n`);
+            stderr.write(`stderr_notice Cookie: ${dummyCookie}`);
+            exitCode = 1;
+            proc.emit("exit", 1, null);
+          }, 10);
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "per-stream-truncation" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).not.toContain("partial_secret_prefix");
+      expect(msg).not.toContain(dummyCookie);
+      expect(msg).toContain("stdout_alive");
+      expect(msg).toContain("stderr_notice Cookie: [REDACTED:AUTH]");
+    }
+  });
+
+  test("redactTunnelDiagnosticOutput scrubs IPv6 URL queries, fragments, and userinfo", () => {
+    const ipv6Input = [
+      "GET http://[::1]/api?code=dummycode#dummyfragment HTTP/1.1",
+      "upstream https://[2001:db8::1]:8443/path?view=abc#frag",
+      "proxy https://build:dummy-pass@[2001:db8::1]:8443/connect?code=xyz#secfrag",
+      "wrapped [http://[::1]/api?code=dummycode#dummyfragment]",
+    ].join("\n");
+
+    const redacted = redactTunnelDiagnosticOutput(ipv6Input);
+    expect(redacted).not.toContain("dummycode");
+    expect(redacted).not.toContain("dummyfragment");
+    expect(redacted).not.toContain("view=abc");
+    expect(redacted).not.toContain("#frag");
+    expect(redacted).not.toContain("dummy-pass");
+    expect(redacted).not.toContain("code=xyz");
+    expect(redacted).not.toContain("secfrag");
+
+    expect(redacted).toContain("GET http://[::1]/api?[REDACTED:QUERY]#[REDACTED:FRAGMENT] HTTP/1.1");
+    expect(redacted).toContain(
+      "upstream https://[2001:db8::1]:8443/path?[REDACTED:QUERY]#[REDACTED:FRAGMENT]",
+    );
+    expect(redacted).toContain(
+      "proxy https://[REDACTED:CREDENTIALS]@[2001:db8::1]:8443/connect?[REDACTED:QUERY]#[REDACTED:FRAGMENT]",
+    );
+    expect(redacted).toContain(
+      "wrapped [http://[::1]/api?[REDACTED:QUERY]#[REDACTED:FRAGMENT]]",
+    );
+  });
+
+  test("redactTunnelDiagnosticOutput scrubs single-quoted, double-quoted, and = forms of -u/--user", () => {
+    const cliInput = [
+      "curl --user 'build:dummy-pass-sq' https://example.test/a",
+      'curl --user "build:dummy-pass-dq" https://example.test/b',
+      'curl --user "build:dummy \\"escaped\\" pass" https://example.test/c',
+      "curl --user='build:dummy-eq-sq' https://example.test/d",
+      'curl --user="build:dummy-eq-dq" https://example.test/e',
+      "curl --user=build:dummy-eq-plain https://example.test/f",
+      "curl -u 'build:short-sq' https://example.test/g",
+      'curl -u "build:short-dq" https://example.test/h',
+      "curl -u='build:short-eq-sq' https://example.test/i",
+      'curl -u="build:short-eq-dq" https://example.test/j',
+      "curl -u=build:short-eq-plain https://example.test/k",
+      'curl "--user=build:outer dq pass" https://example.test/l',
+      "curl '--user=build:outer sq pass' https://example.test/m",
+    ].join("\n");
+
+    const redacted = redactTunnelDiagnosticOutput(cliInput);
+    for (const secret of [
+      "dummy-pass-sq",
+      "dummy-pass-dq",
+      "escaped",
+      "dummy-eq-sq",
+      "dummy-eq-dq",
+      "dummy-eq-plain",
+      "short-sq",
+      "short-dq",
+      "short-eq-sq",
+      "short-eq-dq",
+      "short-eq-plain",
+      "outer dq pass",
+      "outer sq pass",
+    ]) {
+      expect(redacted).not.toContain(secret);
+    }
+
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/a");
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/b");
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/c");
+    expect(redacted).toContain("curl --user=[REDACTED:CREDENTIALS] https://example.test/d");
+    expect(redacted).toContain("curl --user=[REDACTED:CREDENTIALS] https://example.test/e");
+    expect(redacted).toContain("curl --user=[REDACTED:CREDENTIALS] https://example.test/f");
+    expect(redacted).toContain("curl -u [REDACTED:CREDENTIALS] https://example.test/g");
+    expect(redacted).toContain("curl -u [REDACTED:CREDENTIALS] https://example.test/h");
+    expect(redacted).toContain("curl -u=[REDACTED:CREDENTIALS] https://example.test/i");
+    expect(redacted).toContain("curl -u=[REDACTED:CREDENTIALS] https://example.test/j");
+    expect(redacted).toContain("curl -u=[REDACTED:CREDENTIALS] https://example.test/k");
+    expect(redacted).toContain('curl "--user=[REDACTED:CREDENTIALS]" https://example.test/l');
+    expect(redacted).toContain("curl '--user=[REDACTED:CREDENTIALS]' https://example.test/m");
+  });
 });
