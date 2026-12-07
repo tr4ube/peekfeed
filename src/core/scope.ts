@@ -1,6 +1,41 @@
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { RawAgentEvent, StreamScope } from "./model.ts";
 
 export const MAX_ATTACHMENTS_PER_EVENT = 16;
+
+export function isWithin(root: string, path: string): boolean {
+  const remainder = relative(root, path);
+  return remainder !== ".." && !remainder.startsWith(`..${sep}`) && !isAbsolute(remainder);
+}
+
+export function joinPreservingSegments(base: string, rel: string): string {
+  const endsWithSep = base.endsWith(sep) || (sep !== "/" && base.endsWith("/"));
+  return endsWithSep ? `${base}${rel}` : `${base}${sep}${rel}`;
+}
+
+/** Resolve a prospective or deleted path without hiding dangling symlinks or inaccessible ancestors. */
+export function canonicalizePath(path: string): string {
+  const missingParts: string[] = [];
+  let ancestor = path;
+  while (true) {
+    try {
+      const canonical = realpathSync.native(ancestor);
+      return join(canonical, ...missingParts.reverse());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const parent = dirname(ancestor);
+      const name = basename(ancestor);
+      if (parent === ancestor || name === ".." || lstatSync(ancestor, { throwIfNoEntry: false })) {
+        throw error;
+      }
+      if (name !== ".") {
+        missingParts.push(name);
+      }
+      ancestor = parent;
+    }
+  }
+}
 
 export interface ScopeEvaluation {
   allowed: boolean;
@@ -202,26 +237,135 @@ export function resolvePathForMatch(input: string, relativeTo?: string): string 
   return anchored ? formatResolvedPath(anchored) : null;
 }
 
+function isLocalAbsolutePath(resolved: ResolvedPath): boolean {
+  if (resolved.root === "") {
+    return false;
+  }
+  return sep === "/" ? resolved.flavor === "posix" : resolved.flavor === "win32";
+}
+
+function resolveExistingBaseDir(
+  rawBaseDir: string,
+  resolvedBaseDir: string,
+): { status: "exists"; canonical: string } | { status: "missing" } | { status: "error" } {
+  const tryOne = (
+    candidate: string,
+  ): { status: "exists"; canonical: string } | { status: "missing" } | { status: "error" } => {
+    try {
+      return { status: "exists", canonical: realpathSync.native(candidate) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        return { status: "error" };
+      }
+      try {
+        // Walk up missing segments to ensure neither the filter root nor any ancestor is a dangling symlink.
+        let ancestor = candidate;
+        while (true) {
+          const stat = lstatSync(ancestor, { throwIfNoEntry: false });
+          if (stat) {
+            if (stat.isSymbolicLink()) {
+              return { status: "error" };
+            }
+            break;
+          }
+          const parent = dirname(ancestor);
+          if (parent === ancestor) {
+            break;
+          }
+          ancestor = parent;
+        }
+      } catch {
+        return { status: "error" };
+      }
+      return { status: "missing" };
+    }
+  };
+
+  const first = tryOne(rawBaseDir);
+  if (first.status !== "missing" || resolvedBaseDir === rawBaseDir) {
+    return first;
+  }
+  return tryOne(resolvedBaseDir);
+}
+
 /**
- * Segment-wise containment check after resolving dot segments on both sides.
+ * Segment-wise containment check after resolving dot segments on both sides, plus canonical
+ * on-disk symlink containment whenever `baseDir` is an existing local filesystem path.
  *
  * A relative `targetPath` is only compared against an absolute `baseDir` when `relativeTo`
  * (an absolute base such as the event's own repo root) is supplied; otherwise it fails closed.
- * Two relative paths are compared directly (both already rejected if they escape depth 0).
+ * When `baseDir` is relative and `relativeTo` is also a relative anchor, `targetPath` is
+ * resolved against `relativeTo` before checking containment.
  */
 export function isPathWithin(targetPath: string, baseDir: string, relativeTo?: string): boolean {
   const base = parseAndResolvePath(baseDir);
   if (!base) {
     return false;
   }
-  const target = base.root === "" ? parseAndResolvePath(targetPath) : resolveAnchored(targetPath, relativeTo);
+  let target: ResolvedPath | null;
+  if (base.root === "") {
+    if (relativeTo === undefined) {
+      target = parseAndResolvePath(targetPath);
+    } else {
+      const parsedAbs = parseAndResolvePath(targetPath, "posix");
+      if (parsedAbs && parsedAbs.root !== "") {
+        return false;
+      }
+      const anchor = parseAndResolvePath(relativeTo);
+      if (!anchor || anchor.root !== "") {
+        return false;
+      }
+      const relTarget = parseAndResolvePath(targetPath, anchor.flavor);
+      if (!relTarget || relTarget.root !== "") {
+        return false;
+      }
+      target = {
+        root: "",
+        segments: [...anchor.segments, ...relTarget.segments],
+        flavor: anchor.flavor,
+      };
+    }
+  } else {
+    target = resolveAnchored(targetPath, relativeTo);
+  }
   if (!target) {
     return false;
   }
   if (target.root !== base.root || target.segments.length < base.segments.length) {
     return false;
   }
-  return base.segments.every((segment, idx) => target.segments[idx] === segment);
+  if (!base.segments.every((segment, idx) => target.segments[idx] === segment)) {
+    return false;
+  }
+
+  // When baseDir exists on the local filesystem, also verify that symlink resolution keeps
+  // targetPath inside the canonical baseDir (preventing in-workspace cross-project symlink escapes).
+  if (isLocalAbsolutePath(base)) {
+    const baseCheck = resolveExistingBaseDir(baseDir, formatResolvedPath(base));
+    if (baseCheck.status === "error") {
+      return false;
+    }
+    if (baseCheck.status === "exists") {
+      const rawTargetFs = isAbsolute(targetPath)
+        ? targetPath
+        : relativeTo !== undefined
+          ? joinPreservingSegments(relativeTo, targetPath)
+          : null;
+      if (!rawTargetFs) {
+        return false;
+      }
+      try {
+        const canonicalTarget = canonicalizePath(rawTargetFs);
+        if (!isWithin(baseCheck.canonical, canonicalTarget)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 /**

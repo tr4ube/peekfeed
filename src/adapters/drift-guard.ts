@@ -1,7 +1,13 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, sep } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
-import { MAX_ATTACHMENTS_PER_EVENT } from "../core/scope.ts";
+import {
+  canonicalizePath,
+  isWithin,
+  joinPreservingSegments,
+  MAX_ATTACHMENTS_PER_EVENT,
+} from "../core/scope.ts";
+
+export { canonicalizePath, isWithin };
 
 export type DriftCheckResult =
   | { allowed: true }
@@ -12,31 +18,6 @@ export const OVERFLOW_OFFENDING_PATH = "(observed paths overflow)";
 
 /** Placeholder offending path reported when a message's attachment list exceeds the bound. */
 export const ATTACHMENTS_OVERFLOW_OFFENDING_PATH = "(attachments overflow)";
-
-export function isWithin(root: string, path: string): boolean {
-  const remainder = relative(root, path);
-  return remainder !== ".." && !remainder.startsWith(`..${sep}`) && !isAbsolute(remainder);
-}
-
-/** Resolve a prospective or deleted path without hiding dangling symlinks or inaccessible ancestors. */
-export function canonicalizePath(path: string): string {
-  const missingParts: string[] = [];
-  let ancestor = path;
-  while (true) {
-    try {
-      const canonical = realpathSync.native(ancestor);
-      return join(canonical, ...missingParts.reverse());
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      const parent = dirname(ancestor);
-      const name = basename(ancestor);
-      if (parent === ancestor || name === ".." || name === "." ||
-          lstatSync(ancestor, { throwIfNoEntry: false })) throw error;
-      missingParts.push(name);
-      ancestor = parent;
-    }
-  }
-}
 
 function escapesRelativeRoot(path: string): boolean {
   let depth = 0;
@@ -71,11 +52,6 @@ function driftResult(offendingPath: unknown): DriftCheckResult {
     reason: "workspace_drift",
     offendingPath: describeInvalidPath(offendingPath),
   };
-}
-
-function joinPreservingSegments(base: string, rel: string): string {
-  const endsWithSep = base.endsWith(sep) || (sep !== "/" && base.endsWith("/"));
-  return endsWithSep ? `${base}${rel}` : `${base}${sep}${rel}`;
 }
 
 function resolveContainedPath(

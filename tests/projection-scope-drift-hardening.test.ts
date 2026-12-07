@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import {
   ATTACHMENTS_OVERFLOW_OFFENDING_PATH,
@@ -8,6 +9,7 @@ import {
 import { parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
   DEFAULT_DISCLOSURE_CONFIG,
+  type ProjectedAttachment,
   type RawAgentEvent,
   type RawAttachment,
   type RawMessageEvent,
@@ -15,10 +17,12 @@ import {
 } from "../src/core/model.ts";
 import {
   evaluateScope,
+  isPathWithin,
   MAX_ATTACHMENTS_PER_EVENT,
   sliceEventsForScope,
 } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
+import { PathSourceBlocklist } from "../src/security/blocklist.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 
 const tempDirs: string[] = [];
@@ -216,7 +220,7 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
     }
   });
 
-  test("handles malformed non-string toolName, speaker.id, and text fields from parseGenericEventLine without throwing", () => {
+  test("handles malformed non-string toolName, speaker.id, and text fields from parseGenericEventLine without throwing, and fails closed on malformed commands", () => {
     const rawLines = [
       JSON.stringify({
         id: "bad-tool",
@@ -224,11 +228,28 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
         kind: "tool_call",
         toolName: 123,
         summary: 456,
-        command: 789,
         diffSummary: false,
         diffPatch: { bad: true },
         rawStdout: 101,
         rawFileContent: 202,
+      }),
+      JSON.stringify({
+        id: "bad-tool-argv-cmd",
+        ts: 400.5,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Read secrets via array command",
+        command: ["cat", ".env"],
+        rawStdout: "SHOULD_NEVER_EMIT_OUTPUT",
+      }),
+      JSON.stringify({
+        id: "bad-tool-numeric-cmd",
+        ts: 400.6,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Numeric command must fail closed",
+        command: 789,
+        rawStdout: "SHOULD_NEVER_EMIT_NUMERIC",
       }),
       JSON.stringify({
         id: "bad-speaker-id",
@@ -305,7 +326,20 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
     expect(projectedTool.event.payload.rawStdout).toBeUndefined();
     expect(projectedTool.event.payload.rawFileContent).toBeUndefined();
 
-    const projectedSpeakerId = pipeline.project(parsedEvents[1]!, 2, rawDisclosure);
+    // Malformed non-string defined commands (e.g. command: ["cat", ".env"] or 789) MUST fail closed
+    // so neither summary nor rawStdout leaks.
+    const blocklist = new PathSourceBlocklist();
+    for (const badCmdEvent of [parsedEvents[1]!, parsedEvents[2]!]) {
+      expect(blocklist.checkEvent(badCmdEvent)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(badCmdEvent, 1, rawDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+    expect(blocklist.containsBlockedPathReference(["cat", ".env"] as unknown as string)).toBe(true);
+    expect(blocklist.containsBlockedPathReference(null as unknown as string)).toBe(true);
+
+    const projectedSpeakerId = pipeline.project(parsedEvents[3]!, 2, rawDisclosure);
     expect(projectedSpeakerId.status).toBe("emitted");
     if (projectedSpeakerId.status !== "emitted" || projectedSpeakerId.event.kind !== "chat") {
       throw new Error("Expected chat event");
@@ -317,7 +351,7 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
     });
     expect(projectedSpeakerId.event.payload.text).toBe("Still readable");
 
-    const projectedBadSpeaker = pipeline.project(parsedEvents[2]!, 3, rawDisclosure);
+    const projectedBadSpeaker = pipeline.project(parsedEvents[4]!, 3, rawDisclosure);
     expect(projectedBadSpeaker.status).toBe("emitted");
     if (projectedBadSpeaker.status !== "emitted" || projectedBadSpeaker.event.kind !== "chat") {
       throw new Error("Expected chat event");
@@ -330,16 +364,19 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
     expect(projectedBadSpeaker.event.payload.text).toBe("");
     expect(projectedBadSpeaker.event.payload.attachments).toHaveLength(1);
     expect(projectedBadSpeaker.event.payload.attachments![0]!.name).toBe("good.png");
+    expect(projectedBadSpeaker.event.payload.attachments![0]!.mimeType).toBe("application/octet-stream");
     expect(projectedBadSpeaker.event.payload.attachments![0]!.summary).toBe("clean alt");
 
-    // SharedStreamSession ingestion must process the whole batch without aborting before valid records.
+    // SharedStreamSession ingestion must block malformed-command events while processing subsequent valid records.
     const session = new SharedStreamSession({
       publisher: { kind: "custom", sessionId: "generic-history" },
       scope: { kind: "session", cutoff: { mode: "all" } },
       disclosure: rawDisclosure,
     });
     const results = parsedEvents.map((ev) => session.ingest(ev));
-    expect(results.every((r) => r.status === "emitted")).toBe(true);
+    expect(results[1]).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(results[2]).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(results.at(-1)?.status).toBe("emitted");
 
     const emitted = session.getHostPreviewEvents();
     expect(emitted.map((e) => e.id)).toEqual([
@@ -1050,16 +1087,16 @@ describe("verifyEventWorkspaceContainment hardening", () => {
       attachments: [{ id: "a1", name: "att.png", mimeType: "image/png", kind: "image", sourcePath }],
     });
 
-    // Lexical scope check alone allows "escape/secret.png" under the nested repo...
+    // Both scope evaluation (canonical containment) and drift-guard catch the outward symlink under subRepo.
     expect(
       evaluateScope(makeSubMsg("escape/secret.png", subRepo), {
         kind: "project",
         cutoff: { mode: "all" },
         filter: { repoPath: workspace },
       }),
-    ).toEqual({ allowed: true });
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
 
-    // ...so drift-guard MUST resolve against event.context.repoPath and catch the outward symlink.
+    // drift-guard also resolves against event.context.repoPath and catches the outward symlink.
     expect(verifyEventWorkspaceContainment(makeSubMsg("escape/secret.png", subRepo), workspace)).toEqual({
       allowed: false,
       reason: "workspace_drift",
@@ -1380,5 +1417,753 @@ describe("verifyEventWorkspaceContainment hardening", () => {
     );
     expect(validParsed).not.toBeNull();
     expect(verifyEventWorkspaceContainment(validParsed!, workspace)).toEqual({ allowed: true });
+  });
+});
+
+describe("Astra security & correctness regression hardening", () => {
+  function createTmpWorkspace(): string {
+    const dir = mkdtempSync(join(realpathSync(tmpdir()), "peekfeed-astra-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  test("1. scope canonical containment rejects in-workspace symlinks crossing selected project boundary while keeping virtual paths working", () => {
+    const root = createTmpWorkspace();
+    const ws = join(root, "ws");
+    const appDir = join(ws, "app");
+    const privateDir = join(ws, "private");
+    mkdirSync(join(appDir, "docs"), { recursive: true });
+    mkdirSync(privateDir, { recursive: true });
+    writeFileSync(join(appDir, "docs", "ok.png"), "safe");
+    writeFileSync(join(privateDir, "report.png"), "private-bytes");
+    symlinkSync(privateDir, join(appDir, "assets"), "dir");
+    symlinkSync(join(privateDir, "missing-dir"), join(appDir, "dangling"), "dir");
+
+    const appScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: appDir },
+    };
+
+    const symlinkAttachmentMsg: RawMessageEvent = {
+      id: "m-sym-boundary",
+      ts: 100,
+      kind: "message",
+      role: "assistant",
+      text: "Here is the report",
+      context: { repoPath: appDir },
+      attachments: [
+        {
+          id: "a1",
+          name: "report.png",
+          mimeType: "image/png",
+          kind: "image",
+          sourcePath: "assets/report.png",
+        },
+      ],
+    };
+
+    // Stays inside the outer workspace /tmp/.../ws...
+    expect(verifyEventWorkspaceContainment(symlinkAttachmentMsg, ws)).toEqual({ allowed: true });
+    // ...but MUST be rejected by scope filter /tmp/.../ws/app because /ws/app/assets -> /ws/private!
+    expect(evaluateScope(symlinkAttachmentMsg, appScope)).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+
+    // Also catches prospective (non-existent) targets through symlink, absolute symlink paths,
+    // dotdot-through-symlink, dangling symlinks, file_change, tool_call, extraPaths, touchedFiles,
+    // and symlinked context.repoPath.
+    const rejectedEvents: RawAgentEvent[] = [
+      {
+        ...symlinkAttachmentMsg,
+        id: "m-sym-missing-leaf",
+        attachments: [
+          { id: "a1", name: "new.png", mimeType: "image/png", kind: "image", sourcePath: "assets/not-yet.png" },
+        ],
+      },
+      {
+        ...symlinkAttachmentMsg,
+        id: "m-sym-abs",
+        attachments: [
+          {
+            id: "a1",
+            name: "abs.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: join(appDir, "assets", "report.png"),
+          },
+        ],
+      },
+      {
+        ...symlinkAttachmentMsg,
+        id: "m-sym-dotdot",
+        attachments: [
+          {
+            id: "a1",
+            name: "dotdot.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: "assets/../private/report.png",
+          },
+        ],
+      },
+      {
+        ...symlinkAttachmentMsg,
+        id: "m-sym-dangling",
+        attachments: [
+          { id: "a1", name: "d.png", mimeType: "image/png", kind: "image", sourcePath: "dangling/file.png" },
+        ],
+      },
+      {
+        id: "fc-sym",
+        ts: 101,
+        kind: "file_change",
+        filePath: "assets/report.png",
+        changeType: "modify",
+        context: { repoPath: appDir },
+      },
+      {
+        id: "tc-sym",
+        ts: 102,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read",
+        filePath: "assets/report.png",
+        context: { repoPath: appDir },
+      },
+      {
+        id: "extra-sym",
+        ts: 103,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read",
+        filePath: "docs/ok.png",
+        context: { repoPath: appDir, extraPaths: ["assets/report.png"] },
+      },
+      {
+        id: "sub-sym",
+        ts: 104,
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Sub",
+        status: "done",
+        touchedFiles: ["docs/ok.png", "assets/report.png"],
+        context: { repoPath: appDir },
+      },
+      {
+        id: "ctx-sym",
+        ts: 105,
+        kind: "message",
+        role: "assistant",
+        text: "Context is a symlink outside app",
+        context: { repoPath: join(appDir, "assets") },
+      },
+    ];
+    for (const ev of rejectedEvents) {
+      expect(evaluateScope(ev, appScope)).toEqual({ allowed: false, reason: "repo_mismatch" });
+    }
+
+    // Legitimate existing and prospective files inside appDir (including single-dot segments) pass.
+    for (const safeSourcePath of ["docs/ok.png", "docs/./ok.png", "future-dir/./new.png", join(appDir, "docs", "ok.png")]) {
+      expect(
+        evaluateScope(
+          {
+            ...symlinkAttachmentMsg,
+            attachments: [{ id: "a-ok", name: "ok.png", mimeType: "image/png", kind: "image", sourcePath: safeSourcePath }],
+          },
+          appScope,
+        ),
+      ).toEqual({ allowed: true });
+    }
+
+    // Purely virtual/non-existent filter.repoPath still works lexically.
+    const virtualScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "/nonexistent-virtual-ws/app" },
+    };
+    expect(
+      evaluateScope(
+        {
+          id: "v-ok",
+          ts: 1,
+          kind: "message",
+          role: "assistant",
+          text: "Virtual path",
+          context: { repoPath: "/nonexistent-virtual-ws/app" },
+          attachments: [
+            { id: "a1", name: "ok.png", mimeType: "image/png", kind: "image", sourcePath: "assets/ok.png" },
+          ],
+        },
+        virtualScope,
+      ),
+    ).toEqual({ allowed: true });
+  });
+
+  test("2. blocklist checks original spelling, repoPath-anchored resolved path, and canonical symlink destination", () => {
+    const blocklist = new PathSourceBlocklist();
+    const pipeline = new RedactionPipeline();
+    const autoShareDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      attachmentPolicy: "auto_share" as const,
+    };
+
+    // (A) repoPath: "/ws/.aws" + relative sourcePath: "credentials" across attachments, file/tool, context, and subagent.
+    expect(blocklist.isBlockedPath("credentials", "/ws/.aws")).toBe(true);
+    expect(blocklist.isBlockedPath("sub/../credentials", "/ws/.aws")).toBe(true);
+    expect(blocklist.isBlockedPath("../credentials", "/ws/.aws/sub")).toBe(true);
+    expect(blocklist.isBlockedPath("credentials", ".aws")).toBe(true);
+    expect(blocklist.isBlockedPath("config", "/ws/.kube")).toBe(true);
+    // Original spelling traversal detection is still preserved.
+    expect(blocklist.isBlockedPath("../.env", "/ws/app")).toBe(true);
+    expect(blocklist.isBlockedPath(".ssh/../public.txt", "/ws/app")).toBe(true);
+
+    const awsAttachmentCallbacks: ProjectedAttachment[] = [];
+    const awsMsgRes = pipeline.project(
+      {
+        id: "m-aws-att",
+        ts: 1,
+        kind: "message",
+        role: "assistant",
+        text: "Report attached",
+        context: { repoPath: "/ws/.aws" },
+        attachments: [
+          {
+            id: "a1",
+            name: "report.txt",
+            mimeType: "text/plain",
+            kind: "file",
+            sourcePath: "credentials",
+            dataBase64: Buffer.from("SYNTHETIC_AWS_CREDS").toString("base64"),
+          },
+          {
+            id: "a2",
+            name: "credentials",
+            mimeType: "text/plain",
+            kind: "file",
+            dataBase64: Buffer.from("SYNTHETIC_AWS_CREDS_NO_SRC").toString("base64"),
+          },
+        ],
+      },
+      1,
+      autoShareDisclosure,
+      { onAttachment: (att) => awsAttachmentCallbacks.push(att) },
+    );
+    expect(awsMsgRes.status).toBe("emitted");
+    if (awsMsgRes.status !== "emitted" || awsMsgRes.event.kind !== "chat") {
+      throw new Error("Expected chat event");
+    }
+    expect(awsMsgRes.event.payload.attachments).toBeUndefined();
+    expect(awsAttachmentCallbacks).toHaveLength(0);
+    expect(awsMsgRes.event.redactions.categories).toContain("blocked_path");
+
+    const awsBlockedEvents: RawAgentEvent[] = [
+      {
+        id: "fc-aws",
+        ts: 2,
+        kind: "file_change",
+        filePath: "credentials",
+        changeType: "modify",
+        context: { repoPath: "/ws/.aws" },
+      },
+      {
+        id: "tc-aws-file",
+        ts: 3,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read credentials",
+        filePath: "credentials",
+        context: { repoPath: "/ws/.aws" },
+      },
+      {
+        id: "tc-aws-cmd",
+        ts: 4,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Inspect credentials",
+        command: "cat credentials",
+        context: { repoPath: "/ws/.aws" },
+      },
+      {
+        id: "ctx-src-aws",
+        ts: 5,
+        kind: "goal_update",
+        goal: "Check",
+        context: { repoPath: "/ws/.aws", sourcePath: "credentials" },
+      },
+      {
+        id: "ctx-extra-aws",
+        ts: 6,
+        kind: "goal_update",
+        goal: "Check",
+        context: { repoPath: "/ws/.aws", extraPaths: ["credentials"] },
+      },
+    ];
+    for (const ev of awsBlockedEvents) {
+      expect(blocklist.checkEvent(ev)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(ev, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    const awsSubRes = pipeline.project(
+      {
+        id: "sub-aws",
+        ts: 7,
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Sub",
+        status: "done",
+        touchedFiles: ["credentials", "notes.txt"],
+        context: { repoPath: "/ws/.aws" },
+      },
+      1,
+    );
+    expect(awsSubRes.status).toBe("emitted");
+    if (awsSubRes.status !== "emitted" || awsSubRes.event.kind !== "subagent_summary") {
+      throw new Error("Expected subagent_summary");
+    }
+    expect(awsSubRes.event.payload.touchedFiles).toEqual(["notes.txt"]);
+    expect(awsSubRes.event.redactions.categories).toContain("blocked_path");
+
+    // (B) In-workspace symlinks pointing to denied targets: /ws/public.txt -> /ws/.env and /ws/pub -> /ws/.aws.
+    const root = createTmpWorkspace();
+    const ws = join(root, "ws");
+    mkdirSync(join(ws, ".aws"), { recursive: true });
+    writeFileSync(join(ws, ".env"), "SYNTHETIC_KEY=dummy\n");
+    writeFileSync(join(ws, "safe.txt"), "hello\n");
+    symlinkSync(join(ws, ".env"), join(ws, "public.txt"), "file");
+    symlinkSync(join(ws, ".env"), join(ws, ".env.example"), "file");
+    symlinkSync(join(ws, ".aws"), join(ws, "pub"), "dir");
+    symlinkSync(join(ws, ".env.missing"), join(ws, "dangling.txt"), "file");
+
+    const wsPipeline = new RedactionPipeline({ workspaceRoot: ws });
+    const wsBlocklist = new PathSourceBlocklist({ workspaceRoot: ws });
+    const templateBlocklist = new PathSourceBlocklist({ allowEnvTemplates: true, workspaceRoot: ws });
+
+    // Direct and anchored symlink resolution.
+    expect(wsBlocklist.isBlockedPath(join(ws, "public.txt"))).toBe(true);
+    expect(wsBlocklist.isBlockedPath("public.txt", ws)).toBe(true);
+    // Prospective (non-existent leaf) inside symlinked directory /ws/pub -> /ws/.aws.
+    expect(wsBlocklist.isBlockedPath("pub/credentials", ws)).toBe(true);
+    expect(wsBlocklist.isBlockedPath("credentials", join(ws, "pub"))).toBe(true);
+    // Dangling symlink fails closed.
+    expect(wsBlocklist.isBlockedPath("dangling.txt", ws)).toBe(true);
+    // Symlinked .env.example -> .env must NOT be exempted even with allowEnvTemplates: true.
+    expect(templateBlocklist.isBlockedPath(".env.example", ws)).toBe(true);
+    // Normal in-workspace file remains allowed.
+    expect(wsBlocklist.isBlockedPath("safe.txt", ws)).toBe(false);
+
+    // Event-level checks through workspaceRoot and event.context.repoPath.
+    const symlinkBlockedEvents: RawAgentEvent[] = [
+      {
+        id: "fc-sym-env",
+        ts: 10,
+        kind: "file_change",
+        filePath: "public.txt",
+        changeType: "modify",
+        context: { repoPath: ws },
+      },
+      {
+        id: "fc-sym-env-ws-root",
+        ts: 11,
+        kind: "file_change",
+        filePath: "public.txt",
+        changeType: "modify",
+      },
+      {
+        id: "fc-sym-aws",
+        ts: 12,
+        kind: "file_change",
+        filePath: "pub/credentials",
+        changeType: "modify",
+        context: { repoPath: ws },
+      },
+      {
+        id: "tc-sym-cmd",
+        ts: 13,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Read link",
+        command: "cat public.txt",
+        context: { repoPath: ws },
+      },
+      {
+        id: "tc-sym-aws-repo",
+        ts: 14,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read creds",
+        filePath: "credentials",
+        context: { repoPath: join(ws, "pub") },
+      },
+      {
+        id: "extra-sym-env",
+        ts: 15,
+        kind: "goal_update",
+        goal: "Check",
+        context: { repoPath: ws, extraPaths: ["public.txt"] },
+      },
+    ];
+    for (const ev of symlinkBlockedEvents) {
+      expect(wsBlocklist.checkEvent(ev)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(wsPipeline.project(ev, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    const symAttachmentCallbacks: ProjectedAttachment[] = [];
+    const symMsgRes = wsPipeline.project(
+      {
+        id: "m-sym-att",
+        ts: 16,
+        kind: "message",
+        role: "assistant",
+        text: "Files",
+        context: { repoPath: ws },
+        attachments: [
+          {
+            id: "a-env",
+            name: "public.txt",
+            mimeType: "text/plain",
+            kind: "file",
+            sourcePath: "public.txt",
+            dataBase64: Buffer.from("ENV_BYTES").toString("base64"),
+          },
+          {
+            id: "a-aws",
+            name: "creds.txt",
+            mimeType: "text/plain",
+            kind: "file",
+            sourcePath: "pub/credentials",
+            dataBase64: Buffer.from("AWS_BYTES").toString("base64"),
+          },
+          {
+            id: "a-safe",
+            name: "safe.txt",
+            mimeType: "text/plain",
+            kind: "file",
+            sourcePath: "safe.txt",
+            dataBase64: Buffer.from("SAFE_BYTES").toString("base64"),
+          },
+        ],
+      },
+      1,
+      autoShareDisclosure,
+      { onAttachment: (att) => symAttachmentCallbacks.push(att) },
+    );
+    expect(symMsgRes.status).toBe("emitted");
+    if (symMsgRes.status !== "emitted" || symMsgRes.event.kind !== "chat") {
+      throw new Error("Expected chat event");
+    }
+    expect(symMsgRes.event.payload.attachments?.map((a) => a.name)).toEqual(["safe.txt"]);
+    expect(symAttachmentCallbacks.map((a) => a.name)).toEqual(["safe.txt"]);
+    expect(symMsgRes.event.redactions.categories).toContain("blocked_path");
+
+    const symSubRes = wsPipeline.project(
+      {
+        id: "sub-sym-touched",
+        ts: 17,
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Sub",
+        status: "done",
+        touchedFiles: ["public.txt", "pub/credentials", "safe.txt"],
+        context: { repoPath: ws },
+      },
+      1,
+    );
+    expect(symSubRes.status).toBe("emitted");
+    if (symSubRes.status !== "emitted" || symSubRes.event.kind !== "subagent_summary") {
+      throw new Error("Expected subagent_summary");
+    }
+    expect(symSubRes.event.payload.touchedFiles).toEqual(["safe.txt"]);
+    expect(symSubRes.event.redactions.categories).toContain("blocked_path");
+  });
+
+  test("3. deny globs match paths containing newlines, carriage returns, and multi-line directory segments", () => {
+    const blocklist = new PathSourceBlocklist({
+      extraDenyPatterns: ["**/private-notes/**"],
+    });
+
+    const blockedMultilinePaths = [
+      "public\nfolder/.env",
+      "public\nfolder/.env.local",
+      "dir\rname/.aws/credentials",
+      "dir\r\nsub/.ssh/id_rsa",
+      "line1\nline2\nline3/.env",
+      "dir\u2028name/.env",
+      "dir\u2029name/.npmrc",
+      ".ssh/sub\nline/config",
+      "foo\nbar/private-notes/secret.txt",
+      "/home/alice/.t3/worktrees/myrepo/feat-demo/dir\nname/.env",
+    ];
+    for (const p of blockedMultilinePaths) {
+      expect(blocklist.isBlockedPath(p)).toBe(true);
+    }
+
+    // Benign paths with newlines in directory names are not over-blocked.
+    expect(blocklist.isBlockedPath("public\nfolder/readme.md")).toBe(false);
+    expect(blocklist.isBlockedPath("dir\rname/src/index.ts")).toBe(false);
+  });
+
+  test("5. attachment MIME metadata strips parameters, enforces canonical type/subtype, and prevents env literal leakage", () => {
+    const dummyEnv = "DUMMY_LOCAL_VALUE";
+    const pipeline = new RedactionPipeline({
+      envLiterals: [dummyEnv],
+    });
+    const autoShareDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      attachmentPolicy: "auto_share" as const,
+    };
+
+    const delivered: ProjectedAttachment[] = [];
+    const res = pipeline.project(
+      {
+        id: "m-mime",
+        ts: 1,
+        kind: "message",
+        role: "assistant",
+        text: "Attachments",
+        attachments: [
+          {
+            id: "a1",
+            name: `note-${dummyEnv}.txt`,
+            mimeType: `text/plain; private=${dummyEnv}`,
+            kind: "file",
+            summary: `Summary with ${dummyEnv}`,
+            dataBase64: Buffer.from("ok").toString("base64"),
+          },
+          {
+            id: "a2",
+            name: "icon.svg",
+            mimeType: "  IMAGE/SVG+XML ; charset=utf-8; name=secret.svg ",
+            kind: "image",
+            dataBase64: Buffer.from("<svg/>").toString("base64"),
+          },
+          {
+            id: "a3",
+            name: "bad-header.txt",
+            mimeType: `text/plain\r\nX-Leak: ${dummyEnv}`,
+            kind: "file",
+          },
+          {
+            id: "a4",
+            name: "not-a-mime.bin",
+            mimeType: "not-a-mime-type",
+            kind: "file",
+          },
+          {
+            id: "a5",
+            name: "empty-mime.bin",
+            mimeType: "",
+            kind: "file",
+          },
+          {
+            id: "a6",
+            name: "extra-slash.bin",
+            mimeType: "text/plain/extra",
+            kind: "file",
+          },
+          {
+            id: "a7",
+            name: "subtype-env.bin",
+            mimeType: `application/x-${dummyEnv}`,
+            kind: "file",
+          },
+        ],
+      },
+      1,
+      autoShareDisclosure,
+      { onAttachment: (att) => delivered.push(att) },
+    );
+
+    expect(res.status).toBe("emitted");
+    if (res.status !== "emitted" || res.event.kind !== "chat") {
+      throw new Error("Expected chat event");
+    }
+    const atts = res.event.payload.attachments!;
+    expect(atts).toHaveLength(7);
+
+    // Stripped parameters + lowercased canonical media types.
+    expect(atts[0]!.mimeType).toBe("text/plain");
+    expect(atts[0]!.name).toBe("note-[REDACTED:ENV].txt");
+    expect(atts[0]!.summary).toBe("Summary with [REDACTED:ENV]");
+    expect(atts[1]!.mimeType).toBe("image/svg+xml");
+
+    // Invalid / injected / env-bearing MIME types fall back safely to application/octet-stream.
+    for (const idx of [2, 3, 4, 5, 6]) {
+      expect(atts[idx]!.mimeType).toBe("application/octet-stream");
+    }
+
+    // Zero env literal leakage across serialized projected event and onAttachment metadata.
+    expect(JSON.stringify(res.event)).not.toContain(dummyEnv);
+    expect(JSON.stringify(delivered)).not.toContain(dummyEnv);
+    expect(delivered[0]!.mimeType).toBe("text/plain");
+    expect(delivered[1]!.mimeType).toBe("image/svg+xml");
+  });
+
+  test("6. relative project filters anchor relative attachments and event paths against context.repoPath while rejecting traversal", () => {
+    const relScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "app" },
+    };
+    const absScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "/ws/app" },
+    };
+
+    // Relative filter + matching relative context.repoPath allows valid relative attachments & targets.
+    expect(
+      evaluateScope(
+        {
+          id: "rel-att-ok",
+          ts: 1,
+          kind: "message",
+          role: "assistant",
+          text: "Screenshot",
+          context: { repoPath: "app" },
+          attachments: [
+            { id: "a1", name: "image.png", mimeType: "image/png", kind: "image", sourcePath: "assets/image.png" },
+          ],
+        },
+        relScope,
+      ),
+    ).toEqual({ allowed: true });
+
+    expect(
+      evaluateScope(
+        {
+          id: "rel-sub-ok",
+          ts: 2,
+          kind: "file_change",
+          filePath: "assets/image.png",
+          changeType: "modify",
+          context: { repoPath: "app/sub" },
+        },
+        relScope,
+      ),
+    ).toEqual({ allowed: true });
+
+    expect(
+      evaluateScope(
+        {
+          id: "rel-extra-ok",
+          ts: 3,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "Read",
+          filePath: "src/index.ts",
+          context: { repoPath: "app", extraPaths: ["assets/image.png"] },
+        },
+        relScope,
+      ),
+    ).toEqual({ allowed: true });
+
+    // Traversal, mismatched relative repo, and mismatched coordinate systems fail closed.
+    const rejectedRelEvents: RawAgentEvent[] = [
+      {
+        id: "rel-att-escape",
+        ts: 4,
+        kind: "message",
+        role: "assistant",
+        text: "Escaping attachment",
+        context: { repoPath: "app" },
+        attachments: [
+          { id: "a1", name: "key.png", mimeType: "image/png", kind: "image", sourcePath: "../secret/key.png" },
+        ],
+      },
+      {
+        id: "rel-att-deep-escape",
+        ts: 5,
+        kind: "message",
+        role: "assistant",
+        text: "Deep escaping attachment",
+        context: { repoPath: "app" },
+        attachments: [
+          { id: "a1", name: "key.png", mimeType: "image/png", kind: "image", sourcePath: "assets/../../secret/key.png" },
+        ],
+      },
+      {
+        id: "rel-att-wrong-repo",
+        ts: 6,
+        kind: "message",
+        role: "assistant",
+        text: "Wrong repo",
+        context: { repoPath: "other" },
+        attachments: [
+          { id: "a1", name: "image.png", mimeType: "image/png", kind: "image", sourcePath: "app/image.png" },
+        ],
+      },
+      {
+        id: "rel-filter-abs-att",
+        ts: 7,
+        kind: "message",
+        role: "assistant",
+        text: "Absolute attachment under relative filter",
+        context: { repoPath: "app" },
+        attachments: [
+          { id: "a1", name: "image.png", mimeType: "image/png", kind: "image", sourcePath: "/ws/app/assets/image.png" },
+        ],
+      },
+      {
+        id: "rel-filter-abs-repo",
+        ts: 8,
+        kind: "message",
+        role: "assistant",
+        text: "Absolute repoPath under relative filter",
+        context: { repoPath: "/ws/app" },
+        attachments: [
+          { id: "a1", name: "image.png", mimeType: "image/png", kind: "image", sourcePath: "assets/image.png" },
+        ],
+      },
+    ];
+    for (const ev of rejectedRelEvents) {
+      expect(evaluateScope(ev, relScope)).toEqual({ allowed: false, reason: "repo_mismatch" });
+    }
+
+    // Direct isPathWithin checks for relative and absolute coordinate systems.
+    expect(isPathWithin("assets/image.png", "app", "app")).toBe(true);
+    expect(isPathWithin("../secret/key.png", "app", "app")).toBe(false);
+    expect(isPathWithin("assets/image.png", "app", "other")).toBe(false);
+    expect(isPathWithin("assets/image.png", "/ws/app", "/ws/app")).toBe(true);
+    expect(isPathWithin("../secret/key.png", "/ws/app", "/ws/app")).toBe(false);
+    expect(isPathWithin("assets/image.png", "/ws/app", "app")).toBe(false);
+
+    // Absolute filter parity.
+    expect(
+      evaluateScope(
+        {
+          id: "abs-att-ok",
+          ts: 9,
+          kind: "message",
+          role: "assistant",
+          text: "Absolute filter ok",
+          context: { repoPath: "/ws/app" },
+          attachments: [
+            { id: "a1", name: "image.png", mimeType: "image/png", kind: "image", sourcePath: "assets/image.png" },
+          ],
+        },
+        absScope,
+      ),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateScope(
+        {
+          id: "abs-att-escape",
+          ts: 10,
+          kind: "message",
+          role: "assistant",
+          text: "Absolute filter escape",
+          context: { repoPath: "/ws/app" },
+          attachments: [
+            { id: "a1", name: "key.png", mimeType: "image/png", kind: "image", sourcePath: "../secret/key.png" },
+          ],
+        },
+        absScope,
+      ),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
   });
 });

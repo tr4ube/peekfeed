@@ -112,10 +112,30 @@ export class RedactionPipeline {
   private readonly identifierSalt = randomBytes(16);
 
   constructor(options: RedactionPipelineOptions = {}) {
-    this.blocklist = new PathSourceBlocklist(options.blocklist);
+    this.blocklist = new PathSourceBlocklist({
+      ...options.blocklist,
+      workspaceRoot: options.blocklist?.workspaceRoot ?? options.workspaceRoot,
+    });
     this.envMasker = new EnvLiteralMasker(options.envLiterals);
     this.redactHighEntropy = options.redactHighEntropy ?? true;
     this.workspaceRoot = options.workspaceRoot;
+  }
+
+  private sanitizeMimeType(rawMimeType: unknown, acc: RedactionAccumulator): string {
+    if (typeof rawMimeType !== "string") {
+      return "application/octet-stream";
+    }
+    const semiIdx = rawMimeType.indexOf(";");
+    const rawBase = (semiIdx === -1 ? rawMimeType : rawMimeType.slice(0, semiIdx)).trim();
+    const normalized = rawBase.toLowerCase();
+    if (!MIME_TYPE_RE.test(normalized)) {
+      return "application/octet-stream";
+    }
+    if (this.envMasker.mask(rawBase).count > 0 || this.envMasker.mask(normalized).count > 0) {
+      acc.add("env_literal");
+      return "application/octet-stream";
+    }
+    return normalized;
   }
 
   redactText(
@@ -227,6 +247,7 @@ export class RedactionPipeline {
       return { status: "dropped", reason: "disclosure_chat_only" };
     }
 
+    const eventBasePath = this.blocklist.resolveEventBasePath(rawEvent);
     const acc = new RedactionAccumulator();
     const safeEventId =
       typeof rawEvent.id === "string" ? this.redactIdentifier(rawEvent.id, disclosure, acc) : "";
@@ -371,9 +392,9 @@ export class RedactionPipeline {
               const rawSourcePath = att.sourcePath;
               if (
                 typeof rawName !== "string" ||
-                this.blocklist.isBlockedPath(rawName) ||
+                this.blocklist.isBlockedPath(rawName, rawSourcePath === undefined ? eventBasePath : undefined) ||
                 (rawSourcePath !== undefined &&
-                  (typeof rawSourcePath !== "string" || this.blocklist.isBlockedPath(rawSourcePath)))
+                  (typeof rawSourcePath !== "string" || this.blocklist.isBlockedPath(rawSourcePath, eventBasePath)))
               ) {
                 acc.add("blocked_path");
                 continue;
@@ -437,7 +458,7 @@ export class RedactionPipeline {
           } else {
             for (let i = 0; i < rawTouchedFiles.length; i += 1) {
               const filePath = rawTouchedFiles[i];
-              if (typeof filePath !== "string" || this.blocklist.isBlockedPath(filePath)) {
+              if (typeof filePath !== "string" || this.blocklist.isBlockedPath(filePath, eventBasePath)) {
                 acc.add("blocked_path");
               } else {
                 safeTouchedFiles.push(cleanPath(filePath));
