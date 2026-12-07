@@ -339,7 +339,7 @@ export async function resolveAutoDetectedShareSession(options: {
     : discovered.sessions;
   if (discovered.truncated) {
     throw new Error(
-      `Session discovery for workspace "${sanitizeTerminalText(basename(options.workspaceDir))}" was truncated before all sessions could be inspected, so automatic session selection was skipped. Run \`bun run src/cli.ts\` for the Picker, pass --session <path>, or use --bind / --workspace-live.`,
+      `Session discovery for workspace "${sanitizeTerminalText(basename(options.workspaceDir))}" was truncated before all sessions could be inspected, so automatic session selection was skipped. Run \`bun run src/cli.ts\` for the Picker, pass --session <path>, or use --workspace-live.`,
     );
   }
   const best = pickBestWorkspaceSession(candidates, { truncated: discovered.truncated });

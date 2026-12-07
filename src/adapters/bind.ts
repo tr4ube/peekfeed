@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import {
-  discoverSessions,
+  discoverSessionsWithMeta,
   type DiscoveredAgentKind,
   type DiscoveredSession,
   type DiscoverSessionsOptions,
@@ -80,8 +80,8 @@ export class AmbiguousBindNonceError extends Error {
 /**
  * Thrown when a bind-nonce scan matched a session but omitted additional eligible candidates
  * (due to `maxCandidates` or discovery `limit`) or could not inspect one or more candidates
- * (due to identity changes or I/O errors), so uniqueness across all eligible sessions cannot
- * be proven.
+ * (due to identity changes, discovery truncation, or I/O errors), so uniqueness across all
+ * eligible sessions cannot be proven.
  */
 export class IncompleteBindScanError extends Error {
   readonly scannedCandidates: number;
@@ -103,7 +103,7 @@ export class IncompleteBindScanError extends Error {
       );
     }
     if (details.discoveryTruncated) {
-      reasons.push("session discovery was truncated by limit");
+      reasons.push("session discovery was truncated");
     }
     if (unreadableCandidates > 0) {
       reasons.push(`${unreadableCandidates} candidate(s) could not be read or changed identity during scan`);
@@ -127,7 +127,6 @@ export interface BindScanFsOps {
   readSync?: typeof readSync;
   closeSync?: typeof closeSync;
 }
-
 export interface BindSearchOptions extends DiscoverSessionsOptions {
   /**
    * Default `false`: only sessions verified to belong to `workspaceDir` are scanned.
@@ -1961,9 +1960,9 @@ export function scanCandidatesForBindNonce<
 /**
  * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did,
  * throws {@link AmbiguousBindNonceError} when several did, and throws
- * {@link IncompleteBindScanError} when a match is found but eligible candidates were omitted
- * (by `maxCandidates` or discovery `limit`) or unreadable/changed identity so uniqueness cannot
- * be proven (fail closed — never guess).
+ * {@link IncompleteBindScanError} when discovery was truncated or a match is found while eligible
+ * candidates were omitted (by `maxCandidates` or discovery `limit`) or unreadable/changed identity
+ * so uniqueness cannot be proven (fail closed — never guess).
  */
 export async function findSessionByBindNonce(
   nonce: string,
@@ -1985,7 +1984,9 @@ export async function findSessionByBindNonce(
       ? requestedLimit + 1
       : requestedLimit;
 
-  const rawSessions = await discoverSessions({
+  if (requestedLimit === 0) return undefined;
+
+  const { sessions: rawSessions, truncated } = await discoverSessionsWithMeta({
     ...discoverOptions,
     // Discovery sorts workspace matches first; fetch one extra slot so truncation of eligible
     // sessions is detected rather than silently dropping candidates beyond the limit.
@@ -1999,7 +2000,7 @@ export async function findSessionByBindNonce(
   // entry still matches the workspace. When allowAnyWorkspace is true, non-workspace sessions
   // are ordered by updatedAt regardless of resolvedWorkspaceDir, so any overflow may have
   // omitted an eligible session.
-  const discoveryTruncated =
+  const limitTruncated =
     discoveryOverflow && (allowAnyWorkspace || Boolean(rawSessions[requestedLimit]?.matchesWorkspace));
 
   const eligible = sessions
@@ -2036,7 +2037,11 @@ export async function findSessionByBindNonce(
     }
   }
   if (matches.size > 1) throw new AmbiguousBindNonceError();
-  if (matches.size === 1 && (omittedCandidates > 0 || discoveryTruncated || unreadableCandidates > 0)) {
+  const discoveryTruncated = truncated || limitTruncated;
+  if (
+    truncated ||
+    (matches.size === 1 && (omittedCandidates > 0 || discoveryTruncated || unreadableCandidates > 0))
+  ) {
     throw new IncompleteBindScanError({
       scannedCandidates: candidates.length,
       omittedCandidates,

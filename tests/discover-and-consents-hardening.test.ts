@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -6,10 +6,16 @@ import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DirectoryConsentStore, parsePosixGroupMembers, type DirectoryConsent } from "../src/adapters/consents.ts";
+import {
+  AmbiguousBindNonceError, findSessionByBindNonce, generateBindNonce, IncompleteBindScanError, waitForBindNonce,
+} from "../src/adapters/bind.ts";
+import {
+  DirectoryConsentStore, parseGetfaclMinimalOnly, parseNsswitchLocalOnly, parsePosixGroupMembers,
+  type ConsentStoreOptions, type DirectoryConsent,
+} from "../src/adapters/consents.ts";
 import {
   analyzeDiscoveredSessions, discoverSessions, discoverSessionsWithMeta, isDiscoveryTruncated,
   pickBestWorkspaceSession, resolveExplicitSourcePath, type DiscoveredSession,
@@ -18,6 +24,9 @@ import { resolveAutoDetectedShareSession } from "../src/cli.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 
 const fixtures: string[] = [];
+const originalHome = process.env.HOME;
+const originalXdgConfigHome = process.env.XDG_CONFIG_HOME;
+let syntheticTestHome = "";
 
 function fixture(parent = tmpdir()): string {
   const path = mkdtempSync(join(realpathSync(parent), "peekfeed-hardening-"));
@@ -25,7 +34,41 @@ function fixture(parent = tmpdir()): string {
   return path;
 }
 
+function createConsentStore(options: ConsentStoreOptions = {}): DirectoryConsentStore {
+  return new DirectoryConsentStore({
+    homeDir: syntheticTestHome,
+    ...options,
+  });
+}
+
+function isolatedChildEnv(extra: Record<string, string> = {}): Record<string, string | undefined> {
+  return {
+    ...process.env,
+    HOME: syntheticTestHome,
+    XDG_CONFIG_HOME: join(syntheticTestHome, ".config"),
+    ...extra,
+  };
+}
+
+beforeEach(() => {
+  syntheticTestHome = fixture();
+  chmodSync(syntheticTestHome, 0o700);
+  process.env.HOME = syntheticTestHome;
+  process.env.XDG_CONFIG_HOME = join(syntheticTestHome, ".config");
+});
+
 afterEach(() => {
+  if (originalHome === undefined) {
+    delete process.env.HOME;
+  } else {
+    process.env.HOME = originalHome;
+  }
+  if (originalXdgConfigHome === undefined) {
+    delete process.env.XDG_CONFIG_HOME;
+  } else {
+    process.env.XDG_CONFIG_HOME = originalXdgConfigHome;
+  }
+  syntheticTestHome = "";
   for (const path of fixtures.splice(0)) {
     rmSync(path, { recursive: true, force: true });
   }
@@ -90,7 +133,7 @@ describe("discover.ts hardening", () => {
       planner({ cwd: JSON.stringify(workspaceDir) }),
     );
 
-    const consentStore = new DirectoryConsentStore({ configDir });
+    const consentStore = createConsentStore({ configDir });
     consentStore.grant("antigravity", brainDir);
 
     const options = { workspaceDir, consentStore, includeDefaultAgentDirs: false };
@@ -185,7 +228,7 @@ describe("discover.ts hardening", () => {
     for (const [index, broken] of brokenCases.entries()) {
       const configDir = join(root, `broken-config-${index}`);
       broken.setup(configDir);
-      const consentStore = new DirectoryConsentStore({ configDir });
+      const consentStore = createConsentStore({ configDir });
 
       const discovered = await discoverSessions({
         workspaceDir,
@@ -373,7 +416,7 @@ describe("discover.ts hardening", () => {
     );
     writeFileSync(join(brainDir, "agy.jsonl"), planner({ cwd: workspaceDir }));
 
-    const consentStore = new DirectoryConsentStore({ configDir });
+    const consentStore = createConsentStore({ configDir });
     consentStore.grant("antigravity", brainDir);
 
     const readdirSpy = spyOn(fs, "readdirSync");
@@ -573,7 +616,7 @@ describe("discover.ts hardening", () => {
       readSpy.mockClear();
 
       const configDir = join(root, "budget-config", "peekfeed");
-      const consentStore = new DirectoryConsentStore({ configDir });
+      const consentStore = createConsentStore({ configDir });
       const brainRoots: string[] = [];
       for (let i = 0; i < 18; i++) {
         const dir = join(root, `brain-root-${String(i).padStart(2, "0")}`);
@@ -669,7 +712,7 @@ describe("discover.ts hardening", () => {
         claudeProjectsDir,
         includeDefaultAgentDirs: false,
       },
-      consentConfigDir: join(root, "launcher-config", "peekfeed"),
+      consentStore: createConsentStore({ configDir: join(root, "launcher-config", "peekfeed") }),
       controlFilePath: join(root, "launcher-runtime", "launcher.json"),
       tunnelBinaryPath: join(root, "absent-cloudflared"),
     });
@@ -925,7 +968,7 @@ describe("discover.ts hardening", () => {
     writeFileSync(join(brainDir, "agy.jsonl"), planner({ cwd: workspaceDir }));
     writeJsonl(join(genericDir, "stream.jsonl"), now, { id: "1", ts: 1, kind: "message", role: "assistant", text: "ok" });
 
-    const consentStore = new DirectoryConsentStore({ configDir });
+    const consentStore = createConsentStore({ configDir });
     consentStore.grant("antigravity", brainDir);
 
     const realOpendirSync = fs.opendirSync;
@@ -1026,7 +1069,7 @@ describe("discover.ts hardening", () => {
       utimesSync(p, (baseTime + i * 100) / 1000, (baseTime + i * 100) / 1000);
     }
 
-    const consentStore = new DirectoryConsentStore({ configDir });
+    const consentStore = createConsentStore({ configDir });
     const realGrant = consentStore.grant("antigravity", brainDir);
 
     // Seed 150 total grants (1 real + 149 additional synthetic grants) directly into consents.json.
@@ -1074,7 +1117,7 @@ describe("discover.ts hardening", () => {
 
     // Mid-discovery revocation: revoking consent after scanning brainDir prevents opening any transcript.
     const freshConfigDir = join(root, "revoke-mid-config", "peekfeed");
-    const freshStore = new DirectoryConsentStore({ configDir: freshConfigDir });
+    const freshStore = createConsentStore({ configDir: freshConfigDir });
     const grant = freshStore.grant("antigravity", brainDir);
 
     const realOpendirSync = fs.opendirSync;
@@ -1122,7 +1165,7 @@ describe("consents.ts hardening", () => {
     symlinkSync(other, link, "dir");
     symlinkSync(join(root, "does-not-exist"), dangling, "dir");
 
-    const store = new DirectoryConsentStore({ configDir });
+    const store = createConsentStore({ configDir });
 
     expect(() => store.grant("antigravity", `${link}/../real`)).toThrow(/symlink/i);
     expect(() => store.grant("antigravity", `${link}/..`)).toThrow(/symlink/i);
@@ -1152,8 +1195,9 @@ describe("consents.ts hardening", () => {
   });
 
   test("rejects empty/whitespace configDir and symlinked homedir agent-config bypasses", () => {
-    expect(() => new DirectoryConsentStore({ configDir: "" })).toThrow(/non-empty/i);
-    expect(() => new DirectoryConsentStore({ configDir: "   \t\n " })).toThrow(/non-empty/i);
+    expect(() => createConsentStore({ configDir: "" })).toThrow(/non-empty/i);
+    expect(() => createConsentStore({ configDir: "   \t\n " })).toThrow(/non-empty/i);
+    expect(() => createConsentStore({ configDir: join(syntheticTestHome, "ok"), homeDir: "" })).toThrow(/non-empty/i);
 
     const root = fixture();
     const realHome = join(root, "real-home");
@@ -1445,7 +1489,7 @@ describe("consents.ts hardening", () => {
     mkdirSync(brain);
     mkdirSync(otherBrain);
 
-    const store = new DirectoryConsentStore({ configDir });
+    const store = createConsentStore({ configDir });
     const invalidAgent = "claude" as unknown as "antigravity";
     expect(() => store.grant(invalidAgent, brain)).toThrow(/Unsupported consent agent/);
     expect(store.hasValidConsent(invalidAgent, brain)).toBe(false);
@@ -1495,7 +1539,8 @@ describe("consents.ts hardening", () => {
       { id: "relative", agent: "antigravity", realpath: "brain", dev, ino, grantedAt: 1 },
       { id: "neg-dev", agent: "antigravity", realpath: brain, dev: -1, ino, grantedAt: 1 },
       { id: "neg-ino", agent: "antigravity", realpath: brain, dev, ino: -1, grantedAt: 1 },
-      { id: "unsafe-dev", agent: "antigravity", realpath: brain, dev: Number.MAX_SAFE_INTEGER + 2, ino, grantedAt: 1 },
+      { id: "null-dev", agent: "antigravity", realpath: brain, dev: null, ino, grantedAt: 1 },
+      { id: "mixed-bad-dev-legacy-ino", agent: "antigravity", realpath: brain, dev: -1, ino: Number.MAX_SAFE_INTEGER + 2, grantedAt: 1 },
       { id: "float-ino", agent: "antigravity", realpath: brain, dev, ino: 1.5, grantedAt: 1 },
       { id: "empty-str-dev", agent: "antigravity", realpath: brain, dev: "", ino, grantedAt: 1 },
       { id: "leading-zero-ino", agent: "antigravity", realpath: brain, dev, ino: "01", grantedAt: 1 },
@@ -1509,7 +1554,7 @@ describe("consents.ts hardening", () => {
     for (const [index, entry] of invalidEntries.entries()) {
       const configDir = join(root, `invalid-schema-${index}`);
       writeConsentStoreFile(configDir, JSON.stringify([entry]) + "\n");
-      const store = new DirectoryConsentStore({ configDir });
+      const store = createConsentStore({ configDir });
       expect(() => store.list()).toThrow(/Invalid consent store/);
     }
 
@@ -1517,7 +1562,7 @@ describe("consents.ts hardening", () => {
     const oversizedConfigDir = join(root, "oversized-config");
     const oversizedPayload = "[" + " ".repeat(1024 * 1024 + 16) + "]";
     writeConsentStoreFile(oversizedConfigDir, oversizedPayload);
-    const oversizedStore = new DirectoryConsentStore({ configDir: oversizedConfigDir });
+    const oversizedStore = createConsentStore({ configDir: oversizedConfigDir });
     expect(() => oversizedStore.list()).toThrow(/exceeds maximum size/i);
   });
 
@@ -1529,7 +1574,7 @@ describe("consents.ts hardening", () => {
     mkdirSync(brainA);
     mkdirSync(brainB);
 
-    const store = new DirectoryConsentStore({ configDir });
+    const store = createConsentStore({ configDir });
     const grantA = store.grant("antigravity", brainA);
 
     // Seed valid grants just under the 1 MiB UTF-8 byte boundary so adding grantB crosses 1 MiB.
@@ -1610,13 +1655,13 @@ describe("consents.ts hardening", () => {
     });
 
     try {
-      const store = new DirectoryConsentStore({ configDir });
+      const store = createConsentStore({ configDir });
       const grant = store.grant("antigravity", brain);
       expect(grant.dev).toBe(largeDev.toString());
       expect(grant.ino).toBe(largeInoA.toString());
 
       // Round-tripping through disk passes schema validation and preserves exact 64-bit identity.
-      expect(new DirectoryConsentStore({ configDir }).list()).toEqual([grant]);
+      expect(createConsentStore({ configDir }).list()).toEqual([grant]);
       expect(store.hasValidConsent("antigravity", brain)).toBe(true);
 
       // Re-granting the same directory deduplicates cleanly.
@@ -1644,7 +1689,7 @@ describe("consents.ts hardening", () => {
   test("serializes concurrent cross-process grant() and revoke() without restoring revoked grants, and recovers stale locks", async () => {
     const root = fixture();
     const configDir = join(root, "config", "peekfeed");
-    const store = new DirectoryConsentStore({ configDir });
+    const store = createConsentStore({ configDir });
 
     const rounds = 10;
     const revokeDirs: string[] = [];
@@ -1682,12 +1727,11 @@ describe("consents.ts hardening", () => {
       `}`,
     ].join("\n");
 
-    const sharedEnv = {
-      ...process.env,
+    const sharedEnv = isolatedChildEnv({
       TEST_CONFIG_DIR: configDir,
       TEST_GRANT_DIRS: JSON.stringify(grantDirs),
       TEST_REVOKE_IDS: JSON.stringify(revokeIds),
-    };
+    });
 
     const grantProc = Bun.spawn([process.execPath, "-e", grantWorkerScript], {
       env: sharedEnv,
@@ -1733,7 +1777,7 @@ describe("consents.ts hardening", () => {
     expect(existsSync(lockPath)).toBe(false);
 
     // Live-PID aged lock MUST NEVER be reclaimed (tested with both another live process PID and process.pid).
-    const shortTimeoutStore = new DirectoryConsentStore({ configDir, lockTimeoutMs: 120 });
+    const shortTimeoutStore = createConsentStore({ configDir, lockTimeoutMs: 120 });
     const liveHolder = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 30000)"], {
       stdout: "ignore",
       stderr: "ignore",
@@ -1762,7 +1806,7 @@ describe("consents.ts hardening", () => {
     // Paused-writer protection: if a writer loses its lock while paused before renameSync, it MUST abort fail-closed
     // and NEVER overwrite a subsequent revocation (nor unlink another writer's newly acquired lock).
     const pausedConfigDir = join(root, "paused-writer-config", "peekfeed");
-    const pausedStore = new DirectoryConsentStore({ configDir: pausedConfigDir });
+    const pausedStore = createConsentStore({ configDir: pausedConfigDir });
     const pausedBrainA = join(root, "paused-brain-a");
     const pausedBrainB = join(root, "paused-brain-b");
     mkdirSync(pausedBrainA);
@@ -1778,7 +1822,7 @@ describe("consents.ts hardening", () => {
         writer1Paused = true;
         // Simulate Writer 1's lock being lost and Writer 2 revoking grantA cleanly.
         unlinkSync(join(pausedConfigDir, ".consents.lock"));
-        const writer2 = new DirectoryConsentStore({ configDir: pausedConfigDir });
+        const writer2 = createConsentStore({ configDir: pausedConfigDir });
         expect(writer2.revoke(pausedGrantA.id)?.id).toBe(pausedGrantA.id);
         expect(writer2.hasValidConsent("antigravity", pausedBrainA)).toBe(false);
       }
@@ -1803,7 +1847,7 @@ describe("consents.ts hardening", () => {
         writer1PausedWithReplacementLock = true;
         const pausedLockPath = join(pausedConfigDir, ".consents.lock");
         unlinkSync(pausedLockPath);
-        const writer2 = new DirectoryConsentStore({ configDir: pausedConfigDir });
+        const writer2 = createConsentStore({ configDir: pausedConfigDir });
         expect(writer2.revoke(pausedGrantA2.id)?.id).toBe(pausedGrantA2.id);
         realWriteFileSync(pausedLockPath, activeWriter2LockContent, { mode: 0o600 });
       }
@@ -1977,7 +2021,7 @@ describe("consents.ts hardening", () => {
     const worldWritableParent = join(root, "world-writable");
     mkdirSync(worldWritableParent, { mode: 0o777 });
     chmodSync(worldWritableParent, 0o777);
-    const worldStore = new DirectoryConsentStore({ configDir: join(worldWritableParent, "peekfeed") });
+    const worldStore = createConsentStore({ configDir: join(worldWritableParent, "peekfeed") });
     expect(() => worldStore.grant("antigravity", brainA)).toThrow(/world-writable/i);
     expect(() => worldStore.list()).toThrow(/world-writable/i);
 
@@ -1996,9 +2040,10 @@ describe("consents.ts hardening", () => {
     mkdirSync(upgDotConfig, { mode: 0o775 });
     chmodSync(upgDotConfig, 0o775);
 
-    const upgStore = new DirectoryConsentStore({
+    const upgStore = createConsentStore({
       configDir: upgConfigDir,
       lookupGroupMembers: singleMemberUpg,
+      checkNoExtendedAcl: () => true,
     });
     const upgGrant = upgStore.grant("antigravity", brainA);
     expect(upgStore.list()).toEqual([upgGrant]);
@@ -2007,9 +2052,10 @@ describe("consents.ts hardening", () => {
     expect(upgStore.list()).toEqual([]);
 
     // World-writable (0777) is STILL unconditionally rejected even with single-member UPG!
-    const worldUpgStore = new DirectoryConsentStore({
+    const worldUpgStore = createConsentStore({
       configDir: join(worldWritableParent, "peekfeed"),
       lookupGroupMembers: singleMemberUpg,
+      checkNoExtendedAcl: () => true,
     });
     expect(() => worldUpgStore.grant("antigravity", brainA)).toThrow(/world-writable/i);
 
@@ -2017,9 +2063,10 @@ describe("consents.ts hardening", () => {
     const unshieldedParent = mkdtempSync(join(realpathSync(tmpdir()), "peekfeed-group-writable-"));
     fixtures.push(unshieldedParent);
     chmodSync(unshieldedParent, 0o775);
-    const multiMemberStore = new DirectoryConsentStore({
+    const multiMemberStore = createConsentStore({
       configDir: join(unshieldedParent, "peekfeed"),
       lookupGroupMembers: multiMemberGroup,
+      checkNoExtendedAcl: () => true,
     });
     expect(() => multiMemberStore.grant("antigravity", brainA)).toThrow(/group-writable/i);
     expect(() => multiMemberStore.list()).toThrow(/group-writable/i);
@@ -2034,9 +2081,10 @@ describe("consents.ts hardening", () => {
     mkdirSync(shieldedConfigDir, { mode: 0o700 });
     chmodSync(shieldedConfigDir, 0o700);
     writeConsentStoreFile(shieldedConfigDir, "[]\n");
-    const shieldedMultiStore = new DirectoryConsentStore({
+    const shieldedMultiStore = createConsentStore({
       configDir: shieldedConfigDir,
       lookupGroupMembers: multiMemberGroup,
+      checkNoExtendedAcl: () => true,
     });
     expect(() => shieldedMultiStore.grant("antigravity", brainA)).toThrow(/group-writable/i);
     expect(() => shieldedMultiStore.list()).toThrow(/group-writable/i);
@@ -2044,12 +2092,24 @@ describe("consents.ts hardening", () => {
 
     // 2c. Undetermined / empty group lookup fails closed on group-writable ancestors.
     for (const failingLookup of [() => undefined, () => new Set<bigint>()]) {
-      const failClosedStore = new DirectoryConsentStore({
+      const failClosedStore = createConsentStore({
         configDir: shieldedConfigDir,
         lookupGroupMembers: failingLookup,
+        checkNoExtendedAcl: () => true,
       });
       expect(() => failClosedStore.grant("antigravity", brainA)).toThrow(/group-writable/i);
       expect(() => failClosedStore.list()).toThrow(/group-writable/i);
+    }
+
+    // 2c-ii. Extended POSIX ACLs (or undetermined ACL check) fail closed even for a single-member UPG 0775 ancestor!
+    for (const failingAclCheck of [() => false, () => { throw new Error("acl probe error"); }]) {
+      const aclFailStore = createConsentStore({
+        configDir: upgConfigDir,
+        lookupGroupMembers: singleMemberUpg,
+        checkNoExtendedAcl: failingAclCheck,
+      });
+      expect(() => aclFailStore.grant("antigravity", brainA)).toThrow(/extended ACL|group-writable/i);
+      expect(() => aclFailStore.list()).toThrow(/extended ACL|group-writable/i);
     }
 
     // 2d. Foreign-group-writable (stat.gid !== currentGid) and foreign-owned (stat.uid !== currentUid) ancestors are rejected
@@ -2128,7 +2188,7 @@ describe("consents.ts hardening", () => {
     writeFileSync(join(replacementParent, "peekfeed", "consents.json"), decoyConsentsContent, { mode: 0o600 });
     writeFileSync(join(replacementParent, "peekfeed", ".consents.lock"), decoyLockContent, { mode: 0o600 });
 
-    const store = new DirectoryConsentStore({ configDir });
+    const store = createConsentStore({ configDir });
     store.grant("antigravity", brainA);
 
     const realWriteFileSync = fs.writeFileSync;
@@ -2167,7 +2227,7 @@ describe("consents.ts hardening", () => {
     writeFileSync(join(symlinkTargetParent, "peekfeed", "consents.json"), decoyConsentsContent, { mode: 0o600 });
     writeFileSync(join(symlinkTargetParent, "peekfeed", ".consents.lock"), decoyLockContent, { mode: 0o600 });
 
-    const symlinkStore = new DirectoryConsentStore({ configDir: symlinkConfigDir });
+    const symlinkStore = createConsentStore({ configDir: symlinkConfigDir });
     symlinkStore.grant("antigravity", brainA);
 
     let symlinkSwapped = false;
@@ -2253,7 +2313,7 @@ describe("consents.ts hardening", () => {
         gen1ContentBeforeContention = readFileSync(gen1Path, "utf8");
 
         // Reclaimer 2 concurrently tries to recover the same stale lock while Reclaimer 1 holds gen-1.
-        const reclaimer2 = new DirectoryConsentStore({ configDir, lockTimeoutMs: 60 });
+        const reclaimer2 = createConsentStore({ configDir, lockTimeoutMs: 60 });
         expect(() => reclaimer2.grant("antigravity", brainB)).toThrow(/timed out acquiring consent store lock/i);
 
         // Strict mutual exclusion: gen-0, gen-1, and `.consents.lock` are all still intact; gen-2 was never created.
@@ -2268,7 +2328,7 @@ describe("consents.ts hardening", () => {
       }
     });
 
-    const reclaimer1 = new DirectoryConsentStore({ configDir });
+    const reclaimer1 = createConsentStore({ configDir });
     try {
       const grantA = reclaimer1.grant("antigravity", brainA);
       expect(grantA.realpath).toBe(brainA);
@@ -2322,7 +2382,7 @@ describe("consents.ts hardening", () => {
 
     const procs = workerDirs.map((dir) =>
       Bun.spawn([process.execPath, "-e", workerScript], {
-        env: { ...process.env, TEST_CONFIG_DIR: multiConfigDir, TEST_BRAIN_DIR: dir },
+        env: isolatedChildEnv({ TEST_CONFIG_DIR: multiConfigDir, TEST_BRAIN_DIR: dir }),
         stdout: "pipe",
         stderr: "pipe",
       }),
@@ -2330,7 +2390,7 @@ describe("consents.ts hardening", () => {
     const exits = await Promise.all(procs.map((p) => p.exited));
     expect(exits).toEqual([0, 0, 0]);
 
-    const verifyStore = new DirectoryConsentStore({ configDir: multiConfigDir });
+    const verifyStore = createConsentStore({ configDir: multiConfigDir });
     expect(verifyStore.list().map((g) => g.realpath).sort()).toEqual([...workerDirs].sort());
     expect(readdirSync(multiConfigDir).filter((name) => name.startsWith(".consents.lock"))).toEqual([]);
   });
@@ -2352,7 +2412,7 @@ describe("consents.ts hardening", () => {
     utimesSync(lockPath, agedAt / 1000, agedAt / 1000);
     const beforeStat = lstatSync(lockPath, { bigint: true });
 
-    const shortTimeoutStore = new DirectoryConsentStore({ configDir, lockTimeoutMs: 100 });
+    const shortTimeoutStore = createConsentStore({ configDir, lockTimeoutMs: 100 });
 
     // 1. Inject EIO, EACCES, and EMFILE on readSync for the aged lock file -> MUST fail closed and NOT reclaim!
     for (const errnoCode of ["EIO", "EACCES", "EMFILE"] as const) {
@@ -2408,7 +2468,7 @@ describe("consents.ts hardening", () => {
     // 3. Positive control: genuinely corrupt aged (>2s) bytes (both malformed JSON and oversized) ARE reclaimed cleanly.
     writeFileSync(lockPath, "{truncated-corrupt-bytes", { mode: 0o600 });
     utimesSync(lockPath, agedAt / 1000, agedAt / 1000);
-    const store = new DirectoryConsentStore({ configDir });
+    const store = createConsentStore({ configDir });
     expect(store.grant("antigravity", brainA).realpath).toBe(brainA);
     expect(existsSync(lockPath)).toBe(false);
 
@@ -2426,7 +2486,7 @@ describe("consents.ts hardening", () => {
     mkdirSync(brainDir);
     mkdirSync(otherBrain);
 
-    const store = new DirectoryConsentStore({ configDir });
+    const store = createConsentStore({ configDir });
     const realGrant = store.grant("antigravity", brainDir);
     const realStat = lstatSync(brainDir, { bigint: true });
 
@@ -2476,5 +2536,437 @@ describe("consents.ts hardening", () => {
     const kept = store.grant("antigravity", brainDir);
     expect(kept).toEqual(realGrant);
     expect(store.list()).toEqual([realGrant]);
+  });
+
+  test("refuses nonce binding when discovery is truncated by 256 newer foreign sessions hiding a second matching workspace session", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "bind-ws");
+    const foreignDir = join(root, "bind-foreign");
+    const claudeProjectsDir = join(root, "claude-bind-trunc");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(foreignDir, ".git"), { recursive: true });
+    mkdirSync(claudeProjectsDir, { recursive: true });
+
+    const nonce = generateBindNonce();
+    const baseTime = Date.now() - 10_000;
+    const claudeBindExec = (cwd: string) => ({
+      type: "assistant",
+      cwd,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+
+    // Two workspace sessions both executed the bind nonce, with 256 foreign sessions ranked between them.
+    const newestMatch = writeJsonl(
+      join(claudeProjectsDir, "proj", "ws-newest.jsonl"),
+      baseTime,
+      claudeBindExec(workspaceDir),
+    );
+    for (let i = 0; i < 256; i++) {
+      writeJsonl(
+        join(claudeProjectsDir, "proj", `foreign-ranked-${String(i).padStart(3, "0")}.jsonl`),
+        baseTime - (i + 1) * 1_000,
+        { type: "assistant", cwd: foreignDir, gitBranch: "other" },
+      );
+    }
+    writeJsonl(
+      join(claudeProjectsDir, "proj", "ws-oldest.jsonl"),
+      baseTime - 300_000,
+      claudeBindExec(workspaceDir),
+    );
+
+    const meta = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir,
+      includeDefaultAgentDirs: false,
+      limit: 200,
+    });
+    expect(meta.truncated).toBe(true);
+    expect(meta.sessions.filter((s) => s.matchesWorkspace).map((s) => s.sourceLocation)).toEqual([newestMatch]);
+
+    // findSessionByBindNonce MUST fail closed instead of falsely claiming `ws-newest` is a unique match.
+    await expect(
+      findSessionByBindNonce(nonce, {
+        workspaceDir,
+        claudeProjectsDir,
+        includeDefaultAgentDirs: false,
+      }),
+    ).rejects.toBeInstanceOf(IncompleteBindScanError);
+
+    // waitForBindNonce MUST fail fast on IncompleteBindScanError rather than spinning until timeout.
+    const startedAt = Date.now();
+    await expect(
+      waitForBindNonce(nonce, {
+        workspaceDir,
+        claudeProjectsDir,
+        includeDefaultAgentDirs: false,
+        pollIntervalMs: 25,
+        timeoutMs: 30_000,
+      }),
+    ).rejects.toBeInstanceOf(IncompleteBindScanError);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+
+    // Also fail closed when maxCandidates clips eligible workspace candidates (even without discovery budget truncation).
+    const smallClaudeDir = join(root, "claude-bind-cap");
+    writeJsonl(join(smallClaudeDir, "proj", "ws-a.jsonl"), baseTime, claudeBindExec(workspaceDir));
+    writeJsonl(join(smallClaudeDir, "proj", "ws-b.jsonl"), baseTime - 1_000, claudeBindExec(workspaceDir));
+    await expect(
+      findSessionByBindNonce(nonce, {
+        workspaceDir,
+        claudeProjectsDir: smallClaudeDir,
+        includeDefaultAgentDirs: false,
+        maxCandidates: 1,
+      }),
+    ).rejects.toBeInstanceOf(IncompleteBindScanError);
+
+    // Without maxCandidates truncation, both matching sessions are scanned and trigger AmbiguousBindNonceError.
+    await expect(
+      findSessionByBindNonce(nonce, {
+        workspaceDir,
+        claudeProjectsDir: smallClaudeDir,
+        includeDefaultAgentDirs: false,
+      }),
+    ).rejects.toBeInstanceOf(AmbiguousBindNonceError);
+
+    // Positive control: untruncated scan with a single unique match still binds cleanly.
+    const uniqueClaudeDir = join(root, "claude-bind-unique");
+    const uniquePath = writeJsonl(join(uniqueClaudeDir, "proj", "ws-only.jsonl"), baseTime, claudeBindExec(workspaceDir));
+    writeJsonl(join(uniqueClaudeDir, "proj", "foreign-only.jsonl"), baseTime - 1_000, {
+      type: "assistant",
+      cwd: foreignDir,
+      gitBranch: "other",
+    });
+    const bound = await findSessionByBindNonce(nonce, {
+      workspaceDir,
+      claudeProjectsDir: uniqueClaudeDir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(bound?.sourceLocation).toBe(uniquePath);
+  });
+
+  test("recovers safely from legacy numeric dev/ino > Number.MAX_SAFE_INTEGER entries while preserving and allowing revocation of unrelated valid grants", () => {
+    const root = fixture();
+    const configDir = join(root, "legacy-upgrade", "peekfeed");
+    const validBrain = join(root, "valid-brain");
+    const legacyInoBrain = join(root, "legacy-ino-brain");
+    const legacyDevBrain = join(root, "legacy-dev-brain");
+    mkdirSync(validBrain);
+    mkdirSync(legacyInoBrain);
+    mkdirSync(legacyDevBrain);
+
+    const store = createConsentStore({ configDir });
+    const validGrant = store.grant("antigravity", validBrain);
+    const legacyInoStat = lstatSync(legacyInoBrain);
+    const legacyDevStat = lstatSync(legacyDevBrain);
+
+    // Simulate a legacy pre-BigInt consents.json written by origin/main containing numeric stat IDs above MAX_SAFE_INTEGER.
+    const unsafeNumericId = Number.MAX_SAFE_INTEGER + 2; // 9007199254740992 (precision lost in float64)
+    const legacyEntries = [
+      {
+        id: "legacy-unsafe-ino",
+        agent: "antigravity",
+        realpath: legacyInoBrain,
+        dev: legacyInoStat.dev,
+        ino: unsafeNumericId,
+        grantedAt: 1_700_000_000_001,
+      },
+      validGrant,
+      {
+        id: "legacy-unsafe-dev",
+        agent: "antigravity",
+        realpath: legacyDevBrain,
+        dev: unsafeNumericId,
+        ino: legacyDevStat.ino,
+        grantedAt: 1_700_000_000_002,
+      },
+    ];
+    const storeFile = writeConsentStoreFile(configDir, JSON.stringify(legacyEntries) + "\n");
+
+    // 1. Unrelated valid grant remains readable and active, while unverifiable legacy entries are discarded.
+    expect(store.list()).toEqual([validGrant]);
+    expect(store.hasValidConsent("antigravity", validBrain)).toBe(true);
+    expect(store.hasValidConsent("antigravity", legacyInoBrain)).toBe(false);
+    expect(store.hasValidConsent("antigravity", legacyDevBrain)).toBe(false);
+
+    // Even if the filesystem currently reports BigInt(unsafeNumericId), the legacy precision-lost entry MUST require fresh consent.
+    const realLstat = fs.lstatSync;
+    const largeInoSpy = spyOn(fs, "lstatSync").mockImplementation((path, options) => {
+      const stat = realLstat(path, options as Parameters<typeof realLstat>[1]);
+      if (
+        String(path) === legacyInoBrain &&
+        options &&
+        typeof options === "object" &&
+        "bigint" in options &&
+        options.bigint &&
+        stat
+      ) {
+        stat.ino = BigInt(unsafeNumericId);
+      }
+      return stat;
+    });
+    try {
+      expect(store.hasValidConsent("antigravity", legacyInoBrain)).toBe(false);
+      expect(store.snapshot().hasValidConsent("antigravity", legacyInoBrain)).toBe(false);
+      expect(store.snapshot().hasValidConsent("antigravity", validBrain)).toBe(true);
+    } finally {
+      largeInoSpy.mockRestore();
+    }
+
+    // 2. Unrelated valid grant can be revoked cleanly, and persistence prunes the unverifiable legacy entries on disk.
+    expect(store.revoke(validGrant.id)).toEqual(validGrant);
+    expect(store.hasValidConsent("antigravity", validBrain)).toBe(false);
+    expect(store.list()).toEqual([]);
+    expect(JSON.parse(readFileSync(storeFile, "utf8"))).toEqual([]);
+
+    // 3. Re-seed legacy store and verify granting fresh consent for the legacy directory works cleanly and preserves the valid grant.
+    writeConsentStoreFile(configDir, JSON.stringify(legacyEntries) + "\n");
+    const freshInoSpy = spyOn(fs, "lstatSync").mockImplementation((path, options) => {
+      const stat = realLstat(path, options as Parameters<typeof realLstat>[1]);
+      if (
+        String(path) === legacyInoBrain &&
+        options &&
+        typeof options === "object" &&
+        "bigint" in options &&
+        options.bigint &&
+        stat
+      ) {
+        stat.ino = BigInt(Number.MAX_SAFE_INTEGER) + 3n;
+      }
+      return stat;
+    });
+    try {
+      const freshGrant = store.grant("antigravity", legacyInoBrain);
+      expect(freshGrant.ino).toBe((BigInt(Number.MAX_SAFE_INTEGER) + 3n).toString());
+      expect(store.list()).toEqual([validGrant, freshGrant]);
+      expect(store.hasValidConsent("antigravity", validBrain)).toBe(true);
+      expect(store.hasValidConsent("antigravity", legacyInoBrain)).toBe(true);
+      expect(store.hasValidConsent("antigravity", legacyDevBrain)).toBe(false);
+    } finally {
+      freshInoSpy.mockRestore();
+    }
+  });
+
+  test("keeps all DirectoryConsentStore filesystem probes strictly inside synthetic fixture home under default bun test", () => {
+    const baseTmp = existsSync("/tmp") ? "/tmp" : tmpdir();
+    const isoHome = fixture(baseTmp);
+    chmodSync(isoHome, 0o700);
+    const root = fixture(baseTmp);
+    const configDir = join(root, "isolated-config", "peekfeed");
+    const brain = join(root, "isolated-brain");
+    mkdirSync(brain);
+
+    const realProcessHome = homedir();
+    const agentNames = [".claude", ".codex", ".gemini", ".antigravity", ".t3"];
+    const probedPaths: string[] = [];
+
+    const realLstat = fs.lstatSync;
+    const realRealpathNative = fs.realpathSync.native;
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation((path, ...rest) => {
+      probedPaths.push(String(path));
+      return realLstat(path, ...(rest as [fs.StatSyncOptions?]));
+    });
+    const realpathSpy = spyOn(fs.realpathSync, "native").mockImplementation((path, ...rest) => {
+      probedPaths.push(String(path));
+      return realRealpathNative(path, ...(rest as [fs.EncodingOption?]));
+    });
+
+    try {
+      const store = createConsentStore({ configDir, homeDir: isoHome });
+      const grant = store.grant("antigravity", brain);
+      expect(store.list()).toEqual([grant]);
+      expect(store.hasValidConsent("antigravity", brain)).toBe(true);
+      expect(store.snapshot().hasValidConsent("antigravity", brain)).toBe(true);
+      expect(store.revoke(grant.id)).toEqual(grant);
+    } finally {
+      lstatSpy.mockRestore();
+      realpathSpy.mockRestore();
+    }
+
+    // Verify all 5 agent config dirs were probed inside isoHome and NEVER under realProcessHome.
+    const agentProbes = probedPaths.filter((p) => agentNames.some((name) => p.includes(`/${name}`)));
+    expect(agentProbes.length).toBeGreaterThan(0);
+    for (const name of agentNames) {
+      expect(probedPaths).toContain(join(isoHome, name));
+    }
+    for (const p of agentProbes) {
+      expect(p.startsWith(isoHome)).toBe(true);
+      if (realProcessHome !== isoHome) {
+        expect(p.startsWith(realProcessHome)).toBe(false);
+      }
+    }
+    if (realProcessHome !== isoHome && !root.startsWith(realProcessHome)) {
+      for (const p of probedPaths) {
+        expect(p.startsWith(realProcessHome)).toBe(false);
+      }
+    }
+
+    // Also verify child workers using isolatedChildEnv() probe strictly inside synthetic home.
+    const consentsModule = fileURLToPath(new URL("../src/adapters/consents.ts", import.meta.url));
+    const childScript = [
+      `import { homedir } from "node:os";`,
+      `import { DirectoryConsentStore } from ${JSON.stringify(consentsModule)};`,
+      `const store = new DirectoryConsentStore({ configDir: process.env.TEST_CONFIG_DIR });`,
+      `store.list();`,
+      `console.log(JSON.stringify({ home: homedir() }));`,
+    ].join("\n");
+    const childRes = spawnSync(process.execPath, ["-e", childScript], {
+      env: isolatedChildEnv({ HOME: isoHome, XDG_CONFIG_HOME: join(isoHome, ".config"), TEST_CONFIG_DIR: configDir }),
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(childRes.status).toBe(0);
+    expect(JSON.parse(childRes.stdout.trim())).toEqual({ home: isoHome });
+  });
+
+  test("never steals a live paused writer's lock right before renameSync even after the corrupt grace period, while still reclaiming dead-PID locks", () => {
+    const root = fixture();
+    const configDir = join(root, "live-paused-rename", "peekfeed");
+    const brainA = join(root, "brain-live-a");
+    const brainB = join(root, "brain-live-b");
+    const brainC = join(root, "brain-live-c");
+    mkdirSync(brainA);
+    mkdirSync(brainB);
+    mkdirSync(brainC);
+
+    const store = createConsentStore({ configDir });
+    const grantA = store.grant("antigravity", brainA);
+    const lockPath = join(configDir, ".consents.lock");
+    const consentsModule = fileURLToPath(new URL("../src/adapters/consents.ts", import.meta.url));
+
+    // Pause Writer 1 AFTER its final verifyHeldLock/destination check, immediately before renameSync(tmp, consents.json).
+    const realRenameSync = fs.renameSync;
+    let contenderResult: { ok: boolean; message?: string } | undefined;
+    let lockStatBeforeContender: fs.BigIntStats | undefined;
+    let lockContentBeforeContender = "";
+    let paused = false;
+
+    const renameSpy = spyOn(fs, "renameSync").mockImplementation((oldPath, newPath) => {
+      if (!paused && String(newPath) === join(configDir, "consents.json")) {
+        paused = true;
+        // Age the live writer's lock file mtime far past LOCK_CORRUPT_GRACE_MS (2s -> 60s old).
+        const agedAt = Date.now() - 60_000;
+        utimesSync(lockPath, agedAt / 1000, agedAt / 1000);
+        lockStatBeforeContender = lstatSync(lockPath, { bigint: true });
+        lockContentBeforeContender = readFileSync(lockPath, "utf8");
+
+        // Spawn a REAL separate OS contender process so process.kill(writerPid, 0) checks cross-process liveness.
+        const contenderScript = [
+          `import { DirectoryConsentStore } from ${JSON.stringify(consentsModule)};`,
+          `const store = new DirectoryConsentStore({ configDir: process.env.TEST_CONFIG_DIR, lockTimeoutMs: 120 });`,
+          `try {`,
+          `  store.revoke(process.env.TEST_REVOKE_ID);`,
+          `  console.log(JSON.stringify({ ok: true }));`,
+          `} catch (err) {`,
+          `  console.log(JSON.stringify({ ok: false, message: err instanceof Error ? err.message : String(err) }));`,
+          `}`,
+        ].join("\n");
+        const res = spawnSync(process.execPath, ["-e", contenderScript], {
+          env: isolatedChildEnv({ TEST_CONFIG_DIR: configDir, TEST_REVOKE_ID: grantA.id }),
+          encoding: "utf8",
+          timeout: 10_000,
+        });
+        expect(res.status).toBe(0);
+        contenderResult = JSON.parse(res.stdout.trim()) as { ok: boolean; message?: string };
+
+        // Live paused writer's lock MUST remain untouched (same dev/ino and content).
+        expect(existsSync(lockPath)).toBe(true);
+        const afterContenderStat = lstatSync(lockPath, { bigint: true });
+        expect(afterContenderStat.dev).toBe(lockStatBeforeContender.dev);
+        expect(afterContenderStat.ino).toBe(lockStatBeforeContender.ino);
+        expect(readFileSync(lockPath, "utf8")).toBe(lockContentBeforeContender);
+      }
+      return realRenameSync(oldPath, newPath);
+    });
+
+    let grantB: DirectoryConsent;
+    try {
+      grantB = store.grant("antigravity", brainB);
+    } finally {
+      renameSpy.mockRestore();
+    }
+
+    expect(paused).toBe(true);
+    expect(contenderResult?.ok).toBe(false);
+    expect(contenderResult?.message).toMatch(/timed out acquiring consent store lock/i);
+    expect(existsSync(lockPath)).toBe(false);
+    // Writer 1 completed cleanly and preserved both grantA and grantB with zero lost updates.
+    expect(store.list()).toEqual([grantA, grantB]);
+
+    // Contrast: once a holder PID is confirmed dead (ESRCH), a contender cleanly reclaims the lock.
+    const deadHolder = spawnSync(process.execPath, ["-e", "process.exit(0)"], {
+      env: isolatedChildEnv(),
+    });
+    expect(deadHolder.status).toBe(0);
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: deadHolder.pid, token: "dead-holder-token", createdAt: Date.now() }) + "\n",
+      { mode: 0o600 },
+    );
+    const grantC = store.grant("antigravity", brainC);
+    expect(store.list()).toEqual([grantA, grantB, grantC]);
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  test("fails closed on non-local /etc/nsswitch.conf sources (SSSD/LDAP/compat/systemd) and extended POSIX ACLs in UPG checks", () => {
+    // 1. /etc/nsswitch.conf local-only parser unit tests.
+    expect(parseNsswitchLocalOnly("passwd: files\ngroup: files\n")).toBe(true);
+    expect(parseNsswitchLocalOnly("passwd: files # local only\ngroup: files\nhosts: files dns\n")).toBe(true);
+    expect(parseNsswitchLocalOnly("passwd: files [SUCCESS=return]\ngroup: files\ninitgroups: files\n")).toBe(true);
+
+    // Non-local NSS sources MUST fail closed.
+    expect(parseNsswitchLocalOnly("passwd: files sss\ngroup: files\n")).toBe(false);
+    expect(parseNsswitchLocalOnly("passwd: files\ngroup: files ldap\n")).toBe(false);
+    expect(parseNsswitchLocalOnly("passwd: files systemd\ngroup: files systemd\n")).toBe(false);
+    expect(parseNsswitchLocalOnly("passwd: compat\ngroup: compat\n")).toBe(false);
+    expect(parseNsswitchLocalOnly("passwd: files\ngroup: files\ninitgroups: files sss\n")).toBe(false);
+    expect(parseNsswitchLocalOnly("passwd: files[NOTFOUND=return] sss\ngroup: files\n")).toBe(false);
+    expect(parseNsswitchLocalOnly("passwd: files \\\n  ldap\ngroup: files\n")).toBe(false);
+    expect(parseNsswitchLocalOnly("passwd: files\n")).toBe(false); // missing group
+    expect(parseNsswitchLocalOnly("group: files\n")).toBe(false); // missing passwd
+    expect(parseNsswitchLocalOnly("passwd: files\ngroup: files\ngroup: files sss\n")).toBe(false); // duplicate
+
+    // 2. getfacl minimal-only parser unit tests.
+    expect(parseGetfaclMinimalOnly("user::rwx\ngroup::rwx\nother::r-x\n")).toBe(true);
+    expect(parseGetfaclMinimalOnly("user::rwx\ngroup::r-x\nother::---\n")).toBe(true);
+    expect(parseGetfaclMinimalOnly("user::rwx\nuser:1001:rwx\ngroup::rwx\nmask::rwx\nother::r-x\n")).toBe(false);
+    expect(parseGetfaclMinimalOnly("user::rwx\ngroup::rwx\ngroup:2000:rwx\nmask::rwx\nother::r-x\n")).toBe(false);
+    expect(parseGetfaclMinimalOnly("user::rwx\ngroup::rwx\nother::r-x\ndefault:user::rwx\n")).toBe(false);
+    expect(parseGetfaclMinimalOnly("")).toBe(false);
+    expect(parseGetfaclMinimalOnly("user::rwx\ngroup::rwx\n")).toBe(false); // missing other
+
+    // 3. On Linux hosts with /usr/bin/getfacl + setfacl + ACL-enabled tmpdir, verify real end-to-end ACL enforcement.
+    if (process.platform === "linux" && existsSync("/usr/bin/getfacl")) {
+      const root = fixture();
+      const currentUid = BigInt(process.getuid!());
+      const upgHome = join(root, "real-acl-home");
+      const upgDotConfig = join(upgHome, ".config");
+      const upgConfigDir = join(upgDotConfig, "peekfeed");
+      const brain = join(root, "real-acl-brain");
+      mkdirSync(upgHome, { mode: 0o700 });
+      chmodSync(upgHome, 0o700);
+      mkdirSync(upgDotConfig, { mode: 0o775 });
+      chmodSync(upgDotConfig, 0o775);
+      mkdirSync(brain);
+
+      // Uses default checkPosixNoExtendedAcl (real /usr/bin/getfacl) on a clean 0775 ancestor -> succeeds.
+      const realAclStore = createConsentStore({
+        configDir: upgConfigDir,
+        lookupGroupMembers: () => new Set<bigint>([currentUid]),
+      });
+      const grant = realAclStore.grant("antigravity", brain);
+      expect(realAclStore.list()).toEqual([grant]);
+
+      // If setfacl is supported on this filesystem, add an extended ACL entry and verify fail-closed rejection.
+      const setAcl = spawnSync("setfacl", ["-m", "u:0:rx", upgDotConfig], { encoding: "utf8" });
+      if (setAcl.status === 0) {
+        expect(() => realAclStore.list()).toThrow(/extended ACL|group-writable/i);
+        expect(() => realAclStore.grant("antigravity", brain)).toThrow(/extended ACL|group-writable/i);
+        spawnSync("setfacl", ["-b", upgDotConfig], { encoding: "utf8" });
+        expect(realAclStore.list()).toEqual([grant]);
+      }
+    }
   });
 });
