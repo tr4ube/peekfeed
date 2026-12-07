@@ -224,7 +224,6 @@ const APPLY_PATCH_MOVE_HEADER = /^\*\*\* Move to:[ \t]*(.+)$/;
 function parseApplyPatch(
   patchText: string,
   repoPath: string | undefined,
-  explicitDir: boolean,
 ): ParsedApplyPatch {
   let primaryPath: string | undefined;
   const headerOps: Array<"Update" | "Add" | "Delete"> = [];
@@ -245,13 +244,13 @@ function parseApplyPatch(
     };
 
     add(rawPath);
-    if (explicitDir && !isAbsolute(rawPath) && repoPath) {
+    if (!isAbsolute(rawPath) && repoPath) {
       const resolved = resolveCallDir(rawPath, repoPath);
-      const workdirResolved =
+      const cwdResolved =
         resolved && resolved !== rawPath
           ? resolved
           : `${repoPath}${repoPath.endsWith(sep) ? "" : sep}${rawPath}`;
-      add(workdirResolved);
+      add(cwdResolved);
     }
   };
 
@@ -640,7 +639,7 @@ export class CodexSessionParser {
               : typeof payload.input === "string"
                 ? payload.input
                 : "";
-          const parsed = parseApplyPatch(patchText, context.repoPath, call.explicitDir);
+          const parsed = parseApplyPatch(patchText, context.repoPath);
           const eventContext = cloneContext(context);
           if (parsed.extraPaths.length > 0) eventContext.extraPaths = parsed.extraPaths;
           if (parsed.overflowed) eventContext.observedPathsOverflowed = true;

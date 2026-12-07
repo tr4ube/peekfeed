@@ -3,7 +3,10 @@ import {
   appendFileSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -19,6 +22,20 @@ import { RedactionPipeline } from "../src/security/projection.ts";
 
 function feed(parser: CodexSessionParser, ...records: unknown[]): RawAgentEvent[] {
   return records.flatMap((r, i) => parser.parseLine(JSON.stringify(r), 1_000 + i));
+}
+
+async function waitFor(
+  condition: () => boolean,
+  timeoutMs = 2_000,
+  pollMs = 10,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
 }
 
 function customApplyPatch(patch: string, extraPayload: Record<string, unknown> = {}) {
@@ -215,6 +232,94 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
     }
   });
 
+  test("resolves relative apply_patch targets and Move to: destinations against inherited turn_context subdirectory cwd", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-codex-patch-cwd-")));
+    try {
+      const ws = join(root, "ws");
+      const sub = join(ws, "sub");
+      const outside = join(root, "outside");
+      mkdirSync(sub, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(sub, "safe.ts"), "export const safe = 1;\n", "utf8");
+      writeFileSync(join(outside, "secret.ts"), "export const secret = 1;\n", "utf8");
+      symlinkSync(join(outside, "secret.ts"), join(sub, "link.ts"));
+      symlinkSync(outside, join(sub, "escape-dir"));
+
+      const symlinkUpdatePatch = [
+        "*** Begin Patch",
+        "*** Update File: link.ts",
+        "@@",
+        "+export const leaked = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [updateEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        { type: "turn_context", payload: { cwd: sub } },
+        customApplyPatch(symlinkUpdatePatch),
+      );
+      expect(updateEv!.context?.repoPath).toBe(sub);
+      expect(updateEv!.context?.extraPaths).toContain(join(sub, "link.ts"));
+      expect(verifyEventWorkspaceContainment(updateEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(sub, "link.ts"),
+      });
+
+      const symlinkMoveDirPatch = [
+        "*** Begin Patch",
+        "*** Update File: safe.ts",
+        "*** Move to: escape-dir/moved.ts",
+        "@@",
+        "+export const moved = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [moveDirEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        { type: "turn_context", payload: { cwd: sub } },
+        customApplyPatch(symlinkMoveDirPatch),
+      );
+      expect(moveDirEv!.kind).toBe("file_change");
+      if (moveDirEv!.kind === "file_change") {
+        expect(moveDirEv!.changeType).toBe("rename");
+      }
+      expect(moveDirEv!.context?.repoPath).toBe(sub);
+      expect(moveDirEv!.context?.extraPaths).toContain(join(sub, "escape-dir/moved.ts"));
+      expect(verifyEventWorkspaceContainment(moveDirEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(sub, "escape-dir/moved.ts"),
+      });
+
+      const symlinkMoveFilePatch = [
+        "*** Begin Patch",
+        "*** Update File: safe.ts",
+        "*** Move to: link.ts",
+        "@@",
+        "+export const movedFile = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [moveFileEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        { type: "turn_context", payload: { cwd: sub } },
+        customApplyPatch(symlinkMoveFilePatch),
+      );
+      expect(moveFileEv!.context?.extraPaths).toContain(join(sub, "link.ts"));
+      expect(verifyEventWorkspaceContainment(moveFileEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(sub, "link.ts"),
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("sets observedPathsOverflowed and fails closed when apply_patch touches > 64 files", () => {
     const sections = ["*** Begin Patch"];
     for (let i = 0; i < 65; i += 1) {
@@ -262,7 +367,7 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
     if (updateEv!.kind === "file_change") {
       expect(updateEv!.filePath).toBe("src/parser.ts");
       expect(updateEv!.changeType).toBe("modify");
-      expect(updateEv!.context?.extraPaths).toBeUndefined();
+      expect(updateEv!.context?.extraPaths).toEqual(["/ws/src/parser.ts"]);
     }
     expect(blocklist.checkEvent(updateEv!)).toEqual({ blocked: false });
 
@@ -361,7 +466,7 @@ describe("CodexCliAdapter readHistory() -> watch() parser & byte-offset handoff"
           "utf8",
         );
 
-        await new Promise((r) => setTimeout(r, 120));
+        await waitFor(() => liveEvents.length >= 3);
 
         expect(liveEvents).toHaveLength(3);
         // 1) Pending function_call completion matched and kept its workdir & branch.
@@ -428,7 +533,7 @@ describe("CodexCliAdapter readHistory() -> watch() parser & byte-offset handoff"
       const stop = await adapter.watch(desc, (ev) => liveEvents.push(ev));
       try {
         appendFileSync(rolloutFile, `${fullSecond.slice(splitAt)}\n`, "utf8");
-        await new Promise((r) => setTimeout(r, 120));
+        await waitFor(() => liveEvents.length >= 1);
 
         expect(liveEvents).toHaveLength(1);
         expect(liveEvents[0]).toMatchObject({
@@ -441,11 +546,29 @@ describe("CodexCliAdapter readHistory() -> watch() parser & byte-offset handoff"
         await stop();
       }
 
-      // If the file is replaced with a different inode between readHistory and watch, watch fails closed.
+      // If the file is atomically replaced with a same-size or larger file on a different inode
+      // between readHistory and watch, watch fails closed on inode mismatch (not shrinkage).
       await adapter.readHistory(desc);
-      rmSync(rolloutFile);
-      writeFileSync(rolloutFile, `${meta}\n`, "utf8");
-      await expect(adapter.watch(desc, () => {})).rejects.toThrow(SourceLostError);
+      const originalStat = statSync(rolloutFile);
+      const replacementFile = join(tempDir, "rollout-replacement.jsonl");
+      const replacementContent = `${meta}\n${fullSecond}\n`;
+      expect(Buffer.byteLength(replacementContent, "utf8")).toBeGreaterThanOrEqual(originalStat.size);
+      writeFileSync(replacementFile, replacementContent, "utf8");
+      const replacementStat = statSync(replacementFile);
+      expect(replacementStat.size).toBeGreaterThanOrEqual(originalStat.size);
+      expect(
+        replacementStat.dev === originalStat.dev && replacementStat.ino === originalStat.ino,
+      ).toBe(false);
+      renameSync(replacementFile, rolloutFile);
+
+      let swapErr: unknown;
+      try {
+        await adapter.watch(desc, () => {});
+      } catch (err) {
+        swapErr = err;
+      }
+      expect(swapErr).toBeInstanceOf(SourceLostError);
+      expect((swapErr as Error).message).toMatch(/inode|device/i);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -524,5 +647,46 @@ describe("PathSourceBlocklist .t3/worktrees & dot-segment bypass hardening", () 
     for (const candidate of allowed) {
       expect(blocklist.isBlockedPath(candidate)).toBe(false);
     }
+  });
+
+  test("preserves anchored custom extraDenyPatterns against absolute .t3/worktrees paths while enforcing outer ancestor blocks", () => {
+    const anchoredBlocklist = new PathSourceBlocklist({
+      extraDenyPatterns: ["project/branch/private/**"],
+    });
+
+    expect(
+      anchoredBlocklist.isBlockedPath("/home/alice/.t3/worktrees/project/branch/private/secret.txt"),
+    ).toBe(true);
+    expect(
+      anchoredBlocklist.isBlockedPath("/home/alice/.t3/worktrees/project/branch/private"),
+    ).toBe(true);
+    expect(
+      anchoredBlocklist.isBlockedPath(
+        String.raw`C:\Users\alice\.t3\worktrees\project\branch\private\secret.txt`,
+      ),
+    ).toBe(true);
+    expect(
+      anchoredBlocklist.isBlockedPath(".t3/worktrees/project/branch/private/secret.txt"),
+    ).toBe(true);
+
+    // Outer denied ancestors still stay blocked even for non-private paths inside the worktree.
+    expect(
+      anchoredBlocklist.isBlockedPath("/home/alice/.ssh/.t3/worktrees/project/branch/src/app.ts"),
+    ).toBe(true);
+    expect(
+      anchoredBlocklist.isBlockedPath(
+        "/home/alice/.t3/userdata/.t3/worktrees/project/branch/src/app.ts",
+      ),
+    ).toBe(true);
+
+    // Non-matching paths inside the worktree remain allowed.
+    expect(
+      anchoredBlocklist.isBlockedPath("/home/alice/.t3/worktrees/project/branch/src/app.ts"),
+    ).toBe(false);
+    expect(
+      anchoredBlocklist.isBlockedPath(
+        "/home/alice/.t3/worktrees/other-project/branch/private/note.txt",
+      ),
+    ).toBe(false);
   });
 });
