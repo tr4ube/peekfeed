@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import { WorkspaceSensorAdapter } from "../src/adapters/workspace-sensor.ts";
 import type { WorkspaceSensorOptions } from "../src/adapters/workspace-sensor.ts";
 import type { RawAgentEvent, RawFileChangeEvent } from "../src/core/model.ts";
@@ -528,6 +529,81 @@ describe("WorkspaceSensorAdapter hardening", () => {
       expect(errors).toEqual([]);
       stop();
       git(root, "restore", "--", "tracked.ts");
+    }
+  });
+
+  test("stops with SourceLostError without emitting milestone or diff if pinned root is replaced while gitState or diff is pending", async () => {
+    // Case 1: root directory replaced while gitState() is pending during flush.
+    {
+      const { directory, root } = fixture();
+      write(root, "tracked.ts", "v1\n");
+      commit(root);
+
+      const adapter = adapterFor(root, { debounceMs: 20, reconcileIntervalMs: 10_000 });
+      const { events, errors, stop } = await start(adapter);
+
+      const originalGitState = (
+        adapter as unknown as { gitState: (...args: unknown[]) => Promise<{ branch?: string; head?: string }> }
+      ).gitState.bind(adapter);
+      let swappedDuringGitState = false;
+      const gitStateSpy = spyOn(
+        adapter as unknown as { gitState: (...args: unknown[]) => Promise<{ branch?: string; head?: string }> },
+        "gitState",
+      ).mockImplementation(async (...args: unknown[]) => {
+        const result = await originalGitState(...args);
+        if (!swappedDuringGitState) {
+          swappedDuringGitState = true;
+          renameSync(root, join(directory, "repo-old"));
+          mkdirSync(root, { recursive: true });
+        }
+        // Return a different branch to ensure even a milestone would have fired without revalidation.
+        return { ...result, branch: "switched-branch" };
+      });
+      restorers.push(() => gitStateSpy.mockRestore());
+
+      write(root, "tracked.ts", "v2\n");
+      const err = await waitFor(() => errors[0]);
+      expect(err).toBeInstanceOf(SourceLostError);
+      await delay(60);
+      expect(events).toEqual([]);
+      expect(errors).toHaveLength(1);
+      stop();
+    }
+
+    // Case 2: root directory replaced while diff() is pending during flush.
+    {
+      const { directory, root } = fixture();
+      write(root, "tracked.ts", "v1\n");
+      commit(root);
+
+      const adapter = adapterFor(root, { debounceMs: 20, reconcileIntervalMs: 10_000 });
+      const { events, errors, stop } = await start(adapter);
+
+      const originalDiff = (
+        adapter as unknown as { diff: (...args: unknown[]) => Promise<Record<string, unknown>> }
+      ).diff.bind(adapter);
+      let swappedDuringDiff = false;
+      const diffSpy = spyOn(
+        adapter as unknown as { diff: (...args: unknown[]) => Promise<Record<string, unknown>> },
+        "diff",
+      ).mockImplementation(async (...args: unknown[]) => {
+        const result = await originalDiff(...args);
+        if (!swappedDuringDiff) {
+          swappedDuringDiff = true;
+          renameSync(root, join(directory, "repo-old"));
+          mkdirSync(root, { recursive: true });
+        }
+        return result;
+      });
+      restorers.push(() => diffSpy.mockRestore());
+
+      write(root, "tracked.ts", "v2\n");
+      const err = await waitFor(() => errors[0]);
+      expect(err).toBeInstanceOf(SourceLostError);
+      await delay(60);
+      expect(events).toEqual([]);
+      expect(errors).toHaveLength(1);
+      stop();
     }
   });
 });
