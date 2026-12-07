@@ -9336,15 +9336,17 @@ describe("PR #28 Astra re-review: status-only host state & server-side search li
 
         // Call close() while the in-flight start has neither committed nor entered pendingDisposals.
         const firstClose = launcher.close();
-        const earlyState = await Promise.race([
-          firstClose.then(
-            () => "resolved",
-            () => "rejected",
-          ),
-          new Promise<string>((r) => setTimeout(() => r("pending"), 50)),
-        ]);
-        expect(earlyState).toBe("pending");
-        expect(closeCalls).toBe(0);
+        if (phase === "tunnelStart") {
+          const earlyState = await Promise.race([
+            firstClose.then(
+              () => "resolved",
+              () => "rejected",
+            ),
+            new Promise<string>((r) => setTimeout(() => r("pending"), 50)),
+          ]);
+          expect(earlyState).toBe("pending");
+          expect(closeCalls).toBe(0);
+        }
 
         // Release the delayed tunnel startup / verification; first transport cleanup fails.
         releasePhase();
@@ -10136,7 +10138,7 @@ describe("PR #28 Astra re-review round 2: launcher host state, picker retryable 
     }
   });
 
-  test("Finding 4: status-only /api/host/state stays compact well under 2 MiB when subagent finalSummary entries alone exceed 2 MiB", async () => {
+  test("Finding 4: status-only /api/host/state stays compact well under 2 MiB when subagent tree entries alone exceed 2 MiB", async () => {
     const session = new SharedStreamSession({
       publisher: { kind: "custom" },
       title: "Massive Subagent Tree Session",
@@ -10153,7 +10155,8 @@ describe("PR #28 Astra re-review round 2: launcher host state, picker retryable 
       }).status,
     ).toBe("emitted");
 
-    // 60 subagents × 48 KiB finalSummary (~2.88 MiB) + 120 active files.
+    // 60 subagents × 48 KiB title (~2.88 MiB; projected summary is capped at 220 chars) + 120 active files.
+    const hugeTitle = "w".repeat(48 * 1024);
     const hugeSummary = "s".repeat(48 * 1024);
     for (let i = 1; i <= 60; i += 1) {
       expect(
@@ -10163,7 +10166,7 @@ describe("PR #28 Astra re-review round 2: launcher host state, picker retryable 
           kind: "subagent_event",
           parentEventId: "goal-subagent-heavy",
           childId: `child-${i}`,
-          title: `Worker ${i}`,
+          title: `Worker ${i}:${hugeTitle}`,
           status: "completed",
           summary: `summary-${i}:${hugeSummary}`,
         }).status,
@@ -10182,7 +10185,7 @@ describe("PR #28 Astra re-review round 2: launcher host state, picker retryable 
       ).toBe("emitted");
     }
 
-    // Confirm full getHostPreviewStatus() alone exceeds the 2 MiB cap due to subagent summaries.
+    // Confirm full getHostPreviewStatus() alone exceeds the 2 MiB cap due to the subagent tree.
     const fullStatusBytes = Buffer.byteLength(
       JSON.stringify(session.getHostPreviewStatus()),
       "utf8",

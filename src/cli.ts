@@ -1,13 +1,19 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
-import { captureBindBaseline, formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
+import {
+  captureBindBaseline,
+  formatBindCommand,
+  generateBindNonce,
+  waitForBindNonce,
+  type BindWaitOptions,
+} from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
 import {
@@ -22,6 +28,14 @@ import {
   verifyEventWorkspaceContainment,
   WorkspaceDriftError,
 } from "./adapters/drift-guard.ts";
+import {
+  sameFsIdentity,
+  statDevBigInt,
+  statInoBigInt,
+  statNlinkBigInt,
+  toFsIdentityValue,
+  type FsIdentityValue,
+} from "./adapters/fs-identity.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { SourceLostError } from "./adapters/jsonl-tailer.ts";
 import { parseExactStatId, type FileStatId } from "./adapters/stat-id.ts";
@@ -85,7 +99,9 @@ import {
 } from "./server/control-file.ts";
 import {
   DEFAULT_HOST_FILE,
-  publishHostMetadata,
+  HostMetadataCleanupError,
+  publishHostMetadataAsync,
+  type PublishHostMetadataOptions,
 } from "./server/host-meta.ts";
 import {
   parseFlexibleDurationMs,
@@ -97,6 +113,9 @@ import {
   CommandTunnelAdapter,
   ensureCloudflaredBinary,
   resolveCloudflaredBinary,
+  TunnelTerminationError,
+  type CloudflareTunnelOptions,
+  type CommandTunnelOptions,
   type TransportHandle,
 } from "./transport/index.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
@@ -311,6 +330,25 @@ export function parseDurationMs(input: string | undefined, fallback = DEFAULT_TT
   return parseFlexibleDurationMs(input);
 }
 
+export function parsePortFlag(portFlag: string | undefined): number {
+  if (portFlag === undefined) {
+    return 0;
+  }
+  const trimmed = portFlag.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid --port "${sanitizeTerminalText(portFlag)}": expected an integer between 0 and 65535.`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+    throw new Error(
+      `Invalid --port "${sanitizeTerminalText(portFlag)}": expected an integer between 0 and 65535.`,
+    );
+  }
+  return parsed;
+}
+
 interface ParsedArgs {
   command: string;
   positionals: string[];
@@ -443,7 +481,7 @@ Commands:
   peekfeed tunnel install
     Download official cloudflared binary into .peekfeed/bin/cloudflared (repo-local).
 
-  peekfeed ingest t3 [--file <path>] [--host-file <path>]
+  peekfeed ingest t3 [--file <path>] [--host-file <path>] [--workspace <dir>]
     Push a T3 thread-read page from a file or stdin using .peekfeed/host.json or
     PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.
 
@@ -631,6 +669,70 @@ export async function knockAndWaitForApproval(
     }
     await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
+}
+
+const DEFAULT_TUNNEL_TEARDOWN_RETRY_ATTEMPTS = 2;
+const DEFAULT_TUNNEL_TEARDOWN_RETRY_DELAY_MS = 50;
+
+function extractTunnelRetryClose(reason: unknown): (() => Promise<void>) | undefined {
+  let current: unknown = reason;
+  for (let depth = 0; depth < 4 && current != null; depth += 1) {
+    if (current instanceof TunnelTerminationError && typeof current.retryClose === "function") {
+      return current.retryClose;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return undefined;
+}
+
+function findTunnelTerminationError(reason: unknown): TunnelTerminationError | undefined {
+  let current: unknown = reason;
+  for (let depth = 0; depth < 4 && current != null; depth += 1) {
+    if (current instanceof TunnelTerminationError) {
+      return current;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return undefined;
+}
+
+async function retryTunnelClose(
+  retryClose: () => Promise<void>,
+  options?: { maxAttempts?: number; retryDelayMs?: number },
+): Promise<void> {
+  const maxAttempts = Math.max(
+    1,
+    Math.floor(options?.maxAttempts ?? DEFAULT_TUNNEL_TEARDOWN_RETRY_ATTEMPTS),
+  );
+  const retryDelayMs = Math.max(
+    0,
+    Math.floor(options?.retryDelayMs ?? DEFAULT_TUNNEL_TEARDOWN_RETRY_DELAY_MS),
+  );
+  let currentRetryClose = retryClose;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await Promise.resolve().then(() => currentRetryClose());
+      return;
+    } catch (err) {
+      lastError = err;
+      currentRetryClose = extractTunnelRetryClose(err) ?? currentRetryClose;
+      if (attempt < maxAttempts && retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
+    }
+  }
+  throw lastError;
+}
+
+export interface RunShareInternalDeps {
+  publishHostMetadataOptions?: PublishHostMetadataOptions;
+  commandTunnelOptions?: Omit<CommandTunnelOptions, "commandTemplate">;
+  cloudflareTunnelOptions?: Partial<CloudflareTunnelOptions>;
+  tunnelTeardownRetryAttempts?: number;
+  tunnelTeardownRetryDelayMs?: number;
+  tunnelWorkspaceDir?: string;
+  exit?: (code: number) => void;
 }
 
 export interface CleanupFailure {
@@ -907,6 +1009,7 @@ export async function resolveAutoDetectedShareSession(options: {
   explicitAgent?: string;
   homeDir?: string;
   antigravityBrainDir?: string;
+  antigravityBrainDirPin?: { path: string; dev: FileStatId; ino: FileStatId };
   claudeProjectsDir?: string;
   codexSessionsDir?: string;
   genericDirs?: string[];
@@ -927,6 +1030,7 @@ export async function resolveAutoDetectedShareSession(options: {
     workspaceDir: options.workspaceDir,
     homeDir: options.homeDir,
     antigravityBrainDir: options.antigravityBrainDir,
+    antigravityBrainDirPin: options.antigravityBrainDirPin,
     claudeProjectsDir: options.claudeProjectsDir,
     codexSessionsDir: options.codexSessionsDir,
     genericDirs: options.genericDirs,
@@ -951,6 +1055,220 @@ export async function resolveAutoDetectedShareSession(options: {
   return best;
 }
 
+export interface ShareTranscriptSourceOptions {
+  agent: string;
+  sessionPath: string;
+  title?: string;
+  pinnedDev?: FsIdentityValue;
+  pinnedIno?: FsIdentityValue;
+  antigravityBrainDir?: string;
+  antigravityPinnedBrainDir?: string;
+  antigravityPinnedBrainDirDev?: FsIdentityValue;
+  antigravityPinnedBrainDirIno?: FsIdentityValue;
+}
+
+export function createTranscriptAdapterForShare(
+  options: ShareTranscriptSourceOptions,
+): { adapter: PublisherAdapter; descriptor: SessionDescriptor } {
+  const {
+    agent,
+    sessionPath,
+    title,
+    pinnedDev,
+    pinnedIno,
+    antigravityBrainDir,
+    antigravityPinnedBrainDir,
+    antigravityPinnedBrainDirDev,
+    antigravityPinnedBrainDirIno,
+  } = options;
+  let adapter: PublisherAdapter;
+  let descriptor: SessionDescriptor;
+  if (agent === "claude") {
+    adapter = new ClaudeCodeAdapter();
+    descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath, title);
+  } else if (agent === "codex") {
+    adapter = new CodexCliAdapter();
+    descriptor = CodexCliAdapter.descriptorForFile(sessionPath, title);
+  } else if (agent === "antigravity") {
+    adapter = new AntigravityTranscriptAdapter({
+      ...(antigravityBrainDir !== undefined ? { brainDir: antigravityBrainDir } : {}),
+      ...(antigravityPinnedBrainDir !== undefined ? { pinnedBrainDir: antigravityPinnedBrainDir } : {}),
+      ...(antigravityPinnedBrainDirDev !== undefined ? { pinnedBrainDirDev: antigravityPinnedBrainDirDev } : {}),
+      ...(antigravityPinnedBrainDirIno !== undefined ? { pinnedBrainDirIno: antigravityPinnedBrainDirIno } : {}),
+    });
+    descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath, title);
+  } else {
+    adapter = new GenericJsonlAdapter({ filePath: sessionPath });
+    descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath, title);
+  }
+  if (pinnedDev !== undefined) {
+    descriptor.pinnedDev = pinnedDev;
+  }
+  if (pinnedIno !== undefined) {
+    descriptor.pinnedIno = pinnedIno;
+  }
+  return { adapter, descriptor };
+}
+
+function captureCanonicalDirPin(
+  dir: string | undefined,
+): { path: string; dev: number | bigint; ino: number | bigint } | undefined {
+  if (dir === undefined) return undefined;
+  try {
+    const stat = lstatSync(dir, { bigint: true });
+    if (!stat.isDirectory()) return undefined;
+    const canonical = realpathSync.native(dir);
+    const canonicalStat = lstatSync(canonical, { bigint: true });
+    const statDev = statDevBigInt(stat);
+    const statIno = statInoBigInt(stat);
+    const canonicalDev = statDevBigInt(canonicalStat);
+    const canonicalIno = statInoBigInt(canonicalStat);
+    if (!canonicalStat.isDirectory() || canonicalDev !== statDev || canonicalIno !== statIno) {
+      return undefined;
+    }
+    return {
+      path: canonical,
+      dev: toFsIdentityValue(canonicalDev),
+      ino: toFsIdentityValue(canonicalIno),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function capturePinnedRegularFile(
+  filePath: string,
+): { path: string; dev: number | bigint; ino: number | bigint } {
+  let pathStat;
+  try {
+    pathStat = lstatSync(filePath, { bigint: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new SourceLostError("Session transcript file does not exist");
+    }
+    throw err;
+  }
+  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+    throw new SourceLostError("Session transcript file is a symlink or non-file");
+  }
+  const pathDev = statDevBigInt(pathStat);
+  const pathIno = statInoBigInt(pathStat);
+  let fd: number;
+  try {
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP") {
+      throw new SourceLostError("Session transcript file is a symlink or non-file");
+    }
+    if (code === "ENOENT") {
+      throw new SourceLostError("Session transcript file disappeared during selection");
+    }
+    throw err;
+  }
+  try {
+    const fdStat = fstatSync(fd, { bigint: true });
+    const fdDev = statDevBigInt(fdStat);
+    const fdIno = statInoBigInt(fdStat);
+    if (!fdStat.isFile() || fdDev !== pathDev || fdIno !== pathIno) {
+      throw new SourceLostError("Session transcript file identity changed during selection");
+    }
+    if (statNlinkBigInt(fdStat) === 0n) {
+      throw new SourceLostError("Session transcript file has been unlinked");
+    }
+    let canonicalPath: string;
+    let canonicalStat;
+    try {
+      canonicalPath = realpathSync.native(filePath);
+      canonicalStat = lstatSync(canonicalPath, { bigint: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new SourceLostError("Session transcript file disappeared during selection");
+      }
+      throw err;
+    }
+    if (
+      canonicalStat.isSymbolicLink() ||
+      !canonicalStat.isFile() ||
+      statDevBigInt(canonicalStat) !== fdDev ||
+      statInoBigInt(canonicalStat) !== fdIno
+    ) {
+      throw new SourceLostError("Session transcript file identity changed during selection");
+    }
+    return {
+      path: canonicalPath,
+      dev: toFsIdentityValue(fdDev),
+      ino: toFsIdentityValue(fdIno),
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function resolveVerifiedAntigravityRootPin(
+  selected: DiscoveredSession,
+  configuredBrainDir: string | undefined,
+  initialPin: { path: string; dev: FsIdentityValue; ino: FsIdentityValue } | undefined,
+): {
+  authorizedRoot: string | undefined;
+  pinnedBrainDir: string | undefined;
+  dev: FsIdentityValue | undefined;
+  ino: FsIdentityValue | undefined;
+} {
+  if (configuredBrainDir !== undefined) {
+    if (!initialPin) {
+      throw new SourceLostError(
+        "Antigravity brainDir was not an existing real directory at startup",
+      );
+    }
+    if (
+      selected.authorizedRoot !== initialPin.path ||
+      !sameFsIdentity(selected.authorizedRootDev, initialPin.dev) ||
+      !sameFsIdentity(selected.authorizedRootIno, initialPin.ino)
+    ) {
+      throw new SourceLostError(
+        "Antigravity brainDir changed during session selection",
+      );
+    }
+    const currentPin = captureCanonicalDirPin(configuredBrainDir);
+    if (
+      !currentPin ||
+      currentPin.path !== initialPin.path ||
+      !sameFsIdentity(currentPin.dev, initialPin.dev) ||
+      !sameFsIdentity(currentPin.ino, initialPin.ino)
+    ) {
+      throw new SourceLostError(
+        "Antigravity brainDir changed during session selection",
+      );
+    }
+    return {
+      authorizedRoot: initialPin.path,
+      pinnedBrainDir: initialPin.path,
+      dev: initialPin.dev,
+      ino: initialPin.ino,
+    };
+  }
+
+  if (selected.authorizedRoot !== undefined) {
+    return {
+      authorizedRoot: selected.authorizedRoot,
+      pinnedBrainDir: selected.authorizedRoot,
+      dev: selected.authorizedRootDev,
+      ino: selected.authorizedRootIno,
+    };
+  }
+
+  return {
+    authorizedRoot: undefined,
+    pinnedBrainDir: undefined,
+    dev: undefined,
+    ino: undefined,
+  };
+}
+
 export interface TranscriptShareTarget {
   agent: string;
   sessionPath: string;
@@ -963,6 +1281,9 @@ export interface TranscriptShareTarget {
   pinnedWsIno?: FileStatId;
   workspaceRoot?: string;
   antigravityBrainDir?: string;
+  antigravityPinnedBrainDir?: string;
+  antigravityPinnedBrainDirDev?: FileStatId;
+  antigravityPinnedBrainDirIno?: FileStatId;
   pollIntervalMs?: number;
 }
 
@@ -1016,6 +1337,7 @@ export async function attachTranscriptShareSource(
     shareAll: boolean;
     onEvent: (event: RawAgentEvent) => void;
     onError?: (error: Error) => void;
+    beforeWatch?: (descriptor: SessionDescriptor) => Promise<void> | void;
   },
 ): Promise<() => Promise<void> | void> {
   if (target.boundWorkspaceDir) {
@@ -1061,7 +1383,7 @@ export async function attachTranscriptShareSource(
       );
     }
   };
-  if (target.requireCanonicalPath) {
+  if (target.requireCanonicalPath && target.agent !== "antigravity") {
     let realPath: string;
     try {
       realPath = realpathSync.native(target.sessionPath);
@@ -1084,6 +1406,9 @@ export async function attachTranscriptShareSource(
   } else if (target.agent === "antigravity") {
     adapter = new AntigravityTranscriptAdapter({
       brainDir: target.antigravityBrainDir,
+      pinnedBrainDir: target.antigravityPinnedBrainDir,
+      pinnedBrainDirDev: target.antigravityPinnedBrainDirDev,
+      pinnedBrainDirIno: target.antigravityPinnedBrainDirIno,
       pollIntervalMs: target.pollIntervalMs,
     });
     baseDescriptor = AntigravityTranscriptAdapter.descriptorForFile(target.sessionPath, target.title);
@@ -1149,6 +1474,7 @@ export async function attachTranscriptShareSource(
   };
 
   try {
+    await options.beforeWatch?.(descriptor);
     stop = await adapter.watch(
       descriptor,
       (ev) => {
@@ -1231,10 +1557,14 @@ export interface RunShareHooks extends RunShareRuntimeOptions {
     genericDirs?: string[];
     includeDefaultAgentDirs?: boolean;
   };
+  bindOptions?: Pick<BindWaitOptions, "pollIntervalMs" | "onCandidatesDiscovered">;
   hostMetaBaseDir?: string;
   bindPollIntervalMs?: number;
   onBindNonceGenerated?: (nonce: string) => Promise<void> | void;
+  onExplicitSessionPinned?: (pinned: { path: string; dev: FsIdentityValue; ino: FsIdentityValue }) => void | Promise<void>;
   onSessionSelected?: (session: DiscoveredSession) => Promise<void> | void;
+  beforeWatch?: (descriptor: SessionDescriptor) => void | Promise<void>;
+  onEventIngested?: (event: RawAgentEvent) => void;
   onAdapterError?: (error: Error) => void;
   onShareReady?: (info: {
     session: SharedStreamSession;
@@ -1245,8 +1575,12 @@ export interface RunShareHooks extends RunShareRuntimeOptions {
 
 export async function runShare(
   flags: Record<string, string | boolean>,
-  hooks?: RunShareHooks,
+  options?: RunShareInternalDeps & RunShareHooks,
 ): Promise<void> {
+  const internalDeps: RunShareInternalDeps | undefined = options;
+  const hooks: RunShareHooks | undefined = options;
+  const hasLifecycleHooks = Boolean(options?.onShareReady || options?.onAdapterError);
+  const useBoundedExitMode = !hasLifecycleHooks && Boolean(options);
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
   const levelFlag = getStringFlag(flags, "level") ?? "all";
@@ -1269,8 +1603,7 @@ export async function runShare(
   }
   const admissionMode: AdmissionMode = flags.auto === true ? "auto" : "manual";
   const ttlMs = parseDurationMs(getStringFlag(flags, "ttl"));
-  const portFlag = getStringFlag(flags, "port");
-  const port = portFlag !== undefined ? Number(portFlag) : 0;
+  const port = parsePortFlag(getStringFlag(flags, "port"));
   const workspaceFlag = getStringFlag(flags, "workspace");
   const workspaceDir = resolve(workspaceFlag ?? process.cwd());
   const shareAll = flags.all === true;
@@ -1286,11 +1619,18 @@ export async function runShare(
   const disableTui = flags["no-tui"] === true || jsonOutput;
   const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
   const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
+  const initialAntigravityRootPin = captureCanonicalDirPin(antigravityBrainDir);
   const sessionFlag = getStringFlag(flags, "session");
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
   let boundWorkspaceDir: string | undefined;
   let selectedSession: DiscoveredSession | undefined;
+  let pinnedSourceDev: FsIdentityValue | undefined;
+  let pinnedSourceIno: FsIdentityValue | undefined;
+  let antigravityAuthorizedRoot: string | undefined = initialAntigravityRootPin?.path ?? antigravityBrainDir;
+  let antigravityPinnedBrainDir: string | undefined = initialAntigravityRootPin?.path;
+  let antigravityAuthorizedRootDev: FsIdentityValue | undefined = initialAntigravityRootPin?.dev;
+  let antigravityAuthorizedRootIno: FsIdentityValue | undefined = initialAntigravityRootPin?.ino;
   const threadId = getStringFlag(flags, "thread");
   const titleFlag = getStringFlag(flags, "title");
   const environmentId = getStringFlag(flags, "env");
@@ -1298,7 +1638,10 @@ export async function runShare(
   const pollMs = pollMsFlag !== undefined ? Number(pollMsFlag) : undefined;
   const tunnelMode = getStringFlag(flags, "tunnel") ?? "none";
   const tunnelCmd = getStringFlag(flags, "tunnel-cmd");
+  const tunnelBinFlag = getStringFlag(flags, "tunnel-bin");
+  const explicitTunnelBin = tunnelBinFlag?.trim() ? resolve(tunnelBinFlag.trim()) : undefined;
   const installTunnel = flags["install-tunnel"] === true;
+  const tunnelWorkspaceDir = internalDeps?.tunnelWorkspaceDir ?? TRUSTED_PEEKFEED_ROOT;
   const explicitSource = getStringFlag(flags, "source");
   if (
     workspaceLiveOnly &&
@@ -1388,12 +1731,27 @@ export async function runShare(
     }
   };
 
+  // Pin explicit --session regular-file identity at selection time, before server/tunnel startup.
+  if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
+    const pinned = capturePinnedRegularFile(sessionPath);
+    sessionPath = pinned.path;
+    pinnedSourceDev = pinned.dev;
+    pinnedSourceIno = pinned.ino;
+    if (agent === "antigravity" && antigravityBrainDir !== undefined && !initialAntigravityRootPin) {
+      throw new SourceLostError(
+        "Antigravity brainDir was not an existing real directory at startup",
+      );
+    }
+    await hooks?.onExplicitSessionPinned?.(pinned);
+  }
+
   // Zero-Patch Nonce Bind: let the host agent echo a random nonce once to auto-pin its exact session log.
   if (bindMode && !sessionPath && !isDemo && !workspaceLiveOnly) {
     const bindDiscoverOptions = {
       workspaceDir,
       homeDir: hooks?.discoverOptions?.homeDir,
       antigravityBrainDir,
+      antigravityBrainDirPin: initialAntigravityRootPin,
       claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
       codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
       genericDirs: hooks?.discoverOptions?.genericDirs,
@@ -1408,8 +1766,9 @@ export async function runShare(
     await hooks?.onBindNonceGenerated?.(nonce);
     const bound = await waitForBindNonce(nonce, {
       ...bindDiscoverOptions,
+      ...hooks?.bindOptions,
       baseline,
-      pollIntervalMs: hooks?.bindPollIntervalMs,
+      pollIntervalMs: hooks?.bindOptions?.pollIntervalMs ?? hooks?.bindPollIntervalMs,
       timeoutMs: bindTimeoutMs,
     });
     if (!bound) {
@@ -1422,6 +1781,19 @@ export async function runShare(
     sessionPath = bound.sourceLocation;
     autoTitle = bound.title;
     boundWorkspaceDir = bound.resolvedWorkspaceDir;
+    pinnedSourceDev = bound.dev;
+    pinnedSourceIno = bound.ino;
+    if (bound.agent === "antigravity") {
+      const verifiedRoot = resolveVerifiedAntigravityRootPin(
+        bound,
+        antigravityBrainDir,
+        initialAntigravityRootPin,
+      );
+      antigravityAuthorizedRoot = verifiedRoot.authorizedRoot;
+      antigravityPinnedBrainDir = verifiedRoot.pinnedBrainDir;
+      antigravityAuthorizedRootDev = verifiedRoot.dev;
+      antigravityAuthorizedRootIno = verifiedRoot.ino;
+    }
     console.error(formatBindAnnouncement(bound));
   }
 
@@ -1432,6 +1804,7 @@ export async function runShare(
       explicitAgent,
       homeDir: hooks?.discoverOptions?.homeDir,
       antigravityBrainDir,
+      antigravityBrainDirPin: initialAntigravityRootPin,
       claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
       codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
       genericDirs: hooks?.discoverOptions?.genericDirs,
@@ -1444,6 +1817,19 @@ export async function runShare(
       sessionPath = best.sourceLocation;
       autoTitle = best.title;
       boundWorkspaceDir = best.resolvedWorkspaceDir;
+      pinnedSourceDev = best.dev;
+      pinnedSourceIno = best.ino;
+      if (best.agent === "antigravity") {
+        const verifiedRoot = resolveVerifiedAntigravityRootPin(
+          best,
+          antigravityBrainDir,
+          initialAntigravityRootPin,
+        );
+        antigravityAuthorizedRoot = verifiedRoot.authorizedRoot;
+        antigravityPinnedBrainDir = verifiedRoot.pinnedBrainDir;
+        antigravityAuthorizedRootDev = verifiedRoot.dev;
+        antigravityAuthorizedRootIno = verifiedRoot.ino;
+      }
     }
   }
 
@@ -1581,19 +1967,48 @@ export async function runShare(
   const startupAbort = new AbortController();
   let transportHandle: TransportHandle | undefined;
   let pendingTransportHandle: { close: () => Promise<void> } | undefined;
+  let pendingTunnelRetryClose: (() => Promise<void>) | undefined;
+  let unretryableTunnelTeardownError: TunnelTerminationError | undefined;
   const adapterStops: Array<() => Promise<void> | void> = [];
-  let removeHostMetadata: (() => void) | undefined;
+  let removeHostMetadata: (() => Promise<void> | void) | undefined;
   let stopTui: (() => void) | undefined;
   let expiryWatcher: ReturnType<typeof setInterval> | undefined;
   let retryKeepAlive: ReturnType<typeof setInterval> | undefined;
+  let shuttingDown = false;
+  let startupFailed = false;
+  let inFlightTunnelStart: Promise<TransportHandle> | undefined;
+  let inFlightPublish: Promise<unknown> | undefined;
 
-  const cleanupResources = createShareCleanup(() => ({
-    removeHostMetadata,
-    guestSidecar,
-    hostServer,
-    adapterStops,
-    transportHandle: transportHandle ?? pendingTransportHandle,
-  }));
+  const recordPreUrlTunnelStartFailure = (err: unknown): void => {
+    if (transportHandle) {
+      return;
+    }
+    const retryClose = extractTunnelRetryClose(err);
+    if (retryClose) {
+      pendingTunnelRetryClose = retryClose;
+      pendingTransportHandle = undefined;
+      unretryableTunnelTeardownError = undefined;
+      return;
+    }
+    if (
+      !pendingTransportHandle &&
+      err &&
+      typeof err === "object" &&
+      "pendingHandle" in err &&
+      err.pendingHandle &&
+      typeof (err.pendingHandle as { close?: unknown }).close === "function"
+    ) {
+      pendingTransportHandle = err.pendingHandle as { close: () => Promise<void> };
+      unretryableTunnelTeardownError = undefined;
+      return;
+    }
+    if (!pendingTunnelRetryClose && !pendingTransportHandle) {
+      const termErr = findTunnelTerminationError(err);
+      if (termErr) {
+        unretryableTunnelTeardownError = termErr;
+      }
+    }
+  };
 
   const clearRetryKeepAlive = () => {
     if (retryKeepAlive) {
@@ -1602,11 +2017,66 @@ export async function runShare(
     }
   };
 
+  const retryBoundTransportClose = () => {
+    const rawClose = transportHandle
+      ? (() => {
+          const handle = transportHandle!;
+          return () => handle.close();
+        })()
+      : pendingTunnelRetryClose
+        ? (() => {
+            const retryFn = pendingTunnelRetryClose!;
+            pendingTunnelRetryClose = undefined;
+            return retryFn;
+          })()
+        : pendingTransportHandle
+          ? (() => {
+              const handle = pendingTransportHandle!;
+              return () => handle.close();
+            })()
+          : undefined;
+    if (!rawClose) {
+      return undefined;
+    }
+    return {
+      close: () =>
+        retryTunnelClose(rawClose, {
+          maxAttempts: internalDeps?.tunnelTeardownRetryAttempts,
+          retryDelayMs: internalDeps?.tunnelTeardownRetryDelayMs,
+        }),
+    };
+  };
+
+  const baseCleanup = createShareCleanup(() => ({
+    removeHostMetadata,
+    guestSidecar,
+    hostServer,
+    adapterStops,
+    transportHandle: retryBoundTransportClose(),
+  }));
+
+  let activeCleanupPromise: Promise<CleanupFailure[]> | undefined;
+  const cleanupResources = (): Promise<CleanupFailure[]> => {
+    if (activeCleanupPromise) {
+      return activeCleanupPromise;
+    }
+    const p = baseCleanup().finally(() => {
+      if (activeCleanupPromise === p) {
+        activeCleanupPromise = undefined;
+      }
+    });
+    activeCleanupPromise = p;
+    return p;
+  };
+
   let shutdownTriggeredBySignal = false;
   let activeSignalShutdown: Promise<void> | undefined;
   let startupError: Error | undefined;
+  const exitFn = internalDeps?.exit ?? ((code: number) => process.exit(code));
+
   const onSignal = () => {
     shutdownTriggeredBySignal = true;
+    shuttingDown = true;
     activeSignalShutdown = shutdown();
     void activeSignalShutdown;
   };
@@ -1615,32 +2085,95 @@ export async function runShare(
     process.off("SIGTERM", onSignal);
   };
 
+  const clearExpiryWatcher = () => {
+    if (expiryWatcher) {
+      clearInterval(expiryWatcher);
+      expiryWatcher = undefined;
+    }
+  };
+
   const shutdown = createShareShutdown({
     abortStartup: () => {
+      shuttingDown = true;
       if (!startupAbort.signal.aborted) {
         startupAbort.abort();
       }
     },
-    clearExpiryWatcher: () => {
-      if (expiryWatcher) {
-        clearInterval(expiryWatcher);
-        expiryWatcher = undefined;
-      }
-    },
+    clearExpiryWatcher,
     stopTui: () => {
       const stop = stopTui;
       stopTui = undefined;
       stop?.();
     },
-    cleanup: cleanupResources,
-    successExitCode: () => (startupError ? 1 : 0),
+    cleanup: async () => {
+      // Wait for any in-flight tunnel startup to cancel and terminate its child process
+      // (or capture a handle that just finished starting, or retain its retryClose handle
+      // if the initial pre-URL termination attempt failed).
+      const settledTunnel = await inFlightTunnelStart?.catch((err) => {
+        recordPreUrlTunnelStartFailure(err);
+        return undefined;
+      });
+      if (settledTunnel && !transportHandle) {
+        transportHandle = settledTunnel;
+        pendingTunnelRetryClose = undefined;
+        pendingTransportHandle = undefined;
+        unretryableTunnelTeardownError = undefined;
+      }
+      const extraFailures: CleanupFailure[] = [];
+      if (
+        !transportHandle &&
+        !pendingTunnelRetryClose &&
+        !pendingTransportHandle &&
+        unretryableTunnelTeardownError
+      ) {
+        extraFailures.push({
+          resource: "tunnel teardown",
+          error: unretryableTunnelTeardownError,
+        });
+        unretryableTunnelTeardownError = undefined;
+      }
+      // Wait for any in-flight host.json publication to either abort before rename
+      // or finish post-rename lock release & staging cleanup before removing host.json.
+      await inFlightPublish?.catch(() => undefined);
+      const failures = await cleanupResources();
+      return [...extraFailures, ...failures];
+    },
+    onError: (message: string) => {
+      if (message.startsWith("[peekfeed] Shutdown cleanup failed (host metadata): ")) {
+        console.error(
+          `[peekfeed] host metadata cleanup failed: ${message.slice("[peekfeed] Shutdown cleanup failed (host metadata): ".length)}`,
+        );
+      } else if (
+        message.startsWith("[peekfeed] Shutdown cleanup failed (tunnel transport): ") ||
+        message.startsWith("[peekfeed] Shutdown cleanup failed (tunnel teardown): ")
+      ) {
+        const idx = message.indexOf("): ");
+        console.error(`[peekfeed] tunnel teardown failed: ${message.slice(idx + 3)}`);
+      } else {
+        console.error(message);
+      }
+    },
+    exit: (code: number) => {
+      clearRetryKeepAlive();
+      detachSignalHandlers();
+      if (!internalDeps?.exit) {
+        process.exitCode = code;
+      }
+      exitFn(code);
+    },
+    maxFailedAttempts: useBoundedExitMode ? 1 : Number.POSITIVE_INFINITY,
+    successExitCode: () => (startupError || startupFailed ? 1 : 0),
     onComplete: (exitCode) => {
       clearRetryKeepAlive();
       detachSignalHandlers();
-      process.exitCode = exitCode;
+      if (!internalDeps?.exit) {
+        process.exitCode = exitCode;
+      }
     },
     onFailureRetained: () => {
-      process.exitCode = 1;
+      if (!internalDeps?.exit) {
+        process.exitCode = 1;
+      }
       if (!retryKeepAlive) {
         // Keep the event loop alive while retaining the cleanup handle so a subsequent
         // SIGINT/SIGTERM can retry teardown instead of exiting and losing the handle.
@@ -1649,7 +2182,7 @@ export async function runShare(
     },
   });
 
-  if (!hooks) {
+  if (!hasLifecycleHooks) {
     // Install signal handlers BEFORE spawning any tunnel so Ctrl+C / SIGTERM during startup
     // aborts and cleans up in-flight detached tunnel processes instead of exiting and orphaning them.
     process.on("SIGINT", onSignal);
@@ -1664,8 +2197,13 @@ export async function runShare(
     fatalAdapterError = err;
     const reason = err instanceof WorkspaceDriftError ? "workspace_drift" : "source_lost";
     console.error(`[peekfeed] Stopping share (${reason}): ${sanitizeTerminalText(err.message)}`);
-    removeHostMetadata?.();
+    const remover = removeHostMetadata;
     removeHostMetadata = undefined;
+    if (remover) {
+      void Promise.resolve()
+        .then(() => remover())
+        .catch(() => undefined);
+    }
     guestSidecar.stopAndTerminate(reason);
     hostServer.stopAndTerminate(reason);
     for (const stopFn of adapterStops) {
@@ -1691,12 +2229,13 @@ export async function runShare(
     const tunnelLiteralSecretMasker = new EnvLiteralMasker([...envLiterals, hostToken]);
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({
+        ...internalDeps?.commandTunnelOptions,
         commandTemplate: tunnelCmd,
         expectedLocalPort: guestStarted.port,
         workspaceRoot: redactionWorkspace,
         literalSecretMasker: tunnelLiteralSecretMasker,
       });
-      transportHandle = await adapter.start({
+      const tunnelStartPromise = adapter.start({
         localPort: guestStarted.port,
         streamId: session.id,
         expectedLocalPort: guestStarted.port,
@@ -1705,55 +2244,70 @@ export async function runShare(
           pendingTransportHandle = handle;
         },
       });
-      pendingTransportHandle = undefined;
+      inFlightTunnelStart = tunnelStartPromise;
+      try {
+        transportHandle = await tunnelStartPromise;
+        pendingTransportHandle = undefined;
+      } catch (err) {
+        recordPreUrlTunnelStartFailure(err);
+        throw err;
+      } finally {
+        inFlightTunnelStart = undefined;
+      }
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
-      // Never auto-execute cloudflared from an untrusted target --workspace directory.
-      const excludeDirs = [workspaceDir, redactionWorkspace];
-      const tunnelBin = getStringFlag(flags, "tunnel-bin");
-      let binaryPath = resolveCloudflaredBinary({
-        binaryPath: tunnelBin,
-        workspaceDir: TRUSTED_PEEKFEED_ROOT,
-        targetWorkspaceDir: redactionWorkspace,
-        excludeDirs,
-      });
-      if (!binaryPath && installTunnel) {
-        if (startupAbort.signal.aborted) {
-          throw new Error("Share startup aborted");
-        }
-        binaryPath = await ensureCloudflaredBinary({
-          workspaceDir: TRUSTED_PEEKFEED_ROOT,
-          targetWorkspaceDir: redactionWorkspace,
-          excludeDirs,
-          signal: startupAbort.signal,
-          onLog: (m) => console.error(sanitizeTerminalText(m)),
+      // Never auto-execute cloudflared from an untrusted target --workspace directory or cwd.
+      const untrustedWorkspaceDirs = boundWorkspaceDir
+        ? [workspaceDir, boundWorkspaceDir]
+        : [workspaceDir];
+      if (!explicitTunnelBin && !internalDeps?.cloudflareTunnelOptions?.binaryPath) {
+        const existingBinary = resolveCloudflaredBinary({
+          workspaceDir: tunnelWorkspaceDir,
+          untrustedWorkspaceDirs,
         });
+        if (!existingBinary && installTunnel && !shuttingDown && !startupAbort.signal.aborted) {
+          await ensureCloudflaredBinary({
+            workspaceDir: tunnelWorkspaceDir,
+            untrustedWorkspaceDirs,
+            signal: startupAbort.signal,
+            onLog: (m) => console.error(sanitizeTerminalText(m)),
+          });
+        }
       }
-      if (startupAbort.signal.aborted) {
-        throw new Error("Share startup aborted");
+      if (!shuttingDown && !startupAbort.signal.aborted) {
+        const adapter = new CloudflareTunnelAdapter({
+          ...internalDeps?.cloudflareTunnelOptions,
+          ...(explicitTunnelBin ? { binaryPath: explicitTunnelBin } : {}),
+          workspaceDir: tunnelWorkspaceDir,
+          untrustedWorkspaceDirs,
+          targetWorkspaceDir: redactionWorkspace,
+          literalSecretMasker: tunnelLiteralSecretMasker,
+          expectedLocalPort: guestStarted.port,
+        });
+        const tunnelStartPromise = adapter.start({
+          localPort: guestStarted.port,
+          streamId: session.id,
+          expectedLocalPort: guestStarted.port,
+          signal: startupAbort.signal,
+          onPendingHandle: (handle) => {
+            pendingTransportHandle = handle;
+          },
+        });
+        inFlightTunnelStart = tunnelStartPromise;
+        try {
+          transportHandle = await tunnelStartPromise;
+          pendingTransportHandle = undefined;
+        } catch (err) {
+          recordPreUrlTunnelStartFailure(err);
+          throw err;
+        } finally {
+          inFlightTunnelStart = undefined;
+        }
       }
-      const adapter = new CloudflareTunnelAdapter({
-        binaryPath,
-        workspaceDir: TRUSTED_PEEKFEED_ROOT,
-        targetWorkspaceDir: redactionWorkspace,
-        excludeDirs,
-        expectedLocalPort: guestStarted.port,
-        literalSecretMasker: tunnelLiteralSecretMasker,
-      });
-      transportHandle = await adapter.start({
-        localPort: guestStarted.port,
-        streamId: session.id,
-        expectedLocalPort: guestStarted.port,
-        signal: startupAbort.signal,
-        onPendingHandle: (handle) => {
-          pendingTransportHandle = handle;
-        },
-      });
-      pendingTransportHandle = undefined;
     } else if (tunnelMode !== "none") {
       throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
     }
 
-    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+    if (shuttingDown || shutdownTriggeredBySignal || startupAbort.signal.aborted) {
       await (activeSignalShutdown ?? shutdown());
       return;
     }
@@ -1816,18 +2370,22 @@ export async function runShare(
           agent,
           sessionPath,
           title: autoTitle,
-          pinnedDev: selectedSession?.dev,
-          pinnedIno: selectedSession?.ino,
-          requireCanonicalPath: selectedSession !== undefined,
+          pinnedDev: selectedSession?.dev ?? pinnedSourceDev,
+          pinnedIno: selectedSession?.ino ?? pinnedSourceIno,
+          requireCanonicalPath: selectedSession !== undefined || pinnedSourceDev !== undefined,
           boundWorkspaceDir,
           pinnedWsDev: selectedSession?.wsDev ?? (boundWorkspaceDir ? undefined : pinnedCliWorkspace?.dev),
           pinnedWsIno: selectedSession?.wsIno ?? (boundWorkspaceDir ? undefined : pinnedCliWorkspace?.ino),
           workspaceRoot: redactionWorkspace,
-          antigravityBrainDir: selectedSession ? antigravityBrainDir : undefined,
+          antigravityBrainDir: antigravityAuthorizedRoot,
+          antigravityPinnedBrainDir,
+          antigravityPinnedBrainDirDev: antigravityAuthorizedRootDev,
+          antigravityPinnedBrainDirIno: antigravityAuthorizedRootIno,
           pollIntervalMs: Number.isFinite(pollMs) && pollMs! > 0 ? pollMs : undefined,
         },
         {
           shareAll,
+          beforeWatch: hooks?.beforeWatch,
           onEvent: (ev) => {
             if (fatalAdapterError) return;
             try {
@@ -1836,6 +2394,7 @@ export async function runShare(
               stopShareForFatalError(err instanceof Error ? err : new SourceLostError(String(err)));
               return;
             }
+            hooks?.onEventIngested?.(ev);
             session.ingest(ev);
           },
           onError: reportAdapterError,
@@ -1946,7 +2505,7 @@ export async function runShare(
       state: session.getState(),
     });
 
-    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+    if (shuttingDown || shutdownTriggeredBySignal || startupAbort.signal.aborted) {
       await (activeSignalShutdown ?? shutdown());
       return;
     }
@@ -1955,9 +2514,10 @@ export async function runShare(
     if (fatalAdapterError) {
       throw fatalAdapterError;
     }
+
     const hostMetaBaseDir = hooks?.hostMetaBaseDir ?? workspaceDir;
-    const publishedHostMetaPath = resolve(hostMetaBaseDir, DEFAULT_HOST_FILE);
-    removeHostMetadata = publishHostMetadata(
+    const extraPublishOpts = internalDeps?.publishHostMetadataOptions;
+    const publishPromise = publishHostMetadataAsync(
       {
         localUrl: hostStarted.localUrl,
         hostToken: hostServer.hostToken,
@@ -1967,7 +2527,38 @@ export async function runShare(
         startedAt: now,
       },
       hostMetaBaseDir,
+      {
+        ...extraPublishOpts,
+        signal: startupAbort.signal,
+        assertCanPublishMetadata: () => {
+          extraPublishOpts?.assertCanPublishMetadata?.();
+          if (shuttingDown || shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+            throw new Error("Share startup aborted during shutdown");
+          }
+          verifyCliWorkspacePin();
+          if (fatalAdapterError) {
+            throw fatalAdapterError;
+          }
+        },
+        onPublished: (publication) => {
+          // Capture remover synchronously in the exact same turn as renameSync so a
+          // SIGINT/SIGTERM during post-rename lock release or staging cleanup still removes host.json.
+          removeHostMetadata = publication.removeHostMetadata;
+          extraPublishOpts?.onPublished?.(publication);
+        },
+      },
     );
+    inFlightPublish = publishPromise;
+    try {
+      removeHostMetadata = await publishPromise;
+    } finally {
+      inFlightPublish = undefined;
+    }
+
+    if (shuttingDown || shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+      await (activeSignalShutdown ?? shutdown());
+      return;
+    }
 
     if (hooks?.onShareReady) {
       const cleanupForHooks = async () => {
@@ -1998,6 +2589,12 @@ export async function runShare(
     }, 5000);
 
     const cliCommands = formatShareCliCommands(shareUrl);
+    const reportedHostMetaPath =
+      hooks?.hostMetaBaseDir !== undefined ||
+      workspaceFlag !== undefined ||
+      resolve(workspaceDir) !== resolve(process.cwd())
+        ? resolve(hostMetaBaseDir, DEFAULT_HOST_FILE)
+        : DEFAULT_HOST_FILE;
 
     if (jsonOutput) {
       console.log(
@@ -2013,12 +2610,7 @@ export async function runShare(
           hostControlUrl: `${hostStarted.localUrl}/api/host`,
           ingestUrl,
           t3IngestUrl,
-          hostMetaPath:
-            hooks?.hostMetaBaseDir !== undefined ||
-            workspaceFlag !== undefined ||
-            workspaceDir !== resolve(process.cwd())
-              ? publishedHostMetaPath
-              : DEFAULT_HOST_FILE,
+          hostMetaPath: reportedHostMetaPath,
           admissionMode,
           disclosureLevel: level,
           freshness: session.getHostPreviewStatus().freshness,
@@ -2070,26 +2662,44 @@ export async function runShare(
       console.log(line);
     }
   } catch (err) {
-    if (
-      !transportHandle &&
-      !pendingTransportHandle &&
-      err &&
-      typeof err === "object" &&
-      "pendingHandle" in err &&
-      err.pendingHandle &&
-      typeof (err.pendingHandle as { close?: unknown }).close === "function"
-    ) {
-      pendingTransportHandle = err.pendingHandle as { close: () => Promise<void> };
-    }
-    if (hooks) {
+    clearExpiryWatcher();
+    onFatalLiveStop = undefined;
+    recordPreUrlTunnelStartFailure(err);
+    if (hasLifecycleHooks) {
       detachSignalHandlers();
       clearRetryKeepAlive();
       await cleanupResources();
       throw err;
     }
+    if (useBoundedExitMode) {
+      if (shuttingDown || shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+        await (activeSignalShutdown ?? shutdown());
+        return;
+      }
+      startupFailed = true;
+      // Keep SIGINT/SIGTERM handlers installed until cleanupResources() finishes so a
+      // signal arriving mid-teardown joins the in-flight cleanup instead of terminating
+      // the CLI early and orphaning the detached tunnel process.
+      try {
+        await cleanupResources();
+      } finally {
+        if (!shuttingDown && !shutdownTriggeredBySignal) {
+          detachSignalHandlers();
+          clearRetryKeepAlive();
+        }
+      }
+      if (shuttingDown || shutdownTriggeredBySignal) {
+        console.error(
+          `[peekfeed] Error: ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`,
+        );
+        await (activeSignalShutdown ?? shutdown());
+        return;
+      }
+      throw err;
+    }
     await handleShareStartupFailure({
       error: err,
-      shutdownTriggeredBySignal,
+      shutdownTriggeredBySignal: shutdownTriggeredBySignal || shuttingDown,
       startupAborted: startupAbort.signal.aborted,
       activeSignalShutdown,
       markStartupError: (startupFailure) => {
@@ -2155,45 +2765,47 @@ function runPublisherMcp(flags: Record<string, string | boolean>): void {
 }
 
 async function runT3Ingest(flags: Record<string, string | boolean>): Promise<void> {
-  if (flags.file === true || flags["host-file"] === true) {
-    throw new Error("Provide a path for --file or --host-file.");
-  }
-  let localUrl: unknown = process.env.PEEKFEED_HOST_URL;
-  let hostToken: unknown = process.env.PEEKFEED_HOST_TOKEN;
-  if (localUrl === undefined && hostToken === undefined) {
-    const path = typeof flags["host-file"] === "string" ? flags["host-file"] : DEFAULT_HOST_FILE;
-    const metadata = await readFile(path, "utf8");
-    try {
-      ({ localUrl, hostToken } = JSON.parse(metadata));
-    } catch {
-      throw new Error("Invalid peekfeed host metadata");
+  const filePath = getStringFlag(flags, "file");
+  const hostFilePath = getStringFlag(flags, "host-file");
+  const workspaceFlag = getStringFlag(flags, "workspace");
+
+  const rawEnvUrl = process.env.PEEKFEED_HOST_URL;
+  const rawEnvToken = process.env.PEEKFEED_HOST_TOKEN;
+  if (rawEnvUrl !== undefined || rawEnvToken !== undefined) {
+    if (!rawEnvUrl?.trim() || !rawEnvToken?.trim()) {
+      throw new Error(
+        "Provide both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN, or unset both to use .peekfeed/host.json.",
+      );
     }
   }
-  if (typeof localUrl !== "string" || typeof hostToken !== "string" || !hostToken.trim()) {
-    throw new Error("Provide localUrl and hostToken in the host file or set both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.");
+
+  const connection = resolveLocalHostConnection({
+    workspaceDir: workspaceFlag ? resolve(workspaceFlag) : process.cwd(),
+    hostFilePath,
+    env: process.env,
+  });
+
+  if (!connection) {
+    throw new Error(
+      "No valid peekfeed host metadata found. Provide localUrl and hostToken in a regular .peekfeed/host.json file or set both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.",
+    );
   }
-  const invalidHost = "The peekfeed host URL must be an HTTP loopback URL.";
-  let url: URL;
-  try {
-    url = new URL(localUrl);
-  } catch {
-    throw new Error(invalidHost);
-  }
-  if (
-    (url.protocol !== "http:" && url.protocol !== "https:") ||
-    !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
-    url.username || url.password
-  ) {
-    throw new Error(invalidHost);
-  }
-  const body = typeof flags.file === "string" ? await readFile(flags.file, "utf8") : await text(process.stdin);
-  const response = await fetch(new URL("/api/host/ingest/t3", url), {
+
+  const body = filePath ? await readFile(filePath, "utf8") : await text(process.stdin);
+  const response = await fetch(new URL("/api/host/ingest/t3", connection.localUrl), {
     method: "POST",
-    headers: { Authorization: `Bearer ${hostToken}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${connection.hostToken}`, "Content-Type": "application/json" },
     body,
     redirect: "error",
   });
-  console.log(JSON.stringify(await response.json()));
+  const rawText = await response.text();
+  try {
+    const parsed = JSON.parse(rawText);
+    console.log(JSON.stringify(parsed));
+  } catch {
+    console.log(JSON.stringify({ error: rawText || `HTTP ${response.status}` }));
+    process.exitCode = 1;
+  }
   if (!response.ok) process.exitCode = 1;
 }
 
@@ -2506,17 +3118,34 @@ export function attachPickerShutdownHandlers(options: PickerShutdownOptions): {
   };
 }
 
-async function runPicker(flags: Record<string, string | boolean>): Promise<void> {
+export interface RunPickerInternalDeps {
+  tunnelWorkspaceDir?: string;
+  exit?: (code: number) => void;
+}
+
+export async function runPicker(
+  flags: Record<string, string | boolean>,
+  internalDeps?: RunPickerInternalDeps,
+): Promise<void> {
   const workspaceDir = resolve(getStringFlag(flags, "workspace") ?? process.cwd());
   const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
   const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
-  const portFlag = getStringFlag(flags, "port");
-  const port = portFlag !== undefined ? Number(portFlag) : 0;
+  const port = parsePortFlag(getStringFlag(flags, "port"));
   const controlFileFlag = getStringFlag(flags, "control-file");
   const controlFilePath = controlFileFlag ? resolve(controlFileFlag) : defaultLauncherControlFilePath(workspaceDir);
   const jsonOutput = flags.json === true;
+  const tunnelBinFlag = getStringFlag(flags, "tunnel-bin");
+  const explicitTunnelBin = tunnelBinFlag?.trim() ? resolve(tunnelBinFlag.trim()) : undefined;
+  const tunnelWorkspaceDir = internalDeps?.tunnelWorkspaceDir ?? TRUSTED_PEEKFEED_ROOT;
   // Never auto-execute cloudflared from an untrusted --workspace directory.
-  const tunnelBinaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
+  // Probe availability for startup output only; pass `tunnelBinaryPath` to the launcher ONLY
+  // when the user explicitly supplied `--tunnel-bin` so auto-discovered binaries are re-validated
+  // fresh on every online-share launch.
+  const startupTunnelBinary = resolveCloudflaredBinary({
+    binaryPath: explicitTunnelBin,
+    workspaceDir: tunnelWorkspaceDir,
+    untrustedWorkspaceDirs: [workspaceDir],
+  });
 
   // Re-entry path (Host UX v3 §4): if a live launcher daemon already owns this workspace,
   // mint a fresh 60s #bootstrap=<tok> URL into the existing Live Pill without stopping the share.
@@ -2548,7 +3177,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
               activeShareId: data.activeShareId,
               expiresAt: data.expiresAt,
               workspaceDir: basename(workspaceDir),
-              tunnelAvailable: Boolean(tunnelBinaryPath),
+              tunnelAvailable: Boolean(startupTunnelBinary),
             }),
           );
         } else {
@@ -2574,7 +3203,8 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     workspaceDir,
     port,
     controlFilePath,
-    tunnelBinaryPath,
+    ...(explicitTunnelBin ? { tunnelBinaryPath: explicitTunnelBin } : {}),
+    tunnelWorkspaceDir,
     discoverOptions: {
       workspaceDir,
       antigravityBrainDir,
@@ -2583,7 +3213,65 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     renderHtml: renderLauncherPickerHtml,
   });
 
-  const started = await launcher.start();
+  let shuttingDown = false;
+  let shutdownPromise: Promise<void> | undefined;
+  let pickerShutdown: ReturnType<typeof attachPickerShutdownHandlers> | undefined;
+  let detachPickerSignals: () => void;
+
+  if (internalDeps?.exit) {
+    const exitFn = internalDeps.exit;
+    const shutdown = () => {
+      if (shutdownPromise) return shutdownPromise;
+      shuttingDown = true;
+      shutdownPromise = (async () => {
+        let exitCode = 0;
+        try {
+          await launcher.close();
+        } catch (err) {
+          exitCode = 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          const label =
+            err instanceof HostMetadataCleanupError
+              ? "host metadata cleanup failed"
+              : "tunnel teardown failed";
+          console.error(`[peekfeed] ${label}: ${sanitizeTerminalText(msg)}`);
+        }
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+        exitFn(exitCode);
+      })();
+      return shutdownPromise;
+    };
+    const onSignal = () => {
+      void shutdown();
+    };
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    detachPickerSignals = () => {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    };
+  } else {
+    pickerShutdown = attachPickerShutdownHandlers({ launcher });
+    detachPickerSignals = () => pickerShutdown?.detach();
+  }
+
+  let started: Awaited<ReturnType<PeekfeedLauncherServer["start"]>>;
+  try {
+    started = await launcher.start();
+  } catch (err) {
+    if (shuttingDown) {
+      await shutdownPromise;
+      return;
+    }
+    detachPickerSignals();
+    throw err;
+  }
+  if (shuttingDown) {
+    await shutdownPromise;
+    return;
+  }
+
   if (jsonOutput) {
     console.log(
       JSON.stringify({
@@ -2593,7 +3281,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
         localUrl: started.localUrl,
         port: started.port,
         workspaceDir: basename(workspaceDir),
-        tunnelAvailable: Boolean(tunnelBinaryPath),
+        tunnelAvailable: Boolean(startupTunnelBinary),
       }),
     );
   } else {
@@ -2603,11 +3291,9 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     console.log(`\npeekfeed — Host Shutter (127.0.0.1 only)`);
     console.log(`  Open in browser: ${sanitizeTerminalText(started.launcherUrl)}`);
     console.log(`  Workspace:       ${sanitizeTerminalText(basename(workspaceDir))}`);
-    console.log(`  Online tunnel:   ${tunnelBinaryPath ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
+    console.log(`  Online tunnel:   ${startupTunnelBinary ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
     console.log(`  Press Ctrl+C to stop.\n`);
   }
-
-  attachPickerShutdownHandlers({ launcher });
 }
 
 async function main(): Promise<void> {

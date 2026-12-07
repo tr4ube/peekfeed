@@ -1,5 +1,5 @@
 import { EnvLiteralMasker } from "../security/env-masker.ts";
-import { scrubSecretsAndPii } from "../security/scrubber.ts";
+import { PRIVATE_KEY_BEGIN_SOURCE, PRIVATE_KEY_END_SOURCE, scrubSecretsAndPii } from "../security/scrubber.ts";
 import { sanitizeTerminalText } from "../tui/host-tui.ts";
 import {
   advanceDiagnosticYamlFlowDepth,
@@ -20,16 +20,17 @@ import {
   type PendingFoldedKeyState,
 } from "./diagnostic-yaml-state.ts";
 
+import { createCurlCredentialLineRedactor, redactRelativeUrlQueries } from "./redact.ts";
+
 const DEFAULT_MAX_DIAGNOSTIC_CHARS = 2000;
 const DEFAULT_MAX_LINE_CHARS = 512;
 const DEFAULT_MAX_PENDING_LINE_CHARS = 16_384;
 const TRUNCATED_OVERSIZED_STREAM = "[diagnostic output truncated: oversized line omitted]";
 
 const ALREADY_REDACTED_EXACT_RE = /^\[REDACTED:[A-Z0-9_]+\]$/;
-const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/i;
-const PEM_END_RE = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/i;
-const PEM_SINGLE_LINE_RE =
-  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/gi;
+const PEM_BEGIN_RE = new RegExp(PRIVATE_KEY_BEGIN_SOURCE, "i");
+const PEM_END_RE = new RegExp(PRIVATE_KEY_END_SOURCE, "i");
+const PEM_SINGLE_LINE_RE = new RegExp(`${PRIVATE_KEY_BEGIN_SOURCE}[^\\r\\n]*?${PRIVATE_KEY_END_SOURCE}`, "gi");
 const ALREADY_REDACTED_URI_USERINFO_RE = /^\[REDACTED:[A-Z0-9_]+\]@/;
 const AUTH_HEADER_RE = /\b((?:Proxy-)?Authorization["']?[ \t]*:[ \t]*)([^\r\n]+)/gi;
 const AUTH_SCHEME_PREFIX_RE =
@@ -3460,8 +3461,10 @@ export class TunnelDiagnosticLog {
     const maxHeldChars = this.multilineMatcher
       ? Math.max(this.maxPendingLineChars, this.multilineMatcher.maxLiteralChars * 2)
       : 0;
+    const curlCredentials = createCurlCredentialLineRedactor();
     const defaultSink = (line: string) => {
-      this.appendRedactedLine(line);
+      const redacted = redactRelativeUrlQueries(curlCredentials.commit(line));
+      this.appendRedactedLine(redacted.length > this.maxTotalChars ? "[REDACTED:TRUNCATED_OUTPUT]" : redacted);
     };
 
     const scrubLine = (line: string) =>
@@ -4343,7 +4346,7 @@ export class TunnelDiagnosticLog {
         } finally {
           restoreState(saved);
         }
-        return preview;
+        return curlCredentials.preview(preview).map(redactRelativeUrlQueries);
       });
     }
 

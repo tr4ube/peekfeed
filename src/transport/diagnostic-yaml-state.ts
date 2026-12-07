@@ -1,4 +1,4 @@
-import { scrubSecretsAndPii } from "../security/scrubber.ts";
+import { PRIVATE_KEY_BEGIN_SOURCE, PRIVATE_KEY_END_SOURCE, scrubSecretsAndPii } from "../security/scrubber.ts";
 
 const URL_AUTHORITY_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s"<>`\x00-\x1f\x7f/?#]*@/gi;
 // Redact incomplete/unterminated URL authorities containing userinfo (e.g. "https://user:pass" paused before "@host")
@@ -10,9 +10,8 @@ const SECRET_KEY_CORE =
 const SECRET_KEY_SUFFIX_RE =
   /(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)$/i;
 const KEY_WORD_CHAR_RE = /[A-Za-z0-9_-]/;
-const PEM_HEADER_CHAR_RE = /[A-Z0-9 -]/;
 const MAX_KEY_TAIL_CHARS = 32;
-const PEM_TAIL_CHARS = 16;
+const PEM_TAIL_CHARS = 128;
 const SECRET_KEY_ONLY_LINE_RE = new RegExp(
   `(?<![A-Za-z0-9_-])(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*[:=][ \\t]*(?:#.*)?$`,
   "i",
@@ -39,8 +38,10 @@ export const YAML_PROPERTY_ONLY_AFTER_COLON_RE =
 export const YAML_PROPERTY_ONLY_LINE_RE =
   /^[ \t]*(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)(?:[ \t]+(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+))?[ \t]*(?:#.*)?$/;
 const YAML_EXPLICIT_Q_PREFIX_RE = /^([ \t]*(?:(?:-[ \t]+)|(?::[ \t]+))*|\{[ \t]*)\?(?=$|[ \t])/;
-const PRIVATE_KEY_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
-const PRIVATE_KEY_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+const PRIVATE_KEY_BEGIN_RE = new RegExp(PRIVATE_KEY_BEGIN_SOURCE, "i");
+const PRIVATE_KEY_END_RE = new RegExp(PRIVATE_KEY_END_SOURCE, "i");
+const PRIVATE_KEY_BEGIN_AT_END_RE = new RegExp(`${PRIVATE_KEY_BEGIN_SOURCE}$`, "i");
+const PRIVATE_KEY_END_AT_END_RE = new RegExp(`${PRIVATE_KEY_END_SOURCE}$`, "i");
 const MAX_DIAGNOSTIC_LOG_CHARS = 4_000;
 const MAX_PENDING_LOG_LINE_CHARS = 16_384;
 
@@ -536,7 +537,6 @@ export interface DiagnosticMultilineState {
  */
 export function createOverflowLineTracker(initial: DiagnosticMultilineState) {
   let pemTail = "";
-  let pemHeaderKind: "begin" | "end" | null = null;
   let openedPemOnThisLine = false;
 
   let overflowOpenQuote: '"' | "'" | null = null;
@@ -583,18 +583,9 @@ export function createOverflowLineTracker(initial: DiagnosticMultilineState) {
       return;
     }
     pemTail = pemTail.length >= PEM_TAIL_CHARS ? pemTail.slice(1) + ch : pemTail + ch;
-    if (pemHeaderKind !== null) {
-      if (pemTail.endsWith("PRIVATE KEY-----")) {
-        openedPemOnThisLine = pemHeaderKind === "begin";
-        pemHeaderKind = null;
-      } else if (!PEM_HEADER_CHAR_RE.test(ch)) {
-        pemHeaderKind = null;
-      }
-    }
-    if (pemTail.endsWith("-----BEGIN ")) {
-      pemHeaderKind = "begin";
-    } else if (pemTail.endsWith("-----END ")) {
-      pemHeaderKind = "end";
+    if (ch === "-") {
+      if (PRIVATE_KEY_BEGIN_AT_END_RE.test(pemTail)) openedPemOnThisLine = true;
+      else if (PRIVATE_KEY_END_AT_END_RE.test(pemTail)) openedPemOnThisLine = false;
     }
   };
 

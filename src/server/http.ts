@@ -20,6 +20,8 @@ import {
   LocalGuestStreamClient,
   type JsonRpcRequest,
 } from "../mcp/server.ts";
+import { TunnelTerminationError } from "../transport/types.ts";
+import { HostMetadataCleanupError } from "./host-meta.ts";
 import {
   canShellQuoteCmd,
   canShellQuotePowerShell,
@@ -1693,6 +1695,14 @@ export async function handleHostControlRoute(
       try {
         await options.onStop?.(shareId);
       } catch (err) {
+        if (err instanceof TunnelTerminationError) {
+          sendJsonNoCors(res, 500, { error: err.message, code: "tunnel_teardown_failed" });
+          return true;
+        }
+        if (err instanceof HostMetadataCleanupError) {
+          sendJsonNoCors(res, 500, { error: err.message, code: "host_metadata_cleanup_failed" });
+          return true;
+        }
         const message = err instanceof Error ? err.message : String(err);
         sendJsonNoCors(res, 500, { error: message });
         return true;
@@ -1806,6 +1816,14 @@ export async function handleHostControlRoute(
     }
     if (err instanceof AccessDeniedError) {
       sendJsonNoCors(res, 403, { error: err.message, code: err.code });
+      return true;
+    }
+    if (err instanceof TunnelTerminationError) {
+      sendJsonNoCors(res, 500, { error: err.message, code: "tunnel_teardown_failed" });
+      return true;
+    }
+    if (err instanceof HostMetadataCleanupError) {
+      sendJsonNoCors(res, 500, { error: err.message, code: "host_metadata_cleanup_failed" });
       return true;
     }
     const message = err instanceof Error ? err.message : String(err);

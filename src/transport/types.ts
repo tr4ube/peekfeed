@@ -1,5 +1,38 @@
 export type TransportMode = "local_tunnel" | "e2e_relay";
 
+export class TunnelTerminationError extends Error {
+  readonly code = "TUNNEL_TERMINATION_FAILED" as const;
+  readonly teardownFailed = true;
+  readonly retryCleanup?: () => Promise<void>;
+  readonly retryClose?: () => Promise<void>;
+  readonly pendingHandle?: PendingTransportHandle;
+  readonly teardownError?: unknown;
+  constructor(
+    message: string,
+    options?: {
+      cause?: unknown;
+      retryClose?: () => Promise<void>;
+      pendingHandle?: PendingTransportHandle;
+      teardownError?: unknown;
+    },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "TunnelTerminationError";
+    if (options?.retryClose) {
+      this.retryClose = options.retryClose;
+      this.retryCleanup = options.retryClose;
+    }
+    if (options?.pendingHandle) {
+      this.pendingHandle = options.pendingHandle;
+    } else if (options?.retryClose) {
+      this.pendingHandle = { close: options.retryClose };
+    }
+    if (options?.teardownError !== undefined) {
+      this.teardownError = options.teardownError;
+    }
+  }
+}
+
 export interface TransportHandle {
   readonly mode: TransportMode;
   readonly publicUrl: string;

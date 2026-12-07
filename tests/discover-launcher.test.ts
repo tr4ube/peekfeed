@@ -52,8 +52,9 @@ function claudeMessage(cwd: string, uuid: string, content: string, gitBranch = "
 function fixture(root: string) {
   const workspaceDir = join(root, "repo");
   const foreignWorkspace = join(root, "repo2");
-  mkdirSync(join(workspaceDir, "subdir"), { recursive: true });
-  mkdirSync(foreignWorkspace, { recursive: true });
+  mkdirSync(workspaceDir, { mode: 0o755 });
+  mkdirSync(join(workspaceDir, "subdir"), { recursive: true, mode: 0o755 });
+  mkdirSync(foreignWorkspace, { recursive: true, mode: 0o755 });
   const claudeProjectsDir = join(root, "claude-projects");
   const codexSessionsDir = join(root, "codex-sessions");
   const genericDirs = [join(root, "generic")];

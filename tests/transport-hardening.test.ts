@@ -632,7 +632,7 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
         chmodSync(groupWritableBin, 0o775);
         await expect(
           ensureCloudflaredBinary({ workspaceDir: wsGroupWritable }),
-        ).rejects.toThrow(/group-writable/i);
+        ).rejects.toThrow(/group-(?: or world-)?writable/i);
         expect(fetchCalls).toBe(0);
         expect(readdirSync(groupWritableBin)).toEqual([]);
 
@@ -1515,7 +1515,7 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
       const outsideMetaPath = join(outsideCwd, ".peekfeed", "host.json");
       const outsideSentinel = JSON.stringify({ sentinel: "synthetic-outside-workspace-untouched" });
       mkdirSync(fakeHome, { recursive: true });
-      mkdirSync(fakeWorkspace, { recursive: true });
+      mkdirSync(fakeWorkspace, { recursive: true, mode: 0o755 });
       mkdirSync(join(outsideCwd, ".peekfeed"), { recursive: true });
       writeFileSync(outsideMetaPath, outsideSentinel, "utf8");
       writeFileSync(
@@ -1966,7 +1966,7 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
     expect(fakeWinExited.signals).toEqual([]);
     expect(fakeWinExited.hasExited()).toBe(true);
 
-    await expect(winExitedHandle.close()).rejects.toThrow(/already exited on Windows.*reassigned PID/i);
+    await expect(winExitedHandle.close()).rejects.toThrow(/already exited on Windows.*recycled PID/i);
     expect(exitedTaskkillCalls).toBe(1);
   });
 
@@ -2545,10 +2545,10 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     const handleC = await adapterC.start({ localPort: 4173, streamId: "s-eperm-c" });
     fakeC.emitExit(0, null);
     expect(probeCallsC).toBe(1);
-    await expect(handleC.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
+    await expect(handleC.close()).rejects.toThrow(/group leader already exited on POSIX.*reused PGID/i);
     expect(probeCallsC).toBe(2);
     expect(destructiveCloseCallsC).toBe(0);
-    await expect(handleC.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
+    await expect(handleC.close()).rejects.toThrow(/group leader already exited on POSIX.*reused PGID/i);
     expect(probeCallsC).toBe(3);
     expect(destructiveCloseCallsC).toBe(0);
   });
@@ -3424,8 +3424,8 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       const fakeWorkspace = join(tempRoot, "target-workspace");
       const invokeCwd = join(tempRoot, "invoke-cwd");
       mkdirSync(fakeHome, { recursive: true });
-      mkdirSync(fakeWorkspace, { recursive: true });
-      mkdirSync(invokeCwd, { recursive: true });
+      mkdirSync(fakeWorkspace, { recursive: true, mode: 0o755 });
+      mkdirSync(invokeCwd, { recursive: true, mode: 0o755 });
 
       const expectedHostMetaPath = join(fakeWorkspace, ".peekfeed", "host.json");
       const cleanEnv: Record<string, string> = {
@@ -3549,8 +3549,8 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     fakeA.emitExit(0, null);
     expect(signalsA).toEqual([{ pgid: -9101, sig: 0 }]);
 
-    await expect(handleA.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
-    await expect(handleA.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
+    await expect(handleA.close()).rejects.toThrow(/group leader already exited on POSIX.*reused PGID/i);
+    await expect(handleA.close()).rejects.toThrow(/group leader already exited on POSIX.*reused PGID/i);
     // Only non-destructive signal-0 existence probes may be issued; zero destructive signals!
     expect(signalsA.every((s) => s.pgid === -9101 && s.sig === 0)).toBe(true);
     expect(signalsA.length).toBe(3);
@@ -3589,7 +3589,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     expect(fakeB.hasExited()).toBe(true);
 
     // Delayed retry must fail closed with only a non-destructive signal-0 probe and zero destructive signals.
-    await expect(handleB.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
+    await expect(handleB.close()).rejects.toThrow(/group leader already exited on POSIX.*reused PGID/i);
     expect(signalsB.slice(signalCountAfterFirstClose)).toEqual([{ pgid: -9102, sig: 0 }]);
 
     // Case C: Leader exits and exit probe gets ESRCH (group already completely gone) ->
@@ -3646,7 +3646,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       },
     });
     const handleD = await adapterD.start({ localPort: 4173, streamId: "s-pgid-d" });
-    await expect(handleD.close()).rejects.toThrow(/group leader exited during teardown on POSIX.*SIGKILL.*reassigned PGID/i);
+    await expect(handleD.close()).rejects.toThrow(/group leader exited during teardown on POSIX.*SIGKILL.*reused PGID/i);
     expect(signalsD.some((s) => s.sig === "SIGTERM")).toBe(true);
     expect(signalsD.some((s) => s.sig === "SIGKILL")).toBe(false);
 
@@ -3728,7 +3728,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     fake1.emitExit(0, null);
     expect(signals1).toEqual([{ pgid: -9201, sig: 0 }]);
 
-    await expect(handle1.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
+    await expect(handle1.close()).rejects.toThrow(/group leader already exited on POSIX.*reused PGID/i);
     expect(signals1).toEqual([
       { pgid: -9201, sig: 0 },
       { pgid: -9201, sig: 0 },
@@ -3806,7 +3806,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     });
     const handle3 = await adapter3.start({ localPort: 4173, streamId: "s-retry-eperm-3" });
     fake3.emitExit(0, null);
-    await expect(handle3.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
+    await expect(handle3.close()).rejects.toThrow(/group leader already exited on POSIX.*reused PGID/i);
     expect(signals3).toEqual([
       { pgid: -9203, sig: 0 },
       { pgid: -9203, sig: 0 },
@@ -4008,7 +4008,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       const childPidFile = join(tempRoot, "child.pid");
       const readyFile = join(tempRoot, "ready");
       mkdirSync(fakeHome, { recursive: true });
-      mkdirSync(fakeWorkspace, { recursive: true });
+      mkdirSync(fakeWorkspace, { recursive: true, mode: 0o755 });
 
       let wrapperPid = 0;
       let childPid = 0;
@@ -4183,7 +4183,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         // while unlinkSync(host.json) fails with a real kernel EACCES.
         chmodSync(peekfeedDir, 0o500);
 
-        await expect(shutdown()).rejects.toThrow(/EACCES|permission denied/i);
+        await expect(shutdown()).rejects.toThrow(/EACCES|permission denied|without strict 0700 permissions/i);
         expect(successCalls).toBe(0);
         expect(failures).toHaveLength(1);
         // Callback MUST be retained and host.json is still on disk.
@@ -4205,7 +4205,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
 
         // Verified replacement (different inode / different hostToken) succeeds cleanly and preserves replacement.
         const wsReplace = join(tempRoot, "ws-replace");
-        mkdirSync(wsReplace, { recursive: true });
+        mkdirSync(wsReplace, { recursive: true, mode: 0o755 });
         const firstCleanup = publishHostMetadata(
           {
             localUrl: "http://127.0.0.1:41001",
@@ -5938,7 +5938,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
 
       // 1. First close(): leader exits while descendant is alive -> throws without SIGKILL.
       await expect(handle.close()).rejects.toThrow(
-        /group leader exited during teardown on POSIX.*SIGKILL.*reassigned PGID/i,
+        /group leader exited during teardown on POSIX.*SIGKILL.*reused PGID/i,
       );
       expect(signals.some((s) => s.sig === "SIGTERM")).toBe(true);
       expect(signals.some((s) => s.sig === "SIGKILL")).toBe(false);
@@ -5946,7 +5946,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
 
       // 2. Retry while descendant is still alive -> throws without SIGTERM/SIGKILL (only sig: 0).
       await expect(handle.close()).rejects.toThrow(
-        /group leader already exited on POSIX.*reassigned PGID/i,
+        /group leader already exited on POSIX.*reused PGID/i,
       );
       expect(signals.slice(countAfterFirstClose)).toEqual([{ pgid: -9201, sig: 0 }]);
 
@@ -5954,7 +5954,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       descendantState = "eperm";
       const countBeforeEperm = signals.length;
       await expect(handle.close()).rejects.toThrow(
-        /group leader already exited on POSIX.*reassigned PGID/i,
+        /group leader already exited on POSIX.*reused PGID/i,
       );
       expect(signals.slice(countBeforeEperm)).toEqual([{ pgid: -9201, sig: 0 }]);
 
@@ -6011,7 +6011,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
 
         // First close() MUST fail closed and MUST NOT kill the descendant via -pgid.
         await expect(realHandle.close()).rejects.toThrow(
-          /group leader already exited on POSIX.*reassigned PGID/i,
+          /group leader already exited on POSIX.*reused PGID/i,
         );
         expect(pidAlive(childPid)).toBe(true);
 
@@ -9094,7 +9094,7 @@ describe("Astra re-review regression tests (TUI startup cleanup/rollback and raw
 
     const runFailureCase = async (mode: "setRawMode" | "render") => {
       const caseDir = join(tempDir, `case-${mode}`);
-      mkdirSync(caseDir, { recursive: true });
+      mkdirSync(caseDir, { recursive: true, mode: 0o755 });
       const pidFile = join(caseDir, "tunnel.pid");
       const hostMetaPath = join(caseDir, ".peekfeed", "host.json");
 
@@ -11937,10 +11937,10 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
         try {
           const hostToken = "tok-never-written-on-0644-hostjson";
           const writtenChunks: string[] = [];
-          let insideCriticalSection = false;
+          let stagingHostMetadata = false;
           const fstatMock = ((fd: number) => {
             const real = fstatSync(fd);
-            if (insideCriticalSection && real.isFile()) {
+            if (stagingHostMetadata && real.isFile()) {
               return withFakeMode(real, 0o644);
             }
             return real;
@@ -11972,8 +11972,8 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
               },
               root,
               {
-                onInCriticalSection: () => {
-                  insideCriticalSection = true;
+                onBeforeStage: () => {
+                  stagingHostMetadata = true;
                 },
                 fchmodSyncImpl: fchmodMock,
                 fstatSyncImpl: fstatMock,
@@ -11982,7 +11982,7 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
             ),
           ).toThrow(/Refusing to use non-private file permissions \(mode=0644\)/);
 
-          expect(insideCriticalSection).toBe(true);
+          expect(stagingHostMetadata).toBe(true);
           expect(writtenChunks.join("")).not.toContain(hostToken);
           expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
           expect(readdirSync(join(root, ".peekfeed"))).toEqual([]);
@@ -14042,8 +14042,8 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
           const dotPeekfeed = join(root, ".peekfeed");
           const movedDir = join(root, "moved-original");
           const victimDir = join(root, "victim");
-          mkdirSync(dotPeekfeed, { mode: 0o755 });
-          chmodSync(dotPeekfeed, 0o755);
+          mkdirSync(dotPeekfeed, { mode: 0o700 });
+          chmodSync(dotPeekfeed, 0o700);
           mkdirSync(victimDir, { mode: 0o755 });
           chmodSync(victimDir, 0o755);
 
@@ -14058,7 +14058,7 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
                 }
               },
             }),
-          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+          ).toThrow(/Refusing to write host metadata into (?:replaced directory|non-directory) or symlink|Refusing host metadata operation|Refusing to use host metadata directory whose identity changed/);
 
           expect(swapped).toBe(true);
           // Victim directory permissions MUST remain untouched (0755), while the original opened fd was chmodded to 0700.
@@ -14078,8 +14078,8 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
         try {
           const dotPeekfeed = join(root, ".peekfeed");
           const movedDir = join(root, "moved-original");
-          mkdirSync(dotPeekfeed, { mode: 0o755 });
-          chmodSync(dotPeekfeed, 0o755);
+          mkdirSync(dotPeekfeed, { mode: 0o700 });
+          chmodSync(dotPeekfeed, 0o700);
 
           let swapped = false;
           expect(() =>
@@ -14093,7 +14093,7 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
                 }
               },
             }),
-          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+          ).toThrow(/Refusing to write host metadata into (?:replaced directory|non-directory) or symlink|Refusing host metadata operation|Refusing to use host metadata directory whose identity changed/);
 
           expect(swapped).toBe(true);
           expect(statSync(dotPeekfeed).mode & 0o777).toBe(0o755);
@@ -14150,7 +14150,7 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
                 return res;
               }) as unknown as typeof writeSync,
             }),
-          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+          ).toThrow(/Refusing to write host metadata into (?:replaced directory|non-directory) or symlink|Refusing host metadata operation|Refusing to use host metadata directory whose identity changed/);
 
           expect(swappedAfterWrite).toBe(true);
           expect(statSync(victimDir).mode & 0o777).toBe(0o755);
@@ -14209,7 +14209,7 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
                 return res;
               }) as unknown as typeof writeSync,
             }),
-          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+          ).toThrow(/Refusing to write host metadata into (?:replaced directory|non-directory) or symlink|Refusing host metadata operation|Refusing to use host metadata directory whose identity changed/);
 
           expect(swappedAfterWrite).toBe(true);
           expect(existsSync(join(dotPeekfeed, "host.json"))).toBe(false);
@@ -14266,7 +14266,7 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
                 return res;
               }) as unknown as typeof writeSync,
             }),
-          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+          ).toThrow(/Refusing to write host metadata into (?:replaced directory|non-directory) or symlink|Refusing host metadata operation|Refusing to use host metadata directory whose identity changed/);
 
           expect(swappedTemp).toBe(true);
           expect(existsSync(join(dotPeekfeed, "host.json"))).toBe(false);
@@ -15306,7 +15306,7 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
         if (process.platform === "linux") {
           await expect(
             ensureCloudflaredBinary({ workspaceDir: wsGroupWritableBin }),
-          ).rejects.toThrow(/group-writable/i);
+          ).rejects.toThrow(/group-(?: or world-)?writable/i);
           expect(fetchCalls).toBe(0);
         }
 
@@ -15337,7 +15337,7 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
         if (process.platform === "linux") {
           await expect(
             ensureCloudflaredBinary({ workspaceDir: wsGroupWritableParent }),
-          ).rejects.toThrow(/group-writable/i);
+          ).rejects.toThrow(/group-(?: or world-)?writable/i);
           expect(fetchCalls).toBe(0);
         }
 

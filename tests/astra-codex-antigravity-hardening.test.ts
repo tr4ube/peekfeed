@@ -492,7 +492,7 @@ describe("Astra PR #32 Finding 2: Codex retains all conflicting dir/file aliases
     const outside = join(root, "outside");
     const codexSessionsDir = join(root, "codex-sessions");
     const configDir = join(root, "config");
-    mkdirSync(ws, { recursive: true });
+    mkdirSync(ws, { recursive: true, mode: 0o755 });
     mkdirSync(outside, { recursive: true });
     mkdirSync(codexSessionsDir, { recursive: true });
     mkdirSync(configDir, { recursive: true, mode: 0o700 });
@@ -741,7 +741,7 @@ describe("Astra PR #32 Finding 3: Antigravity bounds per-record path evidence an
     const ws = join(root, "ws");
     const brainDir = join(root, "brain");
     const configDir = join(root, "config");
-    mkdirSync(ws, { recursive: true });
+    mkdirSync(ws, { recursive: true, mode: 0o755 });
     mkdirSync(brainDir, { recursive: true });
     mkdirSync(configDir, { recursive: true, mode: 0o700 });
 
