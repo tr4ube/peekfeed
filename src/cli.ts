@@ -22,6 +22,7 @@ import {
   type StreamFreshness,
 } from "./core/model.ts";
 import { SharedStreamSession } from "./core/stream.ts";
+import { appendUrlPath } from "./core/url.ts";
 import {
   resolveLocalHostConnection,
   servePublisherMcpOverStdio,
@@ -264,8 +265,7 @@ async function knockAndWaitForApproval(
   agentName: string,
   log: (msg: string) => void,
 ): Promise<{ guestId: string; guestToken: string }> {
-  const cleanBase = baseUrl.replace(/\/+$/, "");
-  const knockRes = await fetch(`${cleanBase}/api/knock`, {
+  const knockRes = await fetch(appendUrlPath(baseUrl, "/api/knock"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ guestName, agentName }),
@@ -287,7 +287,9 @@ async function knockAndWaitForApproval(
   );
 
   while (true) {
-    const statusRes = await fetch(`${cleanBase}/api/knock/${encodeURIComponent(guestId)}/status`, {
+    const statusRes = await fetch(
+      appendUrlPath(baseUrl, `/api/knock/${encodeURIComponent(guestId)}/status`),
+      {
       headers: { Authorization: `Bearer ${guestToken}` },
     });
     if (!statusRes.ok) {
@@ -747,7 +749,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
 
-  const contextUrl = `${shareUrl}/context.md`;
+  const contextUrl = appendUrlPath(shareUrl, "/context.md");
   const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
   const discordShareText = formatDiscordShareMessage({
     shareUrl,

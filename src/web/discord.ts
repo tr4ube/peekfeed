@@ -1,4 +1,5 @@
 import type { AdmissionMode, StreamLifecycleState } from "../core/model.ts";
+import { appendUrlPath } from "../core/url.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 
 export interface DiscordShareMessageOptions {
@@ -72,7 +73,7 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
     ].join("\n");
   }
 
-  const contextUrl = options.contextUrl?.trim() || `${cleanShareUrl}/context.md`;
+  const contextUrl = options.contextUrl?.trim() || appendUrlPath(cleanShareUrl, "/context.md");
   const safeGoal = sanitizeInlineText(options.goal, MAX_DISCORD_GOAL_CHARS);
 
   const lines = ["**peekfeed** — ライブ共有（Read-Only）"];

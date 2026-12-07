@@ -14,7 +14,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChildProcess, spawn } from "node:child_process";
+import { spawn as realSpawn, type ChildProcess, type spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { SharedStreamSession } from "../src/core/stream.ts";
+import { appendUrlPath } from "../src/core/url.ts";
+import { handleHostControlRoute, PeekfeedSidecarServer } from "../src/server/http.ts";
 import {
   CloudflareTunnelAdapter,
   CommandTunnelAdapter,
@@ -23,6 +27,7 @@ import {
   resolveCloudflaredBinary,
   terminateChild,
 } from "../src/transport/index.ts";
+import { formatDiscordShareMessage } from "../src/web/discord.ts";
 
 interface ControlledFakeChild {
   proc: ChildProcess;
@@ -872,6 +877,93 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
     await handleChunkDot.close();
   });
 
+  test("preserves valid interior URL punctuation and balanced brackets while trimming unmatched outer framing", async () => {
+    const cases: Array<{ output: string; expected: string; id: string }> = [
+      {
+        output: "https://demo.example.test/live(group)/session\n",
+        expected: "https://demo.example.test/live(group)/session",
+        id: "s-interior-parens-path",
+      },
+      {
+        output: "https://demo.example.test/live(group)\n",
+        expected: "https://demo.example.test/live(group)",
+        id: "s-balanced-trailing-parens",
+      },
+      {
+        output: "(https://demo.example.test/live(group))\n",
+        expected: "https://demo.example.test/live(group)",
+        id: "s-framed-balanced-parens",
+      },
+      {
+        output: "https://demo.example.test/live?rooms=one,two\n",
+        expected: "https://demo.example.test/live?rooms=one,two",
+        id: "s-query-comma",
+      },
+      {
+        output: "https://demo.example.test/live?rooms=one;two\n",
+        expected: "https://demo.example.test/live?rooms=one;two",
+        id: "s-query-semicolon",
+      },
+      {
+        output: "[https://demo.example.test/live?ids[0]=1]\n",
+        expected: "https://demo.example.test/live?ids[0]=1",
+        id: "s-framed-balanced-brackets",
+      },
+    ];
+
+    for (const { output, expected, id } of cases) {
+      const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2000,
+        spawnImpl: (() => {
+          setTimeout(() => fake.stdout.write(output), 5);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: id });
+      expect(handle.publicUrl).toBe(expected);
+      await handle.close();
+    }
+
+    // Chunk ending with trailing comma waits for continuation instead of publishing early.
+    const fakeChunkComma = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterChunkComma = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeChunkComma.stdout.write("https://demo.example.test/live?rooms=one,"), 5);
+        setTimeout(() => fakeChunkComma.stdout.write("two\n"), 20);
+        return fakeChunkComma.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleChunkComma = await adapterChunkComma.start({
+      localPort: 4173,
+      streamId: "s-chunk-comma",
+    });
+    expect(handleChunkComma.publicUrl).toBe("https://demo.example.test/live?rooms=one,two");
+    await handleChunkComma.close();
+
+    // Chunk ending with balanced closing paren waits for path continuation.
+    const fakeChunkParen = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterChunkParen = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeChunkParen.stdout.write("https://demo.example.test/live(group)"), 5);
+        setTimeout(() => fakeChunkParen.stdout.write("/session\n"), 20);
+        return fakeChunkParen.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleChunkParen = await adapterChunkParen.start({
+      localPort: 4173,
+      streamId: "s-chunk-paren",
+    });
+    expect(handleChunkParen.publicUrl).toBe("https://demo.example.test/live(group)/session");
+    await handleChunkParen.close();
+  });
+
   test("stderr noise or early stderr close does not truncate a chunk-split URL on stdout", async () => {
     const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapter = new CommandTunnelAdapter({
@@ -1010,4 +1102,210 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
     fake.stderr.write("steady-state stderr line\n");
     await handle.close();
   });
+});
+
+describe("URL-safe derived context and endpoint links for direct-query public URLs", () => {
+  test("appendUrlPath updates pathname and preserves query parameters without corrupting direct-query URLs", () => {
+    expect(appendUrlPath("https://demo.example.test?mode=live", "/context.md")).toBe(
+      "https://demo.example.test/context.md?mode=live",
+    );
+    expect(appendUrlPath("https://demo.example.test:8443/prefix?mode=live", "/context.md")).toBe(
+      "https://demo.example.test:8443/prefix/context.md?mode=live",
+    );
+    expect(appendUrlPath("https://demo.example.test:8443/prefix/?mode=live", "/context.md")).toBe(
+      "https://demo.example.test:8443/prefix/context.md?mode=live",
+    );
+    expect(
+      appendUrlPath("https://demo.example.test?mode=live", "/api/stream/events?afterSeq=5"),
+    ).toBe("https://demo.example.test/api/stream/events?mode=live&afterSeq=5");
+    expect(appendUrlPath("https://demo.example.test/base?mode=live#frag", "/context.md")).toBe(
+      "https://demo.example.test/base/context.md?mode=live",
+    );
+    expect(appendUrlPath("https://demo.example.test", "/context.md")).toBe(
+      "https://demo.example.test/context.md",
+    );
+  });
+
+  test("server host state and share-control state generate valid context links for direct-query public URLs", async () => {
+    const cases = [
+      {
+        publicUrl: "https://demo.example.test?mode=live",
+        expectedContextUrl: "https://demo.example.test/context.md?mode=live",
+      },
+      {
+        publicUrl: "https://demo.example.test:8443/prefix?mode=live",
+        expectedContextUrl: "https://demo.example.test:8443/prefix/context.md?mode=live",
+      },
+    ];
+
+    for (const { publicUrl, expectedContextUrl } of cases) {
+      // Direct Discord helper check.
+      const discordMsg = formatDiscordShareMessage({
+        shareUrl: publicUrl,
+        admissionMode: "auto",
+        state: "active",
+      });
+      expect(discordMsg).toContain(expectedContextUrl);
+      expect(discordMsg).not.toContain("?mode=live/context.md");
+
+      // Sidecar server (/api/host/state) and share-scoped host control (/api/host/shares/:shareId/state).
+      const session = new SharedStreamSession({
+        id: "s-query-url",
+        title: "Query URL test",
+        admissionMode: "auto",
+        disclosure: { level: "all" },
+      });
+      const sidecar = new PeekfeedSidecarServer({
+        session,
+        port: 0,
+        hostToken: "test-host-token-query-url",
+      });
+      const started = await sidecar.start();
+      sidecar.setPublicBaseUrl(publicUrl);
+
+      const controlServer = createServer((req, res) => {
+        void handleHostControlRoute(req, res, {
+          activeShareId: "share-query-1",
+          sidecar,
+        }).then((handled) => {
+          if (!handled) {
+            res.writeHead(404);
+            res.end();
+          }
+        });
+      });
+      await new Promise<void>((resolveListen) => controlServer.listen(0, "127.0.0.1", resolveListen));
+      const controlAddress = controlServer.address();
+      const controlPort = typeof controlAddress === "object" && controlAddress ? controlAddress.port : 0;
+
+      try {
+        const hostStateRes = await fetch(`${started.localUrl}/api/host/state`, {
+          headers: { Authorization: `Bearer ${sidecar.hostToken}` },
+        });
+        expect(hostStateRes.status).toBe(200);
+        const hostState = (await hostStateRes.json()) as {
+          shareUrl: string;
+          discordShareText: string;
+        };
+        expect(hostState.shareUrl).toBe(publicUrl);
+        expect(hostState.discordShareText).toContain(expectedContextUrl);
+        expect(hostState.discordShareText).not.toContain("?mode=live/context.md");
+
+        const shareStateRes = await fetch(
+          `http://127.0.0.1:${controlPort}/api/host/shares/share-query-1/state`,
+        );
+        expect(shareStateRes.status).toBe(200);
+        const shareState = (await shareStateRes.json()) as {
+          shareUrl: string;
+          discordShareText: string | null;
+        };
+        expect(shareState.shareUrl).toBe(publicUrl);
+        expect(shareState.discordShareText).toContain(expectedContextUrl);
+        expect(shareState.discordShareText).not.toContain("?mode=live/context.md");
+      } finally {
+        await new Promise<void>((resolveClose) => controlServer.close(() => resolveClose()));
+        await sidecar.close();
+      }
+    }
+  });
+
+  posixTest(
+    "CLI share --json generates valid contextUrl and discordShareText for direct-query tunnel URLs",
+    async () => {
+      const tempHome = mkdtempSync(join(tmpdir(), "peekfeed-cli-query-url-"));
+      try {
+        const cases = [
+          {
+            tunnelUrl: "https://demo.example.test?mode=live",
+            expectedContextUrl: "https://demo.example.test/context.md?mode=live",
+          },
+          {
+            tunnelUrl: "https://demo.example.test:8443/prefix?mode=live",
+            expectedContextUrl: "https://demo.example.test:8443/prefix/context.md?mode=live",
+          },
+        ];
+
+        for (const { tunnelUrl, expectedContextUrl } of cases) {
+          const proc = realSpawn(
+            process.execPath,
+            [
+              "run",
+              "src/cli.ts",
+              "share",
+              "--demo",
+              "--no-tui",
+              "--json",
+              "--auto",
+              "--tunnel-cmd",
+              `printf '${tunnelUrl}\\n'; sleep 30`,
+            ],
+            {
+              cwd: process.cwd(),
+              env: { ...process.env, HOME: tempHome },
+              stdio: ["ignore", "pipe", "pipe"],
+            },
+          );
+
+          try {
+            const firstLine = await new Promise<string>((resolveLine, rejectLine) => {
+              let buf = "";
+              let errBuf = "";
+              const timer = setTimeout(() => {
+                rejectLine(new Error(`CLI timed out. stdout=${buf} stderr=${errBuf}`));
+              }, 10_000);
+              proc.stdout?.on("data", (chunk: Buffer) => {
+                buf += chunk.toString("utf8");
+                const nl = buf.indexOf("\n");
+                if (nl !== -1) {
+                  clearTimeout(timer);
+                  resolveLine(buf.slice(0, nl));
+                }
+              });
+              proc.stderr?.on("data", (chunk: Buffer) => {
+                errBuf += chunk.toString("utf8");
+              });
+              proc.once("exit", (code) => {
+                clearTimeout(timer);
+                rejectLine(new Error(`CLI exited early (${code}). stdout=${buf} stderr=${errBuf}`));
+              });
+            });
+
+            const payload = JSON.parse(firstLine) as {
+              shareUrl: string;
+              contextUrl: string;
+              discordShareText: string;
+              guestAgentPrompt: string;
+            };
+            expect(payload.shareUrl).toBe(tunnelUrl);
+            expect(payload.contextUrl).toBe(expectedContextUrl);
+            expect(payload.guestAgentPrompt).toContain(expectedContextUrl);
+            expect(payload.discordShareText).toContain(expectedContextUrl);
+            expect(payload.contextUrl).not.toContain("?mode=live/context.md");
+          } finally {
+            proc.kill("SIGTERM");
+            await new Promise<void>((resolveExit) => {
+              if (proc.exitCode !== null || proc.signalCode !== null) {
+                resolveExit();
+                return;
+              }
+              const killTimer = setTimeout(() => {
+                try {
+                  proc.kill("SIGKILL");
+                } catch {
+                  // ignore
+                }
+                resolveExit();
+              }, 2000);
+              proc.once("exit", () => {
+                clearTimeout(killTimer);
+                resolveExit();
+              });
+            });
+          }
+        }
+      } finally {
+        rmSync(tempHome, { recursive: true, force: true });
+      }
+    },
+  );
 });

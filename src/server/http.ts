@@ -15,6 +15,7 @@ import {
   type RawAgentEvent,
 } from "../core/model.ts";
 import { AccessDeniedError, isValidTimestampMs, SharedStreamSession } from "../core/stream.ts";
+import { appendUrlPath } from "../core/url.ts";
 import {
   handleMcpJsonRpcRequest,
   LocalGuestStreamClient,
@@ -1595,7 +1596,7 @@ export async function handleHostControlRoute(
         discordShareText: isOnline && shareUrl
           ? formatDiscordShareMessage({
               shareUrl,
-              contextUrl: `${shareUrl}/context.md`,
+              contextUrl: appendUrlPath(shareUrl, "/context.md"),
               goal: status.currentGoal,
               admissionMode: status.admissionMode,
               state: status.state,

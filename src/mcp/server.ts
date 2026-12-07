@@ -6,6 +6,7 @@ import {
   type DiffFileSummary,
   type StreamStatusSnapshot,
 } from "../core/stream.ts";
+import { appendUrlPath } from "../core/url.ts";
 
 export interface ReadOnlyStreamClient {
   getStatus(): Promise<StreamStatusSnapshot> | StreamStatusSnapshot;
@@ -53,7 +54,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
   }
 
   private async fetchJson<T>(path: string): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    const res = await fetch(appendUrlPath(this.baseUrl, path), {
       headers: {
         Authorization: `Bearer ${this.guestToken}`,
         Accept: "application/json",

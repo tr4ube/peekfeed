@@ -29,6 +29,7 @@ import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
 import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
 import { SharedStreamSession } from "../core/stream.ts";
+import { appendUrlPath } from "../core/url.ts";
 import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { CloudflareTunnelAdapter, resolveCloudflaredBinary } from "../transport/cloudflare.ts";
@@ -479,7 +480,7 @@ function summarizeShare(share: RunningShare, launcherLocalUrl: string): ActiveSh
   const tunnelActive = transport !== undefined;
   const shareUrl = sidecar.shareUrl;
   const localUrl = sidecar.localUrl;
-  const contextUrl = `${shareUrl}/context.md`;
+  const contextUrl = appendUrlPath(shareUrl, "/context.md");
   const ingestUrl = `${launcherLocalUrl}/api/host/ingest`;
   const pendingKnocks: PendingKnockSummary[] = sidecar.session.listPendingKnocks().map((guest) => ({
     id: guest.guestId,
@@ -1024,7 +1025,7 @@ export class PeekfeedLauncherServer {
 
   private async verifyPublicInfo(publicUrl: string, expectedStreamId: string): Promise<boolean> {
     const fetcher = this.options.publicInfoFetcher ?? fetch;
-    const targetUrl = `${publicUrl.replace(/\/+$/, "")}/api/info`;
+    const targetUrl = appendUrlPath(publicUrl, "/api/info");
     for (let attempt = 0; attempt < VERIFY_PUBLIC_ATTEMPTS; attempt += 1) {
       try {
         const res = await fetcher(targetUrl, {

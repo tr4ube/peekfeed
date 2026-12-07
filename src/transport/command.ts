@@ -2,17 +2,18 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const GENERIC_HTTPS_URL_RE =
-  /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?(?:\/[^\s"'`<>()[\]{}|,;?\x1b]*)?(?:\?[^\s"'`<>()[\]{}|,;\x1b]+)?/i;
+  /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?(?:\/[^\s"'`<>\{\}|?\x00-\x1f\x7f]*)?(?:\?[^\s"'`<>\{\}|\x00-\x1f\x7f]+)?/i;
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_LOG_CHARS = 4000;
 /**
  * Characters that cleanly delimit the end of a URL match in CLI output:
- * whitespace/newline, closing/framing punctuation, ANSI escape start,
- * or trailing sentence/separator punctuation (`.`, `!`, `?`, `:`) followed by one of those delimiters.
+ * hard token boundaries (whitespace/newline, quotes/backtick, angle/curly brackets, pipe,
+ * ANSI ESC or control chars), or trailing sentence/closing-bracket punctuation
+ * (`.`, `!`, `?`, `:`, `,`, `;`, `)`, `]`) followed by one of those hard boundaries.
  */
 const URL_DELIMITER_RE =
-  /^(?:[\s"'`<>()[\]{}|,;\x1b]|[.!?:]+(?=[\s"'`<>()[\]{}|,;\x1b]))/;
-const TRAILING_SOFT_PUNCT_RE = /^[.!?:]+$/;
+  /^(?:[\s"'`<>\{\}|\x00-\x1f\x7f]|[.!?:,;)\]]+(?=[\s"'`<>\{\}|\x00-\x1f\x7f]))/;
+const TRAILING_SOFT_PUNCT_RE = /^[.!?:,;)\]]+$/;
 
 /**
  * Strips trailing sentence/framing punctuation that may be consumed by URL patterns

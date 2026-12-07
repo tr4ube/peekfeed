@@ -3095,18 +3095,36 @@ ${SHARED_VIEWER_JS}
       updateTtlDisplay();
     }
 
+    function appendSharePath(urlStr, suffixPath, extraQuery) {
+      const normalizedSuffix = suffixPath.startsWith("/") ? suffixPath : "/" + suffixPath;
+      try {
+        const u = new URL(urlStr);
+        u.pathname = u.pathname.replace(/\\/+$/, "") + normalizedSuffix;
+        u.hash = "";
+        if (extraQuery) {
+          for (const [k, v] of new URLSearchParams(extraQuery).entries()) {
+            u.searchParams.append(k, v);
+          }
+        }
+        return u.toString();
+      } catch {
+        const fallback = urlStr.replace(/\\/+$/, "") + normalizedSuffix;
+        return extraQuery ? fallback + "?" + extraQuery : fallback;
+      }
+    }
+
     function buildGuestAgentCopyText() {
       if (streamState !== "active") return "";
       if (admissionMode === "auto") {
-        return "この共有セッションを読んで今の作業状況を教えて: " + baseUrl + "/context.md";
+        return "この共有セッションを読んで今の作業状況を教えて: " + appendSharePath(baseUrl, "/context.md");
       }
       return "bun run src/cli.ts mcp " + baseUrl;
     }
 
     function updateAgentSheet() {
       const ctxUrl = admissionMode === "auto"
-        ? baseUrl + "/context.md"
-        : baseUrl + "/context.md?token=" + encodeURIComponent(guestToken || "");
+        ? appendSharePath(baseUrl, "/context.md")
+        : appendSharePath(baseUrl, "/context.md", "token=" + encodeURIComponent(guestToken || ""));
       document.getElementById("agent-prompt-text").textContent =
         "この共有セッションを読んで今の作業状況を教えて: " + ctxUrl;
       document.getElementById("qr-url").textContent = baseUrl;
@@ -3115,7 +3133,7 @@ ${SHARED_VIEWER_JS}
       const cmds = {
         claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
         codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
-        cursor: "POST " + baseUrl + "/mcp\\nAuthorization: Bearer " + (guestToken || "<token>"),
+        cursor: "POST " + appendSharePath(baseUrl, "/mcp") + "\\nAuthorization: Bearer " + (guestToken || "<token>"),
         cli: "bun run src/cli.ts watch " + baseUrl + " --json"
       };
       document.getElementById("mcp-cmd-text").textContent = cmds[activeTab];
