@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -10,11 +11,16 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
+import {
+  AntigravityTranscriptAdapter,
+  extractAntigravityRawLinePaths,
+  extractAntigravityToolCallPathEvidence,
+} from "../src/adapters/antigravity.ts";
 import { scanCandidatesForBindNonce } from "../src/adapters/bind.ts";
 import { ClaudeCodeAdapter, ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { CodexCliAdapter } from "../src/adapters/codex.ts";
@@ -44,6 +50,7 @@ import {
 } from "../src/cli.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
+import { WorkspaceSensorAdapter } from "../src/adapters/workspace-sensor.ts";
 
 const tempDirs: string[] = [];
 
@@ -2229,32 +2236,32 @@ describe("Astra PR #32 review regressions: Codex from-now context, Antigravity r
   });
 });
 
-describe("Astra re-review regressions (round 2): Codex split offsets/deferred/streaming, Launcher preview/workspace_live pins, Antigravity relative Cwd+Path", () => {
-  function codexLine(record: Record<string, unknown>): string {
-    return `${JSON.stringify(record)}\n`;
-  }
-
-  async function bootstrapLauncher(launcher: PeekfeedLauncherServer) {
-    const started = await launcher.start();
-    const bootstrapToken = new URL(started.launcherUrl).hash.replace(/^#bootstrap=/, "");
-    const exchangeRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Origin: started.localUrl,
-        "Sec-Fetch-Site": "same-origin",
-      },
-      body: JSON.stringify({ bootstrap: bootstrapToken }),
-    });
-    expect(exchangeRes.status).toBe(200);
-    const { sessionBearer } = (await exchangeRes.json()) as { sessionBearer: string };
-    const authHeaders = {
-      Authorization: `Bearer ${sessionBearer}`,
+async function bootstrapLauncher(launcher: PeekfeedLauncherServer) {
+  const started = await launcher.start();
+  const bootstrapToken = new URL(started.launcherUrl).hash.replace(/^#bootstrap=/, "");
+  const exchangeRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+    method: "POST",
+    headers: {
       "Content-Type": "application/json",
       Origin: started.localUrl,
       "Sec-Fetch-Site": "same-origin",
-    };
-    return { started, sessionBearer, authHeaders };
+    },
+    body: JSON.stringify({ bootstrap: bootstrapToken }),
+  });
+  expect(exchangeRes.status).toBe(200);
+  const { sessionBearer } = (await exchangeRes.json()) as { sessionBearer: string };
+  const authHeaders = {
+    Authorization: `Bearer ${sessionBearer}`,
+    "Content-Type": "application/json",
+    Origin: started.localUrl,
+    "Sec-Fetch-Site": "same-origin",
+  };
+  return { started, sessionBearer, authHeaders };
+}
+
+describe("Astra re-review regressions (round 2): Codex split offsets/deferred/streaming, Launcher preview/workspace_live pins, Antigravity relative Cwd+Path", () => {
+  function codexLine(record: Record<string, unknown>): string {
+    return `${JSON.stringify(record)}\n`;
   }
 
   test("Finding 1: CodexCliAdapter.watch catches a turn_context workspace switch even when explicit startOffset lands mid-line inside turn_context", async () => {
@@ -3540,6 +3547,601 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
       expect(JSON.stringify(liveEvents)).not.toContain("SYNTHETIC_OUTSIDE_SECRET_VALUE");
     } finally {
       stopWatch();
+    }
+  });
+});
+
+describe("Astra re-review regressions (round 3): workspace_live symlink repointing and Antigravity nested Cwd + relative Path", () => {
+  test("Finding 1 (P1): launcher workspace_live rejects startup and pauses active shares when configured workspace symlink repoints from A to B while A still exists", async () => {
+    // 1. Startup symlink repoint: launcher constructed with wsLink -> dirA, repointed to dirB while dirA still exists.
+    for (const includePaths of [true, false]) {
+      const root = createTempDir(`peekfeed-wslive-symlink-start-${includePaths ? "paths" : "counts"}-`);
+      const dirA = join(root, "dir-a");
+      const dirB = join(root, "dir-b");
+      const wsLink = join(root, "ws-link");
+      mkdirSync(dirA, { recursive: true });
+      mkdirSync(dirB, { recursive: true });
+      writeFileSync(join(dirA, "a.ts"), "export const a = 1;\n", "utf8");
+      writeFileSync(join(dirB, "b-secret.ts"), "export const b = 'synthetic-secret';\n", "utf8");
+      symlinkSync(dirA, wsLink, "dir");
+
+      expect(statSync(dirA, { bigint: true }).ino).not.toBe(statSync(dirB, { bigint: true }).ino);
+
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: wsLink,
+        port: 0,
+        controlFilePath: join(root, "launcher.json"),
+        renderHtml: () => "<html></html>",
+        workspaceSensorDebounceMs: 15,
+        workspaceSensorReconcileIntervalMs: 40,
+        discoverOptions: {
+          workspaceDir: wsLink,
+          homeDir: root,
+          includeDefaultAgentDirs: false,
+        },
+      });
+      const { started, sessionBearer, authHeaders } = await bootstrapLauncher(launcher);
+      try {
+        // Repoint wsLink from dirA -> dirB while dirA still exists untouched!
+        unlinkSync(wsLink);
+        symlinkSync(dirB, wsLink, "dir");
+        expect(existsSync(dirA)).toBe(true);
+        expect(realpathSync.native(wsLink)).toBe(dirB);
+
+        const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "workspace_live", title: "Repointed Workspace", includePaths },
+            level: "activity_plus_chat",
+            admissionMode: "auto",
+            ttl: "1h",
+            online: false,
+            shareAll: false,
+          }),
+        });
+        expect(startRes.status).toBe(409);
+        const errBody = (await startRes.json()) as { error?: string; code?: string };
+        expect(errBody.code).toBe("source_lost");
+
+        // Launcher must NOT have an active share and must NOT have published host metadata into dirB.
+        const activeRes = await fetch(`${started.localUrl}/api/launcher/active`, {
+          headers: { Authorization: `Bearer ${sessionBearer}` },
+        });
+        expect(activeRes.status).toBe(200);
+        expect(await activeRes.json()).toEqual({ active: false });
+        expect(existsSync(join(dirB, ".peekfeed", "host.json"))).toBe(false);
+        expect(existsSync(join(dirA, ".peekfeed", "host.json"))).toBe(false);
+      } finally {
+        await launcher.close();
+      }
+    }
+
+    // 2. Runtime symlink repoint during an active workspace_live share while dirA still exists.
+    for (const includePaths of [true, false]) {
+      const root = createTempDir(`peekfeed-wslive-symlink-runtime-${includePaths ? "paths" : "counts"}-`);
+      const dirA = join(root, "dir-a");
+      const dirB = join(root, "dir-b");
+      const wsLink = join(root, "ws-link");
+      mkdirSync(dirA, { recursive: true });
+      mkdirSync(dirB, { recursive: true });
+      writeFileSync(join(dirA, "initial.ts"), "export const v = 1;\n", "utf8");
+      symlinkSync(dirA, wsLink, "dir");
+
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: wsLink,
+        port: 0,
+        controlFilePath: join(root, "launcher.json"),
+        renderHtml: () => "<html></html>",
+        workspaceSensorDebounceMs: 15,
+        workspaceSensorReconcileIntervalMs: 40,
+        discoverOptions: {
+          workspaceDir: wsLink,
+          homeDir: root,
+          includeDefaultAgentDirs: false,
+        },
+      });
+      const { started, sessionBearer, authHeaders } = await bootstrapLauncher(launcher);
+      try {
+        const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "workspace_live", title: "Live Symlink Pin Test", includePaths },
+            level: "activity_plus_chat",
+            admissionMode: "auto",
+            ttl: "1h",
+            online: false,
+            shareAll: false,
+          }),
+        });
+        expect(startRes.status).toBe(200);
+        const startBody = (await startRes.json()) as {
+          shareUrl: string;
+          paused: boolean;
+          pauseReason: string | null;
+        };
+        expect(startBody.paused).toBe(false);
+
+        const knockRes = await fetch(`${startBody.shareUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: "SymlinkGuest", agentName: "test-agent" }),
+        });
+        expect(knockRes.status).toBe(201);
+        const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+        // Positive control before repointing: editing inside dirA streams to guest.
+        writeFileSync(join(dirA, "pre-repoint.ts"), "export const before = true;\n", "utf8");
+        let preRepointCount = 0;
+        await waitFor(async () => {
+          const res = await fetch(`${startBody.shareUrl}/api/stream/events`, {
+            headers: { Authorization: `Bearer ${guestToken}` },
+          });
+          if (res.status !== 200) return false;
+          const data = (await res.json()) as { events: unknown[] };
+          preRepointCount = data.events.length;
+          return includePaths
+            ? JSON.stringify(data.events).includes("pre-repoint.ts")
+            : data.events.length >= 1;
+        });
+
+        // Repoint wsLink from dirA -> dirB while dirA STILL EXISTS!
+        unlinkSync(wsLink);
+        symlinkSync(dirB, wsLink, "dir");
+        expect(existsSync(dirA)).toBe(true);
+        expect(realpathSync.native(wsLink)).toBe(dirB);
+
+        // Write files in dirB AND dirA after repointing: active share MUST pause with source_lost.
+        writeFileSync(join(dirB, "dir-b-secret.ts"), "export const secretB = 1;\n", "utf8");
+
+        await waitFor(async () => {
+          const activeRes = await fetch(`${started.localUrl}/api/launcher/active`, {
+            headers: { Authorization: `Bearer ${sessionBearer}` },
+          });
+          if (activeRes.status !== 200) return false;
+          const active = (await activeRes.json()) as {
+            share?: { paused: boolean; pauseReason: string | null };
+          };
+          return active.share?.paused === true && active.share?.pauseReason === "source_lost";
+        });
+
+        writeFileSync(join(dirA, "post-repoint-a.ts"), "export const afterA = 1;\n", "utf8");
+        await new Promise((r) => setTimeout(r, 150));
+
+        const afterRes = await fetch(`${startBody.shareUrl}/api/stream/events`, {
+          headers: { Authorization: `Bearer ${guestToken}` },
+        });
+        expect(afterRes.status).toBe(200);
+        const afterData = (await afterRes.json()) as { events: unknown[] };
+        expect(afterData.events.length).toBe(preRepointCount);
+        expect(JSON.stringify(afterData.events)).not.toContain("dir-b-secret.ts");
+        expect(JSON.stringify(afterData.events)).not.toContain("post-repoint-a.ts");
+      } finally {
+        await launcher.close();
+      }
+    }
+
+    // 3. Direct WorkspaceSensorAdapter.watch check: repointing configured symlink A -> B while A still exists
+    // triggers SourceLostError via the sensor's own reconciliation loop without relying on HTTP polling.
+    {
+      const root = createTempDir("peekfeed-sensor-symlink-repoint-");
+      const dirA = join(root, "dir-a");
+      const dirB = join(root, "dir-b");
+      const wsLink = join(root, "ws-link");
+      mkdirSync(dirA, { recursive: true });
+      mkdirSync(dirB, { recursive: true });
+      writeFileSync(join(dirA, "a.ts"), "export const a = 1;\n", "utf8");
+      symlinkSync(dirA, wsLink, "dir");
+
+      const dirAStat = statSync(dirA, { bigint: true });
+      const sensor = new WorkspaceSensorAdapter({
+        workspaceDir: dirA,
+        configuredWorkspaceDir: wsLink,
+        expectedRootDev: dirAStat.dev,
+        expectedRootIno: dirAStat.ino,
+        debounceMs: 15,
+        reconcileIntervalMs: 30,
+      });
+      const events: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await sensor.watch(
+        WorkspaceSensorAdapter.descriptorForWorkspace(dirA, "Symlink Sensor"),
+        (ev) => events.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        unlinkSync(wsLink);
+        symlinkSync(dirB, wsLink, "dir");
+        expect(existsSync(dirA)).toBe(true);
+
+        await waitFor(() => errors.some((err) => err instanceof SourceLostError));
+        writeFileSync(join(dirA, "late-a.ts"), "export const lateA = 1;\n", "utf8");
+        writeFileSync(join(dirB, "late-b.ts"), "export const lateB = 1;\n", "utf8");
+        await new Promise((r) => setTimeout(r, 100));
+        expect(JSON.stringify(events)).not.toContain("late-a.ts");
+        expect(JSON.stringify(events)).not.toContain("late-b.ts");
+      } finally {
+        stop();
+      }
+    }
+  });
+
+  test("Finding 2 (P2): Antigravity allows nested Cwd + relative Path=../README.md across discovery, history, live watch, and launcher while still rejecting escaping and unanchored paths", async () => {
+    const root = createTempDir("peekfeed-agy-nested-cwd-parent-rel-");
+    const repoRoot = join(root, "monorepo");
+    const ws = join(repoRoot, "workspace");
+    const sub = join(ws, "sub");
+    const sibling = join(repoRoot, "sibling");
+    const outside = join(root, "outside");
+    const brainDir = join(root, "brain");
+    const consentFile = join(root, "consents.json");
+
+    mkdirSync(join(repoRoot, ".git"), { recursive: true });
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(sibling, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    writeFileSync(join(ws, "README.md"), "# Workspace Readme\n", "utf8");
+    writeFileSync(join(sub, "index.ts"), "export const nested = true;\n", "utf8");
+    writeFileSync(join(sibling, "secret.ts"), "export const siblingSecret = 'synthetic';\n", "utf8");
+    writeFileSync(join(outside, "outside.txt"), "SYNTHETIC_OUTSIDE_FILE\n", "utf8");
+    // Symlink inside <workspace> pointing out to sibling directory.
+    symlinkSync(sibling, join(ws, "sibling-link"), "dir");
+
+    // 1. Direct path-evidence unit checks.
+    const nestedParentEvidence = extractAntigravityToolCallPathEvidence({
+      Cwd: sub,
+      Path: "../README.md",
+    });
+    expect(nestedParentEvidence.hasUnanchoredRelative).toBe(false);
+    expect(nestedParentEvidence.allPaths).toContain(sub);
+    expect(nestedParentEvidence.allPaths).toContain(`${sub}/../README.md`);
+    expect(nestedParentEvidence.allPaths).not.toContain("../README.md");
+    expect(nestedParentEvidence.absolutePaths).toEqual([sub, `${sub}/../README.md`]);
+
+    const lowerCwdEvidence = extractAntigravityToolCallPathEvidence({
+      cwd: sub,
+      Path: "../README.md",
+    });
+    expect(lowerCwdEvidence.hasUnanchoredRelative).toBe(false);
+    expect(lowerCwdEvidence.allPaths).not.toContain("../README.md");
+    expect(lowerCwdEvidence.allPaths).toContain(`${sub}/../README.md`);
+
+    const bareNoCwdEvidence = extractAntigravityToolCallPathEvidence({
+      Path: "../README.md",
+    });
+    expect(bareNoCwdEvidence.hasUnanchoredRelative).toBe(true);
+    expect(bareNoCwdEvidence.allPaths).toEqual(["../README.md"]);
+    expect(bareNoCwdEvidence.absolutePaths).toEqual([]);
+
+    const relativeCwdEvidence = extractAntigravityToolCallPathEvidence({
+      Cwd: "sub",
+      Path: "../README.md",
+    });
+    expect(relativeCwdEvidence.hasUnanchoredRelative).toBe(true);
+    expect(relativeCwdEvidence.allPaths).toEqual(["sub", "sub/../README.md"]);
+
+    const rawPathsLine = antigravityPlannerLine(
+      { Cwd: sub, Path: "../README.md" },
+      "Reading parent README from nested sub directory",
+    );
+    expect(extractAntigravityRawLinePaths(rawPathsLine)).toEqual([sub, `${sub}/../README.md`]);
+
+    const consentStore = new DirectoryConsentStore(consentFile);
+    consentStore.grant("antigravity", brainDir);
+
+    const makeTranscript = (convId: string, lines: string[]): string => {
+      const p = join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, lines.join(""), "utf8");
+      return p;
+    };
+
+    const validParentRelLine = antigravityPlannerLine(
+      { Cwd: sub, Path: "../README.md" },
+      "Valid parent README access from Cwd=<workspace>/sub",
+    );
+    const validLowerCwdParentRelLine = antigravityPlannerLine(
+      { cwd: sub, Path: "../README.md" },
+      "Valid parent README access from lowercase cwd=<workspace>/sub",
+    );
+    const validQuotedParentRelLine = antigravityPlannerLine(
+      { Cwd: JSON.stringify(sub), Path: JSON.stringify("../README.md") },
+      "Valid parent README access with JSON-quoted args",
+    );
+
+    const validTranscript = makeTranscript("conv-nested-parent-valid", [
+      validParentRelLine,
+      validLowerCwdParentRelLine,
+    ]);
+
+    // 2. Discovery & explicit resolution accept Cwd=<workspace>/sub + Path=../README.md.
+    const discovered = await discoverSessionsWithMeta({
+      workspaceDir: ws,
+      homeDir: root,
+      antigravityBrainDir: brainDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+    });
+    const validEntry = discovered.sessions.find((s) => s.sourceLocation === validTranscript);
+    expect(validEntry).toBeDefined();
+    expect(validEntry!.matchesWorkspace).toBe(true);
+    expect(validEntry!.resolvedWorkspaceDir).toBe(ws);
+
+    const resolvedValid = await resolveExplicitSourcePath(validTranscript, {
+      workspaceDir: ws,
+      consentStore,
+      homeDir: root,
+    });
+    expect(resolvedValid.matchesWorkspace).toBe(true);
+    expect(resolvedValid.resolvedWorkspaceDir).toBe(ws);
+
+    // 3. AntigravityTranscriptAdapter.readHistory() AND live watch() succeed without workspace_drift.
+    const adapter = new AntigravityTranscriptAdapter({ brainDir, pollIntervalMs: 15 });
+    const historyEvents = await adapter.readHistory({
+      ...AntigravityTranscriptAdapter.descriptorForFile(validTranscript),
+      workspaceRoot: ws,
+    });
+    expect(JSON.stringify(historyEvents)).toContain(
+      "Valid parent README access from Cwd=<workspace>/sub",
+    );
+    expect(JSON.stringify(historyEvents)).toContain(
+      "Valid parent README access from lowercase cwd=<workspace>/sub",
+    );
+
+    const liveEvents: RawAgentEvent[] = [];
+    const liveErrors: Error[] = [];
+    const stopValidWatch = await adapter.watch(
+      {
+        ...AntigravityTranscriptAdapter.descriptorForFile(validTranscript),
+        workspaceRoot: ws,
+      },
+      (ev) => liveEvents.push(ev),
+      (err) => liveErrors.push(err),
+    );
+    try {
+      appendFileSync(validTranscript, validQuotedParentRelLine, "utf8");
+      await waitFor(() =>
+        JSON.stringify(liveEvents).includes("Valid parent README access with JSON-quoted args"),
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      expect(liveErrors).toEqual([]);
+    } finally {
+      stopValidWatch();
+    }
+
+    // 4. End-to-end launcher preview + shareAll start + live append must NOT pause for workspace_drift.
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: ws,
+      port: 0,
+      controlFilePath: join(root, "launcher.json"),
+      consentStore,
+      renderHtml: () => "<html></html>",
+      discoverOptions: {
+        workspaceDir: ws,
+        homeDir: root,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+      },
+    });
+    const { started, sessionBearer, authHeaders } = await bootstrapLauncher(launcher);
+    try {
+      const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+        headers: { Authorization: `Bearer ${sessionBearer}` },
+      });
+      expect(sessionsRes.status).toBe(200);
+      const sessionsData = (await sessionsRes.json()) as {
+        sessions: Array<{ pin: string; agent: string; matchesWorkspace: boolean }>;
+      };
+      const agTarget = sessionsData.sessions.find(
+        (s) => s.agent === "antigravity" && s.matchesWorkspace,
+      );
+      expect(agTarget).toBeDefined();
+
+      const previewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ pin: agTarget!.pin, disclosure: "activity_plus_chat" }),
+      });
+      expect(previewRes.status).toBe(200);
+      const preview = (await previewRes.json()) as { previewId: string };
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: agTarget!.pin },
+          level: "activity_plus_chat",
+          admissionMode: "auto",
+          ttl: "1h",
+          online: false,
+          shareAll: true,
+          previewId: preview.previewId,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const startBody = (await startRes.json()) as {
+        shareUrl: string;
+        paused: boolean;
+        pauseReason: string | null;
+      };
+      expect(startBody.paused).toBe(false);
+
+      const knockRes = await fetch(`${startBody.shareUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "AgyGuest", agentName: "test-agent" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+      appendFileSync(
+        validTranscript,
+        antigravityPlannerLine(
+          { Cwd: sub, Path: "../README.md" },
+          "Live nested Cwd parent README message",
+        ),
+        "utf8",
+      );
+      await waitFor(async () => {
+        const res = await fetch(`${startBody.shareUrl}/api/stream/events`, {
+          headers: { Authorization: `Bearer ${guestToken}` },
+        });
+        if (res.status !== 200) return false;
+        return JSON.stringify(await res.json()).includes("Live nested Cwd parent README message");
+      });
+
+      const activeRes = await fetch(`${started.localUrl}/api/launcher/active`, {
+        headers: { Authorization: `Bearer ${sessionBearer}` },
+      });
+      const activeData = (await activeRes.json()) as {
+        share?: { paused: boolean; pauseReason: string | null };
+      };
+      expect(activeData.share?.paused).toBe(false);
+      expect(activeData.share?.pauseReason).toBeNull();
+    } finally {
+      await launcher.close();
+    }
+
+    // 5. Escaping composed paths, symlink escapes, and unanchored bare ../ paths MUST still fail closed
+    // across discovery, readHistory, and live watch!
+    const failCases: Array<{
+      id: string;
+      workspaceRoot: string;
+      args: Record<string, unknown>;
+      secretText: string;
+      expectHistoryAndLiveReject: boolean;
+    }> = [
+      {
+        id: "escape-outside-dotdot",
+        workspaceRoot: ws,
+        args: { Cwd: sub, Path: "../../../outside/outside.txt" },
+        secretText: "LEAKED_OUTSIDE_DOTDOT",
+        expectHistoryAndLiveReject: true,
+      },
+      {
+        id: "escape-double-dot-above-ws",
+        workspaceRoot: ws,
+        args: { Cwd: sub, Path: "../../outside.txt" },
+        secretText: "LEAKED_DOUBLE_DOT_OUTSIDE",
+        expectHistoryAndLiveReject: true,
+      },
+      {
+        id: "escape-sibling-from-ws-root",
+        workspaceRoot: ws,
+        args: { Cwd: ws, Path: "../sibling/secret.ts" },
+        secretText: "LEAKED_SIBLING_FROM_ROOT",
+        expectHistoryAndLiveReject: true,
+      },
+      {
+        id: "escape-sibling-from-sub",
+        workspaceRoot: ws,
+        args: { Cwd: sub, Path: "../../sibling/secret.ts" },
+        secretText: "LEAKED_SIBLING_FROM_SUB",
+        expectHistoryAndLiveReject: true,
+      },
+      {
+        id: "escape-sibling-when-sub-is-workspace",
+        workspaceRoot: sub,
+        args: { Cwd: sub, Path: "../sibling/secret.ts" },
+        secretText: "LEAKED_SIBLING_SUBDIR_WS",
+        expectHistoryAndLiveReject: true,
+      },
+      {
+        id: "escape-parent-symlink",
+        workspaceRoot: ws,
+        args: { Cwd: sub, Path: "../sibling-link/secret.ts" },
+        secretText: "LEAKED_PARENT_SYMLINK",
+        expectHistoryAndLiveReject: true,
+      },
+      {
+        id: "escape-bare-no-cwd",
+        workspaceRoot: ws,
+        args: { Path: "../README.md" },
+        secretText: "LEAKED_BARE_NO_CWD",
+        expectHistoryAndLiveReject: true,
+      },
+      {
+        id: "escape-relative-cwd-dotdot",
+        workspaceRoot: ws,
+        args: { Cwd: "sub", Path: "../../outside.txt" },
+        secretText: "LEAKED_REL_CWD_DOTDOT",
+        expectHistoryAndLiveReject: true,
+      },
+      {
+        id: "relative-cwd-unanchored-discovery",
+        workspaceRoot: ws,
+        args: { Cwd: "sub", Path: "../README.md" },
+        secretText: "RELATIVE_CWD_DISCOVERY_ONLY",
+        expectHistoryAndLiveReject: false,
+      },
+    ];
+
+    for (const tc of failCases) {
+      const badLine = antigravityPlannerLine(tc.args, tc.secretText);
+      const badTranscript = makeTranscript(`conv-fail-${tc.id}`, [badLine]);
+
+      // Discovery & explicit resolution MUST reject every single case.
+      const disc = await discoverSessionsWithMeta({
+        workspaceDir: tc.workspaceRoot,
+        homeDir: root,
+        antigravityBrainDir: brainDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+      });
+      const discEntry = disc.sessions.find((s) => s.sourceLocation === badTranscript);
+      expect(discEntry).toBeDefined();
+      expect(discEntry!.matchesWorkspace).toBe(false);
+      await expect(
+        resolveExplicitSourcePath(badTranscript, {
+          workspaceDir: tc.workspaceRoot,
+          consentStore,
+          homeDir: root,
+        }),
+      ).rejects.toThrow("Cannot verify Antigravity source belongs to this workspace");
+
+      if (!tc.expectHistoryAndLiveReject) continue;
+
+      // History mode MUST throw WorkspaceDriftError.
+      let historyErr: unknown;
+      try {
+        await adapter.readHistory({
+          ...AntigravityTranscriptAdapter.descriptorForFile(badTranscript),
+          workspaceRoot: tc.workspaceRoot,
+        });
+      } catch (err) {
+        historyErr = err;
+      }
+      expect(historyErr).toBeInstanceOf(WorkspaceDriftError);
+
+      // Live watch mode MUST emit WorkspaceDriftError and ZERO events from the escaping record.
+      const liveTranscript = makeTranscript(`conv-live-fail-${tc.id}`, [
+        antigravityPlannerLine({ Cwd: tc.workspaceRoot, Path: "index.ts" }, "Safe init"),
+      ]);
+      const received: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await adapter.watch(
+        {
+          ...AntigravityTranscriptAdapter.descriptorForFile(liveTranscript),
+          workspaceRoot: tc.workspaceRoot,
+        },
+        (ev) => received.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        appendFileSync(liveTranscript, badLine, "utf8");
+        await waitFor(() => errors.some((err) => err instanceof WorkspaceDriftError));
+        await new Promise((r) => setTimeout(r, 60));
+        expect(received).toHaveLength(0);
+        expect(JSON.stringify(received)).not.toContain(tc.secretText);
+      } finally {
+        stop();
+      }
     }
   });
 });

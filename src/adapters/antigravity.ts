@@ -134,6 +134,7 @@ export function extractAntigravityToolCallPathEvidence(
   const cwdPrimary = nonEmptyString(args.Cwd);
   const cwdAlt = nonEmptyString(args.cwd);
   const filePath = nonEmptyString(args.Path);
+  const cwds = [cwdPrimary, cwdAlt].filter((base): base is string => base !== undefined);
   const allPaths: string[] = [];
   const absolutePaths: string[] = [];
   const addAll = (candidate: string | undefined) => {
@@ -148,19 +149,20 @@ export function extractAntigravityToolCallPathEvidence(
   };
   addAll(cwdPrimary);
   addAll(cwdAlt);
-  addAll(filePath);
   addAbs(cwdPrimary);
   addAbs(cwdAlt);
-  addAbs(filePath);
 
   let hasUnanchoredRelative =
     (cwdPrimary !== undefined && !isAbsolute(cwdPrimary)) ||
     (cwdAlt !== undefined && !isAbsolute(cwdAlt));
 
-  if (filePath !== undefined && !isAbsolute(filePath)) {
-    let anchoredToAbsoluteBase = false;
-    for (const base of [cwdPrimary, cwdAlt]) {
-      if (base !== undefined) {
+  if (filePath !== undefined) {
+    if (isAbsolute(filePath)) {
+      addAll(filePath);
+      addAbs(filePath);
+    } else if (cwds.length > 0) {
+      let anchoredToAbsoluteBase = false;
+      for (const base of cwds) {
         const composed = `${base}${base.endsWith(sep) || base.endsWith("/") ? "" : sep}${filePath}`;
         addAll(composed);
         if (isAbsolute(base)) {
@@ -168,8 +170,13 @@ export function extractAntigravityToolCallPathEvidence(
           anchoredToAbsoluteBase = true;
         }
       }
-    }
-    if (!anchoredToAbsoluteBase) {
+      if (!anchoredToAbsoluteBase) {
+        hasUnanchoredRelative = true;
+      }
+    } else {
+      // No Cwd/cwd present: keep bare relative Path for workspace-root containment check,
+      // and mark unanchored so discovery fails closed.
+      addAll(filePath);
       hasUnanchoredRelative = true;
     }
   }

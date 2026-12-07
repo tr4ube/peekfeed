@@ -15,6 +15,12 @@ import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface WorkspaceSensorOptions {
   workspaceDir: string;
+  /** Optional uncanonicalized/configured workspace path (e.g. symlink) that must keep resolving to the pinned root. */
+  configuredWorkspaceDir?: string;
+  /** Optional pinned 64-bit device id of the workspace root directory. */
+  expectedRootDev?: bigint;
+  /** Optional pinned 64-bit inode id of the workspace root directory. */
+  expectedRootIno?: bigint;
   debounceMs?: number;
   reconcileIntervalMs?: number;
   includePaths?: boolean;
@@ -197,6 +203,9 @@ function safeGitConfig(path: string): boolean {
 
 export class WorkspaceSensorAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
+  private readonly configuredRoot: string;
+  private readonly expectedRootDev?: bigint;
+  private readonly expectedRootIno?: bigint;
   private readonly root: string;
   private readonly blocklist: PathSourceBlocklist;
   private readonly debounceMs: number;
@@ -209,6 +218,9 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
   private readonly maxTrackedFiles: number;
 
   constructor(options: WorkspaceSensorOptions) {
+    this.configuredRoot = resolve(options.configuredWorkspaceDir ?? options.workspaceDir);
+    this.expectedRootDev = options.expectedRootDev;
+    this.expectedRootIno = options.expectedRootIno;
     this.root = canonicalDirectory(options.workspaceDir);
     this.blocklist = new PathSourceBlocklist(options.blocklist);
     this.debounceMs = sanitizeNonNegativeInt(options.debounceMs, 250, MAX_TIMER_MS);
@@ -551,16 +563,21 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
   ): Promise<() => void> {
     let pinnedRootStat: BigIntStats;
     try {
+      const configuredReal = realpathSync.native(this.configuredRoot);
       const currentReal = realpathSync.native(this.root);
       const currentLstat = lstatSync(this.root, { bigint: true });
       const currentStat = statSync(currentReal, { bigint: true });
       if (
+        configuredReal !== this.root ||
         currentReal !== this.root ||
         currentLstat.isSymbolicLink() ||
         !currentLstat.isDirectory() ||
         !currentStat.isDirectory() ||
         currentLstat.dev !== currentStat.dev ||
-        currentLstat.ino !== currentStat.ino
+        currentLstat.ino !== currentStat.ino ||
+        (this.expectedRootDev !== undefined && currentStat.dev !== this.expectedRootDev) ||
+        (this.expectedRootIno !== undefined && currentStat.ino !== this.expectedRootIno) ||
+        realpathSync.native(this.configuredRoot) !== this.root
       ) {
         throw new SourceLostError("Workspace directory identity changed before live watch started");
       }
@@ -572,6 +589,8 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
 
     const rootMatchesPin = (): boolean => {
       try {
+        const configuredReal = realpathSync.native(this.configuredRoot);
+        if (configuredReal !== this.root) return false;
         const currentReal = realpathSync.native(this.root);
         if (currentReal !== this.root) return false;
         const currentLstat = lstatSync(this.root, { bigint: true });
@@ -582,7 +601,8 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           currentLstat.dev === currentStat.dev &&
           currentLstat.ino === currentStat.ino &&
           currentStat.dev === pinnedRootStat.dev &&
-          currentStat.ino === pinnedRootStat.ino
+          currentStat.ino === pinnedRootStat.ino &&
+          realpathSync.native(this.configuredRoot) === this.root
         );
       } catch {
         return false;

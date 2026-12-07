@@ -1050,10 +1050,11 @@ export async function runShare(
     }
 
     if (withWorkspace && !isDemo) {
+      const resolvedWorkspaceDir = resolve(workspaceDir);
       let canonicalSensorRoot: string;
       let sensorWsStat: BigIntStats;
       try {
-        canonicalSensorRoot = canonicalizeWorkspaceRoot(workspaceDir);
+        canonicalSensorRoot = canonicalizeWorkspaceRoot(resolvedWorkspaceDir);
         sensorWsStat = lstatSync(canonicalSensorRoot, { bigint: true });
       } catch {
         throw new SourceLostError("Selected workspace directory is no longer accessible");
@@ -1061,14 +1062,30 @@ export async function runShare(
       if (sensorWsStat.isSymbolicLink() || !sensorWsStat.isDirectory()) {
         throw new SourceLostError("Selected workspace directory is no longer accessible");
       }
+      const ensureSensorWorkspacePin = () => {
+        let configuredReal: string;
+        try {
+          configuredReal = realpathSync.native(resolvedWorkspaceDir);
+        } catch {
+          throw new SourceLostError("Selected workspace directory is no longer accessible");
+        }
+        if (configuredReal !== canonicalSensorRoot) {
+          throw new SourceLostError("Selected workspace directory changed");
+        }
+        verifyPinnedWorkspaceIdentity(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino);
+      };
+      ensureSensorWorkspacePin();
       const sensor = new WorkspaceSensorAdapter({
-        workspaceDir,
+        workspaceDir: canonicalSensorRoot,
+        configuredWorkspaceDir: resolvedWorkspaceDir,
+        expectedRootDev: sensorWsStat.dev,
+        expectedRootIno: sensorWsStat.ino,
         includePaths: !countsOnly,
       });
-      const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(workspaceDir);
+      const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(canonicalSensorRoot);
       if (shareAll) {
         const dirty = await sensor.readHistory(sensorDescriptor);
-        verifyPinnedWorkspaceIdentity(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino);
+        ensureSensorWorkspacePin();
         const dirtyCheck = checkRecordBatchContainment(dirty, canonicalSensorRoot);
         if (!dirtyCheck.allowed) {
           throw new WorkspaceDriftError(dirtyCheck.offendingPath);
@@ -1080,7 +1097,7 @@ export async function runShare(
         (ev) => {
           if (fatalAdapterError) return;
           try {
-            verifyPinnedWorkspaceIdentity(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino);
+            ensureSensorWorkspacePin();
           } catch (err) {
             stopShareForFatalError(err instanceof Error ? err : new SourceLostError(String(err)));
             return;

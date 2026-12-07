@@ -231,6 +231,7 @@ interface RunningShare {
   agent: string;
   sourceLocation?: string;
   canonicalWorkspaceRoot: string;
+  configuredWorkspacePath?: string;
   wsDev?: bigint;
   wsIno?: bigint;
   transport?: TransportHandle;
@@ -538,6 +539,22 @@ function workspaceMatchesPin(
   }
 }
 
+function configuredWorkspaceMatchesPin(
+  configuredWorkspacePath: string,
+  canonicalWorkspaceRoot: string,
+  expectedDev: bigint,
+  expectedIno: bigint,
+): boolean {
+  try {
+    const resolvedConfigured = realpathSync.native(configuredWorkspacePath);
+    if (resolvedConfigured !== canonicalWorkspaceRoot) return false;
+    if (!workspaceMatchesPin(canonicalWorkspaceRoot, expectedDev, expectedIno)) return false;
+    return realpathSync.native(configuredWorkspacePath) === canonicalWorkspaceRoot;
+  } catch {
+    return false;
+  }
+}
+
 function readBoundedFromOpenFd(
   fd: number,
   maxBytes: number,
@@ -717,10 +734,19 @@ export class PeekfeedLauncherServer {
     this.workspaceDir = resolve(options.workspaceDir);
     this.canonicalWorkspaceDir = canonicalDir(this.workspaceDir);
     try {
-      const wsLstat = lstatSync(this.canonicalWorkspaceDir, { bigint: true });
-      if (!wsLstat.isSymbolicLink() && wsLstat.isDirectory()) {
-        this.workspaceDev = wsLstat.dev;
-        this.workspaceIno = wsLstat.ino;
+      const wsReal = realpathSync.native(this.workspaceDir);
+      const wsLstat = lstatSync(wsReal, { bigint: true });
+      const wsStat = statSync(wsReal, { bigint: true });
+      if (
+        wsReal === this.canonicalWorkspaceDir &&
+        !wsLstat.isSymbolicLink() &&
+        wsLstat.isDirectory() &&
+        wsStat.isDirectory() &&
+        wsLstat.dev === wsStat.dev &&
+        wsLstat.ino === wsStat.ino
+      ) {
+        this.workspaceDev = wsStat.dev;
+        this.workspaceIno = wsStat.ino;
       }
     } catch {
       // Deferred validation occurs when starting a workspace-scoped share.
@@ -1152,6 +1178,68 @@ export class PeekfeedLauncherServer {
     }
   }
 
+  private verifyPinnedLauncherWorkspace(): {
+    canonicalWorkspaceRoot: string;
+    wsDev: bigint;
+    wsIno: bigint;
+  } {
+    if (this.workspaceDev === undefined || this.workspaceIno === undefined) {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    let resolvedConfigured: string;
+    let resolvedLstat: BigIntStats;
+    let resolvedStat: BigIntStats;
+    try {
+      resolvedConfigured = canonicalizeWorkspaceRoot(this.workspaceDir);
+      resolvedLstat = lstatSync(resolvedConfigured, { bigint: true });
+      resolvedStat = statSync(resolvedConfigured, { bigint: true });
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (
+      resolvedLstat.isSymbolicLink() ||
+      !resolvedLstat.isDirectory() ||
+      !resolvedStat.isDirectory() ||
+      resolvedLstat.dev !== resolvedStat.dev ||
+      resolvedLstat.ino !== resolvedStat.ino
+    ) {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (
+      resolvedConfigured !== this.canonicalWorkspaceDir ||
+      resolvedStat.dev !== this.workspaceDev ||
+      resolvedStat.ino !== this.workspaceIno ||
+      !configuredWorkspaceMatchesPin(
+        this.workspaceDir,
+        resolvedConfigured,
+        this.workspaceDev,
+        this.workspaceIno,
+      )
+    ) {
+      throw new SourceLostError("Selected workspace directory changed");
+    }
+    return {
+      canonicalWorkspaceRoot: resolvedConfigured,
+      wsDev: resolvedStat.dev,
+      wsIno: resolvedStat.ino,
+    };
+  }
+
+  private shareWorkspaceMatchesPin(share: RunningShare): boolean {
+    if (share.wsDev === undefined || share.wsIno === undefined) {
+      return true;
+    }
+    if (share.configuredWorkspacePath !== undefined) {
+      return configuredWorkspaceMatchesPin(
+        share.configuredWorkspacePath,
+        share.canonicalWorkspaceRoot,
+        share.wsDev,
+        share.wsIno,
+      );
+    }
+    return workspaceMatchesPin(share.canonicalWorkspaceRoot, share.wsDev, share.wsIno);
+  }
+
   private async stopActiveShare(): Promise<void> {
     const share = this.active;
     if (!share) return;
@@ -1262,6 +1350,20 @@ export class PeekfeedLauncherServer {
       };
     }
 
+    let verifiedWorkspaceLive:
+      | { canonicalWorkspaceRoot: string; wsDev: bigint; wsIno: bigint }
+      | undefined;
+    if (target.kind === "workspace_live") {
+      try {
+        verifiedWorkspaceLive = this.verifyPinnedLauncherWorkspace();
+      } catch (err) {
+        if (err instanceof SourceLostError) {
+          throw new HttpError(409, "source_lost", "source_lost");
+        }
+        throw err;
+      }
+    }
+
     const useCustomTunnelFactory = typeof this.options.tunnelFactory === "function";
     const binaryPath = online && !useCustomTunnelFactory ? this.tunnelBinary() : undefined;
     if (online && !useCustomTunnelFactory && !binaryPath) {
@@ -1287,7 +1389,10 @@ export class PeekfeedLauncherServer {
           : "Peekfeed demo");
     const kind = agent === "claude" || agent === "codex" ? agent : "custom";
     const hostToken = randomBytes(24).toString("hex");
-    const redactionWorkspace = verifiedInfo?.canonicalWorkspaceRoot ?? this.canonicalWorkspaceDir;
+    const redactionWorkspace =
+      verifiedInfo?.canonicalWorkspaceRoot ??
+      verifiedWorkspaceLive?.canonicalWorkspaceRoot ??
+      this.canonicalWorkspaceDir;
     const freshness: StreamFreshness =
       target.kind === "discovered"
         ? {
@@ -1322,7 +1427,7 @@ export class PeekfeedLauncherServer {
 
     const envLiteralSet = new Set<string>([
       ...loadEnvLiteralsFromDirectory(redactionWorkspace),
-      ...loadEnvLiteralsFromDirectory(this.workspaceDir),
+      ...(target.kind === "workspace_live" ? [] : loadEnvLiteralsFromDirectory(this.workspaceDir)),
       this.controlSecret,
       hostToken,
     ]);
@@ -1357,8 +1462,9 @@ export class PeekfeedLauncherServer {
       agent,
       sourceLocation: discovered?.sourceLocation,
       canonicalWorkspaceRoot: redactionWorkspace,
-      wsDev: verifiedInfo?.wsDev,
-      wsIno: verifiedInfo?.wsIno,
+      configuredWorkspacePath: target.kind === "workspace_live" ? this.workspaceDir : undefined,
+      wsDev: verifiedInfo?.wsDev ?? verifiedWorkspaceLive?.wsDev,
+      wsIno: verifiedInfo?.wsIno ?? verifiedWorkspaceLive?.wsIno,
       paused: false,
       pauseReason: null,
     };
@@ -1478,30 +1584,27 @@ export class PeekfeedLauncherServer {
           prepared.stopAdapter = stopTailer;
         }
       } else if (target.kind === "workspace_live") {
-        let canonicalSensorRoot: string;
-        let sensorWsStat: BigIntStats;
-        try {
-          canonicalSensorRoot = canonicalizeWorkspaceRoot(this.workspaceDir);
-          sensorWsStat = lstatSync(canonicalSensorRoot, { bigint: true });
-        } catch {
-          throw new SourceLostError("Selected workspace directory is no longer accessible");
-        }
-        if (sensorWsStat.isSymbolicLink() || !sensorWsStat.isDirectory()) {
-          throw new SourceLostError("Selected workspace directory is no longer accessible");
-        }
+        const verifiedWs = this.verifyPinnedLauncherWorkspace();
         if (
-          this.workspaceDev !== undefined &&
-          this.workspaceIno !== undefined &&
-          !workspaceMatchesPin(this.canonicalWorkspaceDir, this.workspaceDev, this.workspaceIno)
+          !verifiedWorkspaceLive ||
+          verifiedWs.canonicalWorkspaceRoot !== verifiedWorkspaceLive.canonicalWorkspaceRoot ||
+          verifiedWs.wsDev !== verifiedWorkspaceLive.wsDev ||
+          verifiedWs.wsIno !== verifiedWorkspaceLive.wsIno
         ) {
           throw new SourceLostError("Selected workspace directory changed");
         }
+        const canonicalSensorRoot = verifiedWs.canonicalWorkspaceRoot;
+        const sensorWsDev = verifiedWs.wsDev;
+        const sensorWsIno = verifiedWs.wsIno;
         prepared.canonicalWorkspaceRoot = canonicalSensorRoot;
-        prepared.wsDev = sensorWsStat.dev;
-        prepared.wsIno = sensorWsStat.ino;
+        prepared.wsDev = sensorWsDev;
+        prepared.wsIno = sensorWsIno;
 
         const sensor = new WorkspaceSensorAdapter({
           workspaceDir: canonicalSensorRoot,
+          configuredWorkspaceDir: this.workspaceDir,
+          expectedRootDev: sensorWsDev,
+          expectedRootIno: sensorWsIno,
           includePaths: target.includePaths,
           debounceMs: this.options.workspaceSensorDebounceMs,
           reconcileIntervalMs: this.options.workspaceSensorReconcileIntervalMs,
@@ -1523,7 +1626,7 @@ export class PeekfeedLauncherServer {
           descriptor,
           (event) => {
             if (prepared.paused) return;
-            if (!workspaceMatchesPin(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino)) {
+            if (!configuredWorkspaceMatchesPin(this.workspaceDir, canonicalSensorRoot, sensorWsDev, sensorWsIno)) {
               pauseWorkspaceShare("source_lost");
               return;
             }
@@ -1541,7 +1644,7 @@ export class PeekfeedLauncherServer {
         prepared.stopAdapter = stopSensor;
         if (
           stoppedDuringStartup ||
-          !workspaceMatchesPin(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino)
+          !configuredWorkspaceMatchesPin(this.workspaceDir, canonicalSensorRoot, sensorWsDev, sensorWsIno)
         ) {
           pauseWorkspaceShare("source_lost");
           await Promise.resolve(stopSensor());
@@ -1595,6 +1698,10 @@ export class PeekfeedLauncherServer {
           throw new HttpError(409, "consent_revoked", "consent_revoked");
         }
 
+        if (target.kind === "workspace_live") {
+          this.verifyPinnedLauncherWorkspace();
+        }
+
         // H7: Complete fallible metadata publication BEFORE stopping active share A.
         const ingestUrl = `${this.localUrl}/api/host/ingest`;
         prepared.removeHostMetadata = publishHostMetadata(
@@ -1606,7 +1713,7 @@ export class PeekfeedLauncherServer {
             shareUrl: sidecar.shareUrl,
             startedAt: now,
           },
-          this.workspaceDir,
+          target.kind === "workspace_live" ? prepared.canonicalWorkspaceRoot : this.workspaceDir,
         );
         prepared.hostMetaPath = DEFAULT_HOST_FILE;
 
@@ -1642,6 +1749,9 @@ export class PeekfeedLauncherServer {
       closeOpenFd();
       await disposeShare(prepared, { removeHostMeta: false });
       if (error instanceof SourceLostError) {
+        if (target.kind === "workspace_live") {
+          throw new HttpError(409, "source_lost", "source_lost");
+        }
         throw new HttpError(409, "stale_selection", "source_changed");
       }
       throw error;
@@ -1843,11 +1953,7 @@ export class PeekfeedLauncherServer {
     if (share.paused) {
       throw new HttpError(409, "share_paused", share.pauseReason ?? "source_lost");
     }
-    if (
-      share.wsDev !== undefined &&
-      share.wsIno !== undefined &&
-      !workspaceMatchesPin(share.canonicalWorkspaceRoot, share.wsDev, share.wsIno)
-    ) {
+    if (!this.shareWorkspaceMatchesPin(share)) {
       share.paused = true;
       share.pauseReason = "source_lost";
       void Promise.resolve().then(() => share.stopAdapter?.());
@@ -2117,6 +2223,12 @@ export class PeekfeedLauncherServer {
         const result = await this.runExclusive(async () => {
           await this.stopInactiveShare();
           if (!this.active) return { active: false };
+          if (!this.active.paused && !this.shareWorkspaceMatchesPin(this.active)) {
+            const activeShare = this.active;
+            activeShare.paused = true;
+            activeShare.pauseReason = "source_lost";
+            void Promise.resolve().then(() => activeShare.stopAdapter?.());
+          }
           const share = summarizeShare(this.active, this.localUrl);
           return { active: true, share, pendingKnocks: share.pendingKnocks };
         });
