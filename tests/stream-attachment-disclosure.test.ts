@@ -1462,15 +1462,25 @@ test("Astra R21-1: repeated guest history and search reads reuse scrubbed retain
       const page1 = session.getRecentEventsForGuest(guestId, { afterSeq: 0, limit: 10 });
       const page2 = session.getRecentEventsForGuest(guestId, { limit: 10 });
       const hits = session.searchEventsForGuest(guestId, "tail");
+      const segHits = session.searchEventsForGuest(guestId, "seg.");
       expect(page1).toHaveLength(5);
       expect(page2).toHaveLength(5);
-      expect(hits).toHaveLength(3);
+      // subagent_summary.payload.summary is truncated post-redaction to 220 chars,
+      // so "tail" matches chat + activity while "seg." matches all three events.
+      expect(hits).toHaveLength(2);
+      expect(segHits).toHaveLength(3);
       for (const ev of page1) {
         const serialized = JSON.stringify(ev);
         expect(serialized).not.toContain("@example.test");
       }
       expect(page1[1]!.kind === "chat" && page1[1]!.payload.text).toContain("[REDACTED:EMAIL]");
       expect(page1[1]!.kind === "chat" && page1[1]!.payload.text).toContain(longDottedId);
+      expect(
+        page1[4]!.kind === "subagent_summary" &&
+          typeof page1[4]!.payload.summary === "string" &&
+          page1[4]!.payload.summary.length <= 220 &&
+          page1[4]!.payload.summary.endsWith("..."),
+      ).toBe(true);
     }
     const elapsedMs = performance.now() - t0;
 
