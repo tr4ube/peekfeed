@@ -1024,6 +1024,8 @@ interface ContextPathEntry {
 
 /**
  * Session-level context paths, used only for events without explicit file targets.
+ * When `sourcePath` is present, its resolved location (anchored against `repoPath` if relative)
+ * must pass scope containment; fall back to `repoPath` alone only when no `sourcePath` is supplied.
  * Returns `null` when `context` or any defined `repoPath` / `sourcePath` is malformed (fail closed).
  */
 function collectContextPaths(event: RawAgentEvent): ContextPathEntry[] | null {
@@ -1034,22 +1036,20 @@ function collectContextPaths(event: RawAgentEvent): ContextPathEntry[] | null {
   if (!isRecord(rawContext)) {
     return null;
   }
-  const paths: ContextPathEntry[] = [];
   let repoPath: string | undefined;
   if (rawContext.repoPath !== undefined) {
     if (typeof rawContext.repoPath !== "string" || rawContext.repoPath === "") {
       return null;
     }
     repoPath = rawContext.repoPath;
-    paths.push({ path: repoPath });
   }
   if (rawContext.sourcePath !== undefined) {
     if (typeof rawContext.sourcePath !== "string" || rawContext.sourcePath === "") {
       return null;
     }
-    paths.push({ path: rawContext.sourcePath, relativeTo: repoPath });
+    return [{ path: rawContext.sourcePath, relativeTo: repoPath }];
   }
-  return paths;
+  return repoPath !== undefined ? [{ path: repoPath }] : [];
 }
 
 export function evaluateScope(
@@ -1159,7 +1159,8 @@ export function evaluateScope(
     const matched =
       explicitTargets.length > 0
         ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot, workspaceRoot, options))
-        : contextPaths.some(({ path, relativeTo }) =>
+        : contextPaths.length > 0 &&
+          contextPaths.every(({ path, relativeTo }) =>
             isPathWithin(path, repoFilter, relativeTo, workspaceRoot, options),
           );
     if (!matched) {

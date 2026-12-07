@@ -5412,4 +5412,303 @@ describe("Astra security & correctness regression hardening", () => {
       ),
     ).toEqual({ status: "dropped", reason: "blocked_path" });
   });
+
+  test("35. subagent projected IDs cannot collide with publisher-supplied id_* IDs and expanding one track never leaks another", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/work/demo-repo" });
+    const collapsedDisclosure = { ...DEFAULT_DISCLOSURE_CONFIG, includeSubagentLogs: false };
+
+    // Child A has a sensitive raw ID (PII email) that projects to an opaque `id_<12-hex>` ID.
+    const rawChildA = "worker-alice@example.test";
+    const initialA = pipeline.project(
+      {
+        id: "evt-sub-a-0",
+        ts: 100,
+        kind: "subagent_event",
+        parentEventId: "parent-evt-1",
+        childId: rawChildA,
+        title: "Sensitive Child",
+        status: "running",
+        rawTranscript: "CHILD_A_PRIVATE_TRANSCRIPT",
+        rawToolLog: "CHILD_A_PRIVATE_TOOL_LOG",
+      },
+      1,
+      collapsedDisclosure,
+    );
+    expect(initialA.status).toBe("emitted");
+    if (initialA.status !== "emitted" || initialA.event.kind !== "subagent_summary") {
+      throw new Error("Expected emitted subagent_summary for child A");
+    }
+    const projectedA = initialA.event.payload.childId;
+    expect(projectedA).toMatch(/^id_[0-9a-f]{12}$/);
+
+    // Child B's publisher-supplied raw ID is literally Child A's projected opaque ID (`id_<12-hex>`),
+    // which previously collided in `sanitizeIdentifier` and `isTrackExpanded`.
+    const rawChildB = projectedA;
+    const initialB = pipeline.project(
+      {
+        id: "evt-sub-b-0",
+        ts: 101,
+        kind: "subagent_event",
+        parentEventId: "parent-evt-1",
+        childId: rawChildB,
+        title: "Colliding Prefix Child",
+        status: "running",
+        rawTranscript: "CHILD_B_PRIVATE_TRANSCRIPT",
+        rawToolLog: "CHILD_B_PRIVATE_TOOL_LOG",
+      },
+      2,
+      collapsedDisclosure,
+    );
+    expect(initialB.status).toBe("emitted");
+    if (initialB.status !== "emitted" || initialB.event.kind !== "subagent_summary") {
+      throw new Error("Expected emitted subagent_summary for child B");
+    }
+    const projectedB = initialB.event.payload.childId;
+
+    // Child C's raw ID matches Child B's escaped projected ID (`id__<12-hex>`) to verify bijective escaping.
+    const rawChildC = projectedB;
+    const initialC = pipeline.project(
+      {
+        id: "evt-sub-c-0",
+        ts: 102,
+        kind: "subagent_event",
+        parentEventId: "parent-evt-1",
+        childId: rawChildC,
+        title: "Double Escaped Child",
+        status: "running",
+        rawTranscript: "CHILD_C_PRIVATE_TRANSCRIPT",
+        rawToolLog: "CHILD_C_PRIVATE_TOOL_LOG",
+      },
+      3,
+      collapsedDisclosure,
+    );
+    expect(initialC.status).toBe("emitted");
+    if (initialC.status !== "emitted" || initialC.event.kind !== "subagent_summary") {
+      throw new Error("Expected emitted subagent_summary for child C");
+    }
+    const projectedC = initialC.event.payload.childId;
+
+    // All three projected IDs MUST be distinct.
+    expect(projectedB).not.toBe(projectedA);
+    expect(projectedC).not.toBe(projectedA);
+    expect(projectedC).not.toBe(projectedB);
+
+    const projectChild = (
+      rawChildId: string,
+      transcript: string,
+      expanded: ReadonlySet<string>,
+    ) => {
+      const res = pipeline.project(
+        {
+          id: `evt-${rawChildId}`,
+          ts: 200,
+          kind: "subagent_event",
+          parentEventId: "parent-evt-1",
+          childId: rawChildId,
+          title: "Worker",
+          status: "done",
+          rawTranscript: transcript,
+          rawToolLog: `tool:${transcript}`,
+        },
+        10,
+        collapsedDisclosure,
+        { expandedSubagentIds: expanded },
+      );
+      if (res.status !== "emitted" || res.event.kind !== "subagent_summary") {
+        throw new Error("Expected emitted subagent_summary");
+      }
+      return res.event.payload;
+    };
+
+    // Expanding ONLY Child A exposes Child A and leaves Child B (whose rawChildId === projectedA!) and Child C collapsed.
+    const expandedOnlyA = new Set([projectedA]);
+    const aWhenAExpanded = projectChild(rawChildA, "CHILD_A_SECRET", expandedOnlyA);
+    const bWhenAExpanded = projectChild(rawChildB, "CHILD_B_SECRET", expandedOnlyA);
+    const cWhenAExpanded = projectChild(rawChildC, "CHILD_C_SECRET", expandedOnlyA);
+    expect(aWhenAExpanded.logsHidden).toBe(false);
+    expect(aWhenAExpanded.transcript).toBe("CHILD_A_SECRET");
+    expect(bWhenAExpanded.logsHidden).toBe(true);
+    expect(bWhenAExpanded.transcript).toBeUndefined();
+    expect(bWhenAExpanded.toolLog).toBeUndefined();
+    expect(cWhenAExpanded.logsHidden).toBe(true);
+    expect(cWhenAExpanded.transcript).toBeUndefined();
+
+    // Expanding ONLY Child B exposes Child B and leaves Child A and Child C (whose rawChildId === projectedB!) collapsed.
+    const expandedOnlyB = new Set([projectedB]);
+    const aWhenBExpanded = projectChild(rawChildA, "CHILD_A_SECRET", expandedOnlyB);
+    const bWhenBExpanded = projectChild(rawChildB, "CHILD_B_SECRET", expandedOnlyB);
+    const cWhenBExpanded = projectChild(rawChildC, "CHILD_C_SECRET", expandedOnlyB);
+    expect(bWhenBExpanded.logsHidden).toBe(false);
+    expect(bWhenBExpanded.transcript).toBe("CHILD_B_SECRET");
+    expect(aWhenBExpanded.logsHidden).toBe(true);
+    expect(aWhenBExpanded.transcript).toBeUndefined();
+    expect(aWhenBExpanded.toolLog).toBeUndefined();
+    expect(cWhenBExpanded.logsHidden).toBe(true);
+    expect(cWhenBExpanded.transcript).toBeUndefined();
+
+    // End-to-end SharedStreamSession check: both tracks remain distinct in SubagentTracker and expand independently.
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "subagent-id-collision-isolation" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { redactPii: true, includeSubagentLogs: false },
+      clock: () => 1_000,
+    });
+    const sessA1 = session.ingest({
+      id: "sess-a-1",
+      ts: 1_000,
+      kind: "subagent_event",
+      parentEventId: "sess-parent",
+      childId: rawChildA,
+      title: "Session Child A",
+      status: "running",
+    });
+    if (sessA1.status !== "emitted" || sessA1.event.kind !== "subagent_summary") {
+      throw new Error("Expected emitted session child A");
+    }
+    const sessProjA = sessA1.event.payload.childId;
+    const sessB1 = session.ingest({
+      id: "sess-b-1",
+      ts: 1_010,
+      kind: "subagent_event",
+      parentEventId: "sess-parent",
+      childId: sessProjA, // raw ID collides with Child A's projected opaque ID
+      title: "Session Child B",
+      status: "running",
+    });
+    if (sessB1.status !== "emitted" || sessB1.event.kind !== "subagent_summary") {
+      throw new Error("Expected emitted session child B");
+    }
+    const sessProjB = sessB1.event.payload.childId;
+    expect(sessProjB).not.toBe(sessProjA);
+
+    session.expandSubagent(sessProjA);
+    const sessB2 = session.ingest({
+      id: "sess-b-2",
+      ts: 1_020,
+      kind: "subagent_event",
+      parentEventId: "sess-parent",
+      childId: sessProjA,
+      title: "Session Child B",
+      status: "done",
+      rawTranscript: "SESSION_CHILD_B_SHOULD_STAY_HIDDEN",
+    });
+    if (sessB2.status !== "emitted" || sessB2.event.kind !== "subagent_summary") {
+      throw new Error("Expected emitted session child B done");
+    }
+    expect(sessB2.event.payload.logsHidden).toBe(true);
+    expect(sessB2.event.payload.transcript).toBeUndefined();
+    expect(session.getHostPreviewStatus().subagents).toHaveLength(2);
+  });
+
+  test("36. blocklist path walk bounds path length and component count, failing closed quickly on thousands of '..' components", () => {
+    const calledPaths: string[] = [];
+    const spyFsOps = {
+      lstatSync: (p: string) => {
+        calledPaths.push(`lstat:${p}`);
+        return { isSymbolicLink: () => false };
+      },
+      readlinkSync: (p: string) => {
+        calledPaths.push(`readlink:${p}`);
+        throw new Error("unexpected readlinkSync");
+      },
+      realpathSync: (p: string) => {
+        calledPaths.push(`realpath:${p}`);
+        return p;
+      },
+    };
+
+    const unanchoredBlocklist = new PathSourceBlocklist({
+      fsOps: spyFsOps,
+      platform: "linux",
+    });
+    const posixBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "/work/demo",
+      fsOps: spyFsOps,
+      platform: "linux",
+    });
+
+    // 1. Long POSIX path with 5,000 repeated `..` components (> path length & component bounds) fails closed immediately.
+    const hugeDotDotPath = `/${"../".repeat(5_000)}ok.txt`;
+    calledPaths.length = 0;
+    const startHuge = performance.now();
+    expect(unanchoredBlocklist.isBlockedPath(hugeDotDotPath)).toBe(true);
+    const elapsedHugeMs = performance.now() - startHuge;
+    expect(calledPaths).toEqual([]);
+    expect(elapsedHugeMs).toBeLessThan(200);
+
+    // 2. Under-4096-char path with 400 repeated `..` components (> component bound) also fails closed with 0 FS calls.
+    const manyDotDotPath = `/${"../".repeat(400)}ok.txt`;
+    expect(manyDotDotPath.length).toBeLessThan(4096);
+    calledPaths.length = 0;
+    expect(unanchoredBlocklist.isBlockedPath(manyDotDotPath)).toBe(true);
+    expect(calledPaths).toEqual([]);
+
+    // 3. Relative path with thousands of `..` components anchored to workspaceRoot fails closed via pipeline with zero target FS calls.
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: "/work/demo",
+      blocklist: { fsOps: spyFsOps, platform: "linux" },
+    });
+    calledPaths.length = 0;
+    const projRes = pipeline.project(
+      {
+        id: "dos-dotdot-fc",
+        ts: 100,
+        kind: "file_change",
+        filePath: `${"../".repeat(3_000)}ok.txt`,
+        changeType: "modify",
+      },
+      1,
+      DEFAULT_DISCLOSURE_CONFIG,
+    );
+    expect(projRes).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(calledPaths.filter((entry) => entry.includes(".."))).toEqual([]);
+    expect(calledPaths.length).toBeLessThan(10);
+
+    // 4. Symlink bomb expanding beyond component budget fails closed with bounded FS calls.
+    let bombCalls = 0;
+    const bombBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "/work/demo",
+      platform: "linux",
+      fsOps: {
+        lstatSync: (p: string) => {
+          bombCalls += 1;
+          return { isSymbolicLink: () => p === "/work/demo/bomb" };
+        },
+        readlinkSync: () => `${"../".repeat(300)}ok.txt`,
+        realpathSync: (p: string) => p,
+      },
+    });
+    expect(bombBlocklist.isBlockedPath("/work/demo/bomb")).toBe(true);
+    expect(bombCalls).toBeLessThan(20);
+
+    // 5. Win32 long repeated `..` path fails closed quickly with 0 target FS calls.
+    const winCalledPaths: string[] = [];
+    const winBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\work\\demo",
+      platform: "win32",
+      fsOps: {
+        lstatSync: (p: string) => {
+          winCalledPaths.push(`lstat:${p}`);
+          return { isSymbolicLink: () => false };
+        },
+        readlinkSync: (p: string) => {
+          winCalledPaths.push(`readlink:${p}`);
+          throw new Error("unexpected readlinkSync");
+        },
+        realpathSync: (p: string) => {
+          winCalledPaths.push(`realpath:${p}`);
+          return p;
+        },
+      },
+    });
+    const startWin = performance.now();
+    expect(winBlocklist.isBlockedPath(`C:\\${"..\\".repeat(5_000)}ok.txt`)).toBe(true);
+    expect(performance.now() - startWin).toBeLessThan(200);
+    expect(winCalledPaths.filter((entry) => entry.includes(".."))).toEqual([]);
+    expect(winCalledPaths.length).toBeLessThan(10);
+
+    // 6. Positive control: normal path and short bounded `..` traversal stay allowed.
+    expect(posixBlocklist.isBlockedPath("/work/demo/src/sub/../ok.txt")).toBe(false);
+    expect(winBlocklist.isBlockedPath("C:\\work\\demo\\src\\sub\\..\\ok.txt")).toBe(false);
+  });
 });

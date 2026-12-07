@@ -43,6 +43,8 @@ const DEFAULT_BLOCKLIST_FS_OPS: BlocklistFsOps = {
 };
 
 const MAX_SYMLINK_HOPS = 40;
+const MAX_WALK_PATH_LENGTH = 4096;
+const MAX_WALK_COMPONENTS = 256;
 
 const ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
 
@@ -320,18 +322,24 @@ function walkPathForBlocklist(
   if (!isLocalAbsoluteFsPath(fsPath, platform)) {
     return { traversed: [], blockedByError: false };
   }
+  if (fsPath.length > MAX_WALK_PATH_LENGTH) {
+    return { traversed: [], blockedByError: true };
+  }
   const pathApi = getPathApi(platform);
   const normalized = normalizeLocalFsPath(fsPath, platform);
   const parsedRoot = splitRootAndSegments(normalized, platform);
-  if (!parsedRoot) {
+  if (!parsedRoot || parsedRoot.segments.length > MAX_WALK_COMPONENTS) {
     return { traversed: [], blockedByError: true };
   }
 
   let current = parsedRoot.root;
-  let queue: Array<{ seg: string; fromSymlink: boolean }> = parsedRoot.segments.map((seg) => ({
-    seg,
-    fromSymlink: false,
-  }));
+  let queue: Array<{ seg: string; fromSymlink: boolean }> = parsedRoot.segments
+    .filter((seg) => seg !== "" && seg !== ".")
+    .map((seg) => ({
+      seg,
+      fromSymlink: false,
+    }));
+  let queueIdx = 0;
   const traversed: TraversedCandidate[] = [];
   const seen = new Set<string>();
   const record = (candidatePath: string, fullPath: string): void => {
@@ -343,23 +351,35 @@ function walkPathForBlocklist(
   };
   const joinRemaining = (
     base: string,
-    rest: ReadonlyArray<{ seg: string; fromSymlink: boolean }>,
+    items: ReadonlyArray<{ seg: string; fromSymlink: boolean }>,
+    startIdx: number,
   ): string => {
-    if (rest.length === 0) {
+    if (startIdx >= items.length) {
       return base;
     }
-    return joinPreservingSegmentsForPlatform(
-      base,
-      rest.map((item) => item.seg).join(pathApi.sep),
-      platform,
-    );
+    const parts: string[] = [];
+    for (let i = startIdx; i < items.length; i += 1) {
+      parts.push(items[i]!.seg);
+    }
+    return joinPreservingSegmentsForPlatform(base, parts.join(pathApi.sep), platform);
   };
 
+  let currentFullPath = joinRemaining(current, queue, queueIdx);
+  if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+    return { traversed: [], blockedByError: true };
+  }
+
   let symlinkHops = 0;
+  let walkSteps = 0;
   const ignoreNameTooLong = options?.ignoreNameTooLong === true;
 
-  while (queue.length > 0) {
-    const item = queue.shift()!;
+  while (queueIdx < queue.length) {
+    walkSteps += 1;
+    if (walkSteps > MAX_WALK_COMPONENTS) {
+      return { traversed: [], blockedByError: true };
+    }
+    const item = queue[queueIdx]!;
+    queueIdx += 1;
     const seg = item.seg;
     if (seg === "" || seg === ".") {
       continue;
@@ -369,12 +389,23 @@ function walkPathForBlocklist(
       if (nextParent !== current) {
         current = nextParent;
       }
-      record(current, joinRemaining(current, queue));
+      if (queueIdx < queue.length && queue[queueIdx]!.seg === "..") {
+        record(current, current);
+      } else {
+        currentFullPath = joinRemaining(current, queue, queueIdx);
+        if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+          return { traversed: [], blockedByError: true };
+        }
+        record(current, currentFullPath);
+      }
       continue;
     }
 
     const next = pathApi.join(current, seg);
-    const fullNext = joinRemaining(next, queue);
+    if (next.length > MAX_WALK_PATH_LENGTH) {
+      return { traversed: [], blockedByError: true };
+    }
+    const fullNext = currentFullPath;
     let stat: { isSymbolicLink(): boolean } | undefined;
     try {
       stat = fsOps.lstatSync(next);
@@ -415,7 +446,7 @@ function walkPathForBlocklist(
       } catch {
         return { traversed: [], blockedByError: true };
       }
-      if (!linkTarget || linkTarget.includes("\0")) {
+      if (!linkTarget || linkTarget.includes("\0") || linkTarget.length > MAX_WALK_PATH_LENGTH) {
         return { traversed: [], blockedByError: true };
       }
 
@@ -424,6 +455,7 @@ function walkPathForBlocklist(
           ? isAbsolutePathSpelling(linkTarget) || pathApi.isAbsolute(linkTarget)
           : linkTarget.startsWith("/");
 
+      const remainingCount = queue.length - queueIdx;
       if (isTargetAbs) {
         if (!isLocalAbsoluteFsPath(linkTarget, platform)) {
           // Local symlink targeting a UNC/device path cannot be safely resolved without
@@ -431,40 +463,65 @@ function walkPathForBlocklist(
           return { traversed: [], blockedByError: true };
         }
         const normTarget = normalizeLocalFsPath(linkTarget, platform);
-        const fullTarget = joinRemaining(normTarget, queue);
+        const fullTarget = joinRemaining(normTarget, queue, queueIdx);
+        if (fullTarget.length > MAX_WALK_PATH_LENGTH) {
+          return { traversed: [], blockedByError: true };
+        }
         record(normTarget, fullTarget);
         if (fullTarget !== normTarget) {
           record(fullTarget, fullTarget);
         }
         const targetParts = splitRootAndSegments(normTarget, platform);
-        if (!targetParts) {
+        if (
+          !targetParts ||
+          walkSteps + targetParts.segments.length + remainingCount > MAX_WALK_COMPONENTS
+        ) {
           return { traversed: [], blockedByError: true };
         }
         current = targetParts.root;
+        const filteredTargetSegments = targetParts.segments.filter((s) => s !== "" && s !== ".");
         queue = [
-          ...targetParts.segments.map((targetSeg) => ({ seg: targetSeg, fromSymlink: true })),
-          ...queue,
+          ...filteredTargetSegments.map((targetSeg) => ({ seg: targetSeg, fromSymlink: true })),
+          ...queue.slice(queueIdx),
         ];
+        queueIdx = 0;
+        currentFullPath = joinRemaining(current, queue, 0);
+        if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+          return { traversed: [], blockedByError: true };
+        }
       } else {
         const rawTarget = joinPreservingSegmentsForPlatform(current, linkTarget, platform);
-        const fullTarget = joinRemaining(rawTarget, queue);
+        const fullTarget = joinRemaining(rawTarget, queue, queueIdx);
+        if (rawTarget.length > MAX_WALK_PATH_LENGTH || fullTarget.length > MAX_WALK_PATH_LENGTH) {
+          return { traversed: [], blockedByError: true };
+        }
         record(rawTarget, fullTarget);
         if (fullTarget !== rawTarget) {
           record(fullTarget, fullTarget);
         }
+        const rawRelSegments = splitRelativeSegments(linkTarget, platform);
+        if (walkSteps + rawRelSegments.length + remainingCount > MAX_WALK_COMPONENTS) {
+          return { traversed: [], blockedByError: true };
+        }
+        const filteredRelSegments = rawRelSegments.filter((s) => s !== "" && s !== ".");
         queue = [
-          ...splitRelativeSegments(linkTarget, platform).map((targetSeg) => ({
+          ...filteredRelSegments.map((targetSeg) => ({
             seg: targetSeg,
             fromSymlink: true,
           })),
-          ...queue,
+          ...queue.slice(queueIdx),
         ];
+        queueIdx = 0;
+        currentFullPath = joinRemaining(current, queue, 0);
+        if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+          return { traversed: [], blockedByError: true };
+        }
       }
       continue;
     }
 
     current = next;
-    record(current, joinRemaining(current, queue));
+    record(current, currentFullPath);
   }
 
   return { traversed, blockedByError: false };
@@ -475,14 +532,22 @@ function walkWin32BlocklistCanonical(
   segments: readonly string[],
   fsOps: BlocklistFsOps,
   hops: { count: number },
+  steps: { count: number },
   allowMissing: boolean,
   ignoreNameTooLong: boolean,
 ): { canonicalPaths: string[]; blockedByError: boolean } {
+  if (segments.length > MAX_WALK_COMPONENTS) {
+    return { canonicalPaths: [], blockedByError: true };
+  }
   let current = initialCanonical;
   const missingParts: string[] = [];
   let sawNotDir = false;
 
   for (const seg of segments) {
+    steps.count += 1;
+    if (steps.count > MAX_WALK_COMPONENTS) {
+      return { canonicalPaths: [], blockedByError: true };
+    }
     if (seg === "" || seg === ".") {
       continue;
     }
@@ -510,6 +575,9 @@ function walkWin32BlocklistCanonical(
     }
 
     const next = win32.join(current, seg);
+    if (next.length > MAX_WALK_PATH_LENGTH) {
+      return { canonicalPaths: [], blockedByError: true };
+    }
     let stat: { isSymbolicLink(): boolean } | undefined;
     try {
       stat = fsOps.lstatSync(next);
@@ -551,7 +619,7 @@ function walkWin32BlocklistCanonical(
       } catch {
         return { canonicalPaths: [], blockedByError: true };
       }
-      if (!linkTarget || linkTarget.includes("\0")) {
+      if (!linkTarget || linkTarget.includes("\0") || linkTarget.length > MAX_WALK_PATH_LENGTH) {
         return { canonicalPaths: [], blockedByError: true };
       }
 
@@ -562,7 +630,7 @@ function walkWin32BlocklistCanonical(
           return { canonicalPaths: [], blockedByError: true };
         }
         const targetParts = splitRootAndSegments(linkTarget, "win32");
-        if (!targetParts) {
+        if (!targetParts || targetParts.segments.length > MAX_WALK_COMPONENTS) {
           return { canonicalPaths: [], blockedByError: true };
         }
         let targetRootCanonical: string;
@@ -579,6 +647,7 @@ function walkWin32BlocklistCanonical(
           targetParts.segments,
           fsOps,
           hops,
+          steps,
           false,
           false,
         );
@@ -587,11 +656,16 @@ function walkWin32BlocklistCanonical(
         }
         current = resolved.canonicalPaths[0]!;
       } else {
+        const relSegments = splitRelativeSegments(linkTarget, "win32");
+        if (relSegments.length > MAX_WALK_COMPONENTS) {
+          return { canonicalPaths: [], blockedByError: true };
+        }
         const resolved = walkWin32BlocklistCanonical(
           current,
-          splitRelativeSegments(linkTarget, "win32"),
+          relSegments,
           fsOps,
           hops,
+          steps,
           false,
           false,
         );
@@ -630,11 +704,14 @@ function tryCanonicalizeForBlocklist(
   if (!isLocalAbsoluteFsPath(fsPath, platform)) {
     return { canonicalPaths: [], blockedByError: false };
   }
+  if (fsPath.length > MAX_WALK_PATH_LENGTH) {
+    return { canonicalPaths: [], blockedByError: true };
+  }
   const ignoreNameTooLong = options?.ignoreNameTooLong === true;
 
   if (platform === "win32") {
     const parsedRoot = splitRootAndSegments(fsPath, "win32");
-    if (!parsedRoot) {
+    if (!parsedRoot || parsedRoot.segments.length > MAX_WALK_COMPONENTS) {
       return { canonicalPaths: [], blockedByError: true };
     }
     let rootCanonical: string;
@@ -651,6 +728,7 @@ function tryCanonicalizeForBlocklist(
       parsedRoot.segments,
       fsOps,
       { count: 0 },
+      { count: 0 },
       true,
       ignoreNameTooLong,
     );
@@ -660,7 +738,12 @@ function tryCanonicalizeForBlocklist(
   const missingParts: string[] = [];
   let ancestor = normalizeLocalFsPath(fsPath, platform);
   let sawNotDir = false;
+  let steps = 0;
   while (true) {
+    steps += 1;
+    if (steps > MAX_WALK_COMPONENTS) {
+      return { canonicalPaths: [], blockedByError: true };
+    }
     try {
       const canonical = fsOps.realpathSync(ancestor);
       const full =

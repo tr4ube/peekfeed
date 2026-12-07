@@ -421,5 +421,136 @@ describe("scope & cutoff evaluation", () => {
       expect(evaluateScope(mk("sub\\..\\..\\outside\\x"), scope).allowed).toBe(false);
       expect(evaluateScope(mk("sub\\inside\\ok.ts"), scope)).toEqual({ allowed: true });
     });
+
+    test("in-scope repoPath cannot override an out-of-scope context.sourcePath", () => {
+      const relScope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "app" },
+      };
+      const absScope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "/work/app" },
+      };
+      const deny = { allowed: false, reason: "repo_mismatch" };
+
+      // Out-of-scope relative sourcePath anchored to in-scope relative repoPath MUST be rejected.
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-escape-rel",
+            ts: 1,
+            kind: "message",
+            role: "assistant",
+            text: "From sibling notes",
+            context: { repoPath: "app", sourcePath: "../other/notes.txt" },
+          },
+          relScope,
+        ),
+      ).toEqual(deny);
+
+      // Nested dot-segment escape in sourcePath also fails closed even when repoPath is in-scope.
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-escape-nested",
+            ts: 2,
+            kind: "goal_update",
+            goal: "Read sibling notes",
+            context: { repoPath: "app", sourcePath: "sub/../../other/notes.txt" },
+          },
+          relScope,
+        ),
+      ).toEqual(deny);
+
+      // Out-of-scope absolute or relative sourcePath with in-scope absolute repoPath MUST be rejected.
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-escape-abs",
+            ts: 3,
+            kind: "message",
+            role: "assistant",
+            text: "Absolute outside sourcePath",
+            context: { repoPath: "/work/app", sourcePath: "/work/other/notes.txt" },
+          },
+          absScope,
+        ),
+      ).toEqual(deny);
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-escape-abs-rel",
+            ts: 4,
+            kind: "message",
+            role: "assistant",
+            text: "Relative escape from absolute repoPath",
+            context: { repoPath: "/work/app", sourcePath: "../other/notes.txt" },
+          },
+          absScope,
+        ),
+      ).toEqual(deny);
+
+      // Out-of-scope extraPaths cannot be bypassed by in-scope repoPath + in-scope sourcePath.
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-escape-extra",
+            ts: 5,
+            kind: "message",
+            role: "assistant",
+            text: "Extra path outside scope",
+            context: {
+              repoPath: "app",
+              sourcePath: "notes.txt",
+              extraPaths: ["src/ok.ts", "../other/leak.txt"],
+            },
+          },
+          relScope,
+        ),
+      ).toEqual(deny);
+
+      // Positive controls: in-scope sourcePath (with or without repoPath) and repoPath-only fallback pass.
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-ok-both",
+            ts: 6,
+            kind: "message",
+            role: "assistant",
+            text: "In-scope sourcePath inside app",
+            context: { repoPath: "app", sourcePath: "sub/../notes.txt" },
+          },
+          relScope,
+        ),
+      ).toEqual({ allowed: true });
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-ok-repo-only",
+            ts: 7,
+            kind: "message",
+            role: "assistant",
+            text: "No sourcePath; falls back to repoPath",
+            context: { repoPath: "app" },
+          },
+          relScope,
+        ),
+      ).toEqual({ allowed: true });
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-ok-source-only",
+            ts: 8,
+            kind: "message",
+            role: "assistant",
+            text: "SourcePath only inside app",
+            context: { sourcePath: "app/notes.txt" },
+          },
+          relScope,
+        ),
+      ).toEqual({ allowed: true });
+    });
   });
 });

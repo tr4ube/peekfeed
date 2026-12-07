@@ -76,6 +76,7 @@ class RedactionAccumulator {
 
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const FALLBACK_MIME_TYPE = "application/octet-stream";
+const GENERATED_ID_SUFFIX_RE = /^(.*-id)(_*[0-9a-f]{8})$/;
 const RFC6838_MIME_RE =
   /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}$/;
 const STANDARD_MIME_TOP_LEVEL_TYPES = new Set([
@@ -170,11 +171,14 @@ export class RedactionPipeline {
     disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
     acc?: RedactionAccumulator,
   ): string {
-    if (!input) {
-      return input;
+    if (typeof input !== "string" || !input) {
+      return "";
     }
     const scrubbed = this.redactText(input, disclosure, acc);
     if (scrubbed === input) {
+      if (GENERATED_ID_SUFFIX_RE.test(input)) {
+        return input.replace(GENERATED_ID_SUFFIX_RE, "$1_$2");
+      }
       return input;
     }
     const digest = createHmac("sha256", this.identifierSalt)
