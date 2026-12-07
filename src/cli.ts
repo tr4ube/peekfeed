@@ -1,16 +1,30 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { lstatSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
-import { formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
+import { captureBindBaseline, formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
-import { discoverSessions, pickBestWorkspaceSession } from "./adapters/discover.ts";
+import {
+  discoverSessionsWithMeta,
+  pickBestWorkspaceSession,
+  type DiscoveredAgentKind,
+  type DiscoveredSession,
+} from "./adapters/discover.ts";
+import {
+  canonicalizeWorkspaceRoot,
+  checkRecordBatchContainment,
+  verifyEventWorkspaceContainment,
+  WorkspaceDriftError,
+} from "./adapters/drift-guard.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
+import { SourceLostError } from "./adapters/jsonl-tailer.ts";
+import { parseExactStatId, type FileStatId } from "./adapters/stat-id.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
 import { WorkspaceSensorAdapter } from "./adapters/workspace-sensor.ts";
@@ -820,9 +834,346 @@ export interface RunShareRuntimeOptions {
   copyToClipboard?: (text: string) => boolean;
 }
 
+export async function resolveAutoDetectedShareSession(options: {
+  workspaceDir: string;
+  explicitAgent?: string;
+  homeDir?: string;
+  antigravityBrainDir?: string;
+  claudeProjectsDir?: string;
+  codexSessionsDir?: string;
+  genericDirs?: string[];
+  includeDefaultAgentDirs?: boolean;
+}): Promise<DiscoveredSession | undefined> {
+  const explicitAgent = options.explicitAgent || undefined;
+  const scopedAgent: DiscoveredAgentKind | undefined =
+    explicitAgent === "claude" ||
+    explicitAgent === "codex" ||
+    explicitAgent === "antigravity" ||
+    explicitAgent === "generic"
+      ? explicitAgent
+      : undefined;
+  if (explicitAgent !== undefined && scopedAgent === undefined) {
+    return undefined;
+  }
+  const discovered = await discoverSessionsWithMeta({
+    workspaceDir: options.workspaceDir,
+    homeDir: options.homeDir,
+    antigravityBrainDir: options.antigravityBrainDir,
+    claudeProjectsDir: options.claudeProjectsDir,
+    codexSessionsDir: options.codexSessionsDir,
+    genericDirs: options.genericDirs,
+    includeDefaultAgentDirs: options.includeDefaultAgentDirs,
+    ...(scopedAgent !== undefined ? { agents: [scopedAgent] } : {}),
+    sessionFilter: (session) =>
+      session.matchesWorkspace &&
+      session.resolvable !== false &&
+      (scopedAgent === undefined || session.agent === scopedAgent),
+  });
+  if (discovered.truncated) {
+    throw new Error(
+      `Session discovery for workspace "${sanitizeTerminalText(basename(options.workspaceDir))}" was truncated before all sessions could be inspected, so automatic session selection was skipped. Run \`bun run src/cli.ts\` for the Picker, pass --session <path>, or use --workspace-live.`,
+    );
+  }
+  const best = pickBestWorkspaceSession(discovered.sessions, { truncated: discovered.truncated });
+  if (!best && !explicitAgent) {
+    throw new Error(
+      `No active session found for workspace "${sanitizeTerminalText(basename(options.workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
+    );
+  }
+  return best;
+}
+
+export interface TranscriptShareTarget {
+  agent: string;
+  sessionPath: string;
+  title?: string;
+  pinnedDev?: FileStatId;
+  pinnedIno?: FileStatId;
+  requireCanonicalPath?: boolean;
+  boundWorkspaceDir?: string;
+  pinnedWsDev?: FileStatId;
+  pinnedWsIno?: FileStatId;
+  workspaceRoot?: string;
+  antigravityBrainDir?: string;
+  pollIntervalMs?: number;
+}
+
+export function verifyPinnedWorkspaceIdentity(
+  workspaceDir: string,
+  expectedDev?: FileStatId,
+  expectedIno?: FileStatId,
+): void {
+  if (expectedDev === undefined && expectedIno === undefined) {
+    return;
+  }
+  const parsedExpectedDev = expectedDev !== undefined ? parseExactStatId(expectedDev) : undefined;
+  if (expectedDev !== undefined && parsedExpectedDev === undefined) {
+    throw new SourceLostError("Selected workspace directory device pin is invalid or lost precision");
+  }
+  const parsedExpectedIno = expectedIno !== undefined ? parseExactStatId(expectedIno) : undefined;
+  if (expectedIno !== undefined && parsedExpectedIno === undefined) {
+    throw new SourceLostError("Selected workspace directory inode pin is invalid or lost precision");
+  }
+  let realPath: string;
+  let lstat: BigIntStats;
+  let st: BigIntStats;
+  try {
+    realPath = realpathSync.native(workspaceDir);
+    lstat = lstatSync(workspaceDir, { bigint: true });
+    st = statSync(realPath, { bigint: true });
+  } catch {
+    throw new SourceLostError("Selected workspace directory is no longer accessible");
+  }
+  if (
+    realPath !== workspaceDir ||
+    lstat.isSymbolicLink() ||
+    !lstat.isDirectory() ||
+    !st.isDirectory() ||
+    lstat.dev !== st.dev ||
+    lstat.ino !== st.ino
+  ) {
+    throw new SourceLostError("Selected workspace directory changed");
+  }
+  if (parsedExpectedDev !== undefined && st.dev !== parsedExpectedDev) {
+    throw new SourceLostError("Selected workspace directory device does not match pin");
+  }
+  if (parsedExpectedIno !== undefined && st.ino !== parsedExpectedIno) {
+    throw new SourceLostError("Selected workspace directory inode does not match pin");
+  }
+}
+
+export async function attachTranscriptShareSource(
+  target: TranscriptShareTarget,
+  options: {
+    shareAll: boolean;
+    onEvent: (event: RawAgentEvent) => void;
+    onError?: (error: Error) => void;
+  },
+): Promise<() => Promise<void> | void> {
+  if (target.boundWorkspaceDir) {
+    verifyPinnedWorkspaceIdentity(
+      target.boundWorkspaceDir,
+      target.pinnedWsDev,
+      target.pinnedWsIno,
+    );
+  }
+  const rawWorkspaceRoot = target.boundWorkspaceDir ?? target.workspaceRoot;
+  let canonicalWorkspaceRoot: string | undefined;
+  let pinnedWorkspace: { path: string; dev: bigint; ino: bigint } | undefined;
+  if (rawWorkspaceRoot !== undefined) {
+    let wsStat: BigIntStats;
+    try {
+      canonicalWorkspaceRoot = canonicalizeWorkspaceRoot(rawWorkspaceRoot);
+      wsStat = lstatSync(canonicalWorkspaceRoot, { bigint: true });
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (target.pinnedWsDev !== undefined || target.pinnedWsIno !== undefined) {
+      verifyPinnedWorkspaceIdentity(
+        canonicalWorkspaceRoot,
+        target.pinnedWsDev,
+        target.pinnedWsIno,
+      );
+    }
+    pinnedWorkspace = {
+      path: canonicalWorkspaceRoot,
+      dev: wsStat.dev,
+      ino: wsStat.ino,
+    };
+  }
+  const ensureWorkspaceIdentity = () => {
+    if (pinnedWorkspace !== undefined) {
+      verifyPinnedWorkspaceIdentity(
+        pinnedWorkspace.path,
+        pinnedWorkspace.dev,
+        pinnedWorkspace.ino,
+      );
+    }
+  };
+  if (target.requireCanonicalPath) {
+    let realPath: string;
+    try {
+      realPath = realpathSync.native(target.sessionPath);
+    } catch {
+      throw new SourceLostError("Selected transcript source is no longer accessible");
+    }
+    if (realPath !== target.sessionPath) {
+      throw new SourceLostError("Selected transcript path changed before sharing started");
+    }
+  }
+
+  let adapter: PublisherAdapter;
+  let baseDescriptor: SessionDescriptor;
+  if (target.agent === "claude") {
+    adapter = new ClaudeCodeAdapter({ pollIntervalMs: target.pollIntervalMs });
+    baseDescriptor = ClaudeCodeAdapter.descriptorForFile(target.sessionPath, target.title);
+  } else if (target.agent === "codex") {
+    adapter = new CodexCliAdapter({ pollIntervalMs: target.pollIntervalMs });
+    baseDescriptor = CodexCliAdapter.descriptorForFile(target.sessionPath, target.title);
+  } else if (target.agent === "antigravity") {
+    adapter = new AntigravityTranscriptAdapter({
+      brainDir: target.antigravityBrainDir,
+      pollIntervalMs: target.pollIntervalMs,
+    });
+    baseDescriptor = AntigravityTranscriptAdapter.descriptorForFile(target.sessionPath, target.title);
+  } else {
+    adapter = new GenericJsonlAdapter({
+      filePath: target.sessionPath,
+      pollIntervalMs: target.pollIntervalMs,
+    });
+    baseDescriptor = GenericJsonlAdapter.descriptorForFile(target.sessionPath, target.title);
+  }
+
+  const descriptor: SessionDescriptor = {
+    ...baseDescriptor,
+    ...(target.pinnedDev !== undefined ? { pinnedDev: target.pinnedDev } : {}),
+    ...(target.pinnedIno !== undefined ? { pinnedIno: target.pinnedIno } : {}),
+    ...(canonicalWorkspaceRoot !== undefined ? { workspaceRoot: canonicalWorkspaceRoot } : {}),
+  };
+
+  let history: RawAgentEvent[] = [];
+  if (options.shareAll) {
+    history = await adapter.readHistory(descriptor);
+    ensureWorkspaceIdentity();
+    if (canonicalWorkspaceRoot !== undefined && history.length > 0) {
+      const historyCheck = checkRecordBatchContainment(history, canonicalWorkspaceRoot);
+      if (!historyCheck.allowed) {
+        throw new WorkspaceDriftError(historyCheck.offendingPath);
+      }
+    }
+  }
+
+  const bufferedLive: RawAgentEvent[] = [];
+  let ready = false;
+  let stopped = false;
+  let startupError: Error | undefined;
+  let stop: (() => Promise<void> | void) | undefined;
+
+  const stopWatcher = () => {
+    if (stopped) return;
+    stopped = true;
+    const stopFn = stop;
+    if (stopFn) {
+      try {
+        const result = stopFn();
+        if (result && typeof (result as Promise<void>).catch === "function") {
+          void (result as Promise<void>).catch(() => undefined);
+        }
+      } catch {
+        // Ignore cleanup errors while stopping after failure/drift.
+      }
+    }
+  };
+
+  const handleAdapterError = (err: Error) => {
+    if (!ready) {
+      startupError ??= err;
+      return;
+    }
+    if (stopped) return;
+    if (err instanceof WorkspaceDriftError || err instanceof SourceLostError) {
+      stopWatcher();
+    }
+    options.onError?.(err);
+  };
+
+  try {
+    stop = await adapter.watch(
+      descriptor,
+      (ev) => {
+        if (stopped) return;
+        try {
+          ensureWorkspaceIdentity();
+        } catch (err) {
+          handleAdapterError(err instanceof Error ? err : new SourceLostError(String(err)));
+          return;
+        }
+        if (canonicalWorkspaceRoot !== undefined) {
+          const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            handleAdapterError(new WorkspaceDriftError(check.offendingPath));
+            return;
+          }
+        }
+        if (ready) {
+          options.onEvent(ev);
+        } else {
+          bufferedLive.push(ev);
+        }
+      },
+      handleAdapterError,
+    );
+  } catch (err) {
+    throw startupError ?? err;
+  }
+  const abortStartup = async (): Promise<void> => {
+    stopped = true;
+    try {
+      await stop?.();
+    } catch {
+      // Ignore cleanup errors while aborting failed startup.
+    }
+  };
+
+  try {
+    if (startupError) {
+      throw startupError;
+    }
+    ensureWorkspaceIdentity();
+    if (canonicalWorkspaceRoot !== undefined && bufferedLive.length > 0) {
+      const bufferedCheck = checkRecordBatchContainment(bufferedLive, canonicalWorkspaceRoot);
+      if (!bufferedCheck.allowed) {
+        throw new WorkspaceDriftError(bufferedCheck.offendingPath);
+      }
+    }
+    for (const ev of history) {
+      if (stopped) break;
+      options.onEvent(ev);
+    }
+    for (const ev of bufferedLive) {
+      if (stopped) break;
+      options.onEvent(ev);
+    }
+    if (startupError) {
+      throw startupError;
+    }
+  } catch (err) {
+    await abortStartup();
+    throw err;
+  }
+  ready = true;
+  return () => {
+    stopped = true;
+    return stop?.();
+  };
+}
+
+export interface RunShareHooks extends RunShareRuntimeOptions {
+  discoverOptions?: {
+    homeDir?: string;
+    claudeProjectsDir?: string;
+    codexSessionsDir?: string;
+    genericDirs?: string[];
+    includeDefaultAgentDirs?: boolean;
+  };
+  hostMetaBaseDir?: string;
+  bindPollIntervalMs?: number;
+  onBindNonceGenerated?: (nonce: string) => Promise<void> | void;
+  onSessionSelected?: (session: DiscoveredSession) => Promise<void> | void;
+  onAdapterError?: (error: Error) => void;
+  onShareReady?: (info: {
+    session: SharedStreamSession;
+    shareUrl: string;
+    cleanup: () => Promise<void>;
+  }) => Promise<void> | void;
+}
+
 export async function runShare(
   flags: Record<string, string | boolean>,
-  runtimeOptions: RunShareRuntimeOptions = {},
+  hooks: RunShareHooks = {},
 ): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
@@ -867,6 +1218,7 @@ export async function runShare(
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
   let boundWorkspaceDir: string | undefined;
+  let selectedSession: DiscoveredSession | undefined;
   const threadId = getStringFlag(flags, "thread");
   const titleFlag = getStringFlag(flags, "title");
   const environmentId = getStringFlag(flags, "env");
@@ -897,16 +1249,96 @@ export async function runShare(
     );
   }
 
+  // Capture ONE canonical workspace path + 64-bit (dev, ino) pin BEFORE any discovery,
+  // .env redaction literal loading, server startup, or tunnel startup so a workspace symlink
+  // swap during startup can never cause WorkspaceSensorAdapter (or any live source) to share
+  // a different directory than the one whose redaction literals were loaded.
+  let pinnedCliWorkspace:
+    | {
+        configuredDir: string;
+        canonicalRoot: string;
+        dev: bigint;
+        ino: bigint;
+      }
+    | undefined;
+  if (!isDemo) {
+    let canonicalRoot: string;
+    let wsStat: BigIntStats;
+    try {
+      canonicalRoot = canonicalizeWorkspaceRoot(workspaceDir);
+      wsStat = lstatSync(canonicalRoot, { bigint: true });
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    let recheckedReal: string;
+    try {
+      recheckedReal = realpathSync.native(workspaceDir);
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (recheckedReal !== canonicalRoot) {
+      throw new SourceLostError("Selected workspace directory changed");
+    }
+    pinnedCliWorkspace = {
+      configuredDir: workspaceDir,
+      canonicalRoot,
+      dev: wsStat.dev,
+      ino: wsStat.ino,
+    };
+  }
+
+  const verifyCliWorkspacePin = () => {
+    if (!pinnedCliWorkspace) return;
+    let configuredReal: string;
+    try {
+      configuredReal = realpathSync.native(pinnedCliWorkspace.configuredDir);
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (configuredReal !== pinnedCliWorkspace.canonicalRoot) {
+      throw new SourceLostError("Selected workspace directory changed");
+    }
+    verifyPinnedWorkspaceIdentity(
+      pinnedCliWorkspace.canonicalRoot,
+      pinnedCliWorkspace.dev,
+      pinnedCliWorkspace.ino,
+    );
+    let recheckedReal: string;
+    try {
+      recheckedReal = realpathSync.native(pinnedCliWorkspace.configuredDir);
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (recheckedReal !== pinnedCliWorkspace.canonicalRoot) {
+      throw new SourceLostError("Selected workspace directory changed");
+    }
+  };
+
   // Zero-Patch Nonce Bind: let the host agent echo a random nonce once to auto-pin its exact session log.
   if (bindMode && !sessionPath && !isDemo && !workspaceLiveOnly) {
+    const bindDiscoverOptions = {
+      workspaceDir,
+      homeDir: hooks?.discoverOptions?.homeDir,
+      antigravityBrainDir,
+      claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
+      codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
+      genericDirs: hooks?.discoverOptions?.genericDirs,
+      includeDefaultAgentDirs:
+        hooks?.discoverOptions?.includeDefaultAgentDirs ?? flags["no-default-dirs"] !== true,
+    };
+    const baseline = await captureBindBaseline(bindDiscoverOptions);
     const nonce = generateBindNonce();
     const bindCommand = formatBindCommand(nonce);
     console.error(`[peekfeed] Zero-patch Nonce Bind active (timeout ${Math.ceil(bindTimeoutMs / 1000)}s).`);
     console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
+    await hooks?.onBindNonceGenerated?.(nonce);
     const bound = await waitForBindNonce(nonce, {
-      workspaceDir,
-      antigravityBrainDir,
-      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+      ...bindDiscoverOptions,
+      baseline,
+      pollIntervalMs: hooks?.bindPollIntervalMs,
       timeoutMs: bindTimeoutMs,
     });
     if (!bound) {
@@ -914,6 +1346,7 @@ export async function runShare(
         `Timed out waiting for bind nonce "${nonce}". Run \`${bindCommand}\` inside the target session or use \`--workspace-live\`.`,
       );
     }
+    selectedSession = bound;
     agent = bound.agent;
     sessionPath = bound.sourceLocation;
     autoTitle = bound.title;
@@ -923,37 +1356,66 @@ export async function runShare(
 
   // Zero-arg workspace auto-detection when no explicit session/thread/demo/workspace-live is given.
   if (!isDemo && !workspaceLiveOnly && !sessionPath && !threadId && !t3Push && agent !== "t3") {
-    const discovered = await discoverSessions({
+    const best = await resolveAutoDetectedShareSession({
       workspaceDir,
+      explicitAgent,
+      homeDir: hooks?.discoverOptions?.homeDir,
       antigravityBrainDir,
-      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+      claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
+      codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
+      genericDirs: hooks?.discoverOptions?.genericDirs,
+      includeDefaultAgentDirs:
+        hooks?.discoverOptions?.includeDefaultAgentDirs ?? flags["no-default-dirs"] !== true,
     });
-    const candidates = explicitAgent
-      ? discovered.filter((s) => s.agent === explicitAgent)
-      : discovered;
-    const best = pickBestWorkspaceSession(candidates);
     if (best) {
+      selectedSession = best;
       agent = best.agent;
       sessionPath = best.sourceLocation;
       autoTitle = best.title;
       boundWorkspaceDir = best.resolvedWorkspaceDir;
-    } else if (!explicitAgent) {
-      throw new Error(
-        `No active session found for workspace "${sanitizeTerminalText(basename(workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
+    }
+  }
+
+  if (selectedSession) {
+    await hooks?.onSessionSelected?.(selectedSession);
+    if (selectedSession.dev === undefined || selectedSession.ino === undefined) {
+      throw new SourceLostError("Selected session is missing verified file identity");
+    }
+    if (boundWorkspaceDir) {
+      verifyPinnedWorkspaceIdentity(
+        boundWorkspaceDir,
+        selectedSession.wsDev,
+        selectedSession.wsIno,
       );
     }
   }
 
   const now = Date.now();
-  const redactionWorkspace = boundWorkspaceDir ?? workspaceDir;
-  const envLiterals = Array.from(
-    new Set([
-      ...loadEnvLiteralsFromDirectory(workspaceDir),
-      ...(boundWorkspaceDir && boundWorkspaceDir !== workspaceDir
-        ? loadEnvLiteralsFromDirectory(boundWorkspaceDir)
-        : []),
-    ]),
-  );
+  verifyCliWorkspacePin();
+  const pinnedEnvWorkspace = pinnedCliWorkspace?.canonicalRoot ?? workspaceDir;
+  const redactionWorkspace = boundWorkspaceDir ?? pinnedEnvWorkspace;
+  const primaryEnvLiterals = loadEnvLiteralsFromDirectory(pinnedEnvWorkspace);
+  verifyCliWorkspacePin();
+  let boundEnvLiterals: string[] = [];
+  if (boundWorkspaceDir && boundWorkspaceDir !== pinnedEnvWorkspace) {
+    if (selectedSession) {
+      verifyPinnedWorkspaceIdentity(
+        boundWorkspaceDir,
+        selectedSession.wsDev,
+        selectedSession.wsIno,
+      );
+    }
+    boundEnvLiterals = loadEnvLiteralsFromDirectory(boundWorkspaceDir);
+    if (selectedSession) {
+      verifyPinnedWorkspaceIdentity(
+        boundWorkspaceDir,
+        selectedSession.wsDev,
+        selectedSession.wsIno,
+      );
+    }
+    verifyCliWorkspacePin();
+  }
+  const envLiterals = Array.from(new Set([...primaryEnvLiterals, ...boundEnvLiterals]));
   const hostToken = randomBytes(24).toString("hex");
   const effectiveAgent = workspaceLiveOnly ? "workspace" : agent;
   const publisherKind = effectiveAgent === "claude" || effectiveAgent === "codex" ? effectiveAgent : "custom";
@@ -1051,6 +1513,9 @@ export async function runShare(
   let stopTui: (() => void) | undefined;
   let expiryWatcher: ReturnType<typeof setInterval> | undefined;
 
+  let fatalAdapterError: Error | undefined;
+  let onFatalLiveStop: ((err: Error) => void) | undefined;
+
   const cleanupResources = () =>
     cleanupShareResources({
       abortStartup: () => {
@@ -1066,8 +1531,14 @@ export async function runShare(
         removeHostMetadata = undefined;
       },
       stopSidecars: () => {
-        guestSidecar.stopAndTerminate("stream_stopped");
-        hostServer.stopAndTerminate("stream_stopped");
+        const reason =
+          fatalAdapterError instanceof WorkspaceDriftError
+            ? "workspace_drift"
+            : fatalAdapterError
+              ? "source_lost"
+              : "stream_stopped";
+        guestSidecar.stopAndTerminate(reason);
+        hostServer.stopAndTerminate(reason);
       },
       getAdapterStops: () => adapterStops,
       setAdapterStops: (remaining) => {
@@ -1080,6 +1551,29 @@ export async function runShare(
       closeGuestSidecar: () => guestSidecar.close(),
       closeHostServer: () => hostServer.close(),
     });
+
+  const stopShareForFatalError = (err: Error) => {
+    if (fatalAdapterError) return;
+    fatalAdapterError = err;
+    const reason = err instanceof WorkspaceDriftError ? "workspace_drift" : "source_lost";
+    console.error(`[peekfeed] Stopping share (${reason}): ${sanitizeTerminalText(err.message)}`);
+    removeHostMetadata?.();
+    removeHostMetadata = undefined;
+    guestSidecar.stopAndTerminate(reason);
+    hostServer.stopAndTerminate(reason);
+    for (const stopFn of adapterStops) {
+      try {
+        const result = stopFn();
+        if (result && typeof (result as Promise<void>).catch === "function") {
+          void (result as Promise<void>).catch(() => undefined);
+        }
+      } catch {
+        // Ignore cleanup errors while stopping after fatal adapter error.
+      }
+    }
+    hooks?.onAdapterError?.(err);
+    onFatalLiveStop?.(err);
+  };
 
   const shutdownController = createShareShutdownController({
     beforeCleanup: () => {
@@ -1135,8 +1629,11 @@ export async function runShare(
       ? [workspaceDir, boundWorkspaceDir]
       : [workspaceDir];
 
-  let publishedHostMetaPath = resolveHostMetadataPath(workspaceDir);
+  const hostMetaBaseDir = hooks?.hostMetaBaseDir ?? workspaceDir;
+  let publishedHostMetaPath = resolveHostMetadataPath(hostMetaBaseDir);
+  let readyShareUrl: string | undefined;
   try {
+    verifyCliWorkspacePin();
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({
         commandTemplate: tunnelCmd,
@@ -1198,6 +1695,7 @@ export async function runShare(
     }
 
     throwIfStartupAborted();
+    verifyCliWorkspacePin();
     const activeTransport = transportTracker.getTransportHandle();
     if (activeTransport) {
       guestSidecar.setPublicBaseUrl(activeTransport.publicUrl);
@@ -1205,7 +1703,12 @@ export async function runShare(
     }
 
     const reportAdapterError = (err: Error) => {
+      if (err instanceof WorkspaceDriftError || err instanceof SourceLostError) {
+        stopShareForFatalError(err);
+        return;
+      }
       console.error(`[peekfeed] adapter error: ${sanitizeTerminalText(err.message)}`);
+      hooks?.onAdapterError?.(err);
     };
 
     if (!workspaceLiveOnly && agent === "t3" && !t3Push) {
@@ -1228,6 +1731,7 @@ export async function runShare(
         const stopT3 = await adapter.watch(
           descriptor,
           (ev) => {
+            if (fatalAdapterError) return;
             session.ingest(ev);
           },
           reportAdapterError,
@@ -1236,54 +1740,81 @@ export async function runShare(
         throwIfStartupAborted();
       }
     } else if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
-      let adapter: PublisherAdapter;
-      let descriptor: SessionDescriptor;
-      if (agent === "claude") {
-        adapter = new ClaudeCodeAdapter();
-        descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
-      } else if (agent === "codex") {
-        adapter = new CodexCliAdapter();
-        descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
-      } else if (agent === "antigravity") {
-        adapter = new AntigravityTranscriptAdapter();
-        descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath);
-      } else {
-        adapter = new GenericJsonlAdapter({ filePath: sessionPath });
-        descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
-      }
-
-      if (shareAll) {
-        const history = await adapter.readHistory(descriptor);
-        throwIfStartupAborted();
-        for (const ev of history) {
-          session.ingest(ev);
-        }
-      }
-      const stopTranscript = await adapter.watch(
-        descriptor,
-        (ev) => {
-          session.ingest(ev);
+      verifyCliWorkspacePin();
+      const stopTranscript = await attachTranscriptShareSource(
+        {
+          agent,
+          sessionPath,
+          title: autoTitle,
+          pinnedDev: selectedSession?.dev,
+          pinnedIno: selectedSession?.ino,
+          requireCanonicalPath: selectedSession !== undefined,
+          boundWorkspaceDir,
+          pinnedWsDev: selectedSession?.wsDev ?? (boundWorkspaceDir ? undefined : pinnedCliWorkspace?.dev),
+          pinnedWsIno: selectedSession?.wsIno ?? (boundWorkspaceDir ? undefined : pinnedCliWorkspace?.ino),
+          workspaceRoot: redactionWorkspace,
+          antigravityBrainDir: selectedSession ? antigravityBrainDir : undefined,
+          pollIntervalMs: Number.isFinite(pollMs) && pollMs! > 0 ? pollMs : undefined,
         },
-        reportAdapterError,
+        {
+          shareAll,
+          onEvent: (ev) => {
+            if (fatalAdapterError) return;
+            try {
+              verifyCliWorkspacePin();
+            } catch (err) {
+              stopShareForFatalError(err instanceof Error ? err : new SourceLostError(String(err)));
+              return;
+            }
+            session.ingest(ev);
+          },
+          onError: reportAdapterError,
+        },
       );
       adapterStops.push(stopTranscript);
       throwIfStartupAborted();
     }
 
     if (withWorkspace && !isDemo) {
+      if (!pinnedCliWorkspace) {
+        throw new SourceLostError("Selected workspace directory is no longer accessible");
+      }
+      verifyCliWorkspacePin();
+      const canonicalSensorRoot = pinnedCliWorkspace.canonicalRoot;
       const sensor = new WorkspaceSensorAdapter({
-        workspaceDir,
+        workspaceDir: canonicalSensorRoot,
+        configuredWorkspaceDir: pinnedCliWorkspace.configuredDir,
+        expectedRootDev: pinnedCliWorkspace.dev,
+        expectedRootIno: pinnedCliWorkspace.ino,
         includePaths: !countsOnly,
       });
-      const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(workspaceDir);
+      const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(canonicalSensorRoot);
       if (shareAll) {
         const dirty = await sensor.readHistory(sensorDescriptor);
         throwIfStartupAborted();
+        verifyCliWorkspacePin();
+        const dirtyCheck = checkRecordBatchContainment(dirty, canonicalSensorRoot);
+        if (!dirtyCheck.allowed) {
+          throw new WorkspaceDriftError(dirtyCheck.offendingPath);
+        }
         session.ingestBatch(dirty);
       }
+      verifyCliWorkspacePin();
       const stopSensor = await sensor.watch(
         sensorDescriptor,
         (ev) => {
+          if (fatalAdapterError) return;
+          try {
+            verifyCliWorkspacePin();
+          } catch (err) {
+            stopShareForFatalError(err instanceof Error ? err : new SourceLostError(String(err)));
+            return;
+          }
+          const check = verifyEventWorkspaceContainment(ev, canonicalSensorRoot);
+          if (!check.allowed) {
+            stopShareForFatalError(new WorkspaceDriftError(check.offendingPath));
+            return;
+          }
           session.ingest(ev);
         },
         reportAdapterError,
@@ -1292,6 +1823,10 @@ export async function runShare(
       throwIfStartupAborted();
     }
     throwIfStartupAborted();
+    verifyCliWorkspacePin();
+    if (fatalAdapterError) {
+      throw fatalAdapterError;
+    }
     const hostMetadataCleanup = publishHostMetadata(
       {
         localUrl: hostStarted.localUrl,
@@ -1301,7 +1836,7 @@ export async function runShare(
         shareUrl: guestSidecar.shareUrl,
         startedAt: now,
       },
-      workspaceDir,
+      hostMetaBaseDir,
     );
     publishedHostMetaPath = hostMetadataCleanup.hostMetaPath;
     removeHostMetadata = hostMetadataCleanup;
@@ -1357,90 +1892,116 @@ export async function runShare(
       }
     }
 
-    expiryWatcher = setInterval(() => {
-      if (session.getState() !== "active") {
+    readyShareUrl = shareUrl;
+    if (!hooks?.onShareReady) {
+      onFatalLiveStop = () => {
         shutdownController.triggerShutdown();
+      };
+      if (fatalAdapterError) {
+        shutdownController.triggerShutdown();
+        return;
       }
-    }, 5000);
 
-    const contextUrl = appendUrlPath(shareUrl, "/context.md");
-    const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
-    const discordShareText = formatDiscordShareMessage({
-      shareUrl,
-      contextUrl,
-      goal: session.getHostPreviewStatus().currentGoal,
-      admissionMode,
-      state: session.getState(),
-    });
+      expiryWatcher = setInterval(() => {
+        if (session.getState() !== "active") {
+          shutdownController.triggerShutdown();
+        }
+      }, 5000);
 
-    const hostShell = detectHostShell();
-    const mcpCommands = buildShellCommands("bun run src/cli.ts mcp", shareUrl);
-    const watchCommands = buildShellCommands("bun run src/cli.ts watch", shareUrl, "--json");
-
-    if (jsonOutput) {
-      console.log(
-        JSON.stringify({
-          shareUrl,
-          localUrl: hostStarted.localUrl,
-          guestLocalUrl: guestStarted.localUrl,
-          tunnelActive: Boolean(transportTracker.getTransportHandle()),
-          contextUrl,
-          ...(includeHostToken
-            ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
-            : {}),
-          hostControlUrl: `${hostStarted.localUrl}/api/host`,
-          ingestUrl,
-          t3IngestUrl,
-          hostMetaPath:
-            workspaceFlag !== undefined || workspaceDir !== resolve(process.cwd())
-              ? publishedHostMetaPath
-              : DEFAULT_HOST_FILE,
-          admissionMode,
-          disclosureLevel: level,
-          freshness: session.getHostPreviewStatus().freshness,
-          expiresAt: session.getStream().expiresAt,
-          envLiteralsArmed: envLiterals.length,
-          discordShareText,
-          guestAgentPrompt,
-          commandShell: hostShell,
-          mcpCommand: mcpCommands[hostShell],
-          watchCommand: watchCommands[hostShell],
-          mcpCommands,
-          watchCommands,
-        }),
-      );
-    } else if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
-      const tui = new HostTerminalTui({
-        session,
+      const contextUrl = appendUrlPath(shareUrl, "/context.md");
+      const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
+      const discordShareText = formatDiscordShareMessage({
         shareUrl,
-        hostUiUrl: hostStarted.hostUiUrl,
-        onStop: shutdownController.triggerShutdown,
-        copyToClipboard: runtimeOptions.copyToClipboard,
+        contextUrl,
+        goal: session.getHostPreviewStatus().currentGoal,
+        admissionMode,
+        state: session.getState(),
       });
-      stopTui = tui.start();
-    } else {
-      const safeShareUrl = sanitizeTerminalText(shareUrl);
-      const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
-      const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
 
-      console.log(`\npeekfeed sidecar running!`);
-      console.log(`  Guest Share URL : ${safeShareUrl}${transportTracker.getTransportHandle() ? " (online tunnel)" : " (local only)"}`);
-      console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
-      console.log(`  Admission       : ${admissionMode}`);
-      console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
-      console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
-      console.log(`  .env literals   : ${envLiterals.length} values armed`);
-      console.log(`\nPass to ANY agent (simplest):`);
-      console.log(`  ${safeGuestAgentPrompt}`);
-      console.log(`\nOr connect via Read-only MCP:`);
-      for (const cmdLine of formatLabeledShellCommands("bun run src/cli.ts mcp", safeShareUrl)) {
-        console.log(`  ${cmdLine}`);
+      const hostShell = detectHostShell();
+      const mcpCommands = buildShellCommands("bun run src/cli.ts mcp", shareUrl);
+      const watchCommands = buildShellCommands("bun run src/cli.ts watch", shareUrl, "--json");
+
+      if (jsonOutput) {
+        console.log(
+          JSON.stringify({
+            shareUrl,
+            localUrl: hostStarted.localUrl,
+            guestLocalUrl: guestStarted.localUrl,
+            tunnelActive: Boolean(transportTracker.getTransportHandle()),
+            contextUrl,
+            ...(includeHostToken
+              ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
+              : {}),
+            hostControlUrl: `${hostStarted.localUrl}/api/host`,
+            ingestUrl,
+            t3IngestUrl,
+            hostMetaPath:
+              hooks?.hostMetaBaseDir !== undefined ||
+              workspaceFlag !== undefined ||
+              workspaceDir !== resolve(process.cwd())
+                ? publishedHostMetaPath
+                : DEFAULT_HOST_FILE,
+            admissionMode,
+            disclosureLevel: level,
+            freshness: session.getHostPreviewStatus().freshness,
+            expiresAt: session.getStream().expiresAt,
+            envLiteralsArmed: envLiterals.length,
+            discordShareText,
+            guestAgentPrompt,
+            commandShell: hostShell,
+            mcpCommand: mcpCommands[hostShell],
+            watchCommand: watchCommands[hostShell],
+            mcpCommands,
+            watchCommands,
+          }),
+        );
+      } else if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
+        const tui = new HostTerminalTui({
+          session,
+          shareUrl,
+          hostUiUrl: hostStarted.hostUiUrl,
+          onStop: shutdownController.triggerShutdown,
+          copyToClipboard: hooks.copyToClipboard,
+        });
+        stopTui = tui.start();
+      } else {
+        const safeShareUrl = sanitizeTerminalText(shareUrl);
+        const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
+        const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
+
+        console.log(`\npeekfeed sidecar running!`);
+        console.log(`  Guest Share URL : ${safeShareUrl}${transportTracker.getTransportHandle() ? " (online tunnel)" : " (local only)"}`);
+        console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
+        console.log(`  Admission       : ${admissionMode}`);
+        console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
+        console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
+        console.log(`  .env literals   : ${envLiterals.length} values armed`);
+        console.log(`\nPass to ANY agent (simplest):`);
+        console.log(`  ${safeGuestAgentPrompt}`);
+        console.log(`\nOr connect via Read-only MCP:`);
+        for (const cmdLine of formatLabeledShellCommands("bun run src/cli.ts mcp", safeShareUrl)) {
+          console.log(`  ${cmdLine}`);
+        }
       }
     }
   } catch (err) {
     const { rethrow } = await shutdownController.handleStartupError(err);
     if (rethrow) {
       throw err;
+    }
+    return;
+  }
+
+  if (hooks?.onShareReady && readyShareUrl !== undefined) {
+    try {
+      await hooks.onShareReady({ session, shareUrl: readyShareUrl, cleanup: cleanupResources });
+    } finally {
+      try {
+        await cleanupResources();
+      } finally {
+        shutdownController.detachSignals();
+      }
     }
     return;
   }

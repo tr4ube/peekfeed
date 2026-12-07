@@ -9,6 +9,7 @@ export * from "./security/env-masker.ts";
 export * from "./security/scrubber.ts";
 export * from "./security/projection.ts";
 export * from "./adapters/types.ts";
+export * from "./adapters/stat-id.ts";
 export * from "./adapters/jsonl-tailer.ts";
 export * from "./adapters/claude.ts";
 export * from "./adapters/codex.ts";
