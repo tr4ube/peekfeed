@@ -645,6 +645,243 @@ describe("CodexCliAdapter readHistory() -> watch() parser & byte-offset handoff"
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  test("isolates readHistory() -> watch() handoffs across interleaved SessionDescriptor consumers on the same inode", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-handoff-multi-"));
+    const rolloutFile = join(tempDir, "rollout-interleaved.jsonl");
+
+    try {
+      const initialLines = [
+        JSON.stringify({
+          timestamp: "2026-12-07T01:00:00.000Z",
+          type: "session_meta",
+          payload: { cwd: "/ws/shared", git: { branch: "feat/isolated" } },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-07T01:00:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-1",
+            name: "shell",
+            arguments: JSON.stringify({ command: ["bun", "test"], workdir: "/ws/shared/pkg-a" }),
+          },
+        }),
+      ];
+      writeFileSync(rolloutFile, `${initialLines.join("\n")}\n`, "utf8");
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+      const sessionA = CodexCliAdapter.descriptorForFile(rolloutFile);
+      const sessionB = CodexCliAdapter.descriptorForFile(rolloutFile);
+
+      const historyA = await adapter.readHistory(sessionA);
+      expect(historyA).toHaveLength(1);
+      expect(historyA[0]!.id).toBe("codex-2:call");
+
+      // Append records AFTER sessionA.readHistory() and BEFORE sessionB.readHistory().
+      const betweenLines = [
+        JSON.stringify({
+          timestamp: "2026-12-07T01:00:02.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "Arrived between A and B" },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-07T01:00:03.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-2",
+            name: "shell",
+            arguments: JSON.stringify({ command: ["bun", "run", "lint"], workdir: "/ws/shared/pkg-b" }),
+          },
+        }),
+      ];
+      appendFileSync(rolloutFile, `${betweenLines.join("\n")}\n`, "utf8");
+
+      const historyB = await adapter.readHistory(sessionB);
+      expect(historyB).toHaveLength(3);
+      expect(historyB.map((e) => e.id)).toEqual(["codex-2:call", "codex-3:agent", "codex-4:call"]);
+
+      const liveA: RawAgentEvent[] = [];
+      const liveB: RawAgentEvent[] = [];
+      const stopA = await adapter.watch(sessionA, (ev) => liveA.push(ev));
+      const stopB = await adapter.watch(sessionB, (ev) => liveB.push(ev));
+
+      try {
+        await waitFor(() => liveA.length >= 2);
+
+        // Append completions after both watchers are active to verify both kept their own parser state.
+        const completionLines = [
+          JSON.stringify({
+            timestamp: "2026-12-07T01:00:04.000Z",
+            type: "response_item",
+            payload: {
+              type: "function_call_output",
+              call_id: "call-1",
+              output: "pkg-a ok",
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-07T01:00:05.000Z",
+            type: "response_item",
+            payload: {
+              type: "function_call_output",
+              call_id: "call-2",
+              output: "pkg-b ok",
+            },
+          }),
+        ];
+        appendFileSync(rolloutFile, `${completionLines.join("\n")}\n`, "utf8");
+
+        await waitFor(() => liveA.length >= 4 && liveB.length >= 2);
+
+        expect(liveA).toHaveLength(4);
+        expect(liveA[0]).toMatchObject({
+          id: "codex-3:agent",
+          kind: "message",
+          role: "assistant",
+          text: "Arrived between A and B",
+          context: { repoPath: "/ws/shared", branch: "feat/isolated" },
+        });
+        expect(liveA[1]).toMatchObject({
+          id: "codex-4:call",
+          kind: "tool_call",
+          toolName: "shell",
+          context: { repoPath: "/ws/shared/pkg-b", branch: "feat/isolated" },
+        });
+        expect(liveA[2]).toMatchObject({
+          id: "codex-5:out",
+          kind: "tool_call",
+          toolName: "shell",
+          summary: "shell: bun test (completed)",
+          context: { repoPath: "/ws/shared/pkg-a", branch: "feat/isolated" },
+        });
+        expect(liveA[3]).toMatchObject({
+          id: "codex-6:out",
+          kind: "tool_call",
+          toolName: "shell",
+          summary: "shell: bun run lint (completed)",
+          context: { repoPath: "/ws/shared/pkg-b", branch: "feat/isolated" },
+        });
+
+        // Consumer B must NOT duplicate the between-records and must keep its own parser state.
+        expect(liveB).toHaveLength(2);
+        expect(liveB[0]).toMatchObject({
+          id: "codex-5:out",
+          kind: "tool_call",
+          toolName: "shell",
+          summary: "shell: bun test (completed)",
+          context: { repoPath: "/ws/shared/pkg-a", branch: "feat/isolated" },
+        });
+        expect(liveB[1]).toMatchObject({
+          id: "codex-6:out",
+          kind: "tool_call",
+          toolName: "shell",
+          summary: "shell: bun run lint (completed)",
+          context: { repoPath: "/ws/shared/pkg-b", branch: "feat/isolated" },
+        });
+
+        const idsA = [...historyA, ...liveA].map((e) => e.id);
+        const idsB = [...historyB, ...liveB].map((e) => e.id);
+        expect(new Set(idsA).size).toBe(idsA.length);
+        expect(new Set(idsB).size).toBe(idsB.length);
+      } finally {
+        await stopA();
+        await stopB();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("consumes pending handoff on explicit startOffset watch so a later ordinary watch does not replay it", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-handoff-explicit-"));
+    const rolloutFile = join(tempDir, "rollout-explicit-offset.jsonl");
+
+    try {
+      const initialLines = [
+        JSON.stringify({
+          timestamp: "2026-12-07T01:10:00.000Z",
+          type: "session_meta",
+          payload: { cwd: "/ws/explicit", git: { branch: "feat/explicit" } },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-07T01:10:01.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "History message" },
+        }),
+      ];
+      writeFileSync(rolloutFile, `${initialLines.join("\n")}\n`, "utf8");
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+      const sessionA = CodexCliAdapter.descriptorForFile(rolloutFile);
+
+      const history = await adapter.readHistory(sessionA);
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({
+        id: "codex-2:agent",
+        kind: "message",
+        text: "History message",
+      });
+
+      // Append a record that would be replayed if the stale handoff survived an explicit-offset watch.
+      appendFileSync(
+        rolloutFile,
+        `${JSON.stringify({
+          timestamp: "2026-12-07T01:10:02.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "Between history and explicit watch" },
+        })}\n`,
+        "utf8",
+      );
+
+      // Watch with explicit startOffset on sessionA: must bypass AND clear the pending handoff.
+      sessionA.startOffset = 0;
+      const explicitEvents: RawAgentEvent[] = [];
+      const stopExplicit = await adapter.watch(sessionA, (ev) => explicitEvents.push(ev));
+      try {
+        await waitFor(() => explicitEvents.length >= 2);
+        expect(explicitEvents).toHaveLength(2);
+        expect(explicitEvents.map((e) => (e.kind === "message" ? e.text : ""))).toEqual([
+          "History message",
+          "Between history and explicit watch",
+        ]);
+      } finally {
+        await stopExplicit();
+      }
+
+      // Subsequent ordinary watch without startOffset must start fresh at EOF, NOT replay the stale handoff.
+      sessionA.startOffset = undefined;
+      const ordinaryEvents: RawAgentEvent[] = [];
+      const stopOrdinary = await adapter.watch(sessionA, (ev) => ordinaryEvents.push(ev));
+      try {
+        appendFileSync(
+          rolloutFile,
+          `${JSON.stringify({
+            timestamp: "2026-12-07T01:10:03.000Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "Live after ordinary watch" },
+          })}\n`,
+          "utf8",
+        );
+
+        await waitFor(() => ordinaryEvents.length >= 1);
+        expect(ordinaryEvents).toHaveLength(1);
+        expect(ordinaryEvents[0]).toMatchObject({
+          id: "codex-1:agent",
+          kind: "message",
+          role: "assistant",
+          text: "Live after ordinary watch",
+        });
+        expect(ordinaryEvents[0]!.context?.repoPath).toBeUndefined();
+        expect(ordinaryEvents[0]!.context?.branch).toBeUndefined();
+      } finally {
+        await stopOrdinary();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("PathSourceBlocklist .t3/worktrees & dot-segment bypass hardening", () => {

@@ -738,7 +738,7 @@ export class CodexCliAdapter implements PublisherAdapter {
   readonly kind = "codex" as const;
   private readonly sessionsDir?: string;
   private readonly pollIntervalMs: number;
-  private lastHistoryHandoff?: CodexHistoryHandoff;
+  private readonly historyHandoffs = new WeakMap<SessionDescriptor, CodexHistoryHandoff>();
 
   constructor(options: CodexAdapterOptions = {}) {
     this.sessionsDir = options.sessionsDir;
@@ -787,9 +787,7 @@ export class CodexCliAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    if (this.lastHistoryHandoff?.sourceLocation === session.sourceLocation) {
-      this.lastHistoryHandoff = undefined;
-    }
+    this.historyHandoffs.delete(session);
     const fd = openSync(
       session.sourceLocation,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
@@ -865,13 +863,13 @@ export class CodexCliAdapter implements PublisherAdapter {
       }
     }
 
-    this.lastHistoryHandoff = {
+    this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
       dev: st.dev,
       ino: st.ino,
       parser,
-    };
+    });
     return events;
   }
 
@@ -880,17 +878,17 @@ export class CodexCliAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const pendingHandoff = this.historyHandoffs.get(session);
+    this.historyHandoffs.delete(session);
+
     const handoff =
       session.startOffset === undefined &&
-      this.lastHistoryHandoff !== undefined &&
-      this.lastHistoryHandoff.sourceLocation === session.sourceLocation &&
-      (session.pinnedDev === undefined || session.pinnedDev === this.lastHistoryHandoff.dev) &&
-      (session.pinnedIno === undefined || session.pinnedIno === this.lastHistoryHandoff.ino)
-        ? this.lastHistoryHandoff
+      pendingHandoff !== undefined &&
+      pendingHandoff.sourceLocation === session.sourceLocation &&
+      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
+      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
+        ? pendingHandoff
         : undefined;
-    if (handoff) {
-      this.lastHistoryHandoff = undefined;
-    }
 
     const parser = handoff?.parser ?? new CodexSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
