@@ -40,11 +40,10 @@ const SECRET_FIELD_KEY_CORE =
   "(?:[A-Za-z0-9]+[_.-]+)*(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token|authtoken|credential|credentials)";
 const SECRET_FIELD_KEY_EXACT_RE = new RegExp(`^${SECRET_FIELD_KEY_CORE}$`, "i");
 const LINE_SECRET_YAML_OR_KV_RE = new RegExp(
-  `^([ \\t]*)(-[ \\t]+)?(["']?)(${SECRET_FIELD_KEY_CORE})\\3([ \\t]*)([:=])(?!\\/\\/)([ \\t]*)([^\\r\\n]*)$`,
+  `^([ \\t]*)((?:-[ \\t]+)+)?(["']?)(${SECRET_FIELD_KEY_CORE})\\3([ \\t]*)([:=])(?!\\/\\/)([ \\t]*)([^\\r\\n]*)$`,
   "i",
 );
-const YAML_MAPPING_KEY_LINE_RE =
-  /^[ \t]*(?:["']?[A-Za-z0-9_.-]+["']?[ \t]*:(?:[ \t]|$)|-(?:[ \t]|$))/;
+const YAML_MAPPING_KEY_LINE_RE = /^[ \t]*["']?[A-Za-z0-9_.-]+["']?[ \t]*:(?:[ \t]|$)/;
 const YAML_BLOCK_SCALAR_HEADER_RE = /^[|>](?:[+-]\d?|\d[+-]?)?(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 const TRAILING_SECRET_KEY_RE = new RegExp(
   `(?:^|[\\s,{])["']?(?:(?:proxy-)?authorization|(?:set-)?cookie|${SECRET_FIELD_KEY_CORE})["']?[ \\t]*[:=][ \\t]*(?:[|>](?:[+-]\\d?|\\d[+-]?)?(?:[ \\t]+#[^\\r\\n]*)?)?[ \\t]*$`,
@@ -1104,7 +1103,8 @@ function isUnquotedKeyBoundaryBefore(text: string, index: number): boolean {
     ch === "," ||
     ch === ";" ||
     ch === "(" ||
-    ch === "["
+    ch === "[" ||
+    ch === "]"
   );
 }
 
@@ -1119,6 +1119,7 @@ function isQuotedKeyBoundaryBefore(text: string, index: number): boolean {
     ch === ";" ||
     ch === "(" ||
     ch === "[" ||
+    ch === "]" ||
     ch === "=" ||
     ch === ":"
   );
@@ -1197,50 +1198,95 @@ function scanUnquotedScalarEnd(
   return i;
 }
 
-function scanBracketedArrayEnd(
+function scanBalancedContainerEnd(
   text: string,
   openIndex: number,
+  openChar: "{" | "[",
+  closeChar: "}" | "]",
   enclosingQuote: '"' | "'" | null,
-): number {
+): { end: number; closed: boolean } {
   const len = text.length;
   let depth = 0;
   let innerQuote: '"' | "'" | null = null;
+  let innerEscapedQuote: '"' | "'" | null = null;
   let i = openIndex;
+
   while (i < len) {
     const ch = text[i]!;
     if (ch === "\r" || ch === "\n") {
-      return i;
+      return { end: i, closed: false };
     }
-    if (enclosingQuote !== null && innerQuote === null && ch === enclosingQuote) {
-      return i;
+
+    if (enclosingQuote !== null) {
+      if (ch === "\\" && i + 1 < len && text[i + 1] !== "\r" && text[i + 1] !== "\n") {
+        if (innerEscapedQuote !== null) {
+          if (
+            i + 3 < len &&
+            text[i + 1] === "\\" &&
+            text[i + 2] === "\\" &&
+            (text[i + 3] === innerEscapedQuote || text[i + 3] === "\\")
+          ) {
+            i += 4;
+            continue;
+          }
+          if (text[i + 1] === innerEscapedQuote) {
+            innerEscapedQuote = null;
+          }
+          i += 2;
+          continue;
+        }
+        if (innerQuote === null && (text[i + 1] === '"' || text[i + 1] === "'")) {
+          innerEscapedQuote = text[i + 1] as '"' | "'";
+          i += 2;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (ch === enclosingQuote) {
+        return { end: i, closed: false };
+      }
+      if (innerEscapedQuote !== null) {
+        i += 1;
+        continue;
+      }
+    } else if (innerQuote !== null) {
+      if (ch === "\\" && i + 1 < len && text[i + 1] !== "\r" && text[i + 1] !== "\n") {
+        i += 2;
+        continue;
+      }
     }
-    if (ch === "\\" && i + 1 < len && text[i + 1] !== "\r" && text[i + 1] !== "\n") {
-      i += 2;
-      continue;
-    }
+
     if (innerQuote !== null) {
       if (ch === innerQuote) {
+        if (innerQuote === "'" && i + 1 < len && text[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
         innerQuote = null;
       }
       i += 1;
       continue;
     }
+
     if (ch === '"' || ch === "'") {
       innerQuote = ch;
       i += 1;
       continue;
     }
-    if (ch === "[") {
+
+    if (ch === openChar) {
       depth += 1;
-    } else if (ch === "]") {
+    } else if (ch === closeChar) {
       depth -= 1;
       if (depth === 0) {
-        return i + 1;
+        return { end: i + 1, closed: true };
       }
     }
     i += 1;
   }
-  return len;
+
+  return { end: len, closed: false };
 }
 
 function isJsonKeywordLiteral(value: string): boolean {
@@ -1354,13 +1400,8 @@ function redactInlineAndStructuredSecretFields(text: string): string {
     }
 
     const first = text[valStart]!;
-    if (first === "{") {
-      // Container object: leave `{` intact so nested fields are scanned individually.
-      return valStart;
-    }
-
-    if (first === "[") {
-      if (text.startsWith("[REDACTED:", valStart)) {
+    if (first === "{" || first === "[") {
+      if (first === "[" && text.startsWith("[REDACTED:", valStart)) {
         const closeBracket = text.indexOf("]", valStart);
         if (closeBracket !== -1) {
           const token = text.slice(valStart, closeBracket + 1);
@@ -1375,19 +1416,22 @@ function redactInlineAndStructuredSecretFields(text: string): string {
           }
         }
       }
-      let nextNonSpace = valStart + 1;
-      while (nextNonSpace < len && (text[nextNonSpace] === " " || text[nextNonSpace] === "\t")) {
-        nextNonSpace += 1;
+      const closeChar = first === "{" ? "}" : "]";
+      const scanned = scanBalancedContainerEnd(text, valStart, first, closeChar, enclosingQuote);
+      let shouldStopAtContainerEnd = inStructuredObject || !scanned.closed;
+      if (!shouldStopAtContainerEnd) {
+        let afterPos = scanned.end;
+        while (afterPos < len && (text[afterPos] === " " || text[afterPos] === "\t")) {
+          afterPos += 1;
+        }
+        if (afterPos >= len || isStructuredValueTerminator(text[afterPos]!, enclosingQuote)) {
+          shouldStopAtContainerEnd = true;
+        }
       }
-      if (nextNonSpace < len && text[nextNonSpace] === "{") {
-        // Array of objects: scan each element's fields individually.
-        return valStart + 1;
-      }
-      if (inStructuredObject) {
-        const arrEnd = scanBracketedArrayEnd(text, valStart, enclosingQuote);
+      if (shouldStopAtContainerEnd) {
         out += text.slice(chunkStart, valStart) + "[REDACTED:SECRET]";
-        chunkStart = arrEnd;
-        return arrEnd;
+        chunkStart = scanned.end;
+        return scanned.end;
       }
     }
 
@@ -1569,8 +1613,11 @@ function redactLineSecretFields(
     const afterSep = lineMatch[7]!;
     const rawValue = lineMatch[8]!;
     const prefix = `${leadingWs}${listPrefix}${keyQuote}${keyName}${keyQuote}${beforeSep}${sep}${afterSep}`;
-    const itemIndent = measureLeadingIndent(leadingWs);
-    const keyIndent = itemIndent + (listPrefix ? measureInlineWidth(listPrefix) : 0);
+    const leadingIndent = measureLeadingIndent(leadingWs);
+    const lastDashIdx = listPrefix.lastIndexOf("-");
+    const itemIndent =
+      leadingIndent + (lastDashIdx > 0 ? measureInlineWidth(listPrefix.slice(0, lastDashIdx)) : 0);
+    const keyIndent = leadingIndent + (listPrefix ? measureInlineWidth(listPrefix) : 0);
     const blockContinuation: SecretContinuationIndent = { itemIndent, keyIndent, mode: "block" };
     const plainContinuation: SecretContinuationIndent = { itemIndent, keyIndent, mode: "plain" };
     const trimmed = rawValue.trim();
@@ -1581,13 +1628,33 @@ function redactLineSecretFields(
     if (isAlreadyRedactedToken(trimmed)) {
       return { text: line, secretContinuation: null };
     }
-    if (keyQuote && trimmed === "{") {
-      return { text: line, secretContinuation: null };
+    if (trimmed === "{" || trimmed === "[") {
+      return { text: line, secretContinuation: blockContinuation };
     }
-    if (rawValue[0] === "{" && rawValue.includes(":")) {
+    if (rawValue[0] === "{" || rawValue[0] === "[") {
+      const closeChar = rawValue[0] === "{" ? "}" : "]";
+      const scanned = scanBalancedContainerEnd(rawValue, 0, rawValue[0], closeChar, null);
+      if (scanned.closed) {
+        const after = rawValue.slice(scanned.end);
+        if (/^[ \t]*[,}\];]*[ \t]*$/.test(after)) {
+          return {
+            text: `${prefix}[REDACTED:SECRET]${after}`,
+            secretContinuation: null,
+          };
+        }
+        const siblingMatch = /^([ \t]*[,;])([ \t]*["']?[A-Za-z0-9_.-]+["']?[ \t]*[:=].*)$/.exec(
+          after,
+        );
+        if (siblingMatch) {
+          return {
+            text: `${prefix}[REDACTED:SECRET]${siblingMatch[1]!}${redactInlineAndStructuredSecretFields(siblingMatch[2]!)}`,
+            secretContinuation: null,
+          };
+        }
+      }
       return {
-        text: `${prefix}${redactInlineAndStructuredSecretFields(rawValue)}`,
-        secretContinuation: null,
+        text: `${prefix}[REDACTED:SECRET]`,
+        secretContinuation: sep === ":" ? blockContinuation : null,
       };
     }
 

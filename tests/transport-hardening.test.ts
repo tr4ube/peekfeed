@@ -9748,7 +9748,20 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
 
   test("Finding 2a: CommandTunnelAdapter enforces BOTH constructor and call-site expectedLocalPort pins in every conflict direction before spawning", async () => {
     let spawnCount = 0;
+    const signaledPids: Array<[number, NodeJS.Signals | 0]> = [];
     const fake = createControlledFakeChild({ pid: 6201, exitOnTermDelayMs: 0 });
+    const fakeProcessKill = (pid: number, signal: NodeJS.Signals | 0) => {
+      signaledPids.push([pid, signal]);
+      if (signal === "SIGTERM" || signal === "SIGKILL") {
+        fake.emitExit(0, null);
+        return;
+      }
+      if (fake.hasExited()) {
+        const err = new Error("ESRCH") as NodeJS.ErrnoException;
+        err.code = "ESRCH";
+        throw err;
+      }
+    };
     const guardedSpawn = (() => {
       spawnCount += 1;
       queueMicrotask(() => fake.stdout.write("https://dual-pin-cmd.example.test\n"));
@@ -9759,7 +9772,12 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
       commandTemplate: "synthetic-tunnel --port {port}",
       expectedLocalPort: 41001,
       spawnImpl: guardedSpawn,
-      terminateOptions: { isWindows: false, termGraceMs: 50, killWaitMs: 50 },
+      terminateOptions: {
+        isWindows: false,
+        termGraceMs: 50,
+        killWaitMs: 50,
+        processKill: fakeProcessKill,
+      },
     });
 
     // Conflict direction 1: localPort matches constructor pin (A) but violates caller pin (B).
@@ -9789,6 +9807,8 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
     expect(spawnCount).toBe(1);
     expect(handle.publicUrl).toBe("https://dual-pin-cmd.example.test");
     await handle.close();
+    expect(fake.hasExited()).toBe(true);
+    expect(signaledPids).toContainEqual([-6201, "SIGTERM"]);
   });
 
   test("Finding 2b: CloudflareTunnelAdapter enforces BOTH constructor and call-site expectedLocalPort pins in every conflict direction before spawning", async () => {
@@ -10727,9 +10747,11 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
 
     for (const val of testValues) {
       const cmds = buildShellCommands("bun run src/cli.ts mcp", val);
-      // Real POSIX sh execution on Linux.
-      const posixArgs = parseWithRealPosixSh(cmds.posix);
-      expect(posixArgs).toEqual(["mcp", val]);
+      // Real POSIX sh execution on POSIX hosts.
+      if (process.platform !== "win32") {
+        const posixArgs = parseWithRealPosixSh(cmds.posix);
+        expect(posixArgs).toEqual(["mcp", val]);
+      }
       // PowerShell parsing simulation (with `$name` defined in env).
       const psArgs = simulatePowerShellArgv(cmds.powershell, syntheticWinEnv);
       expect(psArgs).toEqual(["bun", "run", "src/cli.ts", "mcp", val]);
@@ -10772,23 +10794,124 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       "powershell -NoProfile -Command \"& bun run src/cli.ts mcp ('https://demo.example.test/?route=' + [char]33 + 'PF_ROUTE' + [char]33)\"",
     );
 
-    // 2. CLI integration test (--json AND non-TUI banner) for plain URL + multi-param percent-encoded URL.
-    const repoRoot = resolve(import.meta.dir, "..");
-    const cliPath = resolve(repoRoot, "src", "cli.ts");
-    const fakeHome = mkdtempSync(join(tmpdir(), "peekfeed-cli-shell-home-"));
-    const fakeWorkspace = mkdtempSync(join(tmpdir(), "peekfeed-cli-shell-ws-"));
-    const cleanEnv: Record<string, string> = {
-      HOME: fakeHome,
-      TMPDIR: tmpdir(),
-      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-    };
+    // 2. CLI integration test (--json AND non-TUI banner) for plain URL + multi-param percent-encoded URL
+    //    using POSIX `--tunnel-cmd` and real `/bin/sh` verification (POSIX-only).
+    if (process.platform !== "win32") {
+      const repoRoot = resolve(import.meta.dir, "..");
+      const cliPath = resolve(repoRoot, "src", "cli.ts");
+      const fakeHome = mkdtempSync(join(tmpdir(), "peekfeed-cli-shell-home-"));
+      const fakeWorkspace = mkdtempSync(join(tmpdir(), "peekfeed-cli-shell-ws-"));
+      const cleanEnv: Record<string, string> = {
+        HOME: fakeHome,
+        TMPDIR: tmpdir(),
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      };
 
-    try {
-      const plainUrl = "https://demo.example.test";
-      const complexUrl = "https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%";
+      try {
+        const plainUrl = "https://demo.example.test";
+        const complexUrl = "https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%";
 
-      for (const tunnelUrl of [plainUrl, complexUrl]) {
-        const proc = realSpawn(
+        for (const tunnelUrl of [plainUrl, complexUrl]) {
+          const proc = realSpawn(
+            process.execPath,
+            [
+              "run",
+              cliPath,
+              "share",
+              "--demo",
+              "--no-tui",
+              "--json",
+              "--auto",
+              "--workspace",
+              fakeWorkspace,
+              "--tunnel-cmd",
+              `printf '%s\\n' ${quotePosixShellArg(tunnelUrl)}; sleep 30`,
+            ],
+            { cwd: fakeWorkspace, env: cleanEnv, stdio: ["ignore", "pipe", "pipe"] },
+          );
+          try {
+            const firstLine = await new Promise<string>((resolveLine, rejectLine) => {
+              let buf = "";
+              let errBuf = "";
+              const timer = setTimeout(
+                () => rejectLine(new Error(`CLI timed out. stdout=${buf} stderr=${errBuf}`)),
+                10_000,
+              );
+              proc.stdout?.on("data", (chunk: Buffer) => {
+                buf += chunk.toString("utf8");
+                const nl = buf.indexOf("\n");
+                if (nl !== -1) {
+                  clearTimeout(timer);
+                  resolveLine(buf.slice(0, nl));
+                }
+              });
+              proc.stderr?.on("data", (chunk: Buffer) => {
+                errBuf += chunk.toString("utf8");
+              });
+              proc.once("exit", (code) => {
+                clearTimeout(timer);
+                rejectLine(new Error(`CLI exited early (${code}). stdout=${buf} stderr=${errBuf}`));
+              });
+            });
+            const payload = JSON.parse(firstLine) as {
+              commandShell: string;
+              mcpCommand: string;
+              watchCommand: string;
+              mcpCommands: { posix: string; powershell: string; cmd: string };
+              watchCommands: { posix: string; powershell: string; cmd: string };
+            };
+            expect(payload.commandShell).toBe(detectHostShell());
+            expect(payload.mcpCommand).toBe(payload.mcpCommands[detectHostShell()]);
+            expect(payload.watchCommand).toBe(payload.watchCommands[detectHostShell()]);
+            if (tunnelUrl === plainUrl) {
+              // Plain URL must NOT be wrapped in single quotes that break cmd.exe.
+              expect(payload.mcpCommand).toBe(`bun run src/cli.ts mcp ${plainUrl}`);
+              expect(payload.watchCommand).toBe(`bun run src/cli.ts watch ${plainUrl} --json`);
+            }
+            expect(parseWithRealPosixSh(payload.mcpCommands.posix)).toEqual(["mcp", tunnelUrl]);
+            expect(simulatePowerShellArgv(payload.mcpCommands.powershell)).toEqual([
+              "bun",
+              "run",
+              "src/cli.ts",
+              "mcp",
+              tunnelUrl,
+            ]);
+            expect(simulateCmdExeSingleCommandArgv(payload.mcpCommands.cmd, syntheticWinEnv)).toEqual([
+              "bun",
+              "run",
+              "src/cli.ts",
+              "mcp",
+              tunnelUrl,
+            ]);
+            expect(parseWithRealPosixSh(payload.watchCommands.posix)).toEqual(["watch", tunnelUrl, "--json"]);
+            expect(simulateCmdExeSingleCommandArgv(payload.watchCommands.cmd, syntheticWinEnv)).toEqual([
+              "bun",
+              "run",
+              "src/cli.ts",
+              "watch",
+              tunnelUrl,
+              "--json",
+            ]);
+          } finally {
+            proc.kill("SIGTERM");
+            await new Promise<void>((r) => {
+              if (proc.exitCode !== null || proc.signalCode !== null) return r();
+              const t = setTimeout(() => {
+                try {
+                  proc.kill("SIGKILL");
+                } catch {}
+                r();
+              }, 2000);
+              proc.once("exit", () => {
+                clearTimeout(t);
+                r();
+              });
+            });
+          }
+        }
+
+        // Non-TUI banner prints unquoted plain URL and clearly labeled shell variants for complex URL.
+        const bannerProc = realSpawn(
           process.execPath,
           [
             "run",
@@ -10796,159 +10919,61 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
             "share",
             "--demo",
             "--no-tui",
-            "--json",
             "--auto",
             "--workspace",
             fakeWorkspace,
             "--tunnel-cmd",
-            `printf '%s\\n' ${quotePosixShellArg(tunnelUrl)}; sleep 30`,
+            `printf '%s\\n' ${quotePosixShellArg(complexUrl)}; sleep 30`,
           ],
           { cwd: fakeWorkspace, env: cleanEnv, stdio: ["ignore", "pipe", "pipe"] },
         );
         try {
-          const firstLine = await new Promise<string>((resolveLine, rejectLine) => {
+          const bannerOut = await new Promise<string>((resolveOut, rejectOut) => {
             let buf = "";
             let errBuf = "";
             const timer = setTimeout(
-              () => rejectLine(new Error(`CLI timed out. stdout=${buf} stderr=${errBuf}`)),
+              () => rejectOut(new Error(`Banner CLI timed out. stdout=${buf} stderr=${errBuf}`)),
               10_000,
             );
-            proc.stdout?.on("data", (chunk: Buffer) => {
+            bannerProc.stdout?.on("data", (chunk: Buffer) => {
               buf += chunk.toString("utf8");
-              const nl = buf.indexOf("\n");
-              if (nl !== -1) {
+              if (buf.includes("Windows cmd.exe")) {
                 clearTimeout(timer);
-                resolveLine(buf.slice(0, nl));
+                resolveOut(buf);
               }
             });
-            proc.stderr?.on("data", (chunk: Buffer) => {
+            bannerProc.stderr?.on("data", (chunk: Buffer) => {
               errBuf += chunk.toString("utf8");
             });
-            proc.once("exit", (code) => {
+            bannerProc.once("exit", (code) => {
               clearTimeout(timer);
-              rejectLine(new Error(`CLI exited early (${code}). stdout=${buf} stderr=${errBuf}`));
+              rejectOut(new Error(`Banner CLI exited early (${code}). stdout=${buf} stderr=${errBuf}`));
             });
           });
-          const payload = JSON.parse(firstLine) as {
-            commandShell: string;
-            mcpCommand: string;
-            watchCommand: string;
-            mcpCommands: { posix: string; powershell: string; cmd: string };
-            watchCommands: { posix: string; powershell: string; cmd: string };
-          };
-          expect(payload.commandShell).toBe(detectHostShell());
-          expect(payload.mcpCommand).toBe(payload.mcpCommands[detectHostShell()]);
-          expect(payload.watchCommand).toBe(payload.watchCommands[detectHostShell()]);
-          if (tunnelUrl === plainUrl) {
-            // Plain URL must NOT be wrapped in single quotes that break cmd.exe.
-            expect(payload.mcpCommand).toBe(`bun run src/cli.ts mcp ${plainUrl}`);
-            expect(payload.watchCommand).toBe(`bun run src/cli.ts watch ${plainUrl} --json`);
-          }
-          expect(parseWithRealPosixSh(payload.mcpCommands.posix)).toEqual(["mcp", tunnelUrl]);
-          expect(simulatePowerShellArgv(payload.mcpCommands.powershell)).toEqual([
-            "bun",
-            "run",
-            "src/cli.ts",
-            "mcp",
-            tunnelUrl,
-          ]);
-          expect(simulateCmdExeSingleCommandArgv(payload.mcpCommands.cmd, syntheticWinEnv)).toEqual([
-            "bun",
-            "run",
-            "src/cli.ts",
-            "mcp",
-            tunnelUrl,
-          ]);
-          expect(parseWithRealPosixSh(payload.watchCommands.posix)).toEqual(["watch", tunnelUrl, "--json"]);
-          expect(simulateCmdExeSingleCommandArgv(payload.watchCommands.cmd, syntheticWinEnv)).toEqual([
-            "bun",
-            "run",
-            "src/cli.ts",
-            "watch",
-            tunnelUrl,
-            "--json",
-          ]);
+          expect(bannerOut).toContain("POSIX / PowerShell : bun run src/cli.ts mcp 'https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%'");
+          expect(bannerOut).toContain(
+            'Windows cmd.exe    : bun run src/cli.ts mcp "https://demo.example.test/share?r=a"^%"2Fb&sig=c&env="^%"PATH"^%',
+          );
         } finally {
-          proc.kill("SIGTERM");
+          bannerProc.kill("SIGTERM");
           await new Promise<void>((r) => {
-            if (proc.exitCode !== null || proc.signalCode !== null) return r();
+            if (bannerProc.exitCode !== null || bannerProc.signalCode !== null) return r();
             const t = setTimeout(() => {
               try {
-                proc.kill("SIGKILL");
+                bannerProc.kill("SIGKILL");
               } catch {}
               r();
             }, 2000);
-            proc.once("exit", () => {
+            bannerProc.once("exit", () => {
               clearTimeout(t);
               r();
             });
           });
         }
-      }
-
-      // Non-TUI banner prints unquoted plain URL and clearly labeled shell variants for complex URL.
-      const bannerProc = realSpawn(
-        process.execPath,
-        [
-          "run",
-          cliPath,
-          "share",
-          "--demo",
-          "--no-tui",
-          "--auto",
-          "--workspace",
-          fakeWorkspace,
-          "--tunnel-cmd",
-          `printf '%s\\n' ${quotePosixShellArg(complexUrl)}; sleep 30`,
-        ],
-        { cwd: fakeWorkspace, env: cleanEnv, stdio: ["ignore", "pipe", "pipe"] },
-      );
-      try {
-        const bannerOut = await new Promise<string>((resolveOut, rejectOut) => {
-          let buf = "";
-          let errBuf = "";
-          const timer = setTimeout(
-            () => rejectOut(new Error(`Banner CLI timed out. stdout=${buf} stderr=${errBuf}`)),
-            10_000,
-          );
-          bannerProc.stdout?.on("data", (chunk: Buffer) => {
-            buf += chunk.toString("utf8");
-            if (buf.includes("Windows cmd.exe")) {
-              clearTimeout(timer);
-              resolveOut(buf);
-            }
-          });
-          bannerProc.stderr?.on("data", (chunk: Buffer) => {
-            errBuf += chunk.toString("utf8");
-          });
-          bannerProc.once("exit", (code) => {
-            clearTimeout(timer);
-            rejectOut(new Error(`Banner CLI exited early (${code}). stdout=${buf} stderr=${errBuf}`));
-          });
-        });
-        expect(bannerOut).toContain("POSIX / PowerShell : bun run src/cli.ts mcp 'https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%'");
-        expect(bannerOut).toContain(
-          'Windows cmd.exe    : bun run src/cli.ts mcp "https://demo.example.test/share?r=a"^%"2Fb&sig=c&env="^%"PATH"^%',
-        );
       } finally {
-        bannerProc.kill("SIGTERM");
-        await new Promise<void>((r) => {
-          if (bannerProc.exitCode !== null || bannerProc.signalCode !== null) return r();
-          const t = setTimeout(() => {
-            try {
-              bannerProc.kill("SIGKILL");
-            } catch {}
-            r();
-          }, 2000);
-          bannerProc.once("exit", () => {
-            clearTimeout(t);
-            r();
-          });
-        });
+        rmSync(fakeHome, { recursive: true, force: true });
+        rmSync(fakeWorkspace, { recursive: true, force: true });
       }
-    } finally {
-      rmSync(fakeHome, { recursive: true, force: true });
-      rmSync(fakeWorkspace, { recursive: true, force: true });
     }
 
     // 3. Guest UI (src/web/ui.ts) shell selector & quoting for plain URLs, multi-param URLs, and Windows detection.
@@ -11104,7 +11129,10 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     complexGuest.setActiveShell("posix");
     complexGuest.setActiveTab("cli");
     complexGuest.updateAgentSheet();
-    expect(parseWithRealPosixSh(complexGuest.getCmdText())).toEqual(["watch", guestUrl, "--json"]);
+    expect(complexGuest.getCmdText()).toBe(`bun run src/cli.ts watch '${guestUrl}' --json`);
+    if (process.platform !== "win32") {
+      expect(parseWithRealPosixSh(complexGuest.getCmdText())).toEqual(["watch", guestUrl, "--json"]);
+    }
 
     // 3c. Guest UI with delayed-expansion `!PF_ROUTE!` and PowerShell `$name` in URL + token.
     const delayedUrl = "https://demo.example.test/share?route=!PF_ROUTE!&user=$name&env=%PATH%";
@@ -11684,185 +11712,188 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
         },
       });
 
-    // Case 1: Fixed 0755 directory mount (both ignored fchmodSync and unsupported EPERM/ENOTSUP/ENOSYS/EINVAL)
-    // must fail cleanly before writing hostToken or publishing host.json.
-    for (const modeChangeBehavior of ["ignored", "EPERM", "ENOTSUP", "ENOSYS", "EINVAL"] as const) {
-      const root = mkdtempSync(join(tmpdir(), `peekfeed-perm-dir-${modeChangeBehavior.toLowerCase()}-`));
-      try {
-        const hostToken = `tok-fixed-dir-${modeChangeBehavior}`;
-        const writtenChunks: string[] = [];
-        const fchmodMock = ((_fd: number, _m: number) => {
-          if (modeChangeBehavior !== "ignored") {
-            throw makeErrno(modeChangeBehavior, `synthetic ${modeChangeBehavior} fchmodSync`);
-          }
-        }) as typeof fchmodSync;
-        const fstatMock = ((fd: number) => {
-          const real = fstatSync(fd);
-          if (real.isDirectory()) {
-            return withFakeMode(real, 0o755);
-          }
-          return real;
-        }) as typeof fstatSync;
-        const writeMock = ((
-          fd: number,
-          buf: NodeJS.ArrayBufferView,
-          offset?: number,
-          length?: number,
-          position?: number | null,
-        ) => {
-          const slice = Buffer.from(buf.buffer, buf.byteOffset + (offset ?? 0), length ?? buf.byteLength);
-          writtenChunks.push(slice.toString("utf8"));
-          return writeSync(fd, buf, offset, length, position);
-        }) as unknown as typeof writeSync;
+    // Cases 1, 2, and 2b verify POSIX mode-bit enforcement (`0755`/`0644`), which is skipped on Windows.
+    if (process.platform !== "win32") {
+      // Case 1: Fixed 0755 directory mount (both ignored fchmodSync and unsupported EPERM/ENOTSUP/ENOSYS/EINVAL)
+      // must fail cleanly before writing hostToken or publishing host.json.
+      for (const modeChangeBehavior of ["ignored", "EPERM", "ENOTSUP", "ENOSYS", "EINVAL"] as const) {
+        const root = mkdtempSync(join(tmpdir(), `peekfeed-perm-dir-${modeChangeBehavior.toLowerCase()}-`));
+        try {
+          const hostToken = `tok-fixed-dir-${modeChangeBehavior}`;
+          const writtenChunks: string[] = [];
+          const fchmodMock = ((_fd: number, _m: number) => {
+            if (modeChangeBehavior !== "ignored") {
+              throw makeErrno(modeChangeBehavior, `synthetic ${modeChangeBehavior} fchmodSync`);
+            }
+          }) as typeof fchmodSync;
+          const fstatMock = ((fd: number) => {
+            const real = fstatSync(fd);
+            if (real.isDirectory()) {
+              return withFakeMode(real, 0o755);
+            }
+            return real;
+          }) as typeof fstatSync;
+          const writeMock = ((
+            fd: number,
+            buf: NodeJS.ArrayBufferView,
+            offset?: number,
+            length?: number,
+            position?: number | null,
+          ) => {
+            const slice = Buffer.from(buf.buffer, buf.byteOffset + (offset ?? 0), length ?? buf.byteLength);
+            writtenChunks.push(slice.toString("utf8"));
+            return writeSync(fd, buf, offset, length, position);
+          }) as unknown as typeof writeSync;
 
-        expect(() =>
-          publishHostMetadata(
-            {
-              localUrl: "http://127.0.0.1:4173",
-              hostToken,
-              ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
-              t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
-              shareUrl: "https://fixed-dir.example.test",
-              startedAt: Date.now(),
-            },
-            root,
-            {
-              fchmodSyncImpl: fchmodMock,
-              fstatSyncImpl: fstatMock,
-              writeSyncImpl: writeMock,
-            },
-          ),
-        ).toThrow(/Refusing to use non-private directory permissions \(mode=0755\)/);
-
-        expect(writtenChunks.join("")).not.toContain(hostToken);
-        expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    }
-
-    // Case 2: Private 0700 directory + fixed 0644 file mount (both ignored fchmodSync and
-    // unsupported EPERM/ENOTSUP/ENOSYS/EINVAL) must fail cleanly BEFORE writing a single byte
-    // of hostToken and without publishing host.json.
-    for (const modeChangeBehavior of ["ignored", "EPERM", "ENOTSUP", "ENOSYS", "EINVAL"] as const) {
-      const root = mkdtempSync(join(tmpdir(), `peekfeed-perm-file-${modeChangeBehavior.toLowerCase()}-`));
-      try {
-        const hostToken = `tok-fixed-file-${modeChangeBehavior}`;
-        const writtenChunks: string[] = [];
-        let hostMetaTempFdOpened = false;
-        const fchmodMock = ((_fd: number, _mode: number) => {
-          if (modeChangeBehavior !== "ignored") {
-            throw makeErrno(modeChangeBehavior, `synthetic ${modeChangeBehavior} fchmodSync`);
-          }
-        }) as typeof fchmodSync;
-        const fstatMock = ((fd: number) => {
-          const real = fstatSync(fd);
-          if (real.isFile()) {
-            // Simulate a mount where lock files or host.json temp files are exposed as 0644.
-            hostMetaTempFdOpened = true;
-            return withFakeMode(real, 0o644);
-          }
-          return real;
-        }) as typeof fstatSync;
-        const writeMock = ((
-          fd: number,
-          buf: NodeJS.ArrayBufferView,
-          offset?: number,
-          length?: number,
-          position?: number | null,
-        ) => {
-          const slice = Buffer.from(buf.buffer, buf.byteOffset + (offset ?? 0), length ?? buf.byteLength);
-          writtenChunks.push(slice.toString("utf8"));
-          return writeSync(fd, buf, offset, length, position);
-        }) as unknown as typeof writeSync;
-
-        expect(() =>
-          publishHostMetadata(
-            {
-              localUrl: "http://127.0.0.1:4173",
-              hostToken,
-              ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
-              t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
-              shareUrl: "https://fixed-file.example.test",
-              startedAt: Date.now(),
-            },
-            root,
-            {
-              fchmodSyncImpl: fchmodMock,
-              fstatSyncImpl: fstatMock,
-              writeSyncImpl: writeMock,
-            },
-          ),
-        ).toThrow(/Refusing to use non-private file permissions \(mode=0644\)/);
-
-        expect(hostMetaTempFdOpened).toBe(true);
-        expect(writtenChunks.join("")).not.toContain(hostToken);
-        expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
-        expect(readdirSync(join(root, ".peekfeed"))).toEqual([]);
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    }
-
-    // Case 2b: Even when lock files are private (0600) so lock acquisition succeeds, if the
-    // temporary host.json file itself has fixed 0644 permissions, publication MUST fail BEFORE
-    // writing hostToken to disk and without renaming host.json into place.
-    {
-      const root = mkdtempSync(join(tmpdir(), "peekfeed-perm-hostfile-only-"));
-      try {
-        const hostToken = "tok-never-written-on-0644-hostjson";
-        const writtenChunks: string[] = [];
-        let insideCriticalSection = false;
-        const fstatMock = ((fd: number) => {
-          const real = fstatSync(fd);
-          if (insideCriticalSection && real.isFile()) {
-            return withFakeMode(real, 0o644);
-          }
-          return real;
-        }) as typeof fstatSync;
-        const fchmodMock = (() => {
-          // Silently ignored by fixed-mode mount.
-        }) as unknown as typeof fchmodSync;
-        const writeMock = ((
-          fd: number,
-          buf: NodeJS.ArrayBufferView,
-          offset?: number,
-          length?: number,
-          position?: number | null,
-        ) => {
-          const slice = Buffer.from(buf.buffer, buf.byteOffset + (offset ?? 0), length ?? buf.byteLength);
-          writtenChunks.push(slice.toString("utf8"));
-          return writeSync(fd, buf, offset, length, position);
-        }) as unknown as typeof writeSync;
-
-        expect(() =>
-          publishHostMetadata(
-            {
-              localUrl: "http://127.0.0.1:4173",
-              hostToken,
-              ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
-              t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
-              shareUrl: "https://fixed-hostfile.example.test",
-              startedAt: Date.now(),
-            },
-            root,
-            {
-              onInCriticalSection: () => {
-                insideCriticalSection = true;
+          expect(() =>
+            publishHostMetadata(
+              {
+                localUrl: "http://127.0.0.1:4173",
+                hostToken,
+                ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+                t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+                shareUrl: "https://fixed-dir.example.test",
+                startedAt: Date.now(),
               },
-              fchmodSyncImpl: fchmodMock,
-              fstatSyncImpl: fstatMock,
-              writeSyncImpl: writeMock,
-            },
-          ),
-        ).toThrow(/Refusing to use non-private file permissions \(mode=0644\)/);
+              root,
+              {
+                fchmodSyncImpl: fchmodMock,
+                fstatSyncImpl: fstatMock,
+                writeSyncImpl: writeMock,
+              },
+            ),
+          ).toThrow(/Refusing to use non-private directory permissions \(mode=0755\)/);
 
-        expect(insideCriticalSection).toBe(true);
-        expect(writtenChunks.join("")).not.toContain(hostToken);
-        expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
-        expect(readdirSync(join(root, ".peekfeed"))).toEqual([]);
-      } finally {
-        rmSync(root, { recursive: true, force: true });
+          expect(writtenChunks.join("")).not.toContain(hostToken);
+          expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+
+      // Case 2: Private 0700 directory + fixed 0644 file mount (both ignored fchmodSync and
+      // unsupported EPERM/ENOTSUP/ENOSYS/EINVAL) must fail cleanly BEFORE writing a single byte
+      // of hostToken and without publishing host.json.
+      for (const modeChangeBehavior of ["ignored", "EPERM", "ENOTSUP", "ENOSYS", "EINVAL"] as const) {
+        const root = mkdtempSync(join(tmpdir(), `peekfeed-perm-file-${modeChangeBehavior.toLowerCase()}-`));
+        try {
+          const hostToken = `tok-fixed-file-${modeChangeBehavior}`;
+          const writtenChunks: string[] = [];
+          let hostMetaTempFdOpened = false;
+          const fchmodMock = ((_fd: number, _mode: number) => {
+            if (modeChangeBehavior !== "ignored") {
+              throw makeErrno(modeChangeBehavior, `synthetic ${modeChangeBehavior} fchmodSync`);
+            }
+          }) as typeof fchmodSync;
+          const fstatMock = ((fd: number) => {
+            const real = fstatSync(fd);
+            if (real.isFile()) {
+              // Simulate a mount where lock files or host.json temp files are exposed as 0644.
+              hostMetaTempFdOpened = true;
+              return withFakeMode(real, 0o644);
+            }
+            return real;
+          }) as typeof fstatSync;
+          const writeMock = ((
+            fd: number,
+            buf: NodeJS.ArrayBufferView,
+            offset?: number,
+            length?: number,
+            position?: number | null,
+          ) => {
+            const slice = Buffer.from(buf.buffer, buf.byteOffset + (offset ?? 0), length ?? buf.byteLength);
+            writtenChunks.push(slice.toString("utf8"));
+            return writeSync(fd, buf, offset, length, position);
+          }) as unknown as typeof writeSync;
+
+          expect(() =>
+            publishHostMetadata(
+              {
+                localUrl: "http://127.0.0.1:4173",
+                hostToken,
+                ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+                t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+                shareUrl: "https://fixed-file.example.test",
+                startedAt: Date.now(),
+              },
+              root,
+              {
+                fchmodSyncImpl: fchmodMock,
+                fstatSyncImpl: fstatMock,
+                writeSyncImpl: writeMock,
+              },
+            ),
+          ).toThrow(/Refusing to use non-private file permissions \(mode=0644\)/);
+
+          expect(hostMetaTempFdOpened).toBe(true);
+          expect(writtenChunks.join("")).not.toContain(hostToken);
+          expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
+          expect(readdirSync(join(root, ".peekfeed"))).toEqual([]);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+
+      // Case 2b: Even when lock files are private (0600) so lock acquisition succeeds, if the
+      // temporary host.json file itself has fixed 0644 permissions, publication MUST fail BEFORE
+      // writing hostToken to disk and without renaming host.json into place.
+      {
+        const root = mkdtempSync(join(tmpdir(), "peekfeed-perm-hostfile-only-"));
+        try {
+          const hostToken = "tok-never-written-on-0644-hostjson";
+          const writtenChunks: string[] = [];
+          let insideCriticalSection = false;
+          const fstatMock = ((fd: number) => {
+            const real = fstatSync(fd);
+            if (insideCriticalSection && real.isFile()) {
+              return withFakeMode(real, 0o644);
+            }
+            return real;
+          }) as typeof fstatSync;
+          const fchmodMock = (() => {
+            // Silently ignored by fixed-mode mount.
+          }) as unknown as typeof fchmodSync;
+          const writeMock = ((
+            fd: number,
+            buf: NodeJS.ArrayBufferView,
+            offset?: number,
+            length?: number,
+            position?: number | null,
+          ) => {
+            const slice = Buffer.from(buf.buffer, buf.byteOffset + (offset ?? 0), length ?? buf.byteLength);
+            writtenChunks.push(slice.toString("utf8"));
+            return writeSync(fd, buf, offset, length, position);
+          }) as unknown as typeof writeSync;
+
+          expect(() =>
+            publishHostMetadata(
+              {
+                localUrl: "http://127.0.0.1:4173",
+                hostToken,
+                ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+                t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+                shareUrl: "https://fixed-hostfile.example.test",
+                startedAt: Date.now(),
+              },
+              root,
+              {
+                onInCriticalSection: () => {
+                  insideCriticalSection = true;
+                },
+                fchmodSyncImpl: fchmodMock,
+                fstatSyncImpl: fstatMock,
+                writeSyncImpl: writeMock,
+              },
+            ),
+          ).toThrow(/Refusing to use non-private file permissions \(mode=0644\)/);
+
+          expect(insideCriticalSection).toBe(true);
+          expect(writtenChunks.join("")).not.toContain(hostToken);
+          expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
+          expect(readdirSync(join(root, ".peekfeed"))).toEqual([]);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
       }
     }
 
@@ -11909,7 +11940,9 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
           },
         );
 
-        expect(fchmodEpermCount).toBeGreaterThanOrEqual(5); // dir fds + initial temp lock + fallback owner.json + temp host.json
+        if (process.platform !== "win32") {
+          expect(fchmodEpermCount).toBeGreaterThanOrEqual(5); // dir fds + initial temp lock + fallback owner.json + temp host.json
+        }
         expect(linkCalls).toBe(1);
         expect(existsSync(cleanup.hostMetaPath)).toBe(true);
         const published = JSON.parse(readFileSync(cleanup.hostMetaPath, "utf8")) as { hostToken: string };
@@ -13980,7 +14013,8 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
       }
 
       // Case 4: Swapping `.peekfeed` with a symlink AFTER directory fchmodSync succeeds (right
-      // before `renameSync(temporaryFile, hostMetaPath)`) is caught by pre-publish identity verification.
+      // before `renameSync(temporaryFile, hostMetaPath)`) is caught by pre-publish identity verification
+      // AND teardown cleanup MUST NOT recursively delete a same-named `host-*` directory or sentinel inside the target.
       {
         const root = mkdtempSync(join(tmpdir(), "peekfeed-dirfd-prereplace-"));
         try {
@@ -13993,6 +14027,7 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
           chmodSync(victimDir, 0o755);
 
           let swappedAfterWrite = false;
+          let replacedHostDirName = "";
           expect(() =>
             publishHostMetadata(sampleMeta, root, {
               writeSyncImpl: ((
@@ -14011,6 +14046,13 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
                 if (!swappedAfterWrite && slice.includes(sampleMeta.hostToken)) {
                   swappedAfterWrite = true;
                   renameSync(dotPeekfeed, movedDir);
+                  replacedHostDirName =
+                    readdirSync(movedDir).find((entry) => entry.startsWith("host-")) ?? "";
+                  expect(replacedHostDirName).not.toBe("");
+                  const victimHostDir = join(victimDir, replacedHostDirName);
+                  mkdirSync(victimHostDir, { mode: 0o755 });
+                  writeFileSync(join(victimHostDir, "sentinel.txt"), "keep-victim-sentinel\n");
+                  writeFileSync(join(victimHostDir, "host.json"), "keep-victim-host-json\n");
                   symlinkSync(victimDir, dotPeekfeed);
                 }
                 return res;
@@ -14021,10 +14063,319 @@ describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnosti
           expect(swappedAfterWrite).toBe(true);
           expect(statSync(victimDir).mode & 0o777).toBe(0o755);
           expect(existsSync(join(victimDir, "host.json"))).toBe(false);
+          expect(readFileSync(join(victimDir, replacedHostDirName, "sentinel.txt"), "utf8")).toBe(
+            "keep-victim-sentinel\n",
+          );
+          expect(readFileSync(join(victimDir, replacedHostDirName, "host.json"), "utf8")).toBe(
+            "keep-victim-host-json\n",
+          );
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+
+      // Case 5: Replacing `.peekfeed` with a brand-new real directory containing a same-named `host-*`
+      // directory and sentinel files after temp metadata write: identity check rejects publication and
+      // teardown cleanup leaves the replacement tree and its sentinel files intact.
+      {
+        const root = mkdtempSync(join(tmpdir(), "peekfeed-dirfd-replace-realdir-"));
+        try {
+          const dotPeekfeed = join(root, ".peekfeed");
+          const movedDir = join(root, "moved-real");
+          mkdirSync(dotPeekfeed, { mode: 0o700 });
+          chmodSync(dotPeekfeed, 0o700);
+
+          let swappedAfterWrite = false;
+          let replacedHostDirName = "";
+          expect(() =>
+            publishHostMetadata(sampleMeta, root, {
+              writeSyncImpl: ((
+                fd: number,
+                buf: NodeJS.ArrayBufferView,
+                offset?: number,
+                length?: number,
+                position?: number | null,
+              ) => {
+                const res = writeSync(fd, buf, offset, length, position);
+                const slice = Buffer.from(
+                  buf.buffer,
+                  buf.byteOffset + (offset ?? 0),
+                  length ?? buf.byteLength,
+                ).toString("utf8");
+                if (!swappedAfterWrite && slice.includes(sampleMeta.hostToken)) {
+                  swappedAfterWrite = true;
+                  renameSync(dotPeekfeed, movedDir);
+                  replacedHostDirName =
+                    readdirSync(movedDir).find((entry) => entry.startsWith("host-")) ?? "";
+                  expect(replacedHostDirName).not.toBe("");
+                  mkdirSync(dotPeekfeed, { mode: 0o700 });
+                  const replacementHostDir = join(dotPeekfeed, replacedHostDirName);
+                  mkdirSync(replacementHostDir, { mode: 0o700 });
+                  writeFileSync(join(replacementHostDir, "sentinel.txt"), "keep-realdir-sentinel\n");
+                  writeFileSync(join(replacementHostDir, "host.json"), "keep-realdir-host-json\n");
+                }
+                return res;
+              }) as unknown as typeof writeSync,
+            }),
+          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+
+          expect(swappedAfterWrite).toBe(true);
+          expect(existsSync(join(dotPeekfeed, "host.json"))).toBe(false);
+          expect(readFileSync(join(dotPeekfeed, replacedHostDirName, "sentinel.txt"), "utf8")).toBe(
+            "keep-realdir-sentinel\n",
+          );
+          expect(readFileSync(join(dotPeekfeed, replacedHostDirName, "host.json"), "utf8")).toBe(
+            "keep-realdir-host-json\n",
+          );
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+
+      // Case 6: Replacing only the `host-*` temporary subdirectory inside an unchanged `.peekfeed`
+      // with another directory containing a sentinel file: identity check rejects publication and
+      // teardown cleanup leaves the replacement subdirectory and sentinel untouched.
+      {
+        const root = mkdtempSync(join(tmpdir(), "peekfeed-dirfd-replace-tempdir-"));
+        try {
+          const dotPeekfeed = join(root, ".peekfeed");
+          const movedTempDir = join(root, "moved-temp-dir");
+          mkdirSync(dotPeekfeed, { mode: 0o700 });
+          chmodSync(dotPeekfeed, 0o700);
+
+          let swappedTemp = false;
+          let replacedHostDirName = "";
+          expect(() =>
+            publishHostMetadata(sampleMeta, root, {
+              writeSyncImpl: ((
+                fd: number,
+                buf: NodeJS.ArrayBufferView,
+                offset?: number,
+                length?: number,
+                position?: number | null,
+              ) => {
+                const res = writeSync(fd, buf, offset, length, position);
+                const slice = Buffer.from(
+                  buf.buffer,
+                  buf.byteOffset + (offset ?? 0),
+                  length ?? buf.byteLength,
+                ).toString("utf8");
+                if (!swappedTemp && slice.includes(sampleMeta.hostToken)) {
+                  swappedTemp = true;
+                  replacedHostDirName =
+                    readdirSync(dotPeekfeed).find((entry) => entry.startsWith("host-")) ?? "";
+                  expect(replacedHostDirName).not.toBe("");
+                  const origTempDir = join(dotPeekfeed, replacedHostDirName);
+                  renameSync(origTempDir, movedTempDir);
+                  mkdirSync(origTempDir, { mode: 0o700 });
+                  writeFileSync(join(origTempDir, "sentinel.txt"), "keep-tempdir-sentinel\n");
+                  writeFileSync(join(origTempDir, "host.json"), "keep-tempdir-host-json\n");
+                }
+                return res;
+              }) as unknown as typeof writeSync,
+            }),
+          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+
+          expect(swappedTemp).toBe(true);
+          expect(existsSync(join(dotPeekfeed, "host.json"))).toBe(false);
+          expect(readFileSync(join(dotPeekfeed, replacedHostDirName, "sentinel.txt"), "utf8")).toBe(
+            "keep-tempdir-sentinel\n",
+          );
+          expect(readFileSync(join(dotPeekfeed, replacedHostDirName, "host.json"), "utf8")).toBe(
+            "keep-tempdir-host-json\n",
+          );
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
       }
     },
   );
+});
+
+describe("Astra PR #26 fourth re-review regression tests (no-space bracket prefix, indented YAML dash continuation, and object/array-valued credentials)", () => {
+  test("Finding 3: TunnelDiagnosticLog redacts multi-word secrets immediately following a bracketed log prefix without space", async () => {
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog.createStreamCollector().push("[ERROR]password=first dummy words\n");
+    expect(exactLog.format()).toBe("[ERROR]password=[REDACTED:SECRET]");
+
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+    collector.push(
+      [
+        "[ERROR]password=first dummy words",
+        "[ERROR]password: second dummy words",
+        "[2026-01-01][WARN]passphrase=third dummy phrase",
+        '[ERROR]"password"="fourth dummy words"',
+        '[ERROR]"api_key": "fifth dummy phrase"',
+        "[INFO]status=visible_nospace_status",
+        "",
+      ].join("\n"),
+    );
+    const formatted = log.format();
+    for (const leaked of [
+      "first",
+      "second",
+      "third",
+      "fourth",
+      "fifth",
+      "dummy",
+      "words",
+      "dummy phrase",
+    ]) {
+      expect(formatted).not.toContain(leaked);
+    }
+    expect(formatted).toContain("[ERROR]password=[REDACTED:SECRET]");
+    expect(formatted).toContain("[ERROR]password: [REDACTED:SECRET]");
+    expect(formatted).toContain("[2026-01-01][WARN]passphrase=[REDACTED:SECRET]");
+    expect(formatted).toContain('[ERROR]"password"="[REDACTED:SECRET]"');
+    expect(formatted).toContain('[ERROR]"api_key": "[REDACTED:SECRET]"');
+    expect(formatted).toContain("[INFO]status=visible_nospace_status");
+  });
+
+  test("Finding 4: TunnelDiagnosticLog keeps masking deeper indented dash lines inside YAML plain scalars while preserving sibling sequence items", () => {
+    // Exact reproduction from Finding 4.
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog
+      .createStreamCollector()
+      .push("password: first\n  - dummy lilac phrase\nstatus: visible_after_dash\n");
+    const exactFormatted = exactLog.format();
+    for (const leaked of ["first", "dummy", "lilac", "phrase"]) {
+      expect(exactFormatted).not.toContain(leaked);
+    }
+    expect(exactFormatted).toContain("password: [REDACTED:SECRET]");
+    expect(exactFormatted).toContain("status: visible_after_dash");
+
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+    collector.push(
+      [
+        // 1. Sequence-item mapping key with deeper indented `- ` plain scalar continuation,
+        //    followed by a sibling mapping key at keyIndent and a real sibling sequence item at itemIndent.
+        "accounts:",
+        "  - password: seqLeadOne",
+        "      - dummy lilac phrase",
+        "      - nested dash continuation two",
+        "    service_host: visible-seq-key-sibling.example.test",
+        "  - label: visible-real-seq-sibling",
+        // 2. Non-first key inside a sequence item with deeper indented `- ` continuation,
+        //    followed by a real sibling sequence item at the enclosing sequence indentation.
+        "profiles:",
+        "  - label: visible-profile-one",
+        "    passphrase: profileLeadTwo",
+        "      - profile lilac phrase",
+        "  - label: visible-profile-two",
+        // 3. Nested sequence `- - password: ...` with deeper `- ` continuation and sibling items at both levels.
+        "- - token: nestedSeqLeadThree",
+        "      - nested seq lilac phrase",
+        "  - label: visible-inner-seq-sibling",
+        "- label: visible-outer-seq-sibling",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    for (const leaked of [
+      "seqLeadOne",
+      "dummy",
+      "lilac",
+      "lilac phrase",
+      "nested dash continuation two",
+      "profileLeadTwo",
+      "profile lilac",
+      "nestedSeqLeadThree",
+      "nested seq lilac",
+    ]) {
+      expect(formatted).not.toContain(leaked);
+    }
+    expect(formatted).toContain("  - password: [REDACTED:SECRET]");
+    expect(formatted).toContain("    service_host: visible-seq-key-sibling.example.test");
+    expect(formatted).toContain("  - label: visible-real-seq-sibling");
+    expect(formatted).toContain("  - label: visible-profile-one");
+    expect(formatted).toContain("    passphrase: [REDACTED:SECRET]");
+    expect(formatted).toContain("  - label: visible-profile-two");
+    expect(formatted).toContain("- - token: [REDACTED:SECRET]");
+    expect(formatted).toContain("  - label: visible-inner-seq-sibling");
+    expect(formatted).toContain("- label: visible-outer-seq-sibling");
+  });
+
+  test("Finding 5: TunnelDiagnosticLog redacts complete object-valued and array-of-objects sensitive fields while preserving non-sensitive siblings", () => {
+    // Exact reproduction from Finding 5.
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog.createStreamCollector().push('{"credentials":{"value":"dummy lilac phrase"}}\n');
+    const exactFormatted = exactLog.format();
+    for (const leaked of ["dummy", "lilac", "phrase", '"value"']) {
+      expect(exactFormatted).not.toContain(leaked);
+    }
+    expect(exactFormatted).toBe('{"credentials":[REDACTED:SECRET]}');
+
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 12000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+    collector.push(
+      [
+        // 1. Object-valued sensitive field with adjacent non-sensitive siblings before and after.
+        '{"service":"visible-before-obj","credentials":{"value":"dummy lilac phrase","nested":{"raw":"deep secret leaf"}},"status":"visible-after-obj"}',
+        // 2. Object-valued sensitive field whose inner string contains a closing brace `}`.
+        '{"credentials":{"value":"brace } lilac phrase"},"status":"visible-after-brace"}',
+        // 3. Array-of-objects sensitive field with adjacent non-sensitive siblings.
+        '{"service":"visible-before-arr","credentials":[{"value":"arr lilac one"},{"kind":"bearer","data":"arr lilac two"}],"status":"visible-after-arr"}',
+        // 4. Escaped JSON string containing object-valued and array-of-objects sensitive fields.
+        '{"msg":"{\\"credentials\\":{\\"value\\":\\"escaped obj lilac\\"},\\"status\\":\\"visible-escaped-obj\\"}"}',
+        '{"msg":"{\\"credentials\\":[{\\"value\\":\\"escaped arr lilac\\"}],\\"status\\":\\"visible-escaped-arr\\"}"}',
+        // 5. Line-oriented KV / YAML flow object and array under a sensitive key.
+        'credentials: {"value":"line kv lilac phrase"}',
+        "{credentials: {value: flow obj lilac phrase}, status: visible_flow_obj_sibling}",
+        // 6. Pretty-printed multi-line JSON object and array under sensitive keys with non-sensitive sibling.
+        "{",
+        '  "credentials": {',
+        '    "value": "multiline obj lilac phrase"',
+        "  },",
+        '  "auth_token": [',
+        "    {",
+        '      "value": "multiline arr lilac phrase"',
+        "    }",
+        "  ],",
+        '  "status": "visible-multiline-sibling"',
+        "}",
+        // 7. Non-sensitive container object still descends normally and preserves non-sensitive siblings.
+        '{"metadata":{"api_key":"nested key secret","region":"visible-region-sibling"}}',
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    for (const leaked of [
+      "dummy",
+      "lilac",
+      "phrase",
+      "deep secret leaf",
+      "brace }",
+      "arr lilac",
+      "escaped obj",
+      "escaped arr",
+      "line kv",
+      "flow obj",
+      "multiline obj",
+      "multiline arr",
+      "nested key secret",
+    ]) {
+      expect(formatted).not.toContain(leaked);
+    }
+
+    expect(formatted).toContain(
+      '{"service":"visible-before-obj","credentials":[REDACTED:SECRET],"status":"visible-after-obj"}',
+    );
+    expect(formatted).toContain('{"credentials":[REDACTED:SECRET],"status":"visible-after-brace"}');
+    expect(formatted).toContain(
+      '{"service":"visible-before-arr","credentials":[REDACTED:SECRET],"status":"visible-after-arr"}',
+    );
+    expect(formatted).toContain('\\"credentials\\":[REDACTED:SECRET]');
+    expect(formatted).toContain('\\"status\\":\\"visible-escaped-obj\\"');
+    expect(formatted).toContain('\\"status\\":\\"visible-escaped-arr\\"');
+    expect(formatted).toContain("credentials: [REDACTED:SECRET]");
+    expect(formatted).toContain("{credentials: [REDACTED:SECRET], status: visible_flow_obj_sibling}");
+    expect(formatted).toContain('  "status": "visible-multiline-sibling"');
+    expect(formatted).toContain(
+      '{"metadata":{"api_key":"[REDACTED:SECRET]","region":"visible-region-sibling"}}',
+    );
+  });
 });

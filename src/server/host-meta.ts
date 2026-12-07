@@ -208,6 +208,75 @@ function ensurePrivateFdMode(
   return stat;
 }
 
+function hasMatchingEntryIdentity(
+  targetPath: string,
+  expected: { dev: number; ino: number },
+  kind: "directory" | "file",
+  fsOps: HostMetaFsOps,
+): boolean {
+  let stat;
+  try {
+    stat = fsOps.lstatSync(targetPath);
+  } catch {
+    return false;
+  }
+  if (stat.isSymbolicLink()) {
+    return false;
+  }
+  if (kind === "directory" ? !stat.isDirectory() : !stat.isFile()) {
+    return false;
+  }
+  return stat.dev === expected.dev && stat.ino === expected.ino;
+}
+
+/**
+ * Safely cleans up a temporary directory created inside a verified parent directory:
+ * refuses to touch anything if either the parent directory or the temporary directory
+ * was replaced or turned into a symlink, unlinks ONLY the known temporary file matching
+ * its verified `(dev, ino)` identity, and removes the directory strictly non-recursively
+ * via `rmdirSync`.
+ */
+function safeCleanupVerifiedTempDir(
+  parentDir: string,
+  expectedParent: { dev: number; ino: number } | undefined,
+  tempDir: string,
+  expectedTempDir: { dev: number; ino: number } | undefined,
+  tempFile: { path: string; dev: number; ino: number } | undefined,
+  fsOps: HostMetaFsOps,
+): void {
+  if (!expectedParent || !expectedTempDir) {
+    return;
+  }
+  if (
+    !hasMatchingEntryIdentity(parentDir, expectedParent, "directory", fsOps) ||
+    !hasMatchingEntryIdentity(tempDir, expectedTempDir, "directory", fsOps)
+  ) {
+    return;
+  }
+  if (tempFile && hasMatchingEntryIdentity(tempFile.path, tempFile, "file", fsOps)) {
+    if (
+      hasMatchingEntryIdentity(parentDir, expectedParent, "directory", fsOps) &&
+      hasMatchingEntryIdentity(tempDir, expectedTempDir, "directory", fsOps)
+    ) {
+      try {
+        unlinkSync(tempFile.path);
+      } catch {
+        // ignore ENOENT or cleanup races
+      }
+    }
+  }
+  if (
+    hasMatchingEntryIdentity(parentDir, expectedParent, "directory", fsOps) &&
+    hasMatchingEntryIdentity(tempDir, expectedTempDir, "directory", fsOps)
+  ) {
+    try {
+      rmdirSync(tempDir);
+    } catch {
+      // ignore ENOENT / ENOTEMPTY / cleanup races
+    }
+  }
+}
+
 /**
  * Verifies that `dirPath` still refers to the same non-symlink directory inode (`dev`/`ino`)
  * that was previously opened and validated.
@@ -420,21 +489,52 @@ function tryAcquireLockFileViaDirRename(
   openFlags: number,
   ctx: LockAcquisitionContext,
 ): AcquiredLock | undefined {
+  let parentDirIdentity: { dev: number; ino: number } | undefined;
+  try {
+    const parentStat = ctx.fsOps.lstatSync(directory);
+    if (!parentStat.isSymbolicLink() && parentStat.isDirectory()) {
+      parentDirIdentity = { dev: parentStat.dev, ino: parentStat.ino };
+    }
+  } catch {
+    // ignore; mkdirSync below will report any failure
+  }
   const tmpDir = resolve(
     directory,
     `.host-lock-dir-tmp-${process.pid}-${randomBytes(12).toString("hex")}`,
   );
   let fd: number | undefined;
   let tmpDirCreated = false;
+  let tmpDirIdentity: { dev: number; ino: number } | undefined;
+  let tmpOwnerIdentity: { path: string; dev: number; ino: number } | undefined;
   try {
     mkdirSync(tmpDir, { mode: 0o700 });
     tmpDirCreated = true;
+    try {
+      const initialDirStat = ctx.fsOps.lstatSync(tmpDir);
+      if (!initialDirStat.isSymbolicLink() && initialDirStat.isDirectory()) {
+        tmpDirIdentity = { dev: initialDirStat.dev, ino: initialDirStat.ino };
+      }
+    } catch {
+      // ignore; ensurePrivateDirectoryMode below will report any failure
+    }
     const ensuredDirStat = ensurePrivateDirectoryMode(tmpDir, ctx.fsOps);
+    tmpDirIdentity = { dev: ensuredDirStat.dev, ino: ensuredDirStat.ino };
 
     const tmpOwnerPath = resolve(tmpDir, LOCK_DIR_OWNER_NAME);
     fd = openSync(tmpOwnerPath, openFlags, 0o600);
+    const initialOwnerStat = ctx.fsOps.fstatSync(fd);
+    tmpOwnerIdentity = {
+      path: tmpOwnerPath,
+      dev: initialOwnerStat.dev,
+      ino: initialOwnerStat.ino,
+    };
     ctx.onBeforeLockPayloadWrite?.();
     const ownerStat = writeAndFinalizeLockFd(fd, tmpOwnerPath, payload, ctx.fsOps);
+    tmpOwnerIdentity = {
+      path: tmpOwnerPath,
+      dev: ownerStat.dev,
+      ino: ownerStat.ino,
+    };
     closeSync(fd);
     fd = undefined;
 
@@ -489,11 +589,14 @@ function tryAcquireLockFileViaDirRename(
       }
     }
     if (tmpDirCreated) {
-      try {
-        rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup races
-      }
+      safeCleanupVerifiedTempDir(
+        directory,
+        parentDirIdentity,
+        tmpDir,
+        tmpDirIdentity,
+        tmpOwnerIdentity,
+        ctx.fsOps,
+      );
     }
   }
 }
@@ -1346,10 +1449,23 @@ export function publishHostMetadata(
     () => {
       const verifiedDirStat = ensureValidDirectory();
       options?.onInCriticalSection?.();
+      assertDirectoryIdentityUnchanged(directory, verifiedDirStat, fsOps);
       const temporaryDirectory = mkdtempSync(resolve(directory, "host-"));
+      let verifiedTempDirStat: { dev: number; ino: number } | undefined;
+      let tempFileIdentity: { path: string; dev: number; ino: number } | undefined;
+      let tempFileRenamed = false;
       let fd: number | undefined;
       try {
-        const verifiedTempDirStat = ensurePrivateDirectoryMode(temporaryDirectory, fsOps);
+        try {
+          const initialTempDirStat = fsOps.lstatSync(temporaryDirectory);
+          if (!initialTempDirStat.isSymbolicLink() && initialTempDirStat.isDirectory()) {
+            verifiedTempDirStat = { dev: initialTempDirStat.dev, ino: initialTempDirStat.ino };
+          }
+        } catch {
+          // ignore; ensurePrivateDirectoryMode below will report any failure
+        }
+        const ensuredTempDirStat = ensurePrivateDirectoryMode(temporaryDirectory, fsOps);
+        verifiedTempDirStat = { dev: ensuredTempDirStat.dev, ino: ensuredTempDirStat.ino };
         const temporaryFile = resolve(temporaryDirectory, "host.json");
         fd = openSync(
           temporaryFile,
@@ -1359,11 +1475,22 @@ export function publishHostMetadata(
             (constants.O_NOFOLLOW ?? 0),
           0o600,
         );
+        const initialFileStat = fsOps.fstatSync(fd);
+        tempFileIdentity = {
+          path: temporaryFile,
+          dev: initialFileStat.dev,
+          ino: initialFileStat.ino,
+        };
         // Verify effective file privacy BEFORE writing a single byte of hostToken to disk.
         ensurePrivateFdMode(fd, temporaryFile, fsOps);
         writeFullBufferToFd(fd, serializedMetadataBuf, temporaryFile, fsOps);
         fsyncSync(fd);
         const finalStat = fsOps.fstatSync(fd);
+        tempFileIdentity = {
+          path: temporaryFile,
+          dev: finalStat.dev,
+          ino: finalStat.ino,
+        };
         assertPrivatePosixMode(finalStat.mode, temporaryFile, "file");
         if (finalStat.size !== serializedMetadataBuf.byteLength) {
           throw new Error(`Incomplete write while publishing host metadata: ${temporaryFile}`);
@@ -1373,6 +1500,7 @@ export function publishHostMetadata(
         assertDirectoryIdentityUnchanged(directory, verifiedDirStat, fsOps);
         assertDirectoryIdentityUnchanged(temporaryDirectory, verifiedTempDirStat, fsOps);
         renameSync(temporaryFile, hostMetaPath);
+        tempFileRenamed = true;
         return finalStat.ino;
       } finally {
         if (fd !== undefined) {
@@ -1382,7 +1510,14 @@ export function publishHostMetadata(
             // ignore close errors during teardown
           }
         }
-        rmSync(temporaryDirectory, { recursive: true, force: true });
+        safeCleanupVerifiedTempDir(
+          directory,
+          verifiedDirStat,
+          temporaryDirectory,
+          verifiedTempDirStat,
+          tempFileRenamed ? undefined : tempFileIdentity,
+          fsOps,
+        );
       }
     },
     options,
