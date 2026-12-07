@@ -168,8 +168,14 @@ function normalizeLiteralCandidate(rawPath: string): string {
   return collapseSingleDotSegments(normalizePathForMatch(rawPath));
 }
 
+const ASCII_SHELL_WHITESPACE_TRIM_RE = /^[ \t\r\n]+|[ \t\r\n]+$/g;
+
+function trimAsciiShellWhitespace(value: string): string {
+  return value.replace(ASCII_SHELL_WHITESPACE_TRIM_RE, "");
+}
+
 function normalizeTrimmedTildeCandidate(rawPath: string): string | null {
-  const trimmed = rawPath.trim();
+  const trimmed = trimAsciiShellWhitespace(rawPath);
   if (!trimmed) {
     return null;
   }
@@ -1249,16 +1255,20 @@ function tryCanonicalizeForBlocklist(
 const COMMAND_TOKEN_DELIMITERS = new Set(['"', "'", "`", "<", ">", "|", ";", "&", "(", ")"]);
 const COMPOSITE_WORD_DELIMITERS = new Set(["`", "<", ">", "|", ";", "&", "(", ")"]);
 
+function isShellWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
 function isHorizontalWhitespace(ch: string): boolean {
   return ch === " " || ch === "\t";
 }
 
 function isCommandDelimiter(ch: string): boolean {
-  return COMMAND_TOKEN_DELIMITERS.has(ch) || /\s/.test(ch);
+  return COMMAND_TOKEN_DELIMITERS.has(ch) || isShellWhitespace(ch);
 }
 
 function isCompositeWordDelimiter(ch: string): boolean {
-  return COMPOSITE_WORD_DELIMITERS.has(ch) || /\s/.test(ch);
+  return COMPOSITE_WORD_DELIMITERS.has(ch) || isShellWhitespace(ch);
 }
 
 interface ShellCommandToken {
@@ -1743,7 +1753,7 @@ export class PathSourceBlocklist {
       return true;
     }
 
-    const trimmed = filePath.trim();
+    const trimmed = trimAsciiShellWhitespace(filePath);
     if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
       const tildeExpanded = `home/${normalizePathForMatch(trimmed).slice(2)}`;
       const resolvedTilde = resolvePathForMatch(tildeExpanded);
@@ -1842,7 +1852,7 @@ export class PathSourceBlocklist {
       }
     };
     const addLocalCandidate = (candidate: string): void => {
-      if (this.platform === "win32" && isWin32UncOrDevicePath(candidate.trim())) {
+      if (this.platform === "win32" && isWin32UncOrDevicePath(trimAsciiShellWhitespace(candidate))) {
         return;
       }
       if (isLocalAbsoluteFsPath(candidate, this.platform)) {
@@ -2005,7 +2015,7 @@ export class PathSourceBlocklist {
     if (typeof text !== "string") {
       return true;
     }
-    if (!text.trim()) {
+    if (!trimAsciiShellWhitespace(text)) {
       return false;
     }
     const checked = new Set<string>();
@@ -2053,7 +2063,7 @@ export class PathSourceBlocklist {
       return false;
     };
 
-    const tokens = text.match(/[^\s"'`<>|;&()]+/g) ?? [];
+    const tokens = text.match(/[^ \t\r\n"'`<>|;&()]+/g) ?? [];
     for (const rawToken of tokens) {
       if (checkCandidate(rawToken)) {
         return true;

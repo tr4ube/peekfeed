@@ -8015,4 +8015,219 @@ describe("Astra security & correctness regression hardening", () => {
       expect(diskBlocklist.containsBlockedPathReference('cat ".en\\\\v"')).toBe(true);
     }
   });
+
+  test("52. POSIX command scanner preserves non-ASCII Unicode whitespace and vertical/form-feed characters in filenames", () => {
+    const mockFsOps = {
+      lstatSync: () => undefined,
+      readlinkSync: () => {
+        throw new Error("unexpected readlinkSync");
+      },
+      realpathSync: (p: string) => {
+        const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+    };
+    const extraDenyPatterns = [
+      "**/review\u00a0notes.txt",
+      "**/\u00a0leading-nbsp.txt",
+      "**/trailing-nbsp.txt\u00a0",
+      "**/\u00a0",
+      "**/\u00a0#hash-after-nbsp.txt",
+      "**/review\u3000notes.txt",
+      "**/\u3000leading-ideo.txt",
+      "**/trailing-ideo.txt\u3000",
+      "**/\u3000",
+      "**/review\u2003notes.txt",
+      "**/\ufeffbom-notes.txt",
+      "**/review\vnotes.txt",
+      "**/review\fnotes.txt",
+      "**/plain-secret.txt",
+    ];
+    const blocklist = new PathSourceBlocklist({
+      platform: "linux",
+      extraDenyPatterns,
+      fsOps: mockFsOps,
+    });
+    const pipeline = new RedactionPipeline({
+      blocklist: {
+        platform: "linux",
+        extraDenyPatterns,
+        fsOps: mockFsOps,
+      },
+    });
+
+    const deniedPaths = [
+      "review\u00a0notes.txt",
+      "\u00a0leading-nbsp.txt",
+      "trailing-nbsp.txt\u00a0",
+      "\u00a0",
+      "\u00a0#hash-after-nbsp.txt",
+      "review\u3000notes.txt",
+      "\u3000leading-ideo.txt",
+      "trailing-ideo.txt\u3000",
+      "\u3000",
+      "review\u2003notes.txt",
+      "\ufeffbom-notes.txt",
+      "review\vnotes.txt",
+      "review\fnotes.txt",
+    ];
+    for (const p of deniedPaths) {
+      expect(blocklist.isBlockedPath(p), `isBlockedPath(${JSON.stringify(p)})`).toBe(true);
+    }
+
+    const blockedCommands = [
+      "cat review\u00a0notes.txt",
+      "cat \u00a0leading-nbsp.txt",
+      "cat trailing-nbsp.txt\u00a0",
+      "cat \u00a0",
+      "\u00a0",
+      "cat \u00a0#hash-after-nbsp.txt",
+      "cat review\u3000notes.txt",
+      "cat \u3000leading-ideo.txt",
+      "cat trailing-ideo.txt\u3000",
+      "cat \u3000",
+      "\u3000",
+      "cat review\u2003notes.txt",
+      "cat \ufeffbom-notes.txt",
+      "cat review\vnotes.txt",
+      "cat review\fnotes.txt",
+      "cat <review\u00a0notes.txt",
+      "INPUT=review\u00a0notes.txt printenv INPUT",
+      "reader --file=review\u00a0notes.txt",
+      "echo $(cat review\u00a0notes.txt)",
+      'cat "review"\u00a0notes.txt',
+      'cat review\u00a0"notes.txt"',
+      "cat review\\\u00a0notes.txt",
+      "cat review\u00a0\\\nnotes.txt",
+      'cat "review\u00a0notes.txt"',
+      "cat 'review\u00a0notes.txt'",
+    ];
+    for (const [idx, cmd] of blockedCommands.entries()) {
+      expect(
+        blocklist.containsBlockedPathReference(cmd),
+        `containsBlockedPathReference(${JSON.stringify(cmd)})`,
+      ).toBe(true);
+      const res = pipeline.project(
+        {
+          id: `posix-unicode-ws-blocked-${idx}`,
+          ts: 7_000 + idx,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Inspect Unicode-whitespace filename",
+          command: cmd,
+        },
+        idx + 1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(res, `pipeline drop for ${JSON.stringify(cmd)}`).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+
+    // Distinct filenames with leading/trailing non-ASCII whitespace must NOT be stripped by `.trim()`
+    // to match an unrelated deny rule (`plain-secret.txt`), and ASCII whitespace still separates words.
+    const benignPaths = [
+      "\u00a0plain-secret.txt",
+      "plain-secret.txt\u00a0",
+      "\u3000plain-secret.txt",
+      "plain-secret.txt\u3000",
+    ];
+    for (const p of benignPaths) {
+      expect(blocklist.isBlockedPath(p), `distinct filename allowed: ${JSON.stringify(p)}`).toBe(false);
+    }
+
+    const benignCommands = [
+      "cat review notes.txt",
+      "cat \u00a0plain-secret.txt",
+      "cat plain-secret.txt\u00a0",
+      "cat \u3000plain-secret.txt",
+      "   \t\r\n  ",
+    ];
+    for (const [idx, cmd] of benignCommands.entries()) {
+      expect(
+        blocklist.containsBlockedPathReference(cmd),
+        `benign command allowed: ${JSON.stringify(cmd)}`,
+      ).toBe(false);
+      const res = pipeline.project(
+        {
+          id: `posix-unicode-ws-ok-${idx}`,
+          ts: 8_000 + idx,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Inspect benign command",
+          command: cmd,
+        },
+        idx + 1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(res.status, `pipeline emit for ${JSON.stringify(cmd)}`).toBe("emitted");
+    }
+
+    // Real on-disk POSIX symlinks using NBSP / ideographic-space filenames pointing to `.env`
+    // must be caught by default blocklist + projection without any extra deny rules.
+    if (process.platform !== "win32") {
+      const ws = createFixtureDir();
+      const envFile = join(ws, ".env");
+      writeFileSync(envFile, "SYNTH_SECRET_TOKEN=dummy_nbsp_value_123\n", "utf8");
+      writeFileSync(join(ws, "benign\u00a0notes.txt"), "safe public notes\n", "utf8");
+      const symlinkNames = [
+        "review\u00a0notes.txt",
+        "\u00a0leading.txt",
+        "trailing.txt\u00a0",
+        "\u00a0",
+        "review\u3000notes.txt",
+      ];
+      for (const name of symlinkNames) {
+        symlinkSync(envFile, join(ws, name));
+      }
+
+      const diskBlocklist = new PathSourceBlocklist({ workspaceRoot: ws });
+      const diskPipeline = new RedactionPipeline({ workspaceRoot: ws });
+
+      for (const [idx, name] of symlinkNames.entries()) {
+        expect(diskBlocklist.isBlockedPath(name, ws), `disk isBlockedPath(${JSON.stringify(name)})`).toBe(true);
+        const cmd = `cat ${name}`;
+        expect(
+          diskBlocklist.containsBlockedPathReference(cmd, ws),
+          `disk containsBlockedPathReference(${JSON.stringify(cmd)})`,
+        ).toBe(true);
+        expect(
+          diskPipeline.project(
+            {
+              id: `disk-nbsp-symlink-${idx}`,
+              ts: 9_000 + idx,
+              kind: "tool_call",
+              toolName: "Bash",
+              summary: "Cat symlinked Unicode-whitespace file",
+              command: cmd,
+            },
+            idx + 1,
+            DEFAULT_DISCLOSURE_CONFIG,
+          ),
+        ).toEqual({
+          status: "dropped",
+          reason: "blocked_path",
+        });
+      }
+
+      // Benign regular NBSP file in the same workspace remains allowed.
+      expect(diskBlocklist.isBlockedPath("benign\u00a0notes.txt", ws)).toBe(false);
+      expect(diskBlocklist.containsBlockedPathReference("cat benign\u00a0notes.txt", ws)).toBe(false);
+      const benignRes = diskPipeline.project(
+        {
+          id: "disk-nbsp-benign",
+          ts: 9_100,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Cat benign NBSP file",
+          command: "cat benign\u00a0notes.txt",
+        },
+        10,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(benignRes.status).toBe("emitted");
+    }
+  });
 });
