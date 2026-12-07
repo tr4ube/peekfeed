@@ -497,11 +497,16 @@ function collectExplicitTargets(event: RawAgentEvent): string[] | null {
   return [];
 }
 
+interface ContextPathEntry {
+  path: string;
+  relativeTo?: string;
+}
+
 /**
  * Session-level context paths, used only for events without explicit file targets.
  * Returns `null` when `context` or any defined `repoPath` / `sourcePath` is malformed (fail closed).
  */
-function collectContextPaths(event: RawAgentEvent): string[] | null {
+function collectContextPaths(event: RawAgentEvent): ContextPathEntry[] | null {
   const rawContext = event.context as unknown;
   if (rawContext === undefined) {
     return [];
@@ -509,18 +514,20 @@ function collectContextPaths(event: RawAgentEvent): string[] | null {
   if (!isRecord(rawContext)) {
     return null;
   }
-  const paths: string[] = [];
+  const paths: ContextPathEntry[] = [];
+  let repoPath: string | undefined;
   if (rawContext.repoPath !== undefined) {
     if (typeof rawContext.repoPath !== "string" || rawContext.repoPath === "") {
       return null;
     }
-    paths.push(rawContext.repoPath);
+    repoPath = rawContext.repoPath;
+    paths.push({ path: repoPath });
   }
   if (rawContext.sourcePath !== undefined) {
     if (typeof rawContext.sourcePath !== "string" || rawContext.sourcePath === "") {
       return null;
     }
-    paths.push(rawContext.sourcePath);
+    paths.push({ path: rawContext.sourcePath, relativeTo: repoPath });
   }
   return paths;
 }
@@ -631,7 +638,9 @@ export function evaluateScope(
     const matched =
       explicitTargets.length > 0
         ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot, workspaceRoot))
-        : contextPaths.some((p) => isPathWithin(p, repoFilter, undefined, workspaceRoot));
+        : contextPaths.some(({ path, relativeTo }) =>
+            isPathWithin(path, repoFilter, relativeTo, workspaceRoot),
+          );
     if (!matched) {
       return { allowed: false, reason: "repo_mismatch" };
     }

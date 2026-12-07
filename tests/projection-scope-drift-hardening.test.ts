@@ -2853,4 +2853,429 @@ describe("Astra security & correctness regression hardening", () => {
       expect(res.event.redactions.count).toBe(0);
     }
   });
+
+  test("12. SharedStreamSession forwards workspaceRoot into previewEvent, ingest, and ingestBatch for relative project filters", () => {
+    if (sep !== "/") {
+      return;
+    }
+    const ws = createFixtureDir();
+    const appDir = join(ws, "app");
+    const siblingDir = join(ws, "other");
+    mkdirSync(appDir, { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+
+    const siblingSecret = join(siblingDir, "secret.txt");
+    const appSafe = join(appDir, "safe.txt");
+    writeFileSync(siblingSecret, "sibling secret\n");
+    writeFileSync(appSafe, "app safe\n");
+    symlinkSync(siblingSecret, join(appDir, "escape.txt"));
+    symlinkSync(siblingDir, join(appDir, "escape-dir"));
+
+    const relScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "app" },
+    };
+
+    const escapeFileEvent: RawAgentEvent = {
+      id: "s-escape-fc",
+      ts: 100,
+      kind: "file_change",
+      filePath: "escape.txt",
+      changeType: "modify",
+      context: { repoPath: "app" },
+    };
+    const escapeDirAttachmentEvent: RawAgentEvent = {
+      id: "s-escape-att",
+      ts: 101,
+      kind: "message",
+      role: "assistant",
+      text: "Attachment via symlinked dir",
+      context: { repoPath: "app" },
+      attachments: [
+        {
+          id: "att-esc",
+          name: "secret.txt",
+          mimeType: "text/plain",
+          kind: "file",
+          sourcePath: "escape-dir/secret.txt",
+        },
+      ],
+    };
+    const safeFileEvent: RawAgentEvent = {
+      id: "s-safe-fc",
+      ts: 102,
+      kind: "file_change",
+      filePath: "safe.txt",
+      changeType: "modify",
+      context: { repoPath: "app" },
+    };
+
+    for (const sessionOpts of [
+      { workspaceRoot: ws },
+      { blocklist: { workspaceRoot: ws } },
+    ]) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        scope: relScope,
+        clock: () => 1_000,
+        ...sessionOpts,
+      });
+
+      // Preview drops symlink escapes into sibling project and emits in-project file.
+      expect(session.previewEvent(escapeFileEvent)).toEqual({
+        status: "dropped",
+        reason: "repo_mismatch",
+      });
+      expect(session.previewEvent(escapeDirAttachmentEvent)).toEqual({
+        status: "dropped",
+        reason: "repo_mismatch",
+      });
+      expect(session.previewEvent(safeFileEvent).status).toBe("emitted");
+      expect(
+        session.previewAllEvents([escapeFileEvent, escapeDirAttachmentEvent, safeFileEvent]).map((e) => e.id),
+      ).toEqual(["s-safe-fc"]);
+
+      // Live ingest drops symlink escapes and emits in-project file.
+      expect(session.ingest(escapeFileEvent)).toEqual({
+        status: "dropped",
+        reason: "repo_mismatch",
+      });
+      expect(session.ingest(escapeDirAttachmentEvent)).toEqual({
+        status: "dropped",
+        reason: "repo_mismatch",
+      });
+      const liveSafe = session.ingest(safeFileEvent);
+      expect(liveSafe.status).toBe("emitted");
+
+      // Batch ingest (including last_n cutoff) excludes symlink escapes before slicing.
+      const batchSession = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        scope: {
+          kind: "project",
+          cutoff: { mode: "last_n", count: 1 },
+          filter: { repoPath: "app" },
+        },
+        clock: () => 1_000,
+        ...sessionOpts,
+      });
+      const batchResults = batchSession.ingestBatch([
+        safeFileEvent,
+        escapeFileEvent,
+        escapeDirAttachmentEvent,
+      ]);
+      expect(batchResults).toHaveLength(1);
+      expect(batchResults[0]!.status).toBe("emitted");
+      if (batchResults[0]!.status === "emitted") {
+        expect(batchResults[0]!.event.id).toBe("s-safe-fc");
+      }
+    }
+  });
+
+  test("13. context fallback anchors relative sourcePath against context.repoPath", () => {
+    const relScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "app" },
+    };
+    const crossRepoRelativeSource: RawAgentEvent = {
+      id: "ctx-rel-other-app",
+      ts: 100,
+      kind: "message",
+      role: "assistant",
+      text: "From other/app/notes.txt",
+      context: {
+        repoPath: "other",
+        sourcePath: "app/notes.txt",
+      },
+    };
+    // Without workspaceRoot: other/app/notes.txt must NOT match filter "app".
+    expect(evaluateScope(crossRepoRelativeSource, relScope)).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+
+    // With workspaceRoot on disk: still excluded even if workspace/app/notes.txt exists.
+    if (sep === "/") {
+      const ws = createFixtureDir();
+      mkdirSync(join(ws, "app"), { recursive: true });
+      mkdirSync(join(ws, "other", "app"), { recursive: true });
+      writeFileSync(join(ws, "app", "notes.txt"), "real app notes\n");
+      writeFileSync(join(ws, "other", "app", "notes.txt"), "other repo notes\n");
+
+      expect(evaluateScope(crossRepoRelativeSource, relScope, { workspaceRoot: ws })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        scope: relScope,
+        workspaceRoot: ws,
+        clock: () => 1_000,
+      });
+      expect(session.ingest(crossRepoRelativeSource)).toEqual({
+        status: "dropped",
+        reason: "repo_mismatch",
+      });
+    }
+
+    // Absolute repoPath + relative sourcePath also anchors against repoPath.
+    const absScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "/ws/app" },
+    };
+    expect(
+      evaluateScope(
+        {
+          id: "ctx-abs-other-app",
+          ts: 101,
+          kind: "message",
+          role: "assistant",
+          text: "From /ws/other/app/notes.txt",
+          context: {
+            repoPath: "/ws/other",
+            sourcePath: "app/notes.txt",
+          },
+        },
+        absScope,
+      ),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    // Legitimate in-scope repoPath + relative sourcePath and sourcePath-only events remain allowed.
+    expect(
+      evaluateScope(
+        {
+          id: "ctx-rel-in-app",
+          ts: 102,
+          kind: "message",
+          role: "assistant",
+          text: "Inside app",
+          context: {
+            repoPath: "app",
+            sourcePath: "notes.txt",
+          },
+        },
+        relScope,
+      ),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateScope(
+        {
+          id: "ctx-source-only",
+          ts: 103,
+          kind: "message",
+          role: "assistant",
+          text: "Source only inside app",
+          context: {
+            sourcePath: "app/notes.txt",
+          },
+        },
+        relScope,
+      ),
+    ).toEqual({ allowed: true });
+  });
+
+  test("14. POSIX double-slash paths (//<tmp>/link-to-env) are treated as local paths, canonicalized, and blocked", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const tmpWs = mkdtempSync(join(realpathSync(tmpdir()), "pf-posix-dbl-"));
+    tempDirs.push(tmpWs);
+
+    const envFile = join(tmpWs, ".env");
+    const safeFile = join(tmpWs, "safe.txt");
+    const subDir = join(tmpWs, "sub");
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(envFile, "SYNTH_SECRET=1\n");
+    writeFileSync(safeFile, "ok\n");
+    symlinkSync(envFile, join(tmpWs, "link-to-env"));
+
+    const dblLink = `/${join(tmpWs, "link-to-env")}`;
+    const dblTraversalLink = `/${join(tmpWs, "sub", "..", "link-to-env")}`;
+    const dblSafe = `/${join(tmpWs, "safe.txt")}`;
+    expect(dblLink.startsWith("//")).toBe(true);
+    expect(dblSafe.startsWith("//")).toBe(true);
+
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: tmpWs });
+    const pipeline = new RedactionPipeline({ workspaceRoot: tmpWs });
+
+    expect(blocklist.isBlockedPath(dblLink)).toBe(true);
+    expect(blocklist.isBlockedPath(`  ${dblLink}  `)).toBe(true);
+    expect(blocklist.isBlockedPath(dblTraversalLink)).toBe(true);
+    expect(blocklist.containsBlockedPathReference(`cat ${dblLink}`)).toBe(true);
+    expect(blocklist.isBlockedPath(dblSafe)).toBe(false);
+
+    expect(
+      pipeline.project(
+        { id: "dbl-fc", ts: 1, kind: "file_change", filePath: dblLink, changeType: "modify" },
+        1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      pipeline.project(
+        { id: "dbl-cmd", ts: 2, kind: "tool_call", toolName: "Bash", summary: "Read", command: `cat ${dblLink}` },
+        2,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      pipeline.project(
+        { id: "dbl-safe", ts: 3, kind: "file_change", filePath: dblSafe, changeType: "modify" },
+        3,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ).status,
+    ).toBe("emitted");
+  });
+
+  test("15. workspace-relative custom deny patterns (private/**) block symlinks resolving inside canonical workspace", () => {
+    if (sep !== "/") {
+      return;
+    }
+    const ws = createFixtureDir();
+    const privateDir = join(ws, "private");
+    const publicDir = join(ws, "public");
+    mkdirSync(privateDir, { recursive: true });
+    mkdirSync(publicDir, { recursive: true });
+
+    const privateSecret = join(privateDir, "secret.txt");
+    const publicOk = join(publicDir, "ok.txt");
+    writeFileSync(privateSecret, "top secret\n");
+    writeFileSync(publicOk, "public ok\n");
+
+    symlinkSync("../private/secret.txt", join(publicDir, "link.txt"));
+    symlinkSync("../private", join(publicDir, "priv-dir"));
+    symlinkSync("./ok.txt", join(publicDir, "ok-link.txt"));
+
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns: ["private/**"],
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns: ["private/**"] },
+    });
+
+    // Relative, absolute, POSIX double-slash, and symlinked-directory paths resolving to private/** are all blocked.
+    expect(blocklist.isBlockedPath("public/link.txt", ws)).toBe(true);
+    expect(blocklist.isBlockedPath(join(ws, "public/link.txt"))).toBe(true);
+    expect(blocklist.isBlockedPath(`/${join(ws, "public/link.txt")}`)).toBe(true);
+    expect(blocklist.isBlockedPath("public/priv-dir/new-file.txt", ws)).toBe(true);
+    expect(blocklist.isBlockedPath(join(ws, "private/secret.txt"))).toBe(true);
+    expect(blocklist.containsBlockedPathReference("cat public/link.txt", ws)).toBe(true);
+
+    // Works with basePath alone even when workspaceRoot is omitted from constructor options.
+    const baseOnlyBlocklist = new PathSourceBlocklist({ extraDenyPatterns: ["private/**"] });
+    expect(baseOnlyBlocklist.isBlockedPath("public/link.txt", ws)).toBe(true);
+    expect(baseOnlyBlocklist.isBlockedPath("public/ok-link.txt", ws)).toBe(false);
+
+    // Benign symlink inside public/ stays allowed.
+    expect(blocklist.isBlockedPath("public/ok-link.txt", ws)).toBe(false);
+    expect(blocklist.isBlockedPath(join(ws, "public/ok-link.txt"))).toBe(false);
+
+    // Pipeline drops file_change/tool_call and strips attachments targeting symlinked private/** files.
+    expect(
+      pipeline.project(
+        { id: "priv-fc", ts: 1, kind: "file_change", filePath: "public/link.txt", changeType: "modify" },
+        1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      pipeline.project(
+        { id: "priv-tc", ts: 2, kind: "tool_call", toolName: "Read", summary: "Read", filePath: join(ws, "public/link.txt") },
+        2,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    const attRes = pipeline.project(
+      {
+        id: "priv-msg",
+        ts: 3,
+        kind: "message",
+        role: "assistant",
+        text: "Shared docs",
+        attachments: [
+          { id: "a1", name: "doc.txt", mimeType: "text/plain", kind: "file", sourcePath: "public/link.txt" },
+          { id: "a2", name: "ok.txt", mimeType: "text/plain", kind: "file", sourcePath: "public/ok-link.txt" },
+        ],
+      },
+      3,
+      DEFAULT_DISCLOSURE_CONFIG,
+    );
+    expect(attRes.status).toBe("emitted");
+    if (attRes.status !== "emitted" || attRes.event.kind !== "chat") {
+      throw new Error("Expected emitted chat event");
+    }
+    expect(attRes.event.payload.attachments?.map((a) => a.name)).toEqual(["ok.txt"]);
+    expect(attRes.event.redactions.categories).toContain("blocked_path");
+  });
+
+  test("16. MIME subtype accepts RFC 6838 lengths up to 127 chars while rejecting >127 chars and still scrubbing secrets", () => {
+    const synthEnv = "SYNTH_LONG_MIME_SECRET_42";
+    const pipeline = new RedactionPipeline({
+      envLiterals: [synthEnv],
+      workspaceRoot: "/work/demo-repo",
+    });
+
+    const ooxmlMain = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+    expect(ooxmlMain.split("/")[1]!.length).toBe(68);
+
+    const benign127Subtype = `vnd.${"a".repeat(123)}`;
+    expect(benign127Subtype.length).toBe(127);
+    const overLimit128Subtype = `vnd.${"a".repeat(124)}`;
+    expect(overLimit128Subtype.length).toBe(128);
+
+    const longSecretSubtype = `vnd.openxmlformats-officedocument.custom.ghp_abcdefghijklmnopqrstuvwxyz123456`;
+    expect(longSecretSubtype.length).toBeGreaterThan(64);
+    expect(longSecretSubtype.length).toBeLessThanOrEqual(127);
+
+    const longEnvSubtype = `vnd.openxmlformats-officedocument.${synthEnv}.document.main+xml`;
+    expect(longEnvSubtype.length).toBeGreaterThan(64);
+    expect(longEnvSubtype.length).toBeLessThanOrEqual(127);
+
+    const projectMime = (mimeType: string) => {
+      const res = pipeline.project(
+        {
+          id: "mime-rfc6838",
+          ts: 100,
+          kind: "message",
+          role: "assistant",
+          text: "Doc",
+          attachments: [{ id: "a1", name: "doc.xml", mimeType, kind: "file" }],
+        },
+        1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(res.status).toBe("emitted");
+      if (res.status !== "emitted" || res.event.kind !== "chat") {
+        throw new Error("Expected emitted chat event");
+      }
+      return res.event;
+    };
+
+    const ooxmlEvent = projectMime(ooxmlMain);
+    expect(ooxmlEvent.payload.attachments![0]!.mimeType).toBe(ooxmlMain);
+    expect(ooxmlEvent.redactions.count).toBe(0);
+
+    const maxValidEvent = projectMime(`application/${benign127Subtype}`);
+    expect(maxValidEvent.payload.attachments![0]!.mimeType).toBe(`application/${benign127Subtype}`);
+    expect(maxValidEvent.redactions.count).toBe(0);
+
+    const overLimitEvent = projectMime(`application/${overLimit128Subtype}`);
+    expect(overLimitEvent.payload.attachments![0]!.mimeType).toBe("application/octet-stream");
+
+    const secretEvent = projectMime(`application/${longSecretSubtype}`);
+    expect(secretEvent.payload.attachments![0]!.mimeType).toBe("application/octet-stream");
+    expect(secretEvent.redactions.categories).toContain("api_key");
+    expect(JSON.stringify(secretEvent).toLowerCase()).not.toContain("ghp_");
+
+    const envEvent = projectMime(`application/${longEnvSubtype}`);
+    expect(envEvent.payload.attachments![0]!.mimeType).toBe("application/octet-stream");
+    expect(envEvent.redactions.categories).toContain("env_literal");
+    expect(JSON.stringify(envEvent)).not.toContain(synthEnv);
+  });
 });

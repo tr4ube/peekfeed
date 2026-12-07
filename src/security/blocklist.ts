@@ -1,7 +1,8 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
+  isWithin,
   joinPreservingSegments,
   normalizePathForMatch,
   resolvePathForMatch,
@@ -186,10 +187,17 @@ function isLocalAbsoluteFsPath(rawPath: string): boolean {
   if (!rawPath || rawPath.includes("\0")) {
     return false;
   }
-  if (sep === "/") {
-    return rawPath.startsWith("/") && !/^\/\/[^/]/.test(rawPath);
+  if (process.platform !== "win32") {
+    return rawPath.startsWith("/");
   }
   return isAbsolute(rawPath);
+}
+
+function normalizeLocalFsPath(rawPath: string): string {
+  if (process.platform !== "win32" && rawPath.startsWith("//")) {
+    return rawPath.replace(/^\/+/, "/");
+  }
+  return rawPath;
 }
 
 function joinLexicalForBlocklist(basePath: string, relPath: string): string {
@@ -205,7 +213,7 @@ function tryCanonicalizeForBlocklist(
     return { canonicalPaths: [], blockedByError: false };
   }
   const missingParts: string[] = [];
-  let ancestor = fsPath;
+  let ancestor = normalizeLocalFsPath(fsPath);
   let sawNotDir = false;
   while (true) {
     try {
@@ -375,12 +383,13 @@ export class PathSourceBlocklist {
     let lexicalCandidate: string | null = null;
     if (!isAbs && hasBase) {
       const anchored = joinLexicalForBlocklist(basePath, filePath);
-      lexicalCandidate = resolvePathForMatch(anchored) ?? anchored;
+      lexicalCandidate = resolvePathForMatch(normalizeLocalFsPath(anchored)) ?? anchored;
       if (this.isBlockedRawPath(lexicalCandidate)) {
         return true;
       }
     } else {
-      const resolved = resolvePathForMatch(filePath);
+      const lexicalInput = normalizeLocalFsPath(filePath);
+      const resolved = resolvePathForMatch(lexicalInput);
       if (resolved && resolved !== filePath) {
         lexicalCandidate = resolved;
         if (this.isBlockedRawPath(resolved)) {
@@ -388,7 +397,7 @@ export class PathSourceBlocklist {
         }
       }
       if (trimmed.length > 0 && trimmed !== filePath) {
-        const resolvedTrimmed = resolvePathForMatch(trimmed);
+        const resolvedTrimmed = resolvePathForMatch(normalizeLocalFsPath(trimmed));
         if (resolvedTrimmed && this.isBlockedRawPath(resolvedTrimmed)) {
           return true;
         }
@@ -397,24 +406,58 @@ export class PathSourceBlocklist {
 
     // (c) Canonical destination on disk (resolving symlinks and existing ancestors).
     const fsTargets: string[] = [];
+    const addFsTarget = (candidate: string): void => {
+      const normalized = normalizeLocalFsPath(candidate);
+      if (!fsTargets.includes(normalized)) {
+        fsTargets.push(normalized);
+      }
+    };
     if (isLocalAbsoluteFsPath(filePath)) {
-      fsTargets.push(filePath);
+      addFsTarget(filePath);
     } else if (!isAbs && hasBase && isLocalAbsoluteFsPath(basePath)) {
-      fsTargets.push(joinPreservingSegments(basePath, filePath));
+      addFsTarget(joinPreservingSegments(basePath, filePath));
     }
     if (trimmed.length > 0 && trimmed !== filePath) {
-      if (isLocalAbsoluteFsPath(trimmed) && !fsTargets.includes(trimmed)) {
-        fsTargets.push(trimmed);
+      if (isLocalAbsoluteFsPath(trimmed)) {
+        addFsTarget(trimmed);
       } else if (!isAbsolutePathSpelling(trimmed) && hasBase && isLocalAbsoluteFsPath(basePath)) {
-        const trimmedAnchored = joinPreservingSegments(basePath, trimmed);
-        if (!fsTargets.includes(trimmedAnchored)) {
-          fsTargets.push(trimmedAnchored);
-        }
+        addFsTarget(joinPreservingSegments(basePath, trimmed));
       }
     }
-    if (lexicalCandidate && isLocalAbsoluteFsPath(lexicalCandidate) && !fsTargets.includes(lexicalCandidate)) {
-      fsTargets.push(lexicalCandidate);
+    if (lexicalCandidate && isLocalAbsoluteFsPath(lexicalCandidate)) {
+      addFsTarget(lexicalCandidate);
     }
+
+    const anchorCandidates: string[] = [];
+    if (this.workspaceRoot && isLocalAbsoluteFsPath(this.workspaceRoot)) {
+      anchorCandidates.push(normalizeLocalFsPath(this.workspaceRoot));
+    }
+    if (hasBase && isLocalAbsoluteFsPath(basePath)) {
+      const normalizedBase = normalizeLocalFsPath(basePath);
+      if (!anchorCandidates.includes(normalizedBase)) {
+        anchorCandidates.push(normalizedBase);
+      }
+    }
+    let canonicalAnchors: string[] | null = null;
+    const getCanonicalAnchors = (): { anchors: string[]; blockedByError: boolean } => {
+      if (canonicalAnchors !== null) {
+        return { anchors: canonicalAnchors, blockedByError: false };
+      }
+      const resolved: string[] = [];
+      for (const anchor of anchorCandidates) {
+        const anchorResult = tryCanonicalizeForBlocklist(anchor, this.fsOps);
+        if (anchorResult.blockedByError) {
+          return { anchors: [], blockedByError: true };
+        }
+        for (const c of anchorResult.canonicalPaths) {
+          if (!resolved.includes(c)) {
+            resolved.push(c);
+          }
+        }
+      }
+      canonicalAnchors = resolved;
+      return { anchors: resolved, blockedByError: false };
+    };
 
     for (const fsTarget of fsTargets) {
       const { canonicalPaths, blockedByError } = tryCanonicalizeForBlocklist(fsTarget, this.fsOps);
@@ -424,6 +467,20 @@ export class PathSourceBlocklist {
       for (const canonical of canonicalPaths) {
         if (this.isBlockedRawPath(canonical)) {
           return true;
+        }
+        if (anchorCandidates.length > 0) {
+          const anchorInfo = getCanonicalAnchors();
+          if (anchorInfo.blockedByError) {
+            return true;
+          }
+          for (const canonicalAnchor of anchorInfo.anchors) {
+            if (isWithin(canonicalAnchor, canonical)) {
+              const rel = relative(canonicalAnchor, canonical);
+              if (rel.length > 0 && this.isBlockedRawPath(rel)) {
+                return true;
+              }
+            }
+          }
         }
       }
     }

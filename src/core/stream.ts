@@ -24,7 +24,12 @@ import {
   type StreamScope,
   type SubagentTrack,
 } from "./model.ts";
-import { evaluateScope, sliceEventsForScope, type ScopeEvaluation } from "./scope.ts";
+import {
+  evaluateScope,
+  sliceEventsForScope,
+  type EvaluateScopeOptions,
+  type ScopeEvaluation,
+} from "./scope.ts";
 import { SubagentTracker, type SubagentRawIdentifiers } from "./subagent.ts";
 import type { BlocklistOptions } from "../security/blocklist.ts";
 import {
@@ -204,6 +209,7 @@ export class SharedStreamSession {
   private readonly stream: SharedStream;
   private readonly clock: () => number;
   private readonly pipeline: RedactionPipeline;
+  private readonly scopeOptions?: EvaluateScopeOptions;
   private readonly admission: AdmissionController;
   private readonly subagents = new SubagentTracker();
   private readonly events: ProjectedStreamEvent[] = [];
@@ -267,6 +273,9 @@ export class SharedStreamSession {
       redactHighEntropy: options.redactHighEntropy,
       workspaceRoot: options.workspaceRoot,
     });
+    const scopeWorkspaceRoot = options.workspaceRoot ?? options.blocklist?.workspaceRoot;
+    this.scopeOptions =
+      scopeWorkspaceRoot !== undefined ? { workspaceRoot: scopeWorkspaceRoot } : undefined;
     this.admission = new AdmissionController(this.clock, admissionMode, {
       maxGuests: options.maxGuests,
       onGuestEvicted: (guest) => {
@@ -567,7 +576,7 @@ export class SharedStreamSession {
     rawEvent: RawAgentEvent,
     overrideDisclosure?: Partial<DisclosureConfig>,
   ): ProjectionResult | { status: "dropped"; reason: NonNullable<ScopeEvaluation["reason"]> } {
-    const scopeResult = evaluateScope(rawEvent, this.stream.scope);
+    const scopeResult = evaluateScope(rawEvent, this.stream.scope, this.scopeOptions);
     if (!scopeResult.allowed) {
       return { status: "dropped", reason: scopeResult.reason! };
     }
@@ -606,7 +615,7 @@ export class SharedStreamSession {
       return { status: "dropped", reason: "invalid_timestamp" };
     }
 
-    const scopeResult = evaluateScope(rawEvent, this.stream.scope);
+    const scopeResult = evaluateScope(rawEvent, this.stream.scope, this.scopeOptions);
     if (!scopeResult.allowed) {
       return { status: "dropped", reason: scopeResult.reason! };
     }
@@ -711,7 +720,7 @@ export class SharedStreamSession {
    * using `scope.cutoff` (`last_n`, `since_event`, `time_window`, `from_now`, `all`) and `scope.filter`.
    */
   ingestBatch(rawEvents: readonly RawAgentEvent[]): IngestResult[] {
-    const selected = sliceEventsForScope(rawEvents, this.stream.scope);
+    const selected = sliceEventsForScope(rawEvents, this.stream.scope, this.scopeOptions);
     return selected.map((ev) => this.ingest(ev));
   }
 
