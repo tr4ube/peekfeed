@@ -486,6 +486,103 @@ interface PendingSubagent {
   preShare?: boolean;
 }
 
+function mergePendingSubagent(existing: PendingSubagent, incoming: PendingSubagent): PendingSubagent {
+  let overflowed =
+    existing.overflowed ||
+    incoming.overflowed ||
+    Boolean(existing.context.observedPathsOverflowed) ||
+    Boolean(incoming.context.observedPathsOverflowed);
+
+  if (
+    existing.explicitDir &&
+    incoming.explicitDir &&
+    existing.context.repoPath !== incoming.context.repoPath
+  ) {
+    overflowed = true;
+  }
+
+  const primaryRepoPath = existing.explicitDir
+    ? existing.context.repoPath ?? incoming.context.repoPath
+    : incoming.explicitDir
+      ? incoming.context.repoPath ?? existing.context.repoPath
+      : existing.context.repoPath ?? incoming.context.repoPath;
+
+  const observedDirs: string[] = [];
+  const addObservedDir = (dir: string | undefined): void => {
+    if (dir === undefined || dir.trim() === "" || observedDirs.includes(dir)) return;
+    if (observedDirs.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+      overflowed = true;
+      return;
+    }
+    observedDirs.push(dir);
+  };
+  for (const dir of existing.observedDirs) addObservedDir(dir);
+  addObservedDir(existing.context.repoPath);
+  for (const dir of incoming.observedDirs) addObservedDir(dir);
+  addObservedDir(incoming.context.repoPath);
+
+  const mergedContext = cloneContext(existing.context);
+  if (primaryRepoPath !== undefined) {
+    mergedContext.repoPath = primaryRepoPath;
+  }
+  if (mergedContext.branch === undefined && incoming.context.branch !== undefined) {
+    mergedContext.branch = incoming.context.branch;
+  } else if (
+    mergedContext.branch !== undefined &&
+    incoming.context.branch !== undefined &&
+    mergedContext.branch !== incoming.context.branch
+  ) {
+    overflowed = true;
+  }
+  if (mergedContext.sourcePath === undefined && incoming.context.sourcePath !== undefined) {
+    mergedContext.sourcePath = incoming.context.sourcePath;
+  }
+
+  const extraCandidates: string[] = [
+    ...observedDirs,
+    ...(incoming.context.extraPaths ?? []),
+  ];
+  if (
+    incoming.context.sourcePath !== undefined &&
+    incoming.context.sourcePath !== mergedContext.sourcePath
+  ) {
+    extraCandidates.push(incoming.context.sourcePath);
+  }
+  appendExtraPaths(mergedContext, extraCandidates);
+  if (mergedContext.observedPathsOverflowed) {
+    overflowed = true;
+  }
+
+  const extraCommands: string[] = [];
+  const addCommand = (cmd: string): void => {
+    if (extraCommands.includes(cmd)) return;
+    if (extraCommands.length >= MAX_OBSERVED_COMMANDS_PER_CALL) {
+      overflowed = true;
+      return;
+    }
+    extraCommands.push(cmd);
+  };
+  for (const cmd of existing.context.extraCommands ?? []) addCommand(cmd);
+  for (const cmd of incoming.context.extraCommands ?? []) addCommand(cmd);
+  if (extraCommands.length > 0) mergedContext.extraCommands = extraCommands;
+  else delete mergedContext.extraCommands;
+
+  if (overflowed) {
+    mergedContext.observedPathsOverflowed = true;
+  }
+
+  const preShare = Boolean(existing.preShare || incoming.preShare);
+  return {
+    title: existing.preShare ? existing.title : incoming.title,
+    parentEventId: existing.parentEventId,
+    context: mergedContext,
+    explicitDir: existing.explicitDir || incoming.explicitDir,
+    observedDirs,
+    overflowed,
+    ...(preShare ? { preShare: true } : {}),
+  };
+}
+
 type MessageSource = "event_msg" | "response_item";
 export const MAX_TRACKED_CALL_IDS = 4096;
 export const MAX_PENDING_CALLS = 4096;
@@ -1001,7 +1098,9 @@ export class CodexSessionParser {
   private setPendingSubagent(
     callId: string,
     subagent: PendingSubagent,
-  ): void {
+  ): PendingSubagent {
+    const existing = this.pendingSubagents.get(callId);
+    const next = existing ? mergePendingSubagent(existing, subagent) : subagent;
     this.pendingSubagents.delete(callId);
     if (this.pendingSubagents.size >= MAX_PENDING_SUBAGENTS) {
       const oldest = this.pendingSubagents.keys().next().value;
@@ -1009,7 +1108,8 @@ export class CodexSessionParser {
         this.pendingSubagents.delete(oldest);
       }
     }
-    this.pendingSubagents.set(callId, subagent);
+    this.pendingSubagents.set(callId, next);
+    return next;
   }
 
   /**
@@ -1179,6 +1279,25 @@ export class CodexSessionParser {
         track.primaryCommand = structuredCommand;
       } else if (!commandsMatch(track.primaryCommand, structuredCommand)) {
         track.commandConflict = true;
+      }
+    }
+
+    const collidingSub = this.pendingSubagents.get(callId);
+    if (collidingSub) {
+      track.overflowed = true;
+      collidingSub.overflowed = true;
+      collidingSub.context.observedPathsOverflowed = true;
+      for (const subDir of collidingSub.observedDirs) {
+        recordObserved(track, track.observedDirs, subDir);
+      }
+      if (collidingSub.context.repoPath !== undefined) {
+        recordObserved(track, track.observedDirs, collidingSub.context.repoPath);
+      }
+      for (const subExtra of collidingSub.context.extraPaths ?? []) {
+        recordObserved(track, track.observedFiles, subExtra);
+      }
+      for (const subCmd of collidingSub.context.extraCommands ?? []) {
+        recordObservedCommand(track, subCmd);
       }
     }
 
@@ -1556,6 +1675,15 @@ export class CodexSessionParser {
 
     let primaryCommand: StructuredCommand | undefined;
     const observedCommands: string[] = [];
+    for (const priorCommand of sub.context.extraCommands ?? []) {
+      if (!observedCommands.includes(priorCommand)) {
+        if (observedCommands.length >= MAX_OBSERVED_COMMANDS_PER_CALL) {
+          overflowed = true;
+        } else {
+          observedCommands.push(priorCommand);
+        }
+      }
+    }
     for (const structuredCommand of endProv.commands) {
       if (!observedCommands.includes(structuredCommand.text)) {
         if (observedCommands.length >= MAX_OBSERVED_COMMANDS_PER_CALL) {
@@ -1906,8 +2034,40 @@ export class CodexSessionParser {
           if (subContext.repoPath !== undefined && !startObservedDirs.includes(subContext.repoPath)) {
             startObservedDirs.push(subContext.repoPath);
           }
+          const collidingCall = this.pendingCalls.get(callId);
+          if (collidingCall) {
+            startOverflowed = true;
+            collidingCall.track.overflowed = true;
+            for (const callDir of collidingCall.track.observedDirs) {
+              if (startObservedDirs.includes(callDir)) continue;
+              if (startObservedDirs.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+                startOverflowed = true;
+              } else {
+                startObservedDirs.push(callDir);
+              }
+            }
+            const callExtras: string[] = [
+              ...collidingCall.track.observedDirs,
+              ...collidingCall.track.observedFiles,
+              ...(collidingCall.context.extraPaths ?? []),
+            ];
+            if (collidingCall.context.repoPath !== undefined) {
+              callExtras.push(collidingCall.context.repoPath);
+            }
+            if (collidingCall.filePath !== undefined) {
+              callExtras.push(collidingCall.filePath);
+            }
+            appendExtraPaths(subContext, callExtras);
+            const callCommands: string[] = [...(subContext.extraCommands ?? [])];
+            for (const cmd of collidingCall.track.observedCommands) {
+              if (!callCommands.includes(cmd) && callCommands.length < MAX_OBSERVED_COMMANDS_PER_CALL) {
+                callCommands.push(cmd);
+              }
+            }
+            if (callCommands.length > 0) subContext.extraCommands = callCommands;
+          }
           if (startOverflowed) subContext.observedPathsOverflowed = true;
-          this.setPendingSubagent(callId, {
+          const storedSub = this.setPendingSubagent(callId, {
             title,
             parentEventId: id,
             context: cloneContext(subContext),
@@ -1915,6 +2075,9 @@ export class CodexSessionParser {
             observedDirs: startObservedDirs,
             overflowed: startOverflowed,
           });
+          if (storedSub.overflowed) {
+            subContext.observedPathsOverflowed = true;
+          }
           return [
             {
               id: `${id}:substart`,

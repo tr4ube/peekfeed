@@ -2404,4 +2404,312 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
       rmSync(rootDir, { recursive: true, force: true });
     }
   });
+
+  test("duplicate pending spawn_agent starts preserve first start observedDirs and fail closed on conflicts", () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-subdup-"));
+    const repoDir = join(rootDir, "repo");
+    const subDir = join(repoDir, "sub");
+    const nestedDir = join(repoDir, "nested");
+    const outsideReport = join(rootDir, "report");
+    const t1 = "2026-12-07T12:00:01.000Z";
+    const t2 = "2026-12-07T12:00:02.000Z";
+    const t3 = "2026-12-07T12:00:03.000Z";
+    const subagentLogsDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeSubagentLogs: true,
+    };
+    const subagentDoneOf = (events: RawAgentEvent[]) =>
+      events.filter((ev) => ev.kind === "subagent_event" && ev.status === "done");
+    const subagentRunningOf = (events: RawAgentEvent[]) =>
+      events.filter((ev) => ev.kind === "subagent_event" && ev.status === "running");
+
+    try {
+      mkdirSync(subDir, { recursive: true });
+      mkdirSync(nestedDir, { recursive: true });
+      writeFileSync(join(repoDir, "report"), "in-workspace report", "utf8");
+      writeFileSync(outsideReport, "SYNTHETIC_OUTSIDE_REPORT", "utf8");
+
+      const assertNoLeakToGuests = (events: RawAgentEvent[], secret: string) => {
+        for (const disclosure of [DEFAULT_DISCLOSURE_CONFIG, subagentLogsDisclosure]) {
+          const session = new SharedStreamSession({
+            publisher: { kind: "codex", sessionId: "subagent-dup-call-id-test" },
+            scope: scope(repoDir),
+            disclosure,
+            workspaceRoot: repoDir,
+          });
+          session.ingestBatch(events);
+          expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain(secret);
+          const guest = session.knock({ displayName: "guest-dup" });
+          session.approveGuest(guest.guestId);
+          const guestEvents = session.getRecentEventsForGuest(guest.guestId);
+          expect(JSON.stringify(guestEvents)).not.toContain(secret);
+        }
+      };
+
+      // 1. Exact duplicate pending call_id provenance drop regression:
+      // First spawn_agent start names both <root>/repo/sub and <root>/repo;
+      // second spawn_agent start with the same call_id "sub-dup" names only <root>/repo/sub;
+      // completion names touchedFiles: ["../report"] -> must still resolve against <root>/repo -> <root>/report and block.
+      const dupSecret = "SYNTHETIC_SUBAGENT_DUP_START_SECRET";
+      const dupEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report",
+              workdir: subDir,
+              dir: repoDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report retry",
+              workdir: subDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup",
+            touchedFiles: ["../report"],
+            output: dupSecret,
+          },
+        },
+      );
+      const dupDone = subagentDoneOf(dupEvents)[0]!;
+      expect(dupDone.context?.extraPaths).toContain(repoDir);
+      expect(dupDone.context?.extraPaths).toContain(`${repoDir}/../report`);
+      const dupDrift = verifyEventWorkspaceContainment(dupDone, repoDir);
+      expect(dupDrift.allowed).toBe(false);
+      if (!dupDrift.allowed) {
+        expect(dupDrift.reason).toBe("workspace_drift");
+        expect(resolve(dupDrift.offendingPath)).toBe(outsideReport);
+      }
+      expect(evaluateScope(dupDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakToGuests(dupEvents, dupSecret);
+
+      // 2. First start names a file outside the workspace; second start omits path -> completion still blocks.
+      const fileSecret = "SYNTHETIC_SUBAGENT_DUP_FILE_SECRET";
+      const fileEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-file",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Read file",
+              workdir: subDir,
+              path: outsideReport,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-file",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Read file retry",
+              workdir: subDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup-file",
+            output: fileSecret,
+          },
+        },
+      );
+      const fileDone = subagentDoneOf(fileEvents)[0]!;
+      expect(fileDone.context?.extraPaths).toContain(outsideReport);
+      expect(verifyEventWorkspaceContainment(fileDone, repoDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: outsideReport,
+      });
+      assertNoLeakToGuests(fileEvents, fileSecret);
+
+      // 3. Conflicting explicit primary directories on duplicate pending call_id fail closed on both start and completion.
+      const conflictSecret = "SYNTHETIC_SUBAGENT_DUP_CONFLICT_SECRET";
+      const conflictEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-conflict",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Check sub",
+              workdir: subDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-conflict",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Check nested",
+              workdir: nestedDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup-conflict",
+            output: conflictSecret,
+          },
+        },
+      );
+      const conflictStarts = subagentRunningOf(conflictEvents);
+      expect(conflictStarts).toHaveLength(2);
+      expect(conflictStarts[1]!.context?.observedPathsOverflowed).toBe(true);
+      const conflictDone = subagentDoneOf(conflictEvents)[0]!;
+      expect(conflictDone.context?.observedPathsOverflowed).toBe(true);
+      expect(conflictDone.context?.extraPaths).toContain(nestedDir);
+      expect(verifyEventWorkspaceContainment(conflictDone, repoDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(conflictDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakToGuests(conflictEvents, conflictSecret);
+
+      // 4. Cross-map pending call_id collision (shell tool call then spawn_agent with same call_id) fails closed.
+      const crossSecret = "SYNTHETIC_SUBAGENT_CROSS_COLLISION_SECRET";
+      const crossEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "sub-dup-cross",
+            arguments: JSON.stringify({ cmd: "cat ../report", workdir: repoDir }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-cross",
+            arguments: JSON.stringify({ role: "Reviewer", task: "Check sub", workdir: subDir }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup-cross",
+            touchedFiles: ["../report"],
+            output: crossSecret,
+          },
+        },
+      );
+      const crossDone = subagentDoneOf(crossEvents)[0]!;
+      expect(crossDone.context?.observedPathsOverflowed).toBe(true);
+      expect(crossDone.context?.extraPaths).toContain(repoDir);
+      expect(verifyEventWorkspaceContainment(crossDone, repoDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      assertNoLeakToGuests(crossEvents, crossSecret);
+
+      // 5. Positive control: duplicate spawn_agent starts whose merged observedDirs all stay inside <repo>.
+      const okEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-ok",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report",
+              workdir: subDir,
+              dir: nestedDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-ok",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report retry",
+              workdir: subDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-dup-ok",
+            touchedFiles: ["../report"],
+            output: "Report verified cleanly",
+          },
+        },
+      );
+      const okDone = subagentDoneOf(okEvents)[0]!;
+      expect(okDone.context?.extraPaths).toContain(`${nestedDir}/../report`);
+      expect(verifyEventWorkspaceContainment(okDone, repoDir)).toEqual({ allowed: true });
+      expect(evaluateScope(okDone, scope(repoDir))).toEqual({ allowed: true });
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
 });
