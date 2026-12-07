@@ -57,13 +57,70 @@ export function verifyEventWorkspaceContainment(
   event: RawAgentEvent,
   canonicalWorkspaceRoot: string,
 ): DriftCheckResult {
-  if (event.context?.observedPathsOverflowed) {
-    // The retained observed-path list is incomplete, so containment cannot be proven.
-    return { allowed: false, reason: "workspace_drift", offendingPath: OVERFLOW_OFFENDING_PATH };
+  const rawContext: unknown = event.context;
+  if (rawContext !== undefined) {
+    if (rawContext === null || typeof rawContext !== "object" || Array.isArray(rawContext)) {
+      return {
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: formatMalformedPath(rawContext),
+      };
+    }
+    if ((rawContext as Record<string, unknown>).observedPathsOverflowed) {
+      // The retained observed-path list is incomplete, so containment cannot be proven.
+      return { allowed: false, reason: "workspace_drift", offendingPath: OVERFLOW_OFFENDING_PATH };
+    }
   }
-  let paths = [event.context?.repoPath, event.context?.sourcePath, ...(event.context?.extraPaths ?? [])];
+
+  const paths: unknown[] = [event.context?.repoPath, event.context?.sourcePath];
+
+  const rawExtraPaths: unknown = event.context?.extraPaths;
+  if (rawExtraPaths !== undefined) {
+    if (!Array.isArray(rawExtraPaths)) {
+      return {
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: formatMalformedPath(rawExtraPaths),
+      };
+    }
+    for (let i = 0; i < rawExtraPaths.length; i += 1) {
+      const entry: unknown = rawExtraPaths[i];
+      if (typeof entry !== "string" || entry.length === 0) {
+        return {
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: formatMalformedPath(entry),
+        };
+      }
+      paths.push(entry);
+    }
+  }
+
   if (event.kind === "file_change" || event.kind === "tool_call") paths.push(event.filePath);
-  if (event.kind === "subagent_event" && event.touchedFiles) paths = paths.concat(event.touchedFiles);
+
+  if (event.kind === "subagent_event") {
+    const rawTouchedFiles: unknown = event.touchedFiles;
+    if (rawTouchedFiles !== undefined) {
+      if (!Array.isArray(rawTouchedFiles)) {
+        return {
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: formatMalformedPath(rawTouchedFiles),
+        };
+      }
+      for (let i = 0; i < rawTouchedFiles.length; i += 1) {
+        const entry: unknown = rawTouchedFiles[i];
+        if (typeof entry !== "string" || entry.length === 0) {
+          return {
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: formatMalformedPath(entry),
+          };
+        }
+        paths.push(entry);
+      }
+    }
+  }
 
   for (const path of paths) {
     if (path === undefined) continue;

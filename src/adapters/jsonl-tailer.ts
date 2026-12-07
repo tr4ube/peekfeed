@@ -179,11 +179,18 @@ export interface JsonlLineMeta {
   endOffset: number;
 }
 
+export const DEFAULT_TAIL_CHUNK_BYTES = 64 * 1024;
+export const DEFAULT_MAX_LIVE_LINE_BYTES = 16 * 1024 * 1024;
+
 export interface JsonlTailerOptions {
   /** Start reading from byte 0 ("start") or current EOF ("end"). Defaults to "end". */
   startFrom?: "start" | "end";
   /** Fallback poll interval in ms in case fs.watch misses rapid appends. Defaults to 300ms. */
   pollIntervalMs?: number;
+  /** Chunk size in bytes for live incremental reads (default: 64 KiB). */
+  chunkSize?: number;
+  /** Maximum retained/decoded bytes for a single live line before cleanly discarding it (default: 16 MiB). */
+  maxLineBytes?: number;
   /** Expected device ID for strict open-fd pinning. */
   pinnedDev?: number;
   /** Expected inode for strict open-fd pinning. */
@@ -221,6 +228,8 @@ export interface JsonlTailerOptions {
 export class JsonlFileTailer {
   private readonly filePath: string;
   private readonly pollIntervalMs: number;
+  private readonly chunkSize: number;
+  private readonly maxLineBytes: number;
   private readonly startFrom: "start" | "end";
   private readonly explicitStartOffset?: number;
   private readonly failOnShrink: boolean;
@@ -239,6 +248,7 @@ export class JsonlFileTailer {
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
   private pendingLineStartOffset?: number;
+  private discardingOversizedLine = false;
   private fd?: number;
   private pinnedDev?: number;
   private pinnedIno?: number;
@@ -249,6 +259,16 @@ export class JsonlFileTailer {
   constructor(filePath: string, options: JsonlTailerOptions = {}) {
     this.filePath = filePath;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    const rawChunkSize = options.chunkSize ?? DEFAULT_TAIL_CHUNK_BYTES;
+    this.chunkSize =
+      Number.isFinite(rawChunkSize) && rawChunkSize >= 1
+        ? Math.floor(rawChunkSize)
+        : DEFAULT_TAIL_CHUNK_BYTES;
+    const rawMaxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_LIVE_LINE_BYTES;
+    this.maxLineBytes =
+      Number.isFinite(rawMaxLineBytes) && rawMaxLineBytes >= 1
+        ? Math.floor(rawMaxLineBytes)
+        : DEFAULT_MAX_LIVE_LINE_BYTES;
     this.startFrom = options.startFrom ?? "end";
     this.explicitStartOffset = options.startOffset;
     const initialMinObserved =
@@ -259,15 +279,23 @@ export class JsonlFileTailer {
       options.startOffset !== undefined && Number.isFinite(options.startOffset)
         ? Math.max(0, options.startOffset)
         : 0;
+    let initialPendingLen = 0;
     if (options.initialPendingBytes && options.initialPendingBytes.length > 0) {
       if (options.initialPendingBytes.includes(0x0a)) {
         throw new RangeError("initialPendingBytes must not contain newline bytes");
       }
-      const seed = Buffer.from(options.initialPendingBytes);
-      this.pendingChunks.push(seed);
-      this.pendingBytes = seed.length;
+      initialPendingLen = options.initialPendingBytes.length;
+      if (initialPendingLen > this.maxLineBytes) {
+        // Seeded partial line already exceeds the live line cap: discard without retaining it
+        // and skip incoming bytes until the terminating newline arrives.
+        this.discardingOversizedLine = true;
+      } else {
+        const seed = Buffer.from(options.initialPendingBytes);
+        this.pendingChunks.push(seed);
+        this.pendingBytes = seed.length;
+      }
     }
-    this.minObservedSize = Math.max(initialMinObserved, initialStart, this.pendingBytes);
+    this.minObservedSize = Math.max(initialMinObserved, initialStart, initialPendingLen);
     this.failOnShrink = options.failOnShrink ?? true;
     this.pinnedDev = options.pinnedDev;
     this.pinnedIno = options.pinnedIno;
@@ -438,6 +466,7 @@ export class JsonlFileTailer {
           this.pendingChunks = [];
           this.pendingBytes = 0;
           this.pendingLineStartOffset = undefined;
+          this.discardingOversizedLine = false;
         }
         this.minObservedSize = Math.max(this.minObservedSize, fdStat.size);
         if (pathStat.size < Math.max(this.offset, this.minObservedSize)) {
@@ -450,96 +479,130 @@ export class JsonlFileTailer {
           this.pendingChunks = [];
           this.pendingBytes = 0;
           this.pendingLineStartOffset = undefined;
+          this.discardingOversizedLine = false;
           return;
         }
         this.minObservedSize = Math.max(this.minObservedSize, pathStat.size);
-        if (fdStat.size === this.offset) {
+        const targetSize = fdStat.size;
+        if (targetSize <= this.offset) {
           return;
         }
 
-        const readStartOffset = this.offset;
-        const bytesToRead = fdStat.size - readStartOffset;
-        const buffer = Buffer.alloc(bytesToRead);
-        const bytesRead = this.readFn(this.fd!, buffer, 0, bytesToRead, readStartOffset);
-        if (bytesRead < bytesToRead && this.failOnShrink) {
-          const postReadStat = this.fstatFn(this.fd!);
-          if (!postReadStat.isFile() || postReadStat.nlink === 0) {
-            failLost("Source file was unlinked during live tailing");
-            return;
-          }
-          if (postReadStat.ino !== this.pinnedIno || postReadStat.dev !== this.pinnedDev) {
-            failLost("Source file descriptor identity mismatch during live tailing");
-            return;
-          }
-          if (postReadStat.size < Math.max(this.offset, this.minObservedSize)) {
-            failLost("Source file shrunk or rotated during live tailing");
-            return;
-          }
-          this.minObservedSize = Math.max(this.minObservedSize, postReadStat.size);
-        }
-        if (bytesRead <= 0) {
-          return;
-        }
-        this.offset = readStartOffset + bytesRead;
-        this.minObservedSize = Math.max(this.minObservedSize, this.offset);
-
-        const incoming = buffer.subarray(0, bytesRead);
-        const lines: Array<{ text: string; startOffset: number; endOffset: number }> = [];
-        let cursor = 0;
-        let nlIdx = incoming.indexOf(0x0a, cursor);
-        while (nlIdx !== -1) {
-          let lineBuf: Buffer;
-          let lineStartOffset: number;
-          if (this.pendingChunks.length > 0) {
-            lineStartOffset = this.pendingLineStartOffset ?? readStartOffset;
-            const segment = incoming.subarray(cursor, nlIdx);
-            if (segment.length > 0) {
-              this.pendingChunks.push(segment);
-              this.pendingBytes += segment.length;
+        const readBuf = Buffer.allocUnsafe(Math.min(this.chunkSize, targetSize - this.offset));
+        while (!this.stopped && this.fd !== undefined && this.offset < targetSize) {
+          const readStartOffset = this.offset;
+          const toRead = Math.min(readBuf.length, targetSize - readStartOffset);
+          const bytesRead = this.readFn(this.fd, readBuf, 0, toRead, readStartOffset);
+          if (bytesRead < toRead && this.failOnShrink) {
+            const postReadStat = this.fstatFn(this.fd);
+            if (!postReadStat.isFile() || postReadStat.nlink === 0) {
+              failLost("Source file was unlinked during live tailing");
+              return;
             }
-            lineBuf =
-              this.pendingChunks.length === 1
-                ? this.pendingChunks[0]!
-                : Buffer.concat(this.pendingChunks, this.pendingBytes);
-            this.pendingChunks = [];
-            this.pendingBytes = 0;
-            this.pendingLineStartOffset = undefined;
-          } else {
-            lineStartOffset = readStartOffset + cursor;
-            lineBuf = incoming.subarray(cursor, nlIdx);
+            if (postReadStat.ino !== this.pinnedIno || postReadStat.dev !== this.pinnedDev) {
+              failLost("Source file descriptor identity mismatch during live tailing");
+              return;
+            }
+            if (postReadStat.size < Math.max(this.offset, this.minObservedSize)) {
+              failLost("Source file shrunk or rotated during live tailing");
+              return;
+            }
+            this.minObservedSize = Math.max(this.minObservedSize, postReadStat.size);
           }
-
-          let lineEnd = lineBuf.length;
-          if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
-            lineEnd -= 1;
-          }
-          lines.push({
-            text: lineBuf.subarray(0, lineEnd).toString("utf8"),
-            startOffset: lineStartOffset,
-            endOffset: readStartOffset + nlIdx + 1,
-          });
-
-          cursor = nlIdx + 1;
-          nlIdx = incoming.indexOf(0x0a, cursor);
-        }
-
-        if (cursor < incoming.length) {
-          if (this.pendingChunks.length === 0) {
-            this.pendingLineStartOffset = readStartOffset + cursor;
-          }
-          const tail = Buffer.from(incoming.subarray(cursor));
-          this.pendingChunks.push(tail);
-          this.pendingBytes += tail.length;
-        }
-
-        for (const entry of lines) {
-          if (this.stopped) {
+          if (bytesRead <= 0) {
             break;
           }
-          const trimmed = entry.text.trim();
-          if (trimmed) {
-            onLine(trimmed, { startOffset: entry.startOffset, endOffset: entry.endOffset });
+
+          const incoming = readBuf.subarray(0, bytesRead);
+          let cursor = 0;
+          let nlIdx = incoming.indexOf(0x0a, cursor);
+          while (!this.stopped && nlIdx !== -1) {
+            const segmentLen = nlIdx - cursor;
+            const lineEndOffset = readStartOffset + nlIdx + 1;
+
+            if (this.discardingOversizedLine) {
+              this.discardingOversizedLine = false;
+              this.offset = lineEndOffset;
+              this.minObservedSize = Math.max(this.minObservedSize, this.offset);
+              cursor = nlIdx + 1;
+              nlIdx = incoming.indexOf(0x0a, cursor);
+              continue;
+            }
+
+            if (this.pendingBytes + segmentLen > this.maxLineBytes) {
+              this.pendingChunks = [];
+              this.pendingBytes = 0;
+              this.pendingLineStartOffset = undefined;
+              this.offset = lineEndOffset;
+              this.minObservedSize = Math.max(this.minObservedSize, this.offset);
+              cursor = nlIdx + 1;
+              nlIdx = incoming.indexOf(0x0a, cursor);
+              continue;
+            }
+
+            let lineBuf: Buffer;
+            let lineStartOffset: number;
+            if (this.pendingChunks.length > 0) {
+              lineStartOffset = this.pendingLineStartOffset ?? readStartOffset;
+              const segment = incoming.subarray(cursor, nlIdx);
+              if (segment.length > 0) {
+                this.pendingChunks.push(segment);
+                this.pendingBytes += segment.length;
+              }
+              lineBuf =
+                this.pendingChunks.length === 1
+                  ? this.pendingChunks[0]!
+                  : Buffer.concat(this.pendingChunks, this.pendingBytes);
+              this.pendingChunks = [];
+              this.pendingBytes = 0;
+              this.pendingLineStartOffset = undefined;
+            } else {
+              lineStartOffset = readStartOffset + cursor;
+              lineBuf = incoming.subarray(cursor, nlIdx);
+            }
+
+            let lineEnd = lineBuf.length;
+            if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+              lineEnd -= 1;
+            }
+            const trimmed = lineBuf.subarray(0, lineEnd).toString("utf8").trim();
+            this.offset = lineEndOffset;
+            this.minObservedSize = Math.max(this.minObservedSize, this.offset);
+            if (trimmed) {
+              onLine(trimmed, { startOffset: lineStartOffset, endOffset: lineEndOffset });
+              if (this.stopped) {
+                return;
+              }
+            }
+
+            cursor = nlIdx + 1;
+            nlIdx = incoming.indexOf(0x0a, cursor);
           }
+
+          if (this.stopped) {
+            return;
+          }
+
+          if (cursor < incoming.length && !this.discardingOversizedLine) {
+            const tailLen = incoming.length - cursor;
+            if (this.pendingBytes + tailLen > this.maxLineBytes) {
+              this.pendingChunks = [];
+              this.pendingBytes = 0;
+              this.pendingLineStartOffset = undefined;
+              this.discardingOversizedLine = true;
+            } else {
+              if (this.pendingChunks.length === 0) {
+                this.pendingLineStartOffset = readStartOffset + cursor;
+              }
+              // Copy out of reused readBuf before the next chunk overwrites it.
+              const tail = Buffer.from(incoming.subarray(cursor));
+              this.pendingChunks.push(tail);
+              this.pendingBytes += tail.length;
+            }
+          }
+
+          this.offset = readStartOffset + bytesRead;
+          this.minObservedSize = Math.max(this.minObservedSize, this.offset);
         }
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -578,6 +641,7 @@ export class JsonlFileTailer {
     this.pendingChunks = [];
     this.pendingBytes = 0;
     this.pendingLineStartOffset = undefined;
+    this.discardingOversizedLine = false;
     if (this.watcher) {
       this.watcher.close();
       this.watcher = undefined;

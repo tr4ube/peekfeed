@@ -3,8 +3,10 @@ import {
   appendFileSync,
   closeSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
+  readSync,
   rmSync,
   truncateSync,
   writeFileSync,
@@ -457,6 +459,189 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
       expect(errors).toHaveLength(0);
     } finally {
       stop();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("reads large bursts in bounded chunks and halts immediately when callback calls stop()", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-jsonl-chunked-stop-"));
+    const filePath = join(tempDir, "burst-stop.jsonl");
+    const chunkSize = 8 * 1024;
+    const recordCount = 4000;
+    const lines: string[] = [];
+    for (let i = 0; i < recordCount; i += 1) {
+      lines.push(JSON.stringify({ seq: i, padding: "x".repeat(120) }));
+    }
+    const payload = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+    expect(payload.length).toBeGreaterThan(chunkSize * 40);
+    writeFileSync(filePath, payload);
+
+    const readLengths: number[] = [];
+    const received: Array<{ line: string; startOffset: number; endOffset: number }> = [];
+    const errors: Error[] = [];
+    const tailer = new JsonlFileTailer(filePath, {
+      startFrom: "start",
+      pollIntervalMs: 10,
+      chunkSize,
+      readSync: (fd, buf, off, len, pos) => {
+        readLengths.push(len);
+        expect(buf.length).toBeLessThanOrEqual(chunkSize);
+        return readSync(fd, buf, off, len, pos);
+      },
+    });
+
+    const stop = tailer.start(
+      (line, meta) => {
+        received.push({ line, startOffset: meta.startOffset, endOffset: meta.endOffset });
+        // Stop on the very first record in the burst (tailer.stop() works synchronously during initial drain)
+        tailer.stop();
+      },
+      (err) => errors.push(err),
+    );
+
+    try {
+      expect(errors).toHaveLength(0);
+      expect(received).toHaveLength(1);
+      expect(received[0]!.line).toBe(lines[0]);
+      expect(received[0]!.startOffset).toBe(0);
+      expect(received[0]!.endOffset).toBe(Buffer.byteLength(`${lines[0]}\n`, "utf8"));
+      // Must have issued only a single bounded chunk read (<= chunkSize), never reading/allocating the full burst
+      expect(readLengths).toHaveLength(1);
+      expect(readLengths[0]!).toBeLessThanOrEqual(chunkSize);
+      expect(tailer.byteOffset).toBe(received[0]!.endOffset);
+      expect(tailer.pendingByteLength).toBe(0);
+    } finally {
+      stop();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("bounds memory for oversized unterminated lines across chunks, polls, and seeded initialPendingBytes", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-jsonl-max-line-"));
+    const filePath = join(tempDir, "oversized.jsonl");
+    writeFileSync(filePath, "");
+
+    const maxLineBytes = 256;
+    const chunkSize = 128;
+    const received: Array<{ line: string; startOffset: number; endOffset: number }> = [];
+    const errors: Error[] = [];
+    const tailer = new JsonlFileTailer(filePath, {
+      startFrom: "start",
+      pollIntervalMs: 10,
+      chunkSize,
+      maxLineBytes,
+    });
+    const stop = tailer.start(
+      (line, meta) => received.push({ line, startOffset: meta.startOffset, endOffset: meta.endOffset }),
+      (err) => errors.push(err),
+    );
+
+    try {
+      // Poll 1: unterminated partial line within limit (200 bytes <= 256)
+      const part1 = Buffer.alloc(200, 0x61); // "aaa..."
+      appendFileSync(filePath, part1);
+      await waitForOffset(tailer, 200);
+      expect(tailer.pendingByteLength).toBe(200);
+      expect(received).toHaveLength(0);
+
+      // Poll 2: crosses maxLineBytes without a newline (200 + 200 = 400 > 256) -> discarded immediately
+      const part2 = Buffer.alloc(200, 0x62);
+      appendFileSync(filePath, part2);
+      await waitForOffset(tailer, 400);
+      expect(tailer.pendingByteLength).toBe(0);
+      expect(received).toHaveLength(0);
+
+      // Poll 3: multi-chunk unterminated growth (2048 more bytes) stays at 0 retained pending bytes
+      const part3 = Buffer.alloc(2048, 0x63);
+      appendFileSync(filePath, part3);
+      await waitForOffset(tailer, 2448);
+      expect(tailer.pendingByteLength).toBe(0);
+      expect(received).toHaveLength(0);
+
+      // Poll 4: terminates the oversized line and immediately appends a valid line
+      const validAfter = JSON.stringify({ id: "after-oversized", ok: true });
+      const part4 = Buffer.from(`tail-end\n${validAfter}\n`, "utf8");
+      const expectedValidStart = 2448 + Buffer.byteLength("tail-end\n", "utf8");
+      const expectedValidEnd = expectedValidStart + Buffer.byteLength(`${validAfter}\n`, "utf8");
+      appendFileSync(filePath, part4);
+
+      const deadline = Date.now() + 2000;
+      while (received.length < 1 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(received).toHaveLength(1);
+      expect(received[0]!.line).toBe(validAfter);
+      expect(received[0]!.startOffset).toBe(expectedValidStart);
+      expect(received[0]!.endOffset).toBe(expectedValidEnd);
+      expect(tailer.pendingByteLength).toBe(0);
+      expect(errors).toHaveLength(0);
+    } finally {
+      stop();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+
+    // Seeded initialPendingBytes + live continuation exceeding maxLineBytes is also bounded & discarded
+    const seededPath = join(tempDir, "seeded-oversized.jsonl");
+    mkdirSync(tempDir, { recursive: true });
+    const seedPrefix = Buffer.alloc(200, 0x73); // 200 bytes <= 256
+    writeFileSync(seededPath, seedPrefix);
+    const st1 = lstatSync(seededPath);
+    const seededReceived: string[] = [];
+    const seededTailer = new JsonlFileTailer(seededPath, {
+      pinnedDev: st1.dev,
+      pinnedIno: st1.ino,
+      startOffset: seedPrefix.length,
+      minObservedSize: seedPrefix.length,
+      initialPendingBytes: seedPrefix,
+      chunkSize,
+      maxLineBytes,
+      pollIntervalMs: 10,
+    });
+    expect(seededTailer.pendingByteLength).toBe(200);
+    const stopSeeded = seededTailer.start((line) => seededReceived.push(line));
+    try {
+      const nextValid = JSON.stringify({ id: "after-seeded-oversized", ok: true });
+      // 100 more bytes pushes seeded 200-byte partial line to 300 > 256, then valid line follows
+      appendFileSync(seededPath, Buffer.concat([Buffer.alloc(100, 0x74), Buffer.from(`\n${nextValid}\n`, "utf8")]));
+      const deadline = Date.now() + 2000;
+      while (seededReceived.length < 1 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(seededReceived).toEqual([nextValid]);
+      expect(seededTailer.pendingByteLength).toBe(0);
+    } finally {
+      stopSeeded();
+    }
+
+    // Seeded initialPendingBytes already exceeding maxLineBytes is discarded immediately at construction
+    const alreadyOverPath = join(tempDir, "already-oversized-seed.jsonl");
+    const overSeed = Buffer.alloc(400, 0x7a); // 400 > 256
+    writeFileSync(alreadyOverPath, overSeed);
+    const st2 = lstatSync(alreadyOverPath);
+    const overReceived: string[] = [];
+    const overTailer = new JsonlFileTailer(alreadyOverPath, {
+      pinnedDev: st2.dev,
+      pinnedIno: st2.ino,
+      startOffset: overSeed.length,
+      minObservedSize: overSeed.length,
+      initialPendingBytes: overSeed,
+      chunkSize,
+      maxLineBytes,
+      pollIntervalMs: 10,
+    });
+    expect(overTailer.pendingByteLength).toBe(0);
+    const stopOver = overTailer.start((line) => overReceived.push(line));
+    try {
+      const afterOverValid = JSON.stringify({ id: "after-over-seed", ok: true });
+      appendFileSync(alreadyOverPath, Buffer.from(`rest-of-oversized\n${afterOverValid}\n`, "utf8"));
+      const deadline = Date.now() + 2000;
+      while (overReceived.length < 1 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(overReceived).toEqual([afterOverValid]);
+      expect(overTailer.pendingByteLength).toBe(0);
+    } finally {
+      stopOver();
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

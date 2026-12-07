@@ -211,8 +211,14 @@ export class PathSourceBlocklist {
     if (event.context?.sourcePath && this.isBlockedPath(event.context.sourcePath)) {
       return { blocked: true, reason: "blocked_path" };
     }
-    if (event.context?.extraPaths?.some((path) => this.isBlockedPath(path))) {
-      return { blocked: true, reason: "blocked_path" };
+    const rawExtraPaths: unknown = event.context?.extraPaths;
+    if (rawExtraPaths !== undefined) {
+      if (
+        !Array.isArray(rawExtraPaths) ||
+        rawExtraPaths.some((path) => typeof path !== "string" || this.isBlockedPath(path))
+      ) {
+        return { blocked: true, reason: "blocked_path" };
+      }
     }
 
     if (event.kind === "message") {

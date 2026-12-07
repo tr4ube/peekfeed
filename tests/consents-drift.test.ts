@@ -9,6 +9,7 @@ import {
   analyzeDiscoveredSessions, discoverSessions, resolveExplicitSourcePath, type DiscoveredSession,
 } from "../src/adapters/discover.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
+import { parseGenericEventLine } from "../src/adapters/generic.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
 
 const fixtures: string[] = [];
@@ -127,6 +128,104 @@ describe("workspace drift", () => {
       id: "child", ts: 0, kind: "subagent_event", title: "Check", childId: "1", parentEventId: "parent",
       status: "done", touchedFiles: ["index.ts", outside],
     }, workspace)).toEqual({ allowed: false, reason: "workspace_drift", offendingPath: outside });
+  });
+
+  test("fails closed on malformed non-array extraPaths, context, and touchedFiles parsed from generic JSONL", () => {
+    const root = fixture();
+    const workspace = join(root, "repo");
+    const outside = join(root, "outside");
+    mkdirSync(workspace);
+    mkdirSync(outside);
+    writeFileSync(join(workspace, "index.ts"), "");
+
+    // Valid generic event with array extraPaths passes
+    const validEv = parseGenericEventLine(JSON.stringify({
+      id: "ok",
+      ts: 1000,
+      kind: "message",
+      role: "assistant",
+      text: "ok",
+      context: { repoPath: workspace, extraPaths: ["index.ts"] },
+    }));
+    expect(validEv).not.toBeNull();
+    expect(verifyEventWorkspaceContainment(validEv!, workspace)).toEqual({ allowed: true });
+
+    // Object extraPaths must fail closed as workspace_drift (never throw TypeError on spread)
+    const objExtraEv = parseGenericEventLine(JSON.stringify({
+      id: "obj-extra",
+      ts: 1001,
+      kind: "message",
+      role: "assistant",
+      text: "bad",
+      context: { repoPath: workspace, extraPaths: { path: join(outside, "secret.txt") } },
+    }));
+    expect(objExtraEv).not.toBeNull();
+    expect(verifyEventWorkspaceContainment(objExtraEv!, workspace)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "[object Object]",
+    });
+
+    // String extraPaths must fail closed rather than spreading character-by-character
+    for (const rawString of [join(outside, "secret.txt"), "abc", ""]) {
+      const strExtraEv = parseGenericEventLine(JSON.stringify({
+        id: "str-extra",
+        ts: 1002,
+        kind: "message",
+        role: "assistant",
+        text: "bad",
+        context: { repoPath: workspace, extraPaths: rawString },
+      }));
+      expect(strExtraEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(strExtraEv!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: rawString,
+      });
+    }
+
+    // Non-string or empty elements inside extraPaths array must fail closed
+    for (const badArray of [["index.ts", 42], ["index.ts", null], ["index.ts", ""], ["index.ts", { p: "index.ts" }]]) {
+      const badElemEv = parseGenericEventLine(JSON.stringify({
+        id: "bad-elem",
+        ts: 1003,
+        kind: "message",
+        role: "assistant",
+        text: "bad",
+        context: { repoPath: workspace, extraPaths: badArray },
+      }));
+      expect(badElemEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(badElemEv!, workspace).allowed).toBe(false);
+    }
+
+    // Malformed non-object context and non-array subagent touchedFiles must fail closed
+    for (const badContext of [null, "abc", [workspace], 123]) {
+      const badCtxEv = parseGenericEventLine(JSON.stringify({
+        id: "bad-ctx",
+        ts: 1004,
+        kind: "message",
+        role: "assistant",
+        text: "bad",
+        context: badContext,
+      }));
+      expect(badCtxEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(badCtxEv!, workspace).allowed).toBe(false);
+    }
+
+    for (const badTouched of ["abc", { file: "index.ts" }, "", ["index.ts", 123]]) {
+      const badSubEv = parseGenericEventLine(JSON.stringify({
+        id: "bad-sub",
+        ts: 1005,
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Sub",
+        status: "done",
+        touchedFiles: badTouched,
+      }));
+      expect(badSubEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(badSubEv!, workspace).allowed).toBe(false);
+    }
   });
 });
 

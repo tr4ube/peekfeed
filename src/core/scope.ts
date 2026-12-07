@@ -229,7 +229,7 @@ function collectExplicitTargets(event: RawAgentEvent): string[] {
   if (event.kind === "file_change") {
     return [event.filePath];
   }
-  if (event.kind === "subagent_event" && event.touchedFiles && event.touchedFiles.length > 0) {
+  if (event.kind === "subagent_event" && Array.isArray(event.touchedFiles) && event.touchedFiles.length > 0) {
     return [...event.touchedFiles];
   }
   return [];
@@ -281,7 +281,12 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     const eventRoot = event.context?.repoPath;
     // Every additional observed path (extra directories/files from a multi-start call) must be
     // contained as well, (overflow is rejected above).
-    const extrasContained = (event.context?.extraPaths ?? []).every((p) => isPathWithin(p, repoFilter, eventRoot));
+    const rawExtraPaths: unknown = event.context?.extraPaths;
+    const extrasContained =
+      rawExtraPaths === undefined
+        ? true
+        : Array.isArray(rawExtraPaths) &&
+          rawExtraPaths.every((p) => typeof p === "string" && isPathWithin(p, repoFilter, eventRoot));
     const matched =
       extrasContained &&
       (explicitTargets.length > 0

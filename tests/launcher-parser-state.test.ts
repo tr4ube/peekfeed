@@ -1263,10 +1263,14 @@ describe("launcher shared history + live parser state", () => {
     expect(shellCompletions[0]!.payload.summary).toBe("shell (completed)");
     expect(shellCompletions[0]!.payload.command).toBeUndefined();
 
-    // Live completion of fallback subagent codex-5 is sanitized to generic "Subagent" title
-    const subEvents = events.filter((e) => e.kind === "subagent_summary" && e.payload.childId === "codex-5");
+    // Live completion of fallback subagent codex-5 is sanitized to generic "Subagent" title and opaque childId
+    expect(serialized).not.toContain("codex-5");
+    const subEvents = events.filter((e) => e.kind === "subagent_summary");
     expect(subEvents).toHaveLength(1);
     expect(subEvents[0]!.kind === "subagent_summary" && subEvents[0]!.payload.title).toBe("Subagent");
+    expect(subEvents[0]!.kind === "subagent_summary" && subEvents[0]!.payload.childId).toMatch(
+      /^pre-cutoff-child-\d+$/,
+    );
 
     // Live completion of fallback exec_command codex-6 (`cat .env`) is still blocked by PathSourceBlocklist
     expect(events.filter((e) => e.kind === "activity" && e.payload.toolName === "exec_command")).toHaveLength(0);
@@ -7744,6 +7748,10 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(serializedEvents).not.toContain(privateHistUuidBeta);
     expect(serializedStatus).not.toContain(privateHistUuidAlpha);
     expect(serializedStatus).not.toContain(privateHistUuidBeta);
+    for (const histChildId of ["tu-pre-sub-a1", "tu-pre-sub-a2", "tu-pre-sub-b1"]) {
+      expect(serializedEvents).not.toContain(histChildId);
+      expect(serializedStatus).not.toContain(histChildId);
+    }
 
     const preA1 = events.find((e) => e.kind === "subagent_summary" && e.id === "live-pre-sub-results:subdone:1");
     const preA2 = events.find((e) => e.kind === "subagent_summary" && e.id === "live-pre-sub-results:subdone:2");
@@ -7767,29 +7775,44 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       sideBeta?.kind === "subagent_summary" &&
       liveSubDone?.kind === "subagent_summary"
     ) {
-      // Deterministic opaque share-local ID per historical parent ID
+      // Deterministic opaque share-local ID per historical parent ID and child ID
       expect(preA1.payload.parentEventId).toMatch(/^pre-cutoff-parent-\d+$/);
       expect(preA2.payload.parentEventId).toBe(preA1.payload.parentEventId);
+      expect(preA1.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+      expect(preA2.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+      expect(preA2.payload.childId).not.toBe(preA1.payload.childId);
       expect(sideAlpha.payload.parentEventId).toBe(preA1.payload.parentEventId);
       expect(sideAlpha.payload.childId).toBe(preA1.payload.parentEventId);
       expect(sideAlpha.payload.title).toBe(`Subagent ${preA1.payload.parentEventId}`);
 
       expect(preB1.payload.parentEventId).toMatch(/^pre-cutoff-parent-\d+$/);
       expect(preB1.payload.parentEventId).not.toBe(preA1.payload.parentEventId);
+      expect(preB1.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+      expect(preB1.payload.childId).not.toBe(preA1.payload.childId);
+      expect(preB1.payload.childId).not.toBe(preA2.payload.childId);
       expect(sideBeta.payload.parentEventId).toBe(preB1.payload.parentEventId);
       expect(sideBeta.payload.childId).toBe("live-side-agent-beta");
 
-      // Post-cutoff live subagent preserves its real live parentEventId
+      // Post-cutoff live subagent preserves its real live parentEventId and childId
       expect(liveSubDone.payload.parentEventId).toBe("live-post-parent-uuid");
+      expect(liveSubDone.payload.childId).toBe("tu-live-sub-1");
+
+      // Guest status.subagents also uses the exact aliased share-local childIds
+      const statusChildIds = status.subagents.map((s) => s.childId);
+      expect(statusChildIds).toContain(preA1.payload.childId);
+      expect(statusChildIds).toContain(preA2.payload.childId);
+      expect(statusChildIds).toContain(preB1.payload.childId);
+      expect(statusChildIds).toContain("tu-live-sub-1");
     }
   });
 
-  test("Claude shareAll=false (from_now) anonymizes live sidechain childId, title, and id when explicit agentId equals parentUuid or any pre-cutoff historical ID", async () => {
+  test("Claude shareAll=false (from_now) anonymizes live sidechain and non-sidechain completion childId, title, and id for pre-cutoff historical IDs", async () => {
     const now = Date.now();
     const privateHistParentUuid = "SYNTHETIC_HIST_PARENT_UUID_5511";
     const privateHistSubToolId = "SYNTHETIC_HIST_SUB_TOOL_ID_5512";
     const privateHistSideAgentId = "SYNTHETIC_HIST_SIDE_AGENT_5513";
     const privateHistEmbeddedUuid = "SYNTHETIC_HIST_EMBEDDED_UUID_5514";
+    const privateHistCompletionChildId = "SYNTHETIC_HIST_COMPLETION_CHILD_5515";
 
     const sessPath = writeJsonl(
       join(claudeDir, "proj-alpha", "claude-sidechain-explicit-hist-agent-id.jsonl"),
@@ -7807,6 +7830,12 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
               id: privateHistSubToolId,
               name: "Task",
               input: { description: "Pre-cutoff hidden task" },
+            },
+            {
+              type: "tool_use",
+              id: privateHistCompletionChildId,
+              name: "Task",
+              input: { description: "Pre-cutoff hidden completion task" },
             },
           ],
         },
@@ -7903,6 +7932,28 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
           timestamp: Date.now() + 180,
           message: { role: "assistant", content: "Sidechain with fresh distinct agent" },
         },
+        // 6. Non-sidechain live completions for pre-cutoff Task subagents (both shared and distinct private childIds)
+        {
+          type: "user",
+          uuid: "live-pre-sub-completions",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 190,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: privateHistSubToolId,
+                content: "pre-cutoff shared subagent finished",
+              },
+              {
+                type: "tool_result",
+                tool_use_id: privateHistCompletionChildId,
+                content: "pre-cutoff distinct completion child finished",
+              },
+            ],
+          },
+        },
         // Sentinel live message
         {
           type: "assistant",
@@ -7932,6 +7983,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       privateHistSubToolId,
       privateHistSideAgentId,
       privateHistEmbeddedUuid,
+      privateHistCompletionChildId,
     ]) {
       expect(serializedEvents).not.toContain(marker);
       expect(serializedStatus).not.toContain(marker);
@@ -7941,6 +7993,12 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const same2 = events.find((e) => e.kind === "subagent_summary" && e.id === "live-side-explicit-same-2:sidechain");
     const histTool = events.find((e) => e.kind === "subagent_summary" && e.id === "live-side-hist-tool-id:sidechain");
     const distinct = events.find((e) => e.kind === "subagent_summary" && e.id === "live-side-distinct-agent:sidechain");
+    const sharedCompletion = events.find(
+      (e) => e.kind === "subagent_summary" && e.id === "live-pre-sub-completions:subdone:1",
+    );
+    const distinctCompletion = events.find(
+      (e) => e.kind === "subagent_summary" && e.id === "live-pre-sub-completions:subdone:2",
+    );
     const embedded = events.find(
       (e) =>
         e.kind === "subagent_summary" &&
@@ -7955,6 +8013,8 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(same2?.kind).toBe("subagent_summary");
     expect(histTool?.kind).toBe("subagent_summary");
     expect(distinct?.kind).toBe("subagent_summary");
+    expect(sharedCompletion?.kind).toBe("subagent_summary");
+    expect(distinctCompletion?.kind).toBe("subagent_summary");
     expect(embedded?.kind).toBe("subagent_summary");
 
     if (
@@ -7962,6 +8022,8 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       same2?.kind === "subagent_summary" &&
       histTool?.kind === "subagent_summary" &&
       distinct?.kind === "subagent_summary" &&
+      sharedCompletion?.kind === "subagent_summary" &&
+      distinctCompletion?.kind === "subagent_summary" &&
       embedded?.kind === "subagent_summary"
     ) {
       expect(same1.payload.parentEventId).toMatch(/^pre-cutoff-parent-\d+$/);
@@ -7979,6 +8041,23 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       expect(histTool.payload.childId).not.toBe(same1.payload.childId);
       expect(histTool.payload.title).toBe(`Subagent ${histTool.payload.childId}`);
 
+      // Non-sidechain completion of the same historical tool_use.id reuses the exact same stable alias
+      expect(sharedCompletion.payload.parentEventId).toBe(same1.payload.parentEventId);
+      expect(sharedCompletion.payload.childId).toBe(histTool.payload.childId);
+      expect(sharedCompletion.payload.title).toBe("Subagent");
+
+      // Non-sidechain completion with a distinct private historical childId gets its own stable alias
+      expect(distinctCompletion.payload.parentEventId).toBe(same1.payload.parentEventId);
+      expect(distinctCompletion.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+      expect(distinctCompletion.payload.childId).not.toBe(histTool.payload.childId);
+      expect(distinctCompletion.payload.childId).not.toBe(same1.payload.childId);
+      expect(distinctCompletion.payload.title).toBe("Subagent");
+
+      // Status tracks expose ONLY the aliased share-local childIds
+      const statusChildIds = status.subagents.map((s) => s.childId);
+      expect(statusChildIds).toContain(histTool.payload.childId);
+      expect(statusChildIds).toContain(distinctCompletion.payload.childId);
+
       // Embedded historical uuid in ev.id and pre-cutoff sidechain agentId are both anonymized
       expect(embedded.id).toMatch(/^pre-cutoff-parent-\d+:sidechain$/);
       expect(embedded.payload.parentEventId).toBe("live-parent-uuid-ok");
@@ -7989,6 +8068,77 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       expect(distinct.payload.parentEventId).toBe(same1.payload.parentEventId);
       expect(distinct.payload.childId).toBe("live-distinct-agent-ok");
       expect(distinct.payload.title).toBe("Subagent live-distinct-agent-ok");
+    }
+  });
+
+  test("Generic JSONL live stream pauses with workspace_drift on malformed non-array extraPaths (object or string)", async () => {
+    const genericDir = join(workspaceDir, ".peekfeed");
+    mkdirSync(genericDir, { recursive: true });
+    for (const [label, extraPaths] of [
+      ["object", { path: "/outside/secret.txt" }],
+      ["string-outside", "/outside/secret.txt"],
+      ["string-chars", "abc"],
+    ] as const) {
+      const genericPath = join(genericDir, "malformed-extra.jsonl");
+      writeFileSync(
+        genericPath,
+        JSON.stringify({
+          id: `init-${label}`,
+          ts: Date.now() - 5000,
+          kind: "message",
+          role: "assistant",
+          text: "initial valid line",
+          context: { repoPath: workspaceDir },
+        }) + "\n",
+        "utf8",
+      );
+
+      const started = await createLauncher().start();
+      const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+      const { sessions } = (await (
+        await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+      ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+      const genericSess = sessions.find((s) => s.agent === "generic");
+      expect(genericSess).toBeDefined();
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: genericSess!.pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const share = (await startRes.json()) as ActiveShareSummary;
+      const guestToken = await knockGuest(share.localUrl);
+
+      // Append a malformed generic event with non-array context.extraPaths
+      appendFileSync(
+        genericPath,
+        JSON.stringify({
+          id: `malformed-${label}`,
+          ts: Date.now() + 100,
+          kind: "message",
+          role: "assistant",
+          text: `SHOULD_NOT_PUBLISH_${label}`,
+          context: { repoPath: workspaceDir, extraPaths },
+        }) + "\n",
+        "utf8",
+      );
+
+      let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+      await waitFor(async () => {
+        const res = await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders });
+        activeState = (await res.json()) as { active: boolean; share?: ActiveShareSummary };
+        return activeState.share?.paused === true;
+      });
+
+      expect(activeState.share?.pauseReason).toBe("workspace_drift");
+      const events = await fetchGuestEvents(share.localUrl, guestToken);
+      expect(JSON.stringify(events)).not.toContain(`SHOULD_NOT_PUBLISH_${label}`);
     }
   });
 });

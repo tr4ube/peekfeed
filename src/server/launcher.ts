@@ -722,7 +722,7 @@ class PreCutoffPendingTracker {
     const nextContext = ev.context
       ? {
           ...ev.context,
-          ...(ev.context.extraPaths ? { extraPaths: [...ev.context.extraPaths] } : {}),
+          ...(Array.isArray(ev.context.extraPaths) ? { extraPaths: [...ev.context.extraPaths] } : {}),
         }
       : {};
     if (ev.filePath !== undefined) {
@@ -776,12 +776,13 @@ class PreCutoffPendingTracker {
     const nextContext = ev.context
       ? {
           ...ev.context,
-          ...(ev.context.extraPaths ? { extraPaths: [...ev.context.extraPaths] } : {}),
+          ...(Array.isArray(ev.context.extraPaths) ? { extraPaths: [...ev.context.extraPaths] } : {}),
         }
       : undefined;
     return {
       ...ev,
       parentEventId: this.anonymizePreCutoffParentId(ev.parentEventId),
+      childId: this.anonymizePreCutoffChildId(ev.childId),
       ...(ev.parentChildId !== undefined
         ? { parentChildId: this.anonymizePreCutoffChildId(ev.parentChildId) }
         : {}),
@@ -1018,7 +1019,7 @@ class PreCutoffPendingTracker {
         const nextContext = ev.context
           ? {
               ...ev.context,
-              ...(ev.context.extraPaths ? { extraPaths: [...ev.context.extraPaths] } : {}),
+              ...(Array.isArray(ev.context.extraPaths) ? { extraPaths: [...ev.context.extraPaths] } : {}),
             }
           : undefined;
         return {
@@ -2116,6 +2117,7 @@ export class PeekfeedLauncherServer {
               startOffset: initialOffset,
               minObservedSize,
               initialPendingBytes,
+              maxLineBytes: this.maxPrimeLineBytes,
             });
           } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;
