@@ -51,6 +51,21 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
   test("redacts connection strings with apostrophes in userinfo while preserving surrounding quotes", () => {
     const cases = [
       {
+        input: "postgres://user:demo',pass@localhost/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
+        leaks: ["demo',pass", "demo", "pass"],
+      },
+      {
+        input: "'postgres://user:demo',pass@localhost/db'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost/db'",
+        leaks: ["demo',pass", "demo", "pass"],
+      },
+      {
+        input: "postgres://user:p@ss,word@localhost/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
+        leaks: ["p@ss,word", "word"],
+      },
+      {
         input: "postgres://user:demo'pass@localhost/db",
         expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
         leaks: ["demo'pass", "demo", "pass"],
@@ -135,6 +150,8 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
       "{'https://example.com:8443':'alice@example.com'}",
       "'https://example.com:8443'+'alice@example.com'",
       "url=https://example.com:8443,'alice@example.com'",
+      "https://localhost:8443?contact=alice@example.invalid",
+      "https://localhost:8443#contact=alice@example.invalid",
     ];
     for (const safe of nonCredentialAdjacent) {
       const res = scrubSecretsAndPii(safe, { redactPii: false, redactHighEntropy: false });
@@ -142,6 +159,26 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
       expect(res.count).toBe(0);
       expect(res.categories).toEqual([]);
     }
+
+    // Query-string emails must never cross `?` into authority credential redaction even with PII enabled
+    const queryEmailWithPii = scrubSecretsAndPii(
+      "https://localhost:8443?contact=alice@example.invalid",
+      { redactPii: true, redactHighEntropy: false },
+    );
+    expect(queryEmailWithPii.text).toBe("https://localhost:8443?contact=[REDACTED:EMAIL]");
+    expect(queryEmailWithPii.categories).toEqual(["pii_email"]);
+    expect(queryEmailWithPii.count).toBe(1);
+
+    // Authority credentials before a query-string email redact only userinfo@ and keep host, port, and query intact
+    const credAndQuery = scrubSecretsAndPii(
+      "postgres://user:demo',pass@localhost:5432?contact=alice@example.invalid",
+      { redactPii: false, redactHighEntropy: false },
+    );
+    expect(credAndQuery.text).toBe(
+      "postgres://[REDACTED:CREDENTIALS]@localhost:5432?contact=alice@example.invalid",
+    );
+    expect(credAndQuery.categories).toEqual(["connection_string"]);
+    expect(credAndQuery.count).toBe(1);
   });
 });
 
@@ -294,6 +331,11 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: String.raw`"Home dir is C:\Users\alice smith"`, expected: '"Home dir is [REDACTED:HOME]"' },
       { input: String.raw`HOME=C:\Users\alice smith`, expected: "HOME=[REDACTED:HOME]" },
       { input: String.raw`C:\Users\Carol Smith wrote code`, expected: "[REDACTED:HOME] wrote code" },
+      { input: String.raw`C:\Users\alice smith is ready`, expected: "[REDACTED:HOME] is ready" },
+      { input: "C:/Users/alice smith is ready", expected: "[REDACTED:HOME] is ready" },
+      { input: String.raw`C:\Users\alice smith was here`, expected: "[REDACTED:HOME] was here" },
+      { input: String.raw`C:\Users\alice smith wrote code`, expected: "[REDACTED:HOME] wrote code" },
+      { input: String.raw`C:\Users\alice o'neil has finished`, expected: "[REDACTED:HOME] has finished" },
     ];
     for (const { input, expected } of bareMultiWordCases) {
       const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
@@ -348,6 +390,7 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: String.raw`C:\Users\Alice AND C:\Users\Bob`, expected: "[REDACTED:HOME] AND [REDACTED:HOME]", count: 2 },
       { input: String.raw`C:\Users\Alice OR C:\Users\Bob`, expected: "[REDACTED:HOME] OR [REDACTED:HOME]", count: 2 },
       { input: String.raw`C:\Users\Carol SMITH AND C:\Users\Bob JONES`, expected: "[REDACTED:HOME] AND [REDACTED:HOME]", count: 2 },
+      { input: String.raw`C:\Users\alice smith and C:\Users\bob jones are ready`, expected: "[REDACTED:HOME] and [REDACTED:HOME] are ready", count: 2 },
       { input: String.raw`C:\Users\Alice C:\Users\Bob`, expected: "[REDACTED:HOME] [REDACTED:HOME]", count: 2 },
     ];
     for (const { input, expected, count } of proseCases) {
@@ -418,6 +461,8 @@ describe("Scrubber regression: high-entropy webhook URL segments and Base64 toke
       "8xK2mP9qR4/vW7yZ1nB5c/D0fG3hJ6kL8m",
       digitFree32,
       shortPrefixDigitFree32,
+      "src/def/GhIjKlMnOpQrStUvWxYzABCD",
+      "app/xyz/GhIjKlMnOpQr/StUvWxYzABCD",
       "abc/def/aB3cD5eF7gH9jK1lM3nO",
       "abc/GhIjKlMnOpQrStUvWxYzABCD/def",
       "abc/def/GhIjKlMnOpQr/StUvWxYzABCD",
@@ -447,6 +492,7 @@ describe("Scrubber regression: high-entropy webhook URL segments and Base64 toke
     const safeInputs = [
       "a/b/c",
       "src/components/Button.tsx",
+      "src/adapters/jsonl-tailer.ts",
       "src/security/scrubber.ts",
       "src/components/SomethingLong/index.ts",
       "src/c++/v2/MyComponent123/index.ts",
@@ -467,6 +513,28 @@ describe("Scrubber regression: high-entropy webhook URL segments and Base64 toke
       expect(res.count).toBe(0);
       expect(res.categories).toEqual([]);
     }
+  });
+
+  test("classifies long repeated version-token and deep camelCase segments in linear time without stack overflow", () => {
+    // Warm up JIT before timing the adversarial input.
+    scrubSecretsAndPii("foo/ClientV11Abx", { redactPii: false });
+
+    // Previously triggered exponential backtracking in CAMEL_PASCAL_SEGMENT_RE.
+    const repeatedVersionInput = `foo/Client${"V11Ab".repeat(80)}x`;
+    const start = performance.now();
+    const res = scrubSecretsAndPii(repeatedVersionInput, { redactPii: false });
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(1);
+    expect(res.text).toBe(repeatedVersionInput);
+
+    // Previously risked RangeError (Maximum call stack size exceeded) from Math.max(...words.map(...)).
+    const longCamelInput = `foo/${"Word".repeat(30_000)}`;
+    const longStart = performance.now();
+    const longRes = scrubSecretsAndPii(longCamelInput, { redactPii: false });
+    const longElapsedMs = performance.now() - longStart;
+    expect(longRes.text).toBe(longCamelInput);
+    expect(longRes.count).toBe(0);
+    expect(longElapsedMs).toBeLessThan(100);
   });
 });
 
@@ -586,6 +654,48 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         expected: '"password": |+\r\n  [REDACTED:SECRET]\r\nnext_key: safe',
         leaks: ["crlf_secret_1", "crlf_secret_2"],
       },
+      {
+        name: "YAML node property tag (!!str) before block scalar indicator",
+        input: "password: !!str |\n  tagged_secret_1\n  tagged_secret_2\nnext_key: safe",
+        expected: "password: !!str |\n  [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["tagged_secret_1", "tagged_secret_2"],
+      },
+      {
+        name: "YAML anchor and verbatim/custom tags before block scalar indicator",
+        input: "api_key: &secret_ref !<tag:yaml.org,2002:str> |-\n  anchored_secret\nnext_key: safe",
+        expected: "api_key: &secret_ref !<tag:yaml.org,2002:str> |-\n  [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["anchored_secret"],
+      },
+      {
+        name: "next-line indented block scalar indicator",
+        input: "password:\n  |\n    next_line_secret_1\n    next_line_secret_2\nnext_key: safe",
+        expected: "password:\n  |\n    [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["next_line_secret_1", "next_line_secret_2"],
+      },
+      {
+        name: "next-line indented node property + block scalar indicator",
+        input: "auth:\n  password:\n    !!str >-\n      nested_tagged_secret\n  next_key: safe",
+        expected: "auth:\n  password:\n    !!str >-\n      [REDACTED:SECRET]\n  next_key: safe",
+        leaks: ["nested_tagged_secret"],
+      },
+      {
+        name: "node property on key line with next-line indented block scalar indicator",
+        input: "password: !!str\n  |\n    split_prop_secret\nnext_key: safe",
+        expected: "password: !!str\n  |\n    [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["split_prop_secret"],
+      },
+      {
+        name: "CR-only line endings with inline and next-line block scalars",
+        input: "password: |\r  cr_only_secret_1\r  cr_only_secret_2\rnext_key: safe",
+        expected: "password: |\r  [REDACTED:SECRET]\rnext_key: safe",
+        leaks: ["cr_only_secret_1", "cr_only_secret_2"],
+      },
+      {
+        name: "CR-only line endings with next-line block scalar indicator",
+        input: "password:\r  |\r    cr_next_line_secret\rnext_key: safe",
+        expected: "password:\r  |\r    [REDACTED:SECRET]\rnext_key: safe",
+        leaks: ["cr_next_line_secret"],
+      },
     ];
 
     for (const { input, expected, leaks } of cases) {
@@ -635,6 +745,33 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
       const res = masker.mask(`leaked=${variant}`);
       expect(res.text).toBe("leaked=[REDACTED:ENV]");
       expect(res.count).toBe(1);
+    }
+  });
+
+  test("preserves \\n-only, \\r-only, and \\r+\\n expanded variants when a dotenv value contains both \\n and \\r", () => {
+    const content = [
+      String.raw`MIXED_TOKEN="dummy\rpart\nline2"`,
+      String.raw`MIXED_ESC_TOKEN="dummy\"q\rpart\nline2"`,
+    ].join("\n");
+
+    const parsed = parseEnvLiterals(content);
+    const masker = new EnvLiteralMasker(parsed);
+
+    const expectedVariants = [
+      String.raw`dummy\rpart\nline2`,
+      "dummy\\rpart\nline2",
+      "dummy\rpart\\nline2",
+      "dummy\rpart\nline2",
+      'dummy\\"q\\rpart\nline2',
+      'dummy"q\\rpart\nline2',
+      'dummy"q\rpart\nline2',
+    ];
+
+    for (const variant of expectedVariants) {
+      expect(parsed).toContain(variant);
+      const masked = masker.mask(`val=${variant};`);
+      expect(masked.text).toBe("val=[REDACTED:ENV];");
+      expect(masked.count).toBe(1);
     }
   });
 

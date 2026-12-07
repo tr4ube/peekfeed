@@ -66,6 +66,12 @@ function expandDoubleQuotedEscapes(
 
 function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
   values.add(raw);
+  // `\n`-only expansion (older dotenv / parsers that decode `\n` while keeping `\r` literal).
+  values.add(raw.replace(/\\(\\|n)/g, (match, ch: string) => (ch === "n" ? "\n" : match)));
+  values.add(raw.replace(/\\n/g, "\n"));
+  // `\r`-only expansion.
+  values.add(raw.replace(/\\(\\|r)/g, (match, ch: string) => (ch === "r" ? "\r" : match)));
+  values.add(raw.replace(/\\r/g, "\r"));
   // Node `util.parseEnv` / Bun `--env-file`: expand `\n` and `\r` while keeping `\\` intact.
   values.add(
     raw.replace(/\\(\\|[nr])/g, (match, ch: string) =>
@@ -76,6 +82,8 @@ function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
   values.add(raw.replace(/\\n/g, "\n").replace(/\\r/g, "\r"));
   // Unescape `\"` and `\\` only.
   values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\" }));
+  // Unescape `\"`, `\\`, and `\n` (leaving `\r` literal).
+  values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n" }));
   // Unescape `\"`, `\\`, `\n`, and `\r` (dotenv / Bun / godotenv).
   values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n", r: "\r" }));
   // Unescape `\"`, `\\`, `\n`, `\r`, and `\t` (python-dotenv / Ruby dotenv).

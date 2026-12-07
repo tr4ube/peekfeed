@@ -18,18 +18,159 @@ export interface ScrubResult {
 const PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
-// Match up to `@` only (leaving host/tail intact) so subsequent credential URLs on the same line
-// are scanned independently regardless of separator (`+`, `|`, `?next=`, `,`, `;`, etc.).
-// Allow apostrophes inside URI userinfo (RFC 3986 sub-delims) while stopping before a closing
-// quote followed by whitespace, punctuation delimiters, or end-of-string (and before a newly
-// opened single quote after `,`, `;`, `(`, `[`, `{`) so adjacent single-quoted non-credential
-// URLs and emails remain intact and outer quotes are preserved.
-const URI_USER_CHAR = String.raw`(?:[^:\s/@"'\x60]|(?<![,;\(\[\{])'(?![\s,;\)\]\}]|[+|]'|$))`;
-const URI_PASS_CHAR = String.raw`(?:[^@\s/"'\x60]|(?<![,;\(\[\{])'(?![\s,;\)\]\}]|[+|:]'|$))`;
-const CONNECTION_STRING_RE = new RegExp(
-  `\\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|redis|rediss|amqp|amqps|mssql|https?):\\/\\/(${URI_USER_CHAR}*):(${URI_PASS_CHAR}+)@`,
-  "gi",
-);
+const CONNECTION_STRING_SCHEME_RE =
+  /\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|https?):\/\//gi;
+
+function isControlOrWhitespace(code: number): boolean {
+  return code <= 0x20 || code === 0x7f;
+}
+
+function isQuoteChar(ch: string | undefined): boolean {
+  return ch === "'" || ch === '"' || ch === "`";
+}
+
+function isOuterSingleQuoteClose(input: string, quoteIdx: number): boolean {
+  const next = input[quoteIdx + 1];
+  if (next === undefined) {
+    return true;
+  }
+  const nextCode = next.charCodeAt(0);
+  if (isControlOrWhitespace(nextCode)) {
+    return true;
+  }
+  if (next === ")" || next === "]" || next === "}" || next === ";" || next === ">") {
+    return true;
+  }
+  if (next === ",") {
+    const afterComma = input[quoteIdx + 2];
+    return (
+      afterComma === undefined ||
+      isControlOrWhitespace(afterComma.charCodeAt(0)) ||
+      isQuoteChar(afterComma)
+    );
+  }
+  if (next === ":" || next === "+" || next === "|") {
+    const afterOp = input[quoteIdx + 2];
+    return (
+      afterOp !== undefined &&
+      (isControlOrWhitespace(afterOp.charCodeAt(0)) || isQuoteChar(afterOp))
+    );
+  }
+  return false;
+}
+
+function isPrevTokenSeparator(ch: string | undefined): boolean {
+  return (
+    ch === "," ||
+    ch === ";" ||
+    ch === "(" ||
+    ch === "[" ||
+    ch === "{" ||
+    ch === "+" ||
+    ch === "|"
+  );
+}
+
+/**
+ * Authority-bounded connection-string credential scrubber:
+ * locates `<scheme>://`, scans strictly within the URI authority (never crossing `/`, `?`, `#`,
+ * whitespace, control chars, or an unmatched outer closing quote), finds the last `@` inside that
+ * authority, verifies `user:pass` (allowing RFC 3986 userinfo characters including `'` and `,`),
+ * and replaces `userinfo@` with `[REDACTED:CREDENTIALS]@` while preserving outer quotes, host,
+ * port, path, query, and fragment.
+ */
+function scrubConnectionStrings(input: string): { text: string; count: number } {
+  if (!input.includes("://") || !input.includes("@")) {
+    return { text: input, count: 0 };
+  }
+
+  CONNECTION_STRING_SCHEME_RE.lastIndex = 0;
+  let out = "";
+  let copyFrom = 0;
+  let count = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = CONNECTION_STRING_SCHEME_RE.exec(input)) !== null) {
+    const matchStart = match.index;
+    const authorityStart = matchStart + match[0].length;
+    const prevCh = matchStart > 0 ? input[matchStart - 1] : undefined;
+    const outerQuote = isQuoteChar(prevCh) ? prevCh : undefined;
+
+    let authorityEnd = authorityStart;
+    while (authorityEnd < input.length) {
+      const ch = input[authorityEnd]!;
+      const code = ch.charCodeAt(0);
+      // Hard authority terminators: path, query, fragment, whitespace/control, and non-URI delimiters.
+      if (
+        ch === "/" ||
+        ch === "?" ||
+        ch === "#" ||
+        isControlOrWhitespace(code) ||
+        ch === '"' ||
+        ch === "`" ||
+        ch === "<" ||
+        ch === ">" ||
+        ch === "{" ||
+        ch === "}" ||
+        ch === "|" ||
+        ch === "^"
+      ) {
+        break;
+      }
+      if (ch === "'") {
+        // Count preceding backslashes to distinguish escaped `\'` from an unescaped closing quote.
+        let backslashes = 0;
+        for (let b = authorityEnd - 1; b >= authorityStart && input[b] === "\\"; b -= 1) {
+          backslashes += 1;
+        }
+        const isEscaped = backslashes % 2 === 1;
+        if (!isEscaped) {
+          if (outerQuote === "'") {
+            if (isOuterSingleQuoteClose(input, authorityEnd)) {
+              break;
+            }
+          } else if (
+            authorityEnd > authorityStart &&
+            isPrevTokenSeparator(input[authorityEnd - 1])
+          ) {
+            break;
+          }
+        }
+      }
+      authorityEnd += 1;
+    }
+
+    const authority = input.slice(authorityStart, authorityEnd);
+    const lastAt = authority.lastIndexOf("@");
+    if (lastAt === -1) {
+      continue;
+    }
+
+    const userinfo = authority.slice(0, lastAt);
+    if (ALREADY_REDACTED_EXACT_RE.test(userinfo)) {
+      CONNECTION_STRING_SCHEME_RE.lastIndex = authorityStart + lastAt + 1;
+      continue;
+    }
+
+    const colonIdx = userinfo.indexOf(":");
+    if (colonIdx === -1 || colonIdx === userinfo.length - 1) {
+      continue;
+    }
+
+    out += input.slice(copyFrom, authorityStart);
+    out += "[REDACTED:CREDENTIALS]@";
+    copyFrom = authorityStart + lastAt + 1;
+    count += 1;
+    CONNECTION_STRING_SCHEME_RE.lastIndex = copyFrom;
+  }
+
+  if (count === 0) {
+    return { text: input, count: 0 };
+  }
+
+  out += input.slice(copyFrom);
+  return { text: out, count };
+}
 
 const BEARER_TOKEN_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
 
@@ -57,13 +198,26 @@ const JSON_SECRET_FIELD_RE = new RegExp(
 
 const KV_SECRET_KEY_PATTERN = `(?:(?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}|"${SECRET_FIELD_KEY_PATTERN}"|'${SECRET_FIELD_KEY_PATTERN}')`;
 
+const YAML_NODE_PROPERTY = String.raw`(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)`;
+const YAML_NODE_PROPERTIES_PREFIX = String.raw`(?:${YAML_NODE_PROPERTY}[ \t]+){0,2}`;
 const YAML_BLOCK_SCALAR_INDICATOR = String.raw`[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?`;
 const YAML_BLOCK_SCALAR_HEADER_RE = new RegExp(
-  `^([ \\t]*(?:-[ \\t]+)*)(${KV_SECRET_KEY_PATTERN})[ \\t]*:[ \\t]*(${YAML_BLOCK_SCALAR_INDICATOR})(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+  `^([ \\t]*(?:-[ \\t]+)*)(${KV_SECRET_KEY_PATTERN})[ \\t]*:[ \\t]*${YAML_NODE_PROPERTIES_PREFIX}(${YAML_BLOCK_SCALAR_INDICATOR})(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
   "i",
 );
-const YAML_BLOCK_SCALAR_VALUE_RE = new RegExp(`^${YAML_BLOCK_SCALAR_INDICATOR}$`);
-const YAML_BLOCK_SCALAR_TRAILING_RE = /^(?:[ \t]+#[^\r\n]*)?[ \t]*(?:\r?\n|$)/;
+const YAML_BLOCK_SCALAR_KEY_ONLY_RE = new RegExp(
+  `^([ \\t]*(?:-[ \\t]+)*)(${KV_SECRET_KEY_PATTERN})[ \\t]*:(?:[ \\t]*${YAML_NODE_PROPERTY}(?:[ \\t]+${YAML_NODE_PROPERTY})?)?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+  "i",
+);
+const YAML_NEXT_LINE_BLOCK_SCALAR_RE = new RegExp(
+  `^([ \\t]+)${YAML_NODE_PROPERTIES_PREFIX}(${YAML_BLOCK_SCALAR_INDICATOR})(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+);
+const YAML_BLOCK_SCALAR_REST_RE = new RegExp(
+  `^${YAML_NODE_PROPERTIES_PREFIX}${YAML_BLOCK_SCALAR_INDICATOR}(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+);
+const YAML_NODE_PROPERTIES_ONLY_RE = new RegExp(
+  `^${YAML_NODE_PROPERTY}(?:[ \\t]+${YAML_NODE_PROPERTY})?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+);
 
 interface TextLine {
   content: string;
@@ -73,19 +227,24 @@ interface TextLine {
 function splitLinesPreservingEol(input: string): TextLine[] {
   const lines: TextLine[] = [];
   let start = 0;
-  while (start < input.length) {
-    const lf = input.indexOf("\n", start);
-    if (lf === -1) {
-      lines.push({ content: input.slice(start), eol: "" });
-      break;
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === "\r") {
+      const eol = input[i + 1] === "\n" ? "\r\n" : "\r";
+      lines.push({ content: input.slice(start, i), eol });
+      i += eol.length;
+      start = i;
+    } else if (ch === "\n") {
+      lines.push({ content: input.slice(start, i), eol: "\n" });
+      i += 1;
+      start = i;
+    } else {
+      i += 1;
     }
-    const isCrlf = lf > start && input[lf - 1] === "\r";
-    const contentEnd = isCrlf ? lf - 1 : lf;
-    lines.push({
-      content: input.slice(start, contentEnd),
-      eol: isCrlf ? "\r\n" : "\n",
-    });
-    start = lf + 1;
+  }
+  if (start < input.length) {
+    lines.push({ content: input.slice(start), eol: "" });
   }
   return lines;
 }
@@ -98,9 +257,21 @@ function leadingIndentLength(line: string): number {
   return i;
 }
 
+function hasIndentedBlockScalarOnNextLine(afterHeader: string, keyIndent: number): boolean {
+  const lines = splitLinesPreservingEol(afterHeader);
+  for (const line of lines) {
+    if (line.content.trim().length === 0) {
+      continue;
+    }
+    const match = YAML_NEXT_LINE_BLOCK_SCALAR_RE.exec(line.content);
+    return match !== null && match[1]!.length > keyIndent;
+  }
+  return false;
+}
+
 function scrubYamlBlockScalars(input: string): { text: string; count: number } {
   if (
-    !input.includes("\n") ||
+    (!input.includes("\n") && !input.includes("\r")) ||
     !input.includes(":") ||
     (!input.includes("|") && !input.includes(">"))
   ) {
@@ -114,15 +285,41 @@ function scrubYamlBlockScalars(input: string): { text: string; count: number } {
 
   while (i < lines.length) {
     const line = lines[i]!;
+    let keyIndent = -1;
+    let headerEndIdx = i;
+
     const headerMatch = YAML_BLOCK_SCALAR_HEADER_RE.exec(line.content);
-    if (!headerMatch) {
+    if (headerMatch) {
+      keyIndent = headerMatch[1]!.length;
+    } else {
+      const keyOnlyMatch = YAML_BLOCK_SCALAR_KEY_ONLY_RE.exec(line.content);
+      if (keyOnlyMatch) {
+        const candidateKeyIndent = keyOnlyMatch[1]!.length;
+        let nextNonBlank = i + 1;
+        while (nextNonBlank < lines.length && lines[nextNonBlank]!.content.trim().length === 0) {
+          nextNonBlank += 1;
+        }
+        if (nextNonBlank < lines.length) {
+          const nextLineMatch = YAML_NEXT_LINE_BLOCK_SCALAR_RE.exec(lines[nextNonBlank]!.content);
+          if (nextLineMatch && nextLineMatch[1]!.length > candidateKeyIndent) {
+            keyIndent = candidateKeyIndent;
+            headerEndIdx = nextNonBlank;
+          }
+        }
+      }
+    }
+
+    if (keyIndent === -1) {
       out.push(line.content + line.eol);
       i += 1;
       continue;
     }
 
-    const keyIndent = headerMatch[1]!.length;
-    let j = i + 1;
+    for (let h = i; h <= headerEndIdx; h += 1) {
+      out.push(lines[h]!.content + lines[h]!.eol);
+    }
+
+    let j = headerEndIdx + 1;
     let firstBodyIndent = "";
     let lastNonBlankBodyLine = -1;
 
@@ -143,21 +340,19 @@ function scrubYamlBlockScalars(input: string): { text: string; count: number } {
       j += 1;
     }
 
-    out.push(line.content + line.eol);
-
     if (lastNonBlankBodyLine === -1) {
-      i += 1;
+      i = headerEndIdx + 1;
       continue;
     }
 
     const bodyRaw = lines
-      .slice(i + 1, lastNonBlankBodyLine + 1)
+      .slice(headerEndIdx + 1, lastNonBlankBodyLine + 1)
       .map((l) => l.content)
       .join("\n")
       .trim();
 
     if (ALREADY_REDACTED_EXACT_RE.test(bodyRaw)) {
-      for (let k = i + 1; k <= lastNonBlankBodyLine; k += 1) {
+      for (let k = headerEndIdx + 1; k <= lastNonBlankBodyLine; k += 1) {
         out.push(lines[k]!.content + lines[k]!.eol);
       }
     } else {
@@ -178,12 +373,12 @@ function scrubYamlBlockScalars(input: string): { text: string; count: number } {
 // never consumed. An indented-next-line scalar is redacted through end of line so multi-word values
 // never leak past the first space.
 const KV_SECRET_FIELD_RE = new RegExp(
-  `(${KV_SECRET_KEY_PATTERN}[ \\t]*[:=][ \\t]*(?:\\r?\\n[ \\t]+)?)(?:` +
+  `(${KV_SECRET_KEY_PATTERN}[ \\t]*[:=][ \\t]*(?:(?:\\r\\n?|\\n)[ \\t]+)?)(?:` +
     `(")([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|` +
     `(')([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)(')|` +
     "(`)([^`\\\\\\r\\n]*(?:\\\\.[^`\\\\\\r\\n]*)*)(`)|" +
     `(["'\`])([^\\r\\n]*)|` +
-    `(['"\`]?)((?<=\\n[ \\t]+)[^\\r\\n]+|[^\\s'",;}{\`]+)(['"\`]?))`,
+    `(['"\`]?)((?<=[\\r\\n][ \\t]+)[^\\r\\n]+|[^\\s'",;}{\`]+)(['"\`]?))`,
   "gi",
 );
 
@@ -212,11 +407,12 @@ const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|(?<=\p{L})\\?'(?=\p{L}))
 //    trailing prose like `C:\Users\Alice wrote code` or `C:\Users\Alice AND C:\Users\Bob`
 //    is never swallowed; or
 // 2. Multi-word account names of any capitalization (e.g. `C:\Users\alice smith`,
-//    `C:\Users\alice o'neil`) when the path is isolated (ends at line/string end or a closing
-//    delimiter) and none of the continuation words are common English prose stopwords/verbs
-//    (so `C:\Users\alice in workspace`, `C:\Users\Alice wrote code`, and
+//    `C:\Users\alice o'neil`) when the path ends at line/string end, a closing delimiter,
+//    another drive path, or a recognized English prose stopword/verb (so
+//    `C:\Users\alice smith is ready` becomes `[REDACTED:HOME] is ready`, while
+//    `C:\Users\alice in workspace`, `C:\Users\Alice wrote code`, and
 //    `C:\Users\Alice and C:\Users\Bob` keep their trailing prose intact).
-const WINDOWS_BARE_UPPER_STOPWORDS = String.raw`(?:AND|OR|TO|IN|ON|AT|BY|FOR|OF|IS|WAS|ARE|THE|WITH|FROM|BUT|NOT|NOR|YET|SO|AS)`;
+const WINDOWS_BARE_UPPER_STOPWORDS = String.raw`(?:AND|OR|TO|IN|ON|AT|BY|FOR|OF|IS|WAS|ARE|HAS|HAVE|HAD|THE|WITH|FROM|BUT|NOT|NOR|YET|SO|AS)`;
 const WINDOWS_BARE_UPPER_PART = String.raw`(?!${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'-]))\p{Lu}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{Lu}-])+(?<![-])`;
 const WINDOWS_BARE_NAME_PART = String.raw`(?:\p{Lu}\.|\p{Lu}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{Lu}\p{N}_-])*\p{Ll}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{L}\p{N}_-])*|${WINDOWS_BARE_UPPER_PART})`;
 const WINDOWS_BARE_NAME_BOUNDARY = String.raw`(?=$|[\s'"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|]))`;
@@ -224,7 +420,7 @@ const WINDOWS_BARE_PROSE_STOPWORDS = String.raw`(?:and|or|to|in|on|at|by|for|of|
 const WINDOWS_BARE_LOWER_PART = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'-]))(?:\p{Ll}\.|[\p{Ll}\p{Lo}](?:(?<=\p{L})\\?'(?=\p{L})|[\p{L}\p{N}_-])*)`;
 const WINDOWS_BARE_ISOLATED_FIRST = String.raw`(?:\p{L}\.|(?:${PATH_SEGMENT_CHAR}|(?<=\p{L})\\?'(?=\p{L}))+(?<![.!?]))`;
 const WINDOWS_BARE_ISOLATED_PART = String.raw`(?:${WINDOWS_BARE_NAME_PART}|${WINDOWS_BARE_LOWER_PART})`;
-const WINDOWS_BARE_ISOLATED_END = String.raw`(?=[ \t]*(?:$|\r?\n)|['"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|]))`;
+const WINDOWS_BARE_ISOLATED_END = String.raw`(?=[ \t]*(?:$|\r\n?|\n)|['"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|])| +(?:[A-Za-z]:[/\\]|(?:${WINDOWS_BARE_PROSE_STOPWORDS}|${WINDOWS_BARE_UPPER_STOPWORDS})(?![\p{L}\p{N}_'-])))`;
 const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${USER_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+${WINDOWS_BARE_NAME_BOUNDARY}|${WINDOWS_BARE_ISOLATED_FIRST}(?: +${WINDOWS_BARE_ISOLATED_PART}){1,3}${WINDOWS_BARE_ISOLATED_END}|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
   `${PATH_START}(?:[A-Za-z]:${PATH_SEPARATOR}[Uu][Ss][Ee][Rr][Ss]${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:[Hh][Oo][Mm][Ee]|[Uu][Ss][Ee][Rr][Ss])${PATH_SEPARATOR}${USER_SEGMENT})` +
@@ -433,32 +629,226 @@ const KNOWN_PATH_ROOTS = new Set([
 
 const PATH_LIKE_SEGMENT_RE = /^(?:[a-z]{3,}|v\d+(?:(?:alpha|beta|rc)\d*)?|\d{2,})$/;
 const SIMPLE_WORD_SEGMENT_RE = /^(?:[a-z]{2,}\d*|[A-Z]{2,5}\d*|v\d+(?:(?:alpha|beta|rc)\d*)?|\d{2,})$/;
-const CAMEL_PASCAL_SEGMENT_RE =
-  /^(?:[a-z]{2,}|[A-Z][a-z]+|[A-Z]{2,5}(?=[A-Z][a-z]|\d|$))(?:[A-Z][a-z]+|[A-Z]{2,5}(?=[A-Z][a-z]|\d|$)|[Vv]\d+|\d+(?=[A-Z][a-z]))*[A-Z]?\d*$/;
 
+function isAsciiLower(code: number): boolean {
+  return code >= 97 && code <= 122;
+}
+
+function isAsciiUpper(code: number): boolean {
+  return code >= 65 && code <= 90;
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+/**
+ * Single-pass O(n) camelCase / PascalCase / acronym path-segment classifier.
+ * Avoids regex backtracking on repeated version/digit runs and avoids `Math.max(...array)` spread.
+ */
 function isWordLikePathSegment(segment: string): boolean {
   if (SIMPLE_WORD_SEGMENT_RE.test(segment)) {
     return true;
   }
-  if (!CAMEL_PASCAL_SEGMENT_RE.test(segment)) {
+
+  const n = segment.length;
+  if (n < 3) {
     return false;
   }
-  const digitGroups = segment.match(/\d+/g) ?? [];
-  if (digitGroups.length > 2) {
+
+  let i = 0;
+  let wordCount = 0;
+  let totalWordChars = 0;
+  let maxWordLen = 0;
+  let digitGroupCount = 0;
+
+  const recordWord = (len: number) => {
+    wordCount += 1;
+    totalWordChars += len;
+    if (len > maxWordLen) {
+      maxWordLen = len;
+    }
+  };
+
+  // First token: `[a-z]{2,}`, `[A-Z][a-z]+`, or `[A-Z]{2,5}` (followed by `[A-Z][a-z]`, digit, or end).
+  const firstCode = segment.charCodeAt(0);
+  if (isAsciiLower(firstCode)) {
+    let j = 1;
+    while (j < n && isAsciiLower(segment.charCodeAt(j))) {
+      j += 1;
+    }
+    if (j < 2) {
+      return false;
+    }
+    recordWord(j);
+    i = j;
+  } else if (isAsciiUpper(firstCode)) {
+    let upperEnd = 1;
+    while (upperEnd < n && isAsciiUpper(segment.charCodeAt(upperEnd))) {
+      upperEnd += 1;
+    }
+    if (upperEnd === 1) {
+      let wordEnd = 1;
+      while (wordEnd < n && isAsciiLower(segment.charCodeAt(wordEnd))) {
+        wordEnd += 1;
+      }
+      if (wordEnd === 1) {
+        return false;
+      }
+      recordWord(wordEnd);
+      i = wordEnd;
+    } else if (upperEnd < n && isAsciiLower(segment.charCodeAt(upperEnd))) {
+      const acronymLen = upperEnd - 1;
+      if (acronymLen < 2 || acronymLen > 5) {
+        return false;
+      }
+      recordWord(acronymLen);
+      i = upperEnd - 1;
+    } else if (upperEnd === n || isAsciiDigit(segment.charCodeAt(upperEnd))) {
+      if (upperEnd > 5) {
+        return false;
+      }
+      recordWord(upperEnd);
+      i = upperEnd;
+    } else {
+      return false;
+    }
+  } else {
     return false;
   }
-  const words = segment.match(/[a-z]{2,}|[A-Z][a-z]+|[A-Z]{2,5}(?=[A-Z][a-z]|\d|$)/g) ?? [];
-  if (words.length === 0) {
-    return false;
+
+  // Remaining tokens: `[A-Z][a-z]+`, `[A-Z]{2,5}`, `[Vv]\d+`, `\d+` (before `[A-Z][a-z]` or at end),
+  // or trailing `[A-Z]?\d*$`.
+  while (i < n) {
+    const code = segment.charCodeAt(i);
+    if (isAsciiUpper(code)) {
+      let upperEnd = i + 1;
+      while (upperEnd < n && isAsciiUpper(segment.charCodeAt(upperEnd))) {
+        upperEnd += 1;
+      }
+      const upperLen = upperEnd - i;
+      if (upperLen === 1) {
+        if (upperEnd < n && isAsciiLower(segment.charCodeAt(upperEnd))) {
+          let wordEnd = upperEnd + 1;
+          while (wordEnd < n && isAsciiLower(segment.charCodeAt(wordEnd))) {
+            wordEnd += 1;
+          }
+          recordWord(wordEnd - i);
+          i = wordEnd;
+        } else if (code === 86 && upperEnd < n && isAsciiDigit(segment.charCodeAt(upperEnd))) {
+          // Version token `V\d+`
+          let digitEnd = upperEnd + 1;
+          while (digitEnd < n && isAsciiDigit(segment.charCodeAt(digitEnd))) {
+            digitEnd += 1;
+          }
+          digitGroupCount += 1;
+          if (digitGroupCount > 2) {
+            return false;
+          }
+          i = digitEnd;
+        } else if (upperEnd === n) {
+          // Trailing single uppercase letter `[A-Z]?$`
+          i = upperEnd;
+        } else if (isAsciiDigit(segment.charCodeAt(upperEnd))) {
+          // Trailing `[A-Z]\d*$`
+          let digitEnd = upperEnd + 1;
+          while (digitEnd < n && isAsciiDigit(segment.charCodeAt(digitEnd))) {
+            digitEnd += 1;
+          }
+          if (digitEnd !== n) {
+            return false;
+          }
+          digitGroupCount += 1;
+          if (digitGroupCount > 2) {
+            return false;
+          }
+          i = digitEnd;
+        } else {
+          return false;
+        }
+      } else if (upperEnd < n && isAsciiLower(segment.charCodeAt(upperEnd))) {
+        const acronymLen = upperLen - 1;
+        if (acronymLen < 2 || acronymLen > 5) {
+          return false;
+        }
+        recordWord(acronymLen);
+        i = upperEnd - 1;
+      } else if (upperEnd === n || isAsciiDigit(segment.charCodeAt(upperEnd))) {
+        if (upperLen > 5) {
+          return false;
+        }
+        recordWord(upperLen);
+        i = upperEnd;
+      } else {
+        return false;
+      }
+    } else if (code === 118 && i + 1 < n && isAsciiDigit(segment.charCodeAt(i + 1))) {
+      // Lowercase version token `v\d+`
+      let digitEnd = i + 2;
+      while (digitEnd < n && isAsciiDigit(segment.charCodeAt(digitEnd))) {
+        digitEnd += 1;
+      }
+      digitGroupCount += 1;
+      if (digitGroupCount > 2) {
+        return false;
+      }
+      i = digitEnd;
+    } else if (isAsciiDigit(code)) {
+      let digitEnd = i + 1;
+      while (digitEnd < n && isAsciiDigit(segment.charCodeAt(digitEnd))) {
+        digitEnd += 1;
+      }
+      digitGroupCount += 1;
+      if (digitGroupCount > 2) {
+        return false;
+      }
+      if (digitEnd < n) {
+        const nextCode = segment.charCodeAt(digitEnd);
+        const afterNext = digitEnd + 1 < n ? segment.charCodeAt(digitEnd + 1) : -1;
+        if (!(isAsciiUpper(nextCode) && afterNext !== -1 && isAsciiLower(afterNext))) {
+          return false;
+        }
+      }
+      i = digitEnd;
+    } else {
+      return false;
+    }
   }
-  const totalWordChars = words.reduce((sum, w) => sum + w.length, 0);
-  const avgWordLen = totalWordChars / words.length;
-  const maxWordLen = Math.max(...words.map((w) => w.length));
+
   // Reject alternating 2-char mixed-case noise (e.g. AbCdEfGhIjKl) and overly fragmented chunks.
-  if (maxWordLen < 3) {
+  if (wordCount === 0 || maxWordLen < 3) {
     return false;
   }
-  return avgWordLen >= 3.0 || (words.length <= 4 && avgWordLen >= 2.5);
+  const avgWordLen = totalWordChars / wordCount;
+  return avgWordLen >= 3.0 || (wordCount <= 4 && avgWordLen >= 2.5);
+}
+
+function hasHighEntropyNonWordSegments(segments: readonly string[]): {
+  suspicious: boolean;
+  pathLikeCount: number;
+  allWordLike: boolean;
+} {
+  let pathLikeCount = 0;
+  let allWordLike = true;
+  let nonWordLikeCombined = "";
+  for (const segment of segments) {
+    if (PATH_LIKE_SEGMENT_RE.test(segment)) {
+      pathLikeCount += 1;
+    }
+    if (!isWordLikePathSegment(segment)) {
+      allWordLike = false;
+      if (!PURE_HEX_RE.test(segment)) {
+        if (segment.length >= 16 && shannonEntropy(segment) >= 3.8) {
+          return { suspicious: true, pathLikeCount, allWordLike };
+        }
+        nonWordLikeCombined += segment;
+      }
+    }
+  }
+  if (nonWordLikeCombined.length >= 16 && shannonEntropy(nonWordLikeCombined) >= 3.8) {
+    return { suspicious: true, pathLikeCount, allWordLike };
+  }
+  return { suspicious: false, pathLikeCount, allWordLike };
 }
 
 function isLikelyPathWithSlashes(token: string, trailingText: string, precededByDot: boolean): boolean {
@@ -492,31 +882,19 @@ function isLikelyPathWithSlashes(token: string, trailingText: string, precededBy
   if (precededByDot && /^[a-z]{2,12}$/.test(firstSegment)) {
     return true;
   }
+
+  // Evaluate high-entropy non-word-like segments BEFORE granting KNOWN_PATH_ROOTS exemption,
+  // so Base64 secrets starting with a known root (e.g. `src/def/GhIjKlMnOpQrStUvWxYzABCD`)
+  // are never mistaken for benign source paths.
+  const analysis = hasHighEntropyNonWordSegments(segments);
+  if (analysis.suspicious) {
+    return false;
+  }
   if (KNOWN_PATH_ROOTS.has(firstSegment)) {
     return true;
   }
 
-  let pathLikeCount = 0;
-  let allWordLike = true;
-  let nonWordLikeCombined = "";
-  for (const segment of segments) {
-    if (PATH_LIKE_SEGMENT_RE.test(segment)) {
-      pathLikeCount += 1;
-    }
-    if (!isWordLikePathSegment(segment)) {
-      allWordLike = false;
-      if (!PURE_HEX_RE.test(segment)) {
-        if (segment.length >= 16 && shannonEntropy(segment) >= 3.8) {
-          return false;
-        }
-        nonWordLikeCombined += segment;
-      }
-    }
-  }
-  if (nonWordLikeCombined.length >= 16 && shannonEntropy(nonWordLikeCombined) >= 3.8) {
-    return false;
-  }
-  return pathLikeCount >= 2 || allWordLike;
+  return analysis.pathLikeCount >= 2 || analysis.allWordLike;
 }
 
 function isLikelySecretHighEntropy(token: string, trailingText = "", precededByDot = false): boolean {
@@ -577,13 +955,9 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
     return "[REDACTED:PRIVATE_KEY]";
   });
 
-  text = text.replace(CONNECTION_STRING_RE, (full, scheme: string, user: string, pass: string) => {
-    if (ALREADY_REDACTED_EXACT_RE.test(`${user}:${pass}`)) {
-      return full;
-    }
-    record("connection_string");
-    return `${scheme}://[REDACTED:CREDENTIALS]@`;
-  });
+  const connResult = scrubConnectionStrings(text);
+  text = connResult.text;
+  record("connection_string", connResult.count);
 
   text = text.replace(BEARER_TOKEN_RE, (_m, prefix: string, token: string) => {
     if (token.startsWith(ALREADY_REDACTED_PREFIX)) {
@@ -645,14 +1019,28 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
       if (!value || ALREADY_REDACTED_EXACT_RE.test(value)) {
         return full;
       }
-      if (
-        !openQuote &&
-        !closeQuote &&
-        /:[ \t]*$/.test(prefix) &&
-        YAML_BLOCK_SCALAR_VALUE_RE.test(value) &&
-        YAML_BLOCK_SCALAR_TRAILING_RE.test(source.slice(offset + full.length))
-      ) {
-        return full;
+      if (!openQuote && !closeQuote && /:[ \t]*(?:(?:\r\n?|\n)[ \t]+)?$/.test(prefix)) {
+        const tailFromValue = source.slice(offset + prefix.length);
+        const lineBreakIdx = tailFromValue.search(/[\r\n]/);
+        const restOfHeaderLine =
+          lineBreakIdx === -1 ? tailFromValue : tailFromValue.slice(0, lineBreakIdx);
+        if (YAML_BLOCK_SCALAR_REST_RE.test(restOfHeaderLine)) {
+          return full;
+        }
+        if (
+          /:[ \t]*$/.test(prefix) &&
+          lineBreakIdx !== -1 &&
+          YAML_NODE_PROPERTIES_ONLY_RE.test(restOfHeaderLine)
+        ) {
+          let lineStart = offset;
+          while (lineStart > 0 && source[lineStart - 1] !== "\n" && source[lineStart - 1] !== "\r") {
+            lineStart -= 1;
+          }
+          const keyIndent = offset - lineStart;
+          if (hasIndentedBlockScalarOnNextLine(tailFromValue.slice(lineBreakIdx), keyIndent)) {
+            return full;
+          }
+        }
       }
       record("secret_field");
       return `${prefix}${openQuote}[REDACTED:SECRET]${closeQuote}`;
@@ -704,12 +1092,27 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
       };
 
       const precededByDot = offset > 0 && source[offset - 1] === ".";
-      // When immediately preceded by `.` (e.g. `discord.com/api/webhooks/...`), prefer redacting
-      // individual secret path segments so the URL structure remains readable.
+      // When immediately preceded by `.` (e.g. `discord.com/api/webhooks/...`), or for a
+      // root-relative path under a known root (e.g. `/api/webhooks/<id>/<secret>`) whose other
+      // segments are benign, prefer redacting individual secret segments so the URL remains readable.
       if (precededByDot) {
         const segmentResult = redactSegments();
         if (segmentResult !== null) {
           return segmentResult;
+        }
+      } else if (token.startsWith("/") && !token.slice(1).includes("//") && !token.endsWith("=")) {
+        const nonEmpty = token.split("/").filter(Boolean);
+        if (nonEmpty.length >= 2 && KNOWN_PATH_ROOTS.has(nonEmpty[0]!)) {
+          const remaining = nonEmpty.filter((seg, idx) => {
+            const segTrailing = idx === nonEmpty.length - 1 ? trailingText : "";
+            return !isLikelySecretHighEntropy(seg, segTrailing);
+          });
+          if (remaining.length < nonEmpty.length && !hasHighEntropyNonWordSegments(remaining).suspicious) {
+            const segmentResult = redactSegments();
+            if (segmentResult !== null) {
+              return segmentResult;
+            }
+          }
         }
       }
 
