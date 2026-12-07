@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent, type RawAttachment } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
@@ -333,6 +334,371 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
           expect(session.getAttachmentForGuest(guestId, attWithAlias.id)).toBeUndefined();
         }
       }
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("blocks Claude Read start and completion (and file_change/extraPaths/commands/subagents) when relative target combines with repoPath into .kube/config", () => {
+    const rawFileDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawFileContent: true,
+    };
+
+    // 1. Claude Read with relative cwd ".kube" and relative file_path "config":
+    // both start and completion (across same, omitted, or changed result cwd) must be dropped.
+    for (const resultCwd of [".kube", undefined, "other"] as const) {
+      const parser = new ClaudeSessionParser();
+      const startEvents = parser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "kube-start-1",
+          cwd: ".kube",
+          timestamp: 1000,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "tu-kube-read",
+                name: "Read",
+                input: { file_path: "config" },
+              },
+            ],
+          },
+        }),
+      );
+      expect(startEvents).toHaveLength(1);
+      expect(pipeline.project(startEvents[0]!, 1, rawFileDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+
+      const completionEvents = parser.parseLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "kube-end-1",
+          ...(resultCwd !== undefined ? { cwd: resultCwd } : {}),
+          timestamp: 1001,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "tu-kube-read",
+                content: "SYNTHETIC_KUBE_CONFIG_CONTENT",
+              },
+            ],
+          },
+        }),
+      );
+      expect(completionEvents).toHaveLength(1);
+      expect(pipeline.project(completionEvents[0]!, 2, rawFileDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+
+      // Verify end-to-end through SharedStreamSession with includeRawFileContent enabled.
+      const session = new SharedStreamSession({
+        publisher: { kind: "claude" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { includeRawFileContent: true },
+      });
+      expect(session.ingest(startEvents[0]!)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+      expect(session.ingest(completionEvents[0]!)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+      expect(session.getHostPreviewEvents()).toHaveLength(0);
+    }
+
+    // 2. Claude Write/Edit (`file_change`) with relative cwd ".kube" and file_path "config" is dropped.
+    const editParser = new ClaudeSessionParser();
+    const editEvents = editParser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "kube-edit-1",
+        cwd: ".kube",
+        timestamp: 1002,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-kube-edit",
+              name: "Write",
+              input: { file_path: "config", content: "SYNTHETIC_KUBE_WRITE" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(editEvents).toHaveLength(1);
+    expect(editEvents[0]!.kind).toBe("file_change");
+    expect(pipeline.project(editEvents[0]!, 3, rawFileDisclosure)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    // 3. Direct tool_call, file_change, extraPaths, parent-relative traversal, and commands
+    // under both relative and absolute repoPath ending in .kube (or .kube/sub).
+    const blockedEvents: RawAgentEvent[] = [
+      {
+        id: "rel-fc-kube",
+        ts: 1003,
+        kind: "file_change",
+        filePath: "config",
+        changeType: "modify",
+        rawFileContent: "SYNTHETIC_KUBE_DATA",
+        context: { repoPath: "/ws/.kube" },
+      },
+      {
+        id: "rel-tc-kube-parent",
+        ts: 1004,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read ../config",
+        filePath: "../config",
+        rawFileContent: "SYNTHETIC_KUBE_DATA",
+        context: { repoPath: ".kube/sub" },
+      },
+      {
+        id: "rel-extra-kube",
+        ts: 1005,
+        kind: "message",
+        role: "assistant",
+        text: "checked files",
+        context: { repoPath: "/ws/.kube", extraPaths: ["config"] },
+      },
+      {
+        id: "rel-cmd-kube",
+        ts: 1006,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Inspect config",
+        command: "cat config",
+        context: { repoPath: ".kube" },
+      },
+      {
+        id: "wt-kube-parent",
+        ts: 1007,
+        kind: "file_change",
+        filePath: "../config",
+        changeType: "modify",
+        context: { repoPath: "/home/alice/.t3/worktrees/myrepo/feat/.kube/sub" },
+      },
+    ];
+    for (const ev of blockedEvents) {
+      expect(pipeline.project(ev, 4, rawFileDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+
+    // 4. Subagent touchedFiles strips relative "config" under repoPath ".kube" while keeping benign files.
+    const subResult = pipeline.project(
+      {
+        id: "sub-kube",
+        ts: 1008,
+        kind: "subagent_event",
+        parentEventId: "p-1",
+        childId: "c-1",
+        title: "Inspect cluster",
+        status: "done",
+        touchedFiles: ["config", "notes.txt"],
+        context: { repoPath: ".kube" },
+      },
+      5,
+      DEFAULT_DISCLOSURE_CONFIG,
+    );
+    expect(subResult.status).toBe("emitted");
+    if (subResult.status !== "emitted" || subResult.event.kind !== "subagent_summary") {
+      throw new Error("Expected subagent_summary");
+    }
+    expect(subResult.event.payload.touchedFiles).toEqual(["notes.txt"]);
+    expect(subResult.event.redactions.categories).toContain("blocked_path");
+
+    // 5. Positive controls: benign files under ".kube" and in-worktree parent-relative paths remain allowed.
+    const benignKube = pipeline.project(
+      {
+        id: "benign-kube",
+        ts: 1009,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Read notes.txt",
+        filePath: "notes.txt",
+        rawFileContent: "cluster topology docs",
+        context: { repoPath: ".kube" },
+      },
+      6,
+      rawFileDisclosure,
+    );
+    expect(benignKube.status).toBe("emitted");
+
+    const benignWorktreeParent = pipeline.project(
+      {
+        id: "benign-wt-parent",
+        ts: 1010,
+        kind: "file_change",
+        filePath: "../README.md",
+        changeType: "modify",
+        context: { repoPath: "/home/alice/.t3/worktrees/myrepo/feat/pkg" },
+      },
+      7,
+      rawFileDisclosure,
+    );
+    expect(benignWorktreeParent.status).toBe("emitted");
+  });
+
+  test("blocks relative attachment aliases (sourcePath, path, filePath) and name combining with repoPath into .kube/config under auto_share", () => {
+    const workspaceDir = mkdtempSync(join(tmpdir(), "peekfeed-att-kube-ws-"));
+    try {
+      const kubeDir = join(workspaceDir, ".kube");
+      mkdirSync(kubeDir, { recursive: true });
+      writeFileSync(join(kubeDir, "config"), "apiVersion: v1\nkind: Config\n", "utf8");
+      writeFileSync(join(kubeDir, "notes.txt"), "benign cluster notes\n", "utf8");
+      const dummyBase64 = Buffer.from("SYNTHETIC_KUBE_CONFIG_BYTES", "utf8").toString("base64");
+
+      for (const repoPath of [".kube", kubeDir, "/ws/.kube"] as const) {
+        for (const aliasField of ["sourcePath", "path", "filePath"] as const) {
+          const attWithAlias = {
+            id: `att-${aliasField}`,
+            name: "notes.txt",
+            mimeType: "text/plain",
+            kind: "file" as const,
+            summary: "Benign display name",
+            dataBase64: dummyBase64,
+            [aliasField]: "config",
+          } as unknown as RawAttachment;
+
+          const rawEvent: RawAgentEvent = {
+            id: `msg-${aliasField}`,
+            ts: Date.now(),
+            kind: "message",
+            role: "user",
+            text: "Attached file",
+            context: { repoPath },
+            attachments: [attWithAlias],
+          };
+
+          if (repoPath === ".kube" || repoPath === kubeDir) {
+            expect(verifyEventWorkspaceContainment(rawEvent, workspaceDir)).toEqual({ allowed: true });
+          }
+
+          let onAttachmentCalls = 0;
+          const result = pipeline.project(
+            rawEvent,
+            20,
+            { ...DEFAULT_DISCLOSURE_CONFIG, attachmentPolicy: "auto_share" },
+            {
+              onAttachment: () => {
+                onAttachmentCalls += 1;
+              },
+            },
+          );
+          expect(result.status).toBe("emitted");
+          if (result.status !== "emitted" || result.event.kind !== "chat") {
+            throw new Error("Expected emitted chat event");
+          }
+          expect(onAttachmentCalls).toBe(0);
+          expect(result.event.payload.attachments).toBeUndefined();
+          expect(result.event.payload.attachments?.some((a) => a.shared) ?? false).toBe(false);
+          expect(result.event.redactions.categories).toContain("blocked_path");
+
+          // Verify through SharedStreamSession under auto_share as well.
+          const session = new SharedStreamSession({
+            publisher: { kind: "custom" },
+            admissionMode: "auto",
+            scope: { kind: "session", cutoff: { mode: "all" } },
+            disclosure: { attachmentPolicy: "auto_share" },
+          });
+          const { guestId } = session.knock();
+          const ingested = session.ingest(rawEvent);
+          expect(ingested.status).toBe("emitted");
+          if (ingested.status !== "emitted" || ingested.event.kind !== "chat") {
+            throw new Error("Expected emitted chat event from session");
+          }
+          expect(ingested.event.payload.attachments).toBeUndefined();
+          expect(session.getAttachmentForHost(attWithAlias.id)).toBeUndefined();
+          expect(session.getAttachmentForGuest(guestId, attWithAlias.id)).toBeUndefined();
+        }
+
+        // Relative attachment `name: "config"` without path aliases is also blocked under `.kube`.
+        let nameCallbackCalls = 0;
+        const nameBlocked = pipeline.project(
+          {
+            id: "msg-name-config",
+            ts: Date.now(),
+            kind: "message",
+            role: "user",
+            text: "Attached by name",
+            context: { repoPath },
+            attachments: [
+              {
+                id: "att-name-config",
+                name: "config",
+                mimeType: "text/plain",
+                kind: "file",
+                dataBase64: dummyBase64,
+              },
+            ],
+          },
+          21,
+          { ...DEFAULT_DISCLOSURE_CONFIG, attachmentPolicy: "auto_share" },
+          {
+            onAttachment: () => {
+              nameCallbackCalls += 1;
+            },
+          },
+        );
+        expect(nameBlocked.status).toBe("emitted");
+        if (nameBlocked.status !== "emitted" || nameBlocked.event.kind !== "chat") {
+          throw new Error("Expected emitted chat event");
+        }
+        expect(nameCallbackCalls).toBe(0);
+        expect(nameBlocked.event.payload.attachments).toBeUndefined();
+        expect(nameBlocked.event.redactions.categories).toContain("blocked_path");
+      }
+
+      // Positive control: benign relative attachment under ".kube" still auto-shares normally.
+      let benignCalls = 0;
+      const benign = pipeline.project(
+        {
+          id: "msg-benign-kube",
+          ts: Date.now(),
+          kind: "message",
+          role: "user",
+          text: "Attached notes",
+          context: { repoPath: ".kube" },
+          attachments: [
+            {
+              id: "att-benign",
+              name: "notes.txt",
+              mimeType: "text/plain",
+              kind: "file",
+              dataBase64: Buffer.from("benign cluster notes", "utf8").toString("base64"),
+              sourcePath: "notes.txt",
+            },
+          ],
+        },
+        22,
+        { ...DEFAULT_DISCLOSURE_CONFIG, attachmentPolicy: "auto_share" },
+        {
+          onAttachment: () => {
+            benignCalls += 1;
+          },
+        },
+      );
+      expect(benign.status).toBe("emitted");
+      if (benign.status !== "emitted" || benign.event.kind !== "chat") {
+        throw new Error("Expected emitted chat event");
+      }
+      expect(benignCalls).toBe(1);
+      expect(benign.event.payload.attachments?.[0]?.shared).toBe(true);
     } finally {
       rmSync(workspaceDir, { recursive: true, force: true });
     }

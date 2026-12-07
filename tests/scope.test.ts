@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { evaluateScope, isPathWithin, resolvePathForMatch } from "../src/core/scope.ts";
-import type { RawAgentEvent, StreamScope } from "../src/core/model.ts";
+import type { RawAgentEvent, RawAttachment, StreamScope } from "../src/core/model.ts";
 
 describe("scope & cutoff evaluation", () => {
   test("from_now cutoff drops events strictly older than sinceTs and allows >= sinceTs", () => {
@@ -514,6 +515,218 @@ describe("scope & cutoff evaluation", () => {
       for (const ev of [...badSubagents, ...badToolCalls, ...badFileChanges, ...badExtras, ...badContexts]) {
         expect(evaluateScope(ev, scope)).toEqual(deny);
       }
+    });
+
+    test("resolves relative targets against context.repoPath before matching a relative repository filter", () => {
+      // Direct helper checks for relative baseDir + relative/absolute relativeTo.
+      expect(isPathWithin("public/notes.txt", "public", "private")).toBe(false);
+      expect(isPathWithin("notes.txt", "public", "public")).toBe(true);
+      expect(isPathWithin("sub/notes.txt", "public", "public")).toBe(true);
+      expect(isPathWithin("notes.txt", "public", "public/sub")).toBe(true);
+      expect(isPathWithin("public/notes.txt", "public", "/ws/private")).toBe(false);
+      expect(isPathWithin("notes.txt", "public", "/ws/public")).toBe(false);
+      expect(isPathWithin("/ws/public/notes.txt", "public", "public")).toBe(false);
+      expect(isPathWithin("public/notes.txt", "public", ".")).toBe(true);
+      expect(isPathWithin("private/notes.txt", "public", ".")).toBe(false);
+      expect(isPathWithin("notes.txt", "public", "../public")).toBe(false);
+      expect(isPathWithin("../public/notes.txt", "public", "private")).toBe(false);
+
+      const relativeScope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "public" },
+      };
+      const deny = { allowed: false, reason: "repo_mismatch" };
+
+      // 1. Out-of-scope Claude Read: filter "public", cwd "private", file_path "public/notes.txt"
+      // resolves to "private/public/notes.txt" -> both start and completion are excluded.
+      for (const resultCwd of ["private", undefined, "public"] as const) {
+        const parser = new ClaudeSessionParser();
+        const startEvs = parser.parseLine(
+          JSON.stringify({
+            type: "assistant",
+            uuid: "rel-scope-deny-start",
+            cwd: "private",
+            timestamp: 1000,
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "tu-rel-deny",
+                  name: "Read",
+                  input: { file_path: "public/notes.txt" },
+                },
+              ],
+            },
+          }),
+        );
+        expect(startEvs).toHaveLength(1);
+        expect(evaluateScope(startEvs[0]!, relativeScope)).toEqual(deny);
+
+        const endEvs = parser.parseLine(
+          JSON.stringify({
+            type: "user",
+            uuid: "rel-scope-deny-end",
+            ...(resultCwd !== undefined ? { cwd: resultCwd } : {}),
+            timestamp: 1001,
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "tu-rel-deny",
+                  content: "SYNTHETIC_PRIVATE_NOTES",
+                },
+              ],
+            },
+          }),
+        );
+        expect(endEvs).toHaveLength(1);
+        expect(evaluateScope(endEvs[0]!, relativeScope)).toEqual(deny);
+      }
+
+      // 2. In-scope Claude Read: filter "public", cwd "public", file_path "notes.txt"
+      // resolves to "public/notes.txt" -> both start and completion are included.
+      for (const resultCwd of ["public", undefined, "public/sub"] as const) {
+        const parser = new ClaudeSessionParser();
+        const startEvs = parser.parseLine(
+          JSON.stringify({
+            type: "assistant",
+            uuid: "rel-scope-allow-start",
+            cwd: "public",
+            timestamp: 2000,
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "tu-rel-allow",
+                  name: "Read",
+                  input: { file_path: "notes.txt" },
+                },
+              ],
+            },
+          }),
+        );
+        expect(startEvs).toHaveLength(1);
+        expect(evaluateScope(startEvs[0]!, relativeScope)).toEqual({ allowed: true });
+
+        const endEvs = parser.parseLine(
+          JSON.stringify({
+            type: "user",
+            uuid: "rel-scope-allow-end",
+            ...(resultCwd !== undefined ? { cwd: resultCwd } : {}),
+            timestamp: 2001,
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "tu-rel-allow",
+                  content: "SYNTHETIC_PUBLIC_NOTES",
+                },
+              ],
+            },
+          }),
+        );
+        expect(endEvs).toHaveLength(1);
+        expect(evaluateScope(endEvs[0]!, relativeScope)).toEqual({ allowed: true });
+      }
+
+      // 3. file_change, extraPaths, and attachment path aliases under relative and absolute repoPath.
+      for (const outOfScopeRepo of ["private", "/ws/private"] as const) {
+        expect(
+          evaluateScope(
+            {
+              id: "fc-out",
+              ts: 3000,
+              kind: "file_change",
+              filePath: "public/notes.txt",
+              changeType: "modify",
+              context: { repoPath: outOfScopeRepo },
+            },
+            relativeScope,
+          ),
+        ).toEqual(deny);
+
+        expect(
+          evaluateScope(
+            {
+              id: "extra-out",
+              ts: 3001,
+              kind: "message",
+              role: "assistant",
+              text: "checked",
+              context: { repoPath: outOfScopeRepo, extraPaths: ["public/notes.txt"] },
+            },
+            relativeScope,
+          ),
+        ).toEqual(deny);
+
+        for (const aliasField of ["sourcePath", "path", "filePath"] as const) {
+          expect(
+            evaluateScope(
+              {
+                id: `att-out-${aliasField}`,
+                ts: 3002,
+                kind: "message",
+                role: "user",
+                text: "attached",
+                context: { repoPath: outOfScopeRepo },
+                attachments: [
+                  {
+                    id: "att-1",
+                    name: "notes.txt",
+                    mimeType: "text/plain",
+                    kind: "file",
+                    [aliasField]: "public/notes.txt",
+                  } as unknown as RawAttachment,
+                ],
+              },
+              relativeScope,
+            ),
+          ).toEqual(deny);
+        }
+      }
+
+      // Positive controls: in-scope relative repoPath "public" with relative target "notes.txt".
+      expect(
+        evaluateScope(
+          {
+            id: "fc-in",
+            ts: 3003,
+            kind: "file_change",
+            filePath: "notes.txt",
+            changeType: "modify",
+            context: { repoPath: "public" },
+          },
+          relativeScope,
+        ),
+      ).toEqual({ allowed: true });
+
+      expect(
+        evaluateScope(
+          {
+            id: "att-in",
+            ts: 3004,
+            kind: "message",
+            role: "user",
+            text: "attached",
+            context: { repoPath: "public" },
+            attachments: [
+              {
+                id: "att-2",
+                name: "notes.txt",
+                mimeType: "text/plain",
+                kind: "file",
+                sourcePath: "notes.txt",
+              },
+            ],
+          },
+          relativeScope,
+        ),
+      ).toEqual({ allowed: true });
     });
   });
 });

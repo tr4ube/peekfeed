@@ -210,6 +210,11 @@ export class RedactionPipeline {
       return { status: "dropped", reason: "disclosure_chat_only" };
     }
 
+    const eventRepoPath =
+      typeof rawEvent.context?.repoPath === "string" && rawEvent.context.repoPath.trim().length > 0
+        ? rawEvent.context.repoPath
+        : undefined;
+
     const acc = new RedactionAccumulator();
     const safeEventId = this.redactIdentifier(rawEvent.id, disclosure, acc);
     const clean = (value: string | undefined): string | undefined =>
@@ -343,7 +348,7 @@ export class RedactionPipeline {
             let blockedOrMalformed =
               typeof rawAttName !== "string" ||
               rawAttName.trim().length === 0 ||
-              this.blocklist.isBlockedPath(rawAttName);
+              this.blocklist.isBlockedPath(rawAttName, eventRepoPath);
             if (!blockedOrMalformed) {
               for (const field of ["sourcePath", "filePath", "path"] as const) {
                 if (attRecord[field] !== undefined) {
@@ -351,7 +356,7 @@ export class RedactionPipeline {
                   if (
                     typeof rawAttPath !== "string" ||
                     rawAttPath.trim().length === 0 ||
-                    this.blocklist.isBlockedPath(rawAttPath)
+                    this.blocklist.isBlockedPath(rawAttPath, eventRepoPath)
                   ) {
                     blockedOrMalformed = true;
                     break;
@@ -415,7 +420,11 @@ export class RedactionPipeline {
         const safeTouchedFiles: string[] = [];
         if (Array.isArray(rawEvent.touchedFiles)) {
           for (const filePath of rawEvent.touchedFiles) {
-            if (typeof filePath !== "string" || filePath.trim().length === 0 || this.blocklist.isBlockedPath(filePath)) {
+            if (
+              typeof filePath !== "string" ||
+              filePath.trim().length === 0 ||
+              this.blocklist.isBlockedPath(filePath, eventRepoPath)
+            ) {
               acc.add("blocked_path");
             } else {
               safeTouchedFiles.push(cleanPath(filePath));

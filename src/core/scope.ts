@@ -149,11 +149,17 @@ function formatResolvedPath(resolved: ResolvedPath): string {
 }
 
 /**
- * Resolve `input` and, when it is relative, anchor it at the absolute `relativeTo`. The relative
- * part is re-parsed with the anchor's separator flavor, so on a POSIX anchor `\` stays literal.
- * Returns `null` when the input is relative and there is no resolvable absolute anchor.
+ * Resolve `input` and, when it is relative, anchor it at `relativeTo`. The relative part is
+ * re-parsed with the anchor's separator flavor, so on a POSIX anchor `\` stays literal.
+ * When `allowRelativeAnchor` is false (default), `relativeTo` must itself be a resolvable
+ * absolute path; when true, a relative `relativeTo` anchors a relative `input` into a combined
+ * relative path (and an absolute `relativeTo` anchors it into an absolute path).
  */
-function resolveAnchored(input: string, relativeTo: string | undefined): ResolvedPath | null {
+function resolveAnchored(
+  input: string,
+  relativeTo: string | undefined,
+  allowRelativeAnchor = false,
+): ResolvedPath | null {
   // Absolute inputs carry their own flavor; the relative-flavor argument only matters otherwise.
   const parsed = parseAndResolvePath(input, "posix");
   if (parsed && parsed.root !== "") {
@@ -163,7 +169,7 @@ function resolveAnchored(input: string, relativeTo: string | undefined): Resolve
     return null;
   }
   const base = parseAndResolvePath(relativeTo);
-  if (!base || base.root === "") {
+  if (!base || (!allowRelativeAnchor && base.root === "")) {
     return null;
   }
   const target = parseAndResolvePath(input, base.flavor);
@@ -199,16 +205,24 @@ export function resolvePathForMatch(input: string, relativeTo?: string): string 
 /**
  * Segment-wise containment check after resolving dot segments on both sides.
  *
- * A relative `targetPath` is only compared against an absolute `baseDir` when `relativeTo`
- * (an absolute base such as the event's own repo root) is supplied; otherwise it fails closed.
- * Two relative paths are compared directly (both already rejected if they escape depth 0).
+ * A relative `targetPath` is anchored against `relativeTo` (the event's own `context.repoPath`)
+ * whenever `relativeTo` is supplied:
+ * - Against an absolute `baseDir`, `relativeTo` must be absolute (otherwise fails closed).
+ * - Against a relative `baseDir`, a relative `targetPath` is resolved against `relativeTo`
+ *   (relative or absolute) when `relativeTo` is provided, or compared directly when omitted.
+ * Absolute `targetPath` inputs are never double-prefixed.
  */
 export function isPathWithin(targetPath: string, baseDir: string, relativeTo?: string): boolean {
   const base = parseAndResolvePath(baseDir);
   if (!base) {
     return false;
   }
-  const target = base.root === "" ? parseAndResolvePath(targetPath) : resolveAnchored(targetPath, relativeTo);
+  const target =
+    base.root === ""
+      ? relativeTo === undefined
+        ? parseAndResolvePath(targetPath)
+        : resolveAnchored(targetPath, relativeTo, true)
+      : resolveAnchored(targetPath, relativeTo);
   if (!target) {
     return false;
   }
