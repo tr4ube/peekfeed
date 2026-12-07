@@ -5,10 +5,11 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 const AGENT_CONFIG_DIRS = [".claude", ".codex", ".gemini", ".antigravity", ".t3"] as const;
 const MAX_CONSENT_STORE_BYTES = 1024 * 1024;
+const MAX_SYMLINK_DEPTH = 40;
 const MAX_SAFE_STAT_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_STAT_ID_DIGITS = 39;
 const CANONICAL_UINT_RE = /^(?:0|[1-9][0-9]*)$/;
@@ -76,44 +77,81 @@ function directoryIdentity(rawDir: string): { path: string; stat: BigIntStats } 
   return { path, stat };
 }
 
-function tryCanonicalizePath(target: string): string | undefined {
-  const resolved = resolve(target);
-  const tail: string[] = [];
-  let cursor = resolved;
-  while (true) {
+function splitPathSegments(pathFragment: string): string[] {
+  return (sep === "\\" ? pathFragment.split(/[\\/]/) : pathFragment.split(sep)).filter(Boolean);
+}
+
+interface ResolvedPathCandidates {
+  paths: string[];
+  loopExceeded: boolean;
+}
+
+function resolvePathCandidates(target: string): ResolvedPathCandidates {
+  const initial = resolve(target);
+  const paths = new Set<string>([initial]);
+  let current = parse(initial).root;
+  const queue = splitPathSegments(initial.slice(current.length));
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const segment = queue.shift()!;
+    if (segment === ".") continue;
+    if (segment === "..") {
+      current = dirname(current);
+      continue;
+    }
+
+    const next = join(current, segment);
+    let stat;
     try {
-      return join(realpathSync.native(cursor), ...tail);
+      stat = lstatSync(next);
     } catch (error) {
-      if (!missing(error)) return undefined;
-      const parent = dirname(cursor);
-      if (parent === cursor) return undefined;
-      tail.unshift(basename(cursor));
-      cursor = parent;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR" || !queue.includes("..")) {
+        paths.add(resolve(next, ...queue));
+      }
+      return { paths: [...paths], loopExceeded: false };
+    }
+
+    if (!stat.isSymbolicLink()) {
+      current = next;
+      continue;
+    }
+
+    if (!queue.includes("..")) {
+      paths.add(resolve(next, ...queue));
+    }
+    if (hops >= MAX_SYMLINK_DEPTH) {
+      return { paths: [...paths], loopExceeded: true };
+    }
+
+    let linkTarget: string;
+    try {
+      linkTarget = readlinkSync(next);
+    } catch {
+      return { paths: [...paths], loopExceeded: false };
+    }
+
+    hops++;
+    if (isAbsolute(linkTarget)) {
+      const targetRoot = parse(linkTarget).root;
+      current = targetRoot === "\\" && sep === "\\" ? parse(current).root : targetRoot;
+      queue.unshift(...splitPathSegments(linkTarget.slice(targetRoot.length)));
+    } else {
+      queue.unshift(...splitPathSegments(linkTarget));
     }
   }
+
+  paths.add(current);
+  return { paths: [...paths], loopExceeded: false };
 }
 
 function protectedAgentDirPaths(agentDir: string): string[] {
-  const paths = new Set<string>([agentDir]);
+  const paths = new Set<string>(resolvePathCandidates(agentDir).paths);
   try {
     paths.add(realpathSync.native(agentDir));
-  } catch (error) {
-    if (missing(error)) {
-      const canonical = tryCanonicalizePath(agentDir);
-      if (canonical !== undefined) paths.add(canonical);
-      try {
-        let cursor = agentDir;
-        for (let depth = 0; depth < 40; depth++) {
-          if (!lstatSync(cursor).isSymbolicLink()) break;
-          cursor = resolve(dirname(cursor), readlinkSync(cursor));
-          paths.add(cursor);
-          const canonicalTarget = tryCanonicalizePath(cursor);
-          if (canonicalTarget !== undefined) paths.add(canonicalTarget);
-        }
-      } catch {
-        // Ignore missing or unreadable symlink hops.
-      }
-    }
+  } catch {
+    // Ignore missing, cyclic, or unreadable paths already handled component-by-component.
   }
   return [...paths];
 }
@@ -209,15 +247,19 @@ export class DirectoryConsentStore {
     this.configDir = resolve(options.configDir ?? join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".config"), "peekfeed"));
 
     const home = homedir();
-    const homeRoots = new Set<string>([resolve(home)]);
+    const homeRoots = new Set<string>(resolvePathCandidates(home).paths);
     try {
       homeRoots.add(realpathSync.native(home));
     } catch {
       // Ignore if homedir does not exist or cannot be canonicalized.
     }
-    const configCandidates = new Set<string>([this.configDir]);
-    const canonicalConfigDir = tryCanonicalizePath(this.configDir);
-    if (canonicalConfigDir !== undefined) configCandidates.add(canonicalConfigDir);
+    const resolvedConfig = resolvePathCandidates(this.configDir);
+    const configCandidates = new Set<string>(resolvedConfig.paths);
+    try {
+      configCandidates.add(realpathSync.native(this.configDir));
+    } catch {
+      // Ignore missing or cyclic configDir paths; component-by-component resolution still applies.
+    }
 
     for (const homeRoot of homeRoots) {
       for (const name of AGENT_CONFIG_DIRS) {
@@ -231,6 +273,9 @@ export class DirectoryConsentStore {
           }
         }
       }
+    }
+    if (resolvedConfig.loopExceeded) {
+      throw new Error("Consent config path must be a directory without symlinks");
     }
     this.filePath = join(this.configDir, "consents.json");
   }

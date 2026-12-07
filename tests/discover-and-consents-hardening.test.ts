@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import {
-  chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -472,6 +472,98 @@ describe("consents.ts hardening", () => {
     expect(probe(realHome, join(realHome, ".config", "peekfeed"))).toEqual({ ok: true, count: 0 });
     expect(probe(linkHome, join(realHome, ".config", "peekfeed"))).toEqual({ ok: true, count: 0 });
     expect(probe(realHome, join(agentTargetsRoot, "claude-unrelated", "peekfeed"))).toEqual({ ok: true, count: 0 });
+  });
+
+  test("rejects nested dangling symlink chains into agent dirs and handles symlink cycles safely", () => {
+    const root = fixture();
+    const brain = join(root, "brain");
+    mkdirSync(brain);
+
+    const consentsModule = fileURLToPath(new URL("../src/adapters/consents.ts", import.meta.url));
+    const probeGrant = (homeValue: string, configDir: string) => {
+      const script = [
+        `import { DirectoryConsentStore } from ${JSON.stringify(consentsModule)};`,
+        `try {`,
+        `  const store = new DirectoryConsentStore({ configDir: process.env.TEST_CONFIG_DIR });`,
+        `  const grant = store.grant("antigravity", process.env.TEST_BRAIN_DIR);`,
+        `  console.log(JSON.stringify({ ok: true, id: grant.id }));`,
+        `} catch (error) {`,
+        `  console.log(JSON.stringify({ ok: false, message: error instanceof Error ? error.message : String(error) }));`,
+        `}`,
+      ].join("\n");
+      const result = spawnSync(process.execPath, ["-e", script], {
+        env: { ...process.env, HOME: homeValue, TEST_CONFIG_DIR: configDir, TEST_BRAIN_DIR: brain },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      expect(result.status).toBe(0);
+      return JSON.parse(result.stdout.trim()) as { ok: boolean; message?: string; id?: string };
+    };
+
+    // Nested dangling symlink chain:
+    //   <home>/.claude -> alias/agent
+    //   <home>/alias   -> future  (does NOT exist yet)
+    const nestedHome = join(root, "nested-dangling-home");
+    const futureDir = join(nestedHome, "future");
+    mkdirSync(nestedHome, { recursive: true });
+    symlinkSync("alias/agent", join(nestedHome, ".claude"), "dir");
+    symlinkSync("future", join(nestedHome, "alias"), "dir");
+    symlinkSync("future/agent", join(nestedHome, "other-alias"), "dir");
+
+    for (const candidate of [
+      join(futureDir, "agent", "peekfeed"),
+      join(futureDir, "agent"),
+      join(nestedHome, "alias", "agent", "peekfeed"),
+      join(nestedHome, "other-alias", "peekfeed"),
+    ]) {
+      const res = probeGrant(nestedHome, candidate);
+      expect(res.ok).toBe(false);
+      expect(res.message).toMatch(/agent config/i);
+      expect(existsSync(futureDir)).toBe(false);
+    }
+
+    // Nested dangling chain with `..` and an absolute symlink target:
+    //   <home>/.codex -> sub/../abs-alias/agent
+    //   <home>/abs-alias -> <root>/abs-future  (does NOT exist yet)
+    const absFutureDir = join(root, "abs-future");
+    mkdirSync(join(nestedHome, "sub"));
+    symlinkSync(absFutureDir, join(nestedHome, "abs-alias"), "dir");
+    symlinkSync("sub/../abs-alias/agent", join(nestedHome, ".codex"), "dir");
+
+    const viaAbsChain = probeGrant(nestedHome, join(absFutureDir, "agent", "peekfeed"));
+    expect(viaAbsChain.ok).toBe(false);
+    expect(viaAbsChain.message).toMatch(/agent config/i);
+    expect(existsSync(absFutureDir)).toBe(false);
+
+    // Unrelated paths outside the dangling targets still succeed.
+    expect(probeGrant(nestedHome, join(nestedHome, ".config", "peekfeed")).ok).toBe(true);
+    expect(probeGrant(nestedHome, join(nestedHome, "future-sibling", "peekfeed")).ok).toBe(true);
+    expect(existsSync(futureDir)).toBe(false);
+
+    // Symlink cycles terminate cleanly without infinite looping.
+    const cycleHome = join(root, "cycle-home");
+    mkdirSync(cycleHome, { recursive: true });
+    symlinkSync("loop-a", join(cycleHome, ".claude"), "dir");
+    symlinkSync("loop-b", join(cycleHome, "loop-a"), "dir");
+    symlinkSync(".claude", join(cycleHome, "loop-b"), "dir");
+    symlinkSync("self-loop", join(cycleHome, "self-loop"), "dir");
+
+    for (const candidate of [
+      join(cycleHome, ".claude", "peekfeed"),
+      join(cycleHome, "loop-a", "peekfeed"),
+      join(cycleHome, "loop-b", "peekfeed"),
+    ]) {
+      const res = probeGrant(cycleHome, candidate);
+      expect(res.ok).toBe(false);
+      expect(res.message).toMatch(/agent config/i);
+    }
+
+    const viaSelfLoop = probeGrant(cycleHome, join(cycleHome, "self-loop", "peekfeed"));
+    expect(viaSelfLoop.ok).toBe(false);
+    expect(viaSelfLoop.message).toMatch(/symlink/i);
+
+    // Legitimate configDir still works when an agent dir is a symlink cycle.
+    expect(probeGrant(cycleHome, join(cycleHome, ".config", "peekfeed")).ok).toBe(true);
   });
 
   test("validates agent at runtime in grant() and cleans up all duplicate entries for a realpath", () => {
