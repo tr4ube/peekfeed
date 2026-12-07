@@ -1658,7 +1658,7 @@ type StreamActiveState =
       kind: "yaml-secret";
       baseIndent: number;
       isBlockScalar: boolean;
-      lineState: "line-start" | "in-secret-line";
+      lineState: "line-start" | "in-secret-line" | "in-comment-line";
       lineIndent: number;
       indentBuf: string;
       emitted: boolean;
@@ -1935,15 +1935,13 @@ function detectOpenYamlSecretState(text: string): StreamActiveState | null {
   let minNonBlankIndent = Infinity;
   let sawRedactedBody = false;
   let sawNextLineBlockIndicator = false;
-  let steps = 0;
 
-  while (lineEnd >= 0 && steps < 64) {
+  while (lineEnd >= 0) {
     const startNl = lineEnd > 0 ? text.lastIndexOf("\n", lineEnd - 1) : -1;
     const line = text.slice(startNl + 1, lineEnd);
-    steps += 1;
 
     const trimmed = line.trim();
-    if (trimmed.length === 0) {
+    if (trimmed.length === 0 || trimmed.startsWith("#")) {
       if (startNl === -1) {
         break;
       }
@@ -1952,12 +1950,24 @@ function detectOpenYamlSecretState(text: string): StreamActiveState | null {
     }
 
     const indent = leadingIndentLength(line);
-    if (indent < minNonBlankIndent) {
-      const header = parseDiscardLineYamlHeaderPrefix(line);
-      if (header && header.phase !== "verbatim-tag") {
+    const header = parseDiscardLineYamlHeaderPrefix(line);
+    if (header && header.phase !== "verbatim-tag") {
+      if (header.baseIndent < minNonBlankIndent) {
         return createYamlSecretState(
           header.baseIndent,
           header.isBlockScalar || sawNextLineBlockIndicator,
+          false,
+          sawRedactedBody,
+        );
+      }
+    } else if (minNonBlankIndent > 0 && (line.includes(":") || line.includes("="))) {
+      const lineTailProbe =
+        line.length > DISCARD_TAIL_CHARS ? line.slice(-DISCARD_TAIL_CHARS) : line;
+      const lineMidMatch = OPEN_YAML_SECRET_LINE_RE.exec(`${lineTailProbe}\n`);
+      if (lineMidMatch) {
+        return createYamlSecretState(
+          0,
+          Boolean(lineMidMatch[1]) || sawNextLineBlockIndicator,
           false,
           sawRedactedBody,
         );
@@ -1975,7 +1985,7 @@ function detectOpenYamlSecretState(text: string): StreamActiveState | null {
       sawRedactedBody = true;
     } else if (YAML_NEXT_LINE_BLOCK_SCALAR_RE.test(line)) {
       sawNextLineBlockIndicator = true;
-    } else if (!trimmed.startsWith("#") && !YAML_NEXT_LINE_PROPERTY_ONLY_RE.test(line)) {
+    } else if (!YAML_NEXT_LINE_PROPERTY_ONLY_RE.test(line)) {
       break;
     }
 
@@ -2149,12 +2159,17 @@ function redactTransportYamlBlockScalars(input: string): string {
 
     while (j < lines.length) {
       const candidate = lines[j]!;
-      if (candidate.trim().length === 0) {
+      const trimmedCandidate = candidate.trim();
+      if (trimmedCandidate.length === 0) {
         j += 1;
         continue;
       }
       const indentLen = leadingIndentLength(candidate);
       if (indentLen <= baseIndent) {
+        if (trimmedCandidate.startsWith("#")) {
+          j += 1;
+          continue;
+        }
         break;
       }
       if (!firstBodyIndent) {
@@ -2935,6 +2950,21 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
       }
 
       if (activeState.kind === "yaml-secret") {
+        if (activeState.lineState === "in-comment-line") {
+          const nlIdx = remaining.indexOf("\n");
+          if (nlIdx === -1) {
+            return "";
+          }
+          activeState = {
+            ...activeState,
+            lineState: "line-start",
+            lineIndent: 0,
+            indentBuf: "",
+          };
+          remaining = remaining.slice(nlIdx + 1);
+          continue;
+        }
+
         if (activeState.lineState === "in-secret-line") {
           const nlIdx = remaining.indexOf("\n");
           if (nlIdx === -1) {
@@ -2988,6 +3018,26 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
           continue;
         }
         if (lineIndent <= activeState.baseIndent) {
+          if (remaining.charCodeAt(k) === 0x23 /* # */) {
+            const commentNlIdx = remaining.indexOf("\n", k);
+            if (commentNlIdx === -1) {
+              activeState = {
+                ...activeState,
+                lineState: "in-comment-line",
+                lineIndent: 0,
+                indentBuf: "",
+              };
+              return "";
+            }
+            activeState = {
+              ...activeState,
+              lineState: "line-start",
+              lineIndent: 0,
+              indentBuf: "",
+            };
+            remaining = remaining.slice(commentNlIdx + 1);
+            continue;
+          }
           const restored = indentBuf + remaining.slice(k);
           activeState = null;
           remaining = restored;

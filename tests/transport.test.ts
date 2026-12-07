@@ -4338,4 +4338,77 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       expect(stateless).toContain("safe_after_header: ready");
     }
   });
+
+  test("Astra PR #21 YAML comments and >64 blank lines preserve yaml-secret state across discard-line and compaction", () => {
+    // Finding 1: Unindented/same-indent YAML comment before indented password value must NOT terminate yaml-secret.
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`  password:${" ".repeat(4000)}`);
+      buf.append("\n# comment\n    DummyValue\n  sibling: ok\n");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("DummyValue");
+      expect(out).toContain("sibling: ok");
+
+      // Chunk split inside a long comment line after discard-line -> yaml-secret transition.
+      const splitComment = createTunnelDiagnosticBuffer(4000);
+      splitComment.append(`  password:${" ".repeat(4000)}`);
+      splitComment.append(`\n# ${"c".repeat(4500)}`);
+      splitComment.append("\n  # second comment at baseIndent\n    DummyValue\n  sibling: ok\n");
+      const splitOut = splitComment.toRedactedString();
+      expect(splitOut).not.toContain("DummyValue");
+      expect(splitOut).toContain("sibling: ok");
+
+      // Stateless block-scalar redactor also treats comment-only lines at <= baseIndent as non-terminating.
+      const statelessBlock = redactTunnelDiagnosticOutput(
+        "  password: |\n# comment\n    DummyValue\n  sibling: ok\n",
+      );
+      expect(statelessBlock).not.toContain("DummyValue");
+      expect(statelessBlock).toContain("sibling: ok");
+
+      // Compaction right after `# comment\n` following a YAML secret header preserves yaml-secret state.
+      const afterCommentCompaction = createTunnelDiagnosticBuffer(4000);
+      afterCommentCompaction.append(`${"a".repeat(3995)}\n  password: |\n# comment\n`);
+      afterCommentCompaction.append("    DummyValue\n  sibling: ok\n");
+      const afterCommentOut = afterCommentCompaction.toRedactedString();
+      expect(afterCommentOut).not.toContain("DummyValue");
+      expect(afterCommentOut).toContain("sibling: ok");
+    }
+
+    // Finding 2: >64 blank lines (and mixed blank/comment lines) after a YAML secret header must preserve state across compaction.
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`${"a".repeat(3995)}\n  password: |\n${"\n".repeat(70)}`);
+      buf.append("    DummyValue\n  sibling: ok\n");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("DummyValue");
+      expect(out).toContain("sibling: ok");
+
+      // Combined: >64 blank lines + unindented comment before value + streaming chunk splits.
+      const combinedPayload = `${"a".repeat(3995)}\n  password: |\n${"\n".repeat(70)}# comment\n    DummyValue\n  sibling: ok\n`;
+      const chunked = createTunnelDiagnosticBuffer(4000);
+      for (let i = 0; i < combinedPayload.length; i += 17) {
+        chunked.append(combinedPayload.slice(i, i + 17));
+      }
+      const chunkedOut = chunked.toRedactedString();
+      expect(chunkedOut).not.toContain("DummyValue");
+      expect(chunkedOut).toContain("sibling: ok");
+
+      // >64 blank lines following an already-redacted first body line keep the block open for subsequent body lines.
+      const midBlockBlanks = createTunnelDiagnosticBuffer(4000);
+      midBlockBlanks.append(`${"a".repeat(3950)}\n  password: |\n    DummyPart1\n${"\n".repeat(70)}`);
+      midBlockBlanks.append("    DummyPart2\n  sibling: ok\n");
+      const midBlockOut = midBlockBlanks.toRedactedString();
+      expect(midBlockOut).not.toContain("DummyPart1");
+      expect(midBlockOut).not.toContain("DummyPart2");
+      expect(midBlockOut).toContain("sibling: ok");
+
+      // Exceeding the entire buffer with blank lines after `  password: |\n` still preserves block-scalar state.
+      const allBlanks = createTunnelDiagnosticBuffer(4000);
+      allBlanks.append(`  password: |\n${"\n".repeat(4005)}`);
+      allBlanks.append("    DummyValue\n  sibling: ok\n");
+      const allBlanksOut = allBlanks.toRedactedString();
+      expect(allBlanksOut).not.toContain("DummyValue");
+      expect(allBlanksOut).toContain("sibling: ok");
+    }
+  });
 });
