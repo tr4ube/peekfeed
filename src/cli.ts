@@ -1,13 +1,19 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
-import { captureBindBaseline, formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
+import {
+  captureBindBaseline,
+  formatBindCommand,
+  generateBindNonce,
+  waitForBindNonce,
+  type BindWaitOptions,
+} from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
 import {
@@ -22,6 +28,14 @@ import {
   verifyEventWorkspaceContainment,
   WorkspaceDriftError,
 } from "./adapters/drift-guard.ts";
+import {
+  sameFsIdentity,
+  statDevBigInt,
+  statInoBigInt,
+  statNlinkBigInt,
+  toFsIdentityValue,
+  type FsIdentityValue,
+} from "./adapters/fs-identity.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { SourceLostError } from "./adapters/jsonl-tailer.ts";
 import { parseExactStatId, type FileStatId } from "./adapters/stat-id.ts";
@@ -962,6 +976,7 @@ export async function resolveAutoDetectedShareSession(options: {
   explicitAgent?: string;
   homeDir?: string;
   antigravityBrainDir?: string;
+  antigravityBrainDirPin?: { path: string; dev: FileStatId; ino: FileStatId };
   claudeProjectsDir?: string;
   codexSessionsDir?: string;
   genericDirs?: string[];
@@ -982,6 +997,7 @@ export async function resolveAutoDetectedShareSession(options: {
     workspaceDir: options.workspaceDir,
     homeDir: options.homeDir,
     antigravityBrainDir: options.antigravityBrainDir,
+    antigravityBrainDirPin: options.antigravityBrainDirPin,
     claudeProjectsDir: options.claudeProjectsDir,
     codexSessionsDir: options.codexSessionsDir,
     genericDirs: options.genericDirs,
@@ -1006,6 +1022,220 @@ export async function resolveAutoDetectedShareSession(options: {
   return best;
 }
 
+export interface ShareTranscriptSourceOptions {
+  agent: string;
+  sessionPath: string;
+  title?: string;
+  pinnedDev?: FsIdentityValue;
+  pinnedIno?: FsIdentityValue;
+  antigravityBrainDir?: string;
+  antigravityPinnedBrainDir?: string;
+  antigravityPinnedBrainDirDev?: FsIdentityValue;
+  antigravityPinnedBrainDirIno?: FsIdentityValue;
+}
+
+export function createTranscriptAdapterForShare(
+  options: ShareTranscriptSourceOptions,
+): { adapter: PublisherAdapter; descriptor: SessionDescriptor } {
+  const {
+    agent,
+    sessionPath,
+    title,
+    pinnedDev,
+    pinnedIno,
+    antigravityBrainDir,
+    antigravityPinnedBrainDir,
+    antigravityPinnedBrainDirDev,
+    antigravityPinnedBrainDirIno,
+  } = options;
+  let adapter: PublisherAdapter;
+  let descriptor: SessionDescriptor;
+  if (agent === "claude") {
+    adapter = new ClaudeCodeAdapter();
+    descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath, title);
+  } else if (agent === "codex") {
+    adapter = new CodexCliAdapter();
+    descriptor = CodexCliAdapter.descriptorForFile(sessionPath, title);
+  } else if (agent === "antigravity") {
+    adapter = new AntigravityTranscriptAdapter({
+      ...(antigravityBrainDir !== undefined ? { brainDir: antigravityBrainDir } : {}),
+      ...(antigravityPinnedBrainDir !== undefined ? { pinnedBrainDir: antigravityPinnedBrainDir } : {}),
+      ...(antigravityPinnedBrainDirDev !== undefined ? { pinnedBrainDirDev: antigravityPinnedBrainDirDev } : {}),
+      ...(antigravityPinnedBrainDirIno !== undefined ? { pinnedBrainDirIno: antigravityPinnedBrainDirIno } : {}),
+    });
+    descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath, title);
+  } else {
+    adapter = new GenericJsonlAdapter({ filePath: sessionPath });
+    descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath, title);
+  }
+  if (pinnedDev !== undefined) {
+    descriptor.pinnedDev = pinnedDev;
+  }
+  if (pinnedIno !== undefined) {
+    descriptor.pinnedIno = pinnedIno;
+  }
+  return { adapter, descriptor };
+}
+
+function captureCanonicalDirPin(
+  dir: string | undefined,
+): { path: string; dev: number | bigint; ino: number | bigint } | undefined {
+  if (dir === undefined) return undefined;
+  try {
+    const stat = lstatSync(dir, { bigint: true });
+    if (!stat.isDirectory()) return undefined;
+    const canonical = realpathSync.native(dir);
+    const canonicalStat = lstatSync(canonical, { bigint: true });
+    const statDev = statDevBigInt(stat);
+    const statIno = statInoBigInt(stat);
+    const canonicalDev = statDevBigInt(canonicalStat);
+    const canonicalIno = statInoBigInt(canonicalStat);
+    if (!canonicalStat.isDirectory() || canonicalDev !== statDev || canonicalIno !== statIno) {
+      return undefined;
+    }
+    return {
+      path: canonical,
+      dev: toFsIdentityValue(canonicalDev),
+      ino: toFsIdentityValue(canonicalIno),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function capturePinnedRegularFile(
+  filePath: string,
+): { path: string; dev: number | bigint; ino: number | bigint } {
+  let pathStat;
+  try {
+    pathStat = lstatSync(filePath, { bigint: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new SourceLostError("Session transcript file does not exist");
+    }
+    throw err;
+  }
+  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+    throw new SourceLostError("Session transcript file is a symlink or non-file");
+  }
+  const pathDev = statDevBigInt(pathStat);
+  const pathIno = statInoBigInt(pathStat);
+  let fd: number;
+  try {
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP") {
+      throw new SourceLostError("Session transcript file is a symlink or non-file");
+    }
+    if (code === "ENOENT") {
+      throw new SourceLostError("Session transcript file disappeared during selection");
+    }
+    throw err;
+  }
+  try {
+    const fdStat = fstatSync(fd, { bigint: true });
+    const fdDev = statDevBigInt(fdStat);
+    const fdIno = statInoBigInt(fdStat);
+    if (!fdStat.isFile() || fdDev !== pathDev || fdIno !== pathIno) {
+      throw new SourceLostError("Session transcript file identity changed during selection");
+    }
+    if (statNlinkBigInt(fdStat) === 0n) {
+      throw new SourceLostError("Session transcript file has been unlinked");
+    }
+    let canonicalPath: string;
+    let canonicalStat;
+    try {
+      canonicalPath = realpathSync.native(filePath);
+      canonicalStat = lstatSync(canonicalPath, { bigint: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new SourceLostError("Session transcript file disappeared during selection");
+      }
+      throw err;
+    }
+    if (
+      canonicalStat.isSymbolicLink() ||
+      !canonicalStat.isFile() ||
+      statDevBigInt(canonicalStat) !== fdDev ||
+      statInoBigInt(canonicalStat) !== fdIno
+    ) {
+      throw new SourceLostError("Session transcript file identity changed during selection");
+    }
+    return {
+      path: canonicalPath,
+      dev: toFsIdentityValue(fdDev),
+      ino: toFsIdentityValue(fdIno),
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function resolveVerifiedAntigravityRootPin(
+  selected: DiscoveredSession,
+  configuredBrainDir: string | undefined,
+  initialPin: { path: string; dev: FsIdentityValue; ino: FsIdentityValue } | undefined,
+): {
+  authorizedRoot: string | undefined;
+  pinnedBrainDir: string | undefined;
+  dev: FsIdentityValue | undefined;
+  ino: FsIdentityValue | undefined;
+} {
+  if (configuredBrainDir !== undefined) {
+    if (!initialPin) {
+      throw new SourceLostError(
+        "Antigravity brainDir was not an existing real directory at startup",
+      );
+    }
+    if (
+      selected.authorizedRoot !== initialPin.path ||
+      !sameFsIdentity(selected.authorizedRootDev, initialPin.dev) ||
+      !sameFsIdentity(selected.authorizedRootIno, initialPin.ino)
+    ) {
+      throw new SourceLostError(
+        "Antigravity brainDir changed during session selection",
+      );
+    }
+    const currentPin = captureCanonicalDirPin(configuredBrainDir);
+    if (
+      !currentPin ||
+      currentPin.path !== initialPin.path ||
+      !sameFsIdentity(currentPin.dev, initialPin.dev) ||
+      !sameFsIdentity(currentPin.ino, initialPin.ino)
+    ) {
+      throw new SourceLostError(
+        "Antigravity brainDir changed during session selection",
+      );
+    }
+    return {
+      authorizedRoot: initialPin.path,
+      pinnedBrainDir: initialPin.path,
+      dev: initialPin.dev,
+      ino: initialPin.ino,
+    };
+  }
+
+  if (selected.authorizedRoot !== undefined) {
+    return {
+      authorizedRoot: selected.authorizedRoot,
+      pinnedBrainDir: selected.authorizedRoot,
+      dev: selected.authorizedRootDev,
+      ino: selected.authorizedRootIno,
+    };
+  }
+
+  return {
+    authorizedRoot: undefined,
+    pinnedBrainDir: undefined,
+    dev: undefined,
+    ino: undefined,
+  };
+}
+
 export interface TranscriptShareTarget {
   agent: string;
   sessionPath: string;
@@ -1018,6 +1248,9 @@ export interface TranscriptShareTarget {
   pinnedWsIno?: FileStatId;
   workspaceRoot?: string;
   antigravityBrainDir?: string;
+  antigravityPinnedBrainDir?: string;
+  antigravityPinnedBrainDirDev?: FileStatId;
+  antigravityPinnedBrainDirIno?: FileStatId;
   pollIntervalMs?: number;
 }
 
@@ -1071,6 +1304,7 @@ export async function attachTranscriptShareSource(
     shareAll: boolean;
     onEvent: (event: RawAgentEvent) => void;
     onError?: (error: Error) => void;
+    beforeWatch?: (descriptor: SessionDescriptor) => Promise<void> | void;
   },
 ): Promise<() => Promise<void> | void> {
   if (target.boundWorkspaceDir) {
@@ -1116,7 +1350,7 @@ export async function attachTranscriptShareSource(
       );
     }
   };
-  if (target.requireCanonicalPath) {
+  if (target.requireCanonicalPath && target.agent !== "antigravity") {
     let realPath: string;
     try {
       realPath = realpathSync.native(target.sessionPath);
@@ -1139,6 +1373,9 @@ export async function attachTranscriptShareSource(
   } else if (target.agent === "antigravity") {
     adapter = new AntigravityTranscriptAdapter({
       brainDir: target.antigravityBrainDir,
+      pinnedBrainDir: target.antigravityPinnedBrainDir,
+      pinnedBrainDirDev: target.antigravityPinnedBrainDirDev,
+      pinnedBrainDirIno: target.antigravityPinnedBrainDirIno,
       pollIntervalMs: target.pollIntervalMs,
     });
     baseDescriptor = AntigravityTranscriptAdapter.descriptorForFile(target.sessionPath, target.title);
@@ -1204,6 +1441,7 @@ export async function attachTranscriptShareSource(
   };
 
   try {
+    await options.beforeWatch?.(descriptor);
     stop = await adapter.watch(
       descriptor,
       (ev) => {
@@ -1282,10 +1520,14 @@ export interface RunShareHooks {
     genericDirs?: string[];
     includeDefaultAgentDirs?: boolean;
   };
+  bindOptions?: Pick<BindWaitOptions, "pollIntervalMs" | "onCandidatesDiscovered">;
   hostMetaBaseDir?: string;
   bindPollIntervalMs?: number;
   onBindNonceGenerated?: (nonce: string) => Promise<void> | void;
+  onExplicitSessionPinned?: (pinned: { path: string; dev: FsIdentityValue; ino: FsIdentityValue }) => void | Promise<void>;
   onSessionSelected?: (session: DiscoveredSession) => Promise<void> | void;
+  beforeWatch?: (descriptor: SessionDescriptor) => void | Promise<void>;
+  onEventIngested?: (event: RawAgentEvent) => void;
   onAdapterError?: (error: Error) => void;
   onShareReady?: (info: {
     session: SharedStreamSession;
@@ -1340,11 +1582,18 @@ export async function runShare(
   const disableTui = flags["no-tui"] === true || jsonOutput;
   const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
   const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
+  const initialAntigravityRootPin = captureCanonicalDirPin(antigravityBrainDir);
   const sessionFlag = getStringFlag(flags, "session");
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
   let boundWorkspaceDir: string | undefined;
   let selectedSession: DiscoveredSession | undefined;
+  let pinnedSourceDev: FsIdentityValue | undefined;
+  let pinnedSourceIno: FsIdentityValue | undefined;
+  let antigravityAuthorizedRoot: string | undefined = initialAntigravityRootPin?.path ?? antigravityBrainDir;
+  let antigravityPinnedBrainDir: string | undefined = initialAntigravityRootPin?.path;
+  let antigravityAuthorizedRootDev: FsIdentityValue | undefined = initialAntigravityRootPin?.dev;
+  let antigravityAuthorizedRootIno: FsIdentityValue | undefined = initialAntigravityRootPin?.ino;
   const threadId = getStringFlag(flags, "thread");
   const titleFlag = getStringFlag(flags, "title");
   const environmentId = getStringFlag(flags, "env");
@@ -1445,12 +1694,27 @@ export async function runShare(
     }
   };
 
+  // Pin explicit --session regular-file identity at selection time, before server/tunnel startup.
+  if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
+    const pinned = capturePinnedRegularFile(sessionPath);
+    sessionPath = pinned.path;
+    pinnedSourceDev = pinned.dev;
+    pinnedSourceIno = pinned.ino;
+    if (agent === "antigravity" && antigravityBrainDir !== undefined && !initialAntigravityRootPin) {
+      throw new SourceLostError(
+        "Antigravity brainDir was not an existing real directory at startup",
+      );
+    }
+    await hooks?.onExplicitSessionPinned?.(pinned);
+  }
+
   // Zero-Patch Nonce Bind: let the host agent echo a random nonce once to auto-pin its exact session log.
   if (bindMode && !sessionPath && !isDemo && !workspaceLiveOnly) {
     const bindDiscoverOptions = {
       workspaceDir,
       homeDir: hooks?.discoverOptions?.homeDir,
       antigravityBrainDir,
+      antigravityBrainDirPin: initialAntigravityRootPin,
       claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
       codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
       genericDirs: hooks?.discoverOptions?.genericDirs,
@@ -1465,8 +1729,9 @@ export async function runShare(
     await hooks?.onBindNonceGenerated?.(nonce);
     const bound = await waitForBindNonce(nonce, {
       ...bindDiscoverOptions,
+      ...hooks?.bindOptions,
       baseline,
-      pollIntervalMs: hooks?.bindPollIntervalMs,
+      pollIntervalMs: hooks?.bindOptions?.pollIntervalMs ?? hooks?.bindPollIntervalMs,
       timeoutMs: bindTimeoutMs,
     });
     if (!bound) {
@@ -1479,6 +1744,19 @@ export async function runShare(
     sessionPath = bound.sourceLocation;
     autoTitle = bound.title;
     boundWorkspaceDir = bound.resolvedWorkspaceDir;
+    pinnedSourceDev = bound.dev;
+    pinnedSourceIno = bound.ino;
+    if (bound.agent === "antigravity") {
+      const verifiedRoot = resolveVerifiedAntigravityRootPin(
+        bound,
+        antigravityBrainDir,
+        initialAntigravityRootPin,
+      );
+      antigravityAuthorizedRoot = verifiedRoot.authorizedRoot;
+      antigravityPinnedBrainDir = verifiedRoot.pinnedBrainDir;
+      antigravityAuthorizedRootDev = verifiedRoot.dev;
+      antigravityAuthorizedRootIno = verifiedRoot.ino;
+    }
     console.error(formatBindAnnouncement(bound));
   }
 
@@ -1489,6 +1767,7 @@ export async function runShare(
       explicitAgent,
       homeDir: hooks?.discoverOptions?.homeDir,
       antigravityBrainDir,
+      antigravityBrainDirPin: initialAntigravityRootPin,
       claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
       codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
       genericDirs: hooks?.discoverOptions?.genericDirs,
@@ -1501,6 +1780,19 @@ export async function runShare(
       sessionPath = best.sourceLocation;
       autoTitle = best.title;
       boundWorkspaceDir = best.resolvedWorkspaceDir;
+      pinnedSourceDev = best.dev;
+      pinnedSourceIno = best.ino;
+      if (best.agent === "antigravity") {
+        const verifiedRoot = resolveVerifiedAntigravityRootPin(
+          best,
+          antigravityBrainDir,
+          initialAntigravityRootPin,
+        );
+        antigravityAuthorizedRoot = verifiedRoot.authorizedRoot;
+        antigravityPinnedBrainDir = verifiedRoot.pinnedBrainDir;
+        antigravityAuthorizedRootDev = verifiedRoot.dev;
+        antigravityAuthorizedRootIno = verifiedRoot.ino;
+      }
     }
   }
 
@@ -2031,18 +2323,22 @@ export async function runShare(
           agent,
           sessionPath,
           title: autoTitle,
-          pinnedDev: selectedSession?.dev,
-          pinnedIno: selectedSession?.ino,
-          requireCanonicalPath: selectedSession !== undefined,
+          pinnedDev: selectedSession?.dev ?? pinnedSourceDev,
+          pinnedIno: selectedSession?.ino ?? pinnedSourceIno,
+          requireCanonicalPath: selectedSession !== undefined || pinnedSourceDev !== undefined,
           boundWorkspaceDir,
           pinnedWsDev: selectedSession?.wsDev ?? (boundWorkspaceDir ? undefined : pinnedCliWorkspace?.dev),
           pinnedWsIno: selectedSession?.wsIno ?? (boundWorkspaceDir ? undefined : pinnedCliWorkspace?.ino),
           workspaceRoot: redactionWorkspace,
-          antigravityBrainDir: selectedSession ? antigravityBrainDir : undefined,
+          antigravityBrainDir: antigravityAuthorizedRoot,
+          antigravityPinnedBrainDir,
+          antigravityPinnedBrainDirDev: antigravityAuthorizedRootDev,
+          antigravityPinnedBrainDirIno: antigravityAuthorizedRootIno,
           pollIntervalMs: Number.isFinite(pollMs) && pollMs! > 0 ? pollMs : undefined,
         },
         {
           shareAll,
+          beforeWatch: hooks?.beforeWatch,
           onEvent: (ev) => {
             if (fatalAdapterError) return;
             try {
@@ -2051,6 +2347,7 @@ export async function runShare(
               stopShareForFatalError(err instanceof Error ? err : new SourceLostError(String(err)));
               return;
             }
+            hooks?.onEventIngested?.(ev);
             session.ingest(ev);
           },
           onError: reportAdapterError,

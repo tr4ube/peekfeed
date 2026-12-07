@@ -2054,10 +2054,17 @@ describe("Astra PR #32 follow-up hardening regressions (round 5): readHistory fa
       const unpinnedB = item.makeDescriptor(pathB);
       expect(await adapterB.readHistory(unpinnedB)).toHaveLength(1);
 
-      // Append a line so watch()'s initial sync drain mutates parser state, then throw from onEvent.
+      // Append a line so watch()'s initial sync drain runs, tamper the file in-place before throwing from onEvent
+      // so the retry checkpoint is invalidated.
       appendFileSync(pathB, item.extra, "utf8");
       await expect(
         adapterB.watch(unpinnedB, () => {
+          const tamperFd = fs.openSync(pathB, "r+");
+          try {
+            fs.writeSync(tamperFd, Buffer.from("X"), 0, 1, 0);
+          } finally {
+            fs.closeSync(tamperFd);
+          }
           throw new Error("synthetic consumer failure during initial drain");
         }),
       ).rejects.toThrow("synthetic consumer failure");

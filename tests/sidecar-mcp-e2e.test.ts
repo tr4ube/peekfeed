@@ -54,7 +54,12 @@ describe("Host push ingest", () => {
       const completed = {
         ...running,
         items: [
-          { ...running.items[0], status: "completed", text: "Finished", textTruncated: false },
+          {
+            ...running.items[0],
+            status: "completed",
+            text: `Finished using ${secret} in ${home}/workspace/src/index.ts`,
+            textTruncated: false,
+          },
           { ...running.items[1], status: "completed" },
         ],
       };
@@ -66,11 +71,14 @@ describe("Host push ingest", () => {
       });
       const { guestToken } = await knock.json();
       expect(typeof guestToken).toBe("string");
+      // Truncated assistant_message is withheld while textTruncated: true; only non-truncated tool emits.
       expect(await post({ payload: { result: { structuredContent: running } } }, " ".repeat(600 * 1024))).toEqual({
-        threadId: thread.threadId, accepted: 2, skipped: 0, dropped: 0, nextAfterPosition: 1,
+        threadId: thread.threadId, accepted: 1, skipped: 0, dropped: 0, nextAfterPosition: 1,
         hasMore: false, truncatedItemIds: ["reply"], runningItemIds: ["reply", "tool"],
       });
-      expect(await post(running)).toMatchObject({ accepted: 0, skipped: 2, dropped: 0, nextAfterPosition: 1 });
+      expect(await post(running)).toMatchObject({ accepted: 0, skipped: 1, dropped: 0, nextAfterPosition: 1 });
+      const midEvents = await new RemoteHttpStreamClient(localUrl, guestToken).getRecentEvents();
+      expect(midEvents.map((event) => event.id)).toEqual(["16:thread:synthetic:tool"]);
       expect(await post(completed)).toMatchObject({
         accepted: 1, skipped: 1, dropped: 0, nextAfterPosition: 3, truncatedItemIds: [], runningItemIds: [],
       });
@@ -79,9 +87,8 @@ describe("Host push ingest", () => {
       const events = await new RemoteHttpStreamClient(localUrl, guestToken).getRecentEvents();
       const guestPayload = JSON.stringify(events);
       expect(events.map((event) => event.id)).toEqual([
-        "thread:synthetic::reply",
-        "thread:synthetic::tool",
-        "thread:synthetic::reply",
+        "16:thread:synthetic:tool",
+        "16:thread:synthetic:reply",
       ]);
       expect(guestPayload).toContain("[REDACTED:ENV]");
       expect(guestPayload).toContain("[REDACTED:HOME]/workspace/src/index.ts");
@@ -96,6 +103,182 @@ describe("Host push ingest", () => {
         hasMore: false,
         nextPosition: 4,
       })).toMatchObject({ accepted: 0, dropped: 1, skipped: 0 });
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("withholds truncated T3 messages on push ingest so split secrets never leak to guests, then publishes and redacts once complete", async () => {
+    const secretHalfA = "SYNTH_SPLIT_SECRET_PART_ALPHA_42";
+    const secretHalfB = "_PART_OMEGA_99";
+    const fullSecret = `${secretHalfA}${secretHalfB}`;
+    const session = new SharedStreamSession({
+      title: "T3 push truncation guard",
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      envLiterals: [fullSecret],
+    });
+    const sidecar = new PeekfeedSidecarServer({ session });
+    const { localUrl } = await sidecar.start();
+    try {
+      const headers = { Authorization: `Bearer ${sidecar.hostToken}`, "Content-Type": "application/json" };
+      const post = async (body: unknown) => {
+        const res = await fetch(`${localUrl}/api/host/ingest/t3`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+        });
+        expect(res.status).toBe(200);
+        return res.json();
+      };
+      const knock = await fetch(`${localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "Synthetic guest" }),
+      });
+      const { guestToken } = await knock.json();
+      const guestClient = new RemoteHttpStreamClient(localUrl, guestToken);
+
+      const thread = { threadId: "thread:synthetic-trunc-push" };
+      const runningTruncText = `Running split token: ${secretHalfA}`;
+      const completedTruncText = `Completed split token: ${secretHalfA}`;
+      const userTruncText = `User split token: ${secretHalfA}`;
+      const truncatedPage = {
+        thread,
+        items: [
+          {
+            itemId: "msg-running-trunc",
+            position: 2,
+            type: "assistant_message",
+            status: "running",
+            text: runningTruncText,
+            textTruncated: true,
+            nextTextOffset: runningTruncText.length,
+          },
+          {
+            itemId: "msg-completed-trunc",
+            position: 3,
+            type: "assistant_message",
+            status: "completed",
+            text: completedTruncText,
+            textTruncated: true,
+            nextTextOffset: completedTruncText.length,
+          },
+          {
+            itemId: "msg-user-trunc-no-offset",
+            position: 4,
+            type: "user_message",
+            status: "completed",
+            text: userTruncText,
+            textTruncated: true,
+            nextTextOffset: null,
+          },
+          {
+            itemId: "msg-control",
+            position: 5,
+            type: "assistant_message",
+            status: "completed",
+            text: "Control non-truncated message",
+            textTruncated: false,
+            nextTextOffset: null,
+          },
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      };
+
+      // First push: ONLY the non-truncated control message is published; all 3 truncated items
+      // stay pending with cursor pinned before pos 2 and zero prefix bytes leaked to guests.
+      expect(await post(truncatedPage)).toEqual({
+        threadId: thread.threadId,
+        accepted: 1,
+        skipped: 0,
+        dropped: 0,
+        nextAfterPosition: 1,
+        hasMore: false,
+        truncatedItemIds: ["msg-running-trunc", "msg-completed-trunc", "msg-user-trunc-no-offset"],
+        runningItemIds: ["msg-running-trunc"],
+      });
+
+      // Repeating the truncated page must remain withheld and pinned.
+      expect(await post(truncatedPage)).toMatchObject({
+        accepted: 0,
+        dropped: 0,
+        nextAfterPosition: 1,
+        truncatedItemIds: ["msg-running-trunc", "msg-completed-trunc", "msg-user-trunc-no-offset"],
+      });
+
+      const pendingGuestEvents = await guestClient.getRecentEvents();
+      const pendingPayload = JSON.stringify(pendingGuestEvents);
+      expect(pendingGuestEvents.map((e) => e.id)).toEqual(["27:thread:synthetic-trunc-push:msg-control"]);
+      expect(pendingPayload).not.toContain(secretHalfA);
+      expect(pendingPayload).not.toContain(fullSecret);
+      expect(pendingPayload).not.toContain("Running split token");
+      expect(pendingPayload).not.toContain("Completed split token");
+      expect(pendingPayload).not.toContain("User split token");
+
+      // Complete revisions arrive: all 3 publish cleanly, redact the full secret, and unpin cursor.
+      const completePage = {
+        thread,
+        items: [
+          {
+            itemId: "msg-running-trunc",
+            position: 2,
+            type: "assistant_message",
+            status: "completed",
+            text: `Running split token: ${fullSecret}`,
+            textTruncated: false,
+            nextTextOffset: null,
+          },
+          {
+            itemId: "msg-completed-trunc",
+            position: 3,
+            type: "assistant_message",
+            status: "completed",
+            text: `Completed split token: ${fullSecret}`,
+            textTruncated: false,
+            nextTextOffset: null,
+          },
+          {
+            itemId: "msg-user-trunc-no-offset",
+            position: 4,
+            type: "user_message",
+            status: "completed",
+            text: `User split token: ${fullSecret}`,
+            textTruncated: false,
+            nextTextOffset: null,
+          },
+          truncatedPage.items[3],
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      };
+      expect(await post(completePage)).toEqual({
+        threadId: thread.threadId,
+        accepted: 3,
+        skipped: 1,
+        dropped: 0,
+        nextAfterPosition: 5,
+        hasMore: false,
+        truncatedItemIds: [],
+        runningItemIds: [],
+      });
+
+      const finalGuestEvents = await guestClient.getRecentEvents();
+      const finalPayload = JSON.stringify(finalGuestEvents);
+      expect(finalGuestEvents.map((e) => e.id)).toEqual([
+        "27:thread:synthetic-trunc-push:msg-control",
+        "27:thread:synthetic-trunc-push:msg-running-trunc",
+        "27:thread:synthetic-trunc-push:msg-completed-trunc",
+        "27:thread:synthetic-trunc-push:msg-user-trunc-no-offset",
+      ]);
+      expect(finalPayload).toContain("Running split token: [REDACTED:ENV]");
+      expect(finalPayload).toContain("Completed split token: [REDACTED:ENV]");
+      expect(finalPayload).toContain("User split token: [REDACTED:ENV]");
+      expect(finalPayload).not.toContain(secretHalfA);
+      expect(finalPayload).not.toContain(secretHalfB);
+      expect(finalPayload).not.toContain(fullSecret);
     } finally {
       await sidecar.close();
     }

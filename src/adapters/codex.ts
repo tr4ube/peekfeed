@@ -1,7 +1,14 @@
-import { readdirSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
+import {
+  statDevBigInt,
+  statInoBigInt,
+  statMtimeMsNumber,
+  statSizeNumber,
+  toFsIdentityValue,
+} from "./fs-identity.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import {
   canonicalizeWorkspaceRoot,
@@ -12,17 +19,22 @@ import {
   WorkspaceDriftError,
 } from "./drift-guard.ts";
 import {
+  computeByteFingerprint,
+  computeHistoryObservedFingerprint,
   DEFAULT_MAX_HISTORY_BYTES,
   DEFAULT_MAX_HISTORY_EVENTS,
   DEFAULT_MAX_HISTORY_LINES,
   DEFAULT_MAX_PREFIX_VERIFY_BYTES,
   HistoryLimitError,
   JsonlFileTailer,
+  normalizeFsPin,
+  readPinnedFile,
   SourceLostError,
   streamPinnedJsonlPrefixForHandoff,
   streamPinnedJsonlPrefixForHandoffAsync,
+  type ObservedByteFingerprint,
+  type PinnedFsOps,
 } from "./jsonl-tailer.ts";
-import { sameStatId } from "./stat-id.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -34,6 +46,10 @@ export interface CodexAdapterOptions {
   maxHistoryBytes?: number;
   maxHistoryLines?: number;
   maxHistoryEvents?: number;
+  /** Test seam: invoked right before opening JsonlFileTailer during watch(). */
+  beforeTailerStart?: () => void;
+  /** Test seam: override synchronous filesystem calls. */
+  fsOps?: PinnedFsOps;
 }
 
 interface CodexRolloutLine {
@@ -591,6 +607,45 @@ export class CodexSessionParser {
    */
   private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
   private seq = 0;
+
+  clone(): CodexSessionParser {
+    const copy = new CodexSessionParser();
+    copy.context = cloneContext(this.context);
+    copy.seq = this.seq;
+    if (this.pendingMirror) {
+      copy.pendingMirror = { ...this.pendingMirror };
+    }
+    const clonedTracks = new Map<CallTrack, CallTrack>();
+    const cloneTrack = (track: CallTrack): CallTrack => {
+      let existing = clonedTracks.get(track);
+      if (!existing) {
+        existing = {
+          ...track,
+          observedDirs: [...track.observedDirs],
+          observedFiles: [...track.observedFiles],
+        };
+        clonedTracks.set(track, existing);
+      }
+      return existing;
+    };
+    for (const [callId, track] of this.startedCalls) {
+      copy.startedCalls.set(callId, cloneTrack(track));
+    }
+    for (const [callId, pending] of this.pendingCalls) {
+      copy.pendingCalls.set(callId, {
+        ...pending,
+        context: cloneContext(pending.context),
+        track: cloneTrack(pending.track),
+      });
+    }
+    for (const [callId, sub] of this.pendingSubagents) {
+      copy.pendingSubagents.set(callId, {
+        ...sub,
+        context: cloneContext(sub.context),
+      });
+    }
+    return copy;
+  }
 
   get currentContext(): EventContext {
     return cloneContext(this.context);
@@ -1242,11 +1297,15 @@ function collectRolloutFiles(rootDir: string, maxDepth = 4): string[] {
 interface CodexHistoryHandoff {
   sourceLocation: string;
   offset: number;
+  observedByteLength: number;
+  prefixSha256?: string;
+  observedFingerprint?: ObservedByteFingerprint;
+  checkpointInvalidated?: boolean;
   dev: bigint;
   ino: bigint;
-  prefixSha256: string;
   parser: CodexSessionParser;
-  invalidated?: boolean;
+  pendingEvents?: RawAgentEvent[];
+  requestedStartOffset?: number;
 }
 
 export class CodexCliAdapter implements PublisherAdapter {
@@ -1256,6 +1315,18 @@ export class CodexCliAdapter implements PublisherAdapter {
   private readonly maxHistoryBytes: number;
   private readonly maxHistoryLines: number;
   private readonly maxHistoryEvents: number;
+  private readonly beforeTailerStart?: () => void;
+  private readonly fsOps?: PinnedFsOps;
+  private readonly historyPins = new WeakMap<
+    SessionDescriptor,
+    {
+      path: string;
+      dev: bigint;
+      ino: bigint;
+      observedByteLength: number;
+      observedFingerprint?: ObservedByteFingerprint;
+    }
+  >();
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, CodexHistoryHandoff>();
 
   constructor(options: CodexAdapterOptions = {}) {
@@ -1264,6 +1335,8 @@ export class CodexCliAdapter implements PublisherAdapter {
     this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
     this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
     this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
+    this.beforeTailerStart = options.beforeTailerStart;
+    this.fsOps = options.fsOps;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -1290,9 +1363,12 @@ export class CodexCliAdapter implements PublisherAdapter {
     const files = collectRolloutFiles(this.sessionsDir, 4);
     const descriptors: SessionDescriptor[] = [];
     for (const filePath of files) {
-      let updatedAt = 0;
+      let st;
       try {
-        updatedAt = statSync(filePath).mtimeMs;
+        st = (this.fsOps?.lstatSync ?? lstatSync)(filePath, { bigint: true });
+        if (!st.isFile()) {
+          continue;
+        }
       } catch {
         continue;
       }
@@ -1300,8 +1376,10 @@ export class CodexCliAdapter implements PublisherAdapter {
         kind: "codex",
         sessionId: basename(filePath, ".jsonl"),
         title: `Codex CLI (${basename(filePath, ".jsonl")})`,
-        updatedAt,
+        updatedAt: statMtimeMsNumber(st),
         sourceLocation: filePath,
+        pinnedDev: toFsIdentityValue(statDevBigInt(st)),
+        pinnedIno: toFsIdentityValue(statInoBigInt(st)),
       });
     }
     return descriptors.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
@@ -1320,6 +1398,141 @@ export class CodexCliAdapter implements PublisherAdapter {
         : undefined;
     const parser = new CodexSessionParser();
     const events: RawAgentEvent[] = [];
+
+    const consumeLine = (trimmed: string) => {
+      const recordEvents = parser.parseLine(trimmed);
+      if (canonicalWorkspaceRoot !== undefined) {
+        const ctxCheck = verifyContextWorkspaceContainment(
+          parser.currentContext,
+          canonicalWorkspaceRoot,
+        );
+        if (!ctxCheck.allowed) {
+          throw new WorkspaceDriftError(ctxCheck.offendingPath);
+        }
+        const rawEvidence = extractCodexRawLinePathEvidence(
+          trimmed,
+          parser.activeSessionDirs,
+        );
+        if (rawEvidence.overflowed) {
+          throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);
+        }
+        if (rawEvidence.paths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(
+            rawEvidence.paths,
+            canonicalWorkspaceRoot,
+          );
+          if (!rawCheck.allowed) {
+            throw new WorkspaceDriftError(rawCheck.offendingPath);
+          }
+        }
+        if (recordEvents.length > 0) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            throw new WorkspaceDriftError(check.offendingPath);
+          }
+        }
+      }
+      if (recordEvents.length === 0) return;
+      if (events.length + recordEvents.length > this.maxHistoryEvents) {
+        throw new HistoryLimitError(
+          `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+        );
+      }
+      events.push(...recordEvents);
+    };
+
+    if (this.fsOps) {
+      const { raw: fullBuffer, stat: st } = readPinnedFile(session.sourceLocation, {
+        pinnedDev: session.pinnedDev,
+        pinnedIno: session.pinnedIno,
+        fsOps: this.fsOps,
+      });
+      if (fullBuffer.length > this.maxHistoryBytes) {
+        if (
+          canonicalWorkspaceRoot !== undefined &&
+          this.maxHistoryBytes >= DEFAULT_MAX_PREFIX_VERIFY_BYTES
+        ) {
+          throw new HistoryLimitError(
+            `Codex transcript exceeds maximum verifiable size (${DEFAULT_MAX_PREFIX_VERIFY_BYTES} bytes); start a new Codex session to share`,
+          );
+        }
+        throw new HistoryLimitError(
+          `Transcript history exceeds maximum size of ${this.maxHistoryBytes} bytes; share with --from-now instead`,
+        );
+      }
+      let linesSeen = 0;
+      let cursor = 0;
+      let nlIdx = fullBuffer.indexOf(0x0a, cursor);
+      while (nlIdx !== -1) {
+        linesSeen += 1;
+        if (linesSeen > this.maxHistoryLines) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum line count of ${this.maxHistoryLines}; share with --from-now instead`,
+          );
+        }
+        let lineEnd = nlIdx;
+        if (lineEnd > cursor && fullBuffer[lineEnd - 1] === 0x0d) {
+          lineEnd -= 1;
+        }
+        const trimmed = fullBuffer.subarray(cursor, lineEnd).toString("utf8").trim();
+        if (trimmed) {
+          consumeLine(trimmed);
+        }
+        cursor = nlIdx + 1;
+        nlIdx = fullBuffer.indexOf(0x0a, cursor);
+      }
+
+      let handoffOffset = fullBuffer.length;
+      if (cursor < fullBuffer.length) {
+        linesSeen += 1;
+        if (linesSeen > this.maxHistoryLines) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum line count of ${this.maxHistoryLines}; share with --from-now instead`,
+          );
+        }
+        const trimmed = fullBuffer.subarray(cursor).toString("utf8").trim();
+        if (trimmed) {
+          let isValidJson = false;
+          try {
+            JSON.parse(trimmed);
+            isValidJson = true;
+          } catch {
+            isValidJson = false;
+          }
+          if (isValidJson) {
+            consumeLine(trimmed);
+          } else {
+            handoffOffset = cursor;
+          }
+        }
+      }
+
+      const observedByteLength = Math.max(statSizeNumber(st), fullBuffer.length);
+      const observedFingerprint = computeHistoryObservedFingerprint(fullBuffer, handoffOffset);
+      const prefixSha256 =
+        handoffOffset > 0 ? computeByteFingerprint(fullBuffer, 0, handoffOffset)?.sha256 : undefined;
+      const statDev = statDevBigInt(st);
+      const statIno = statInoBigInt(st);
+      this.historyPins.set(session, {
+        path: session.sourceLocation,
+        dev: statDev,
+        ino: statIno,
+        observedByteLength,
+        observedFingerprint,
+      });
+      this.historyHandoffs.set(session, {
+        sourceLocation: session.sourceLocation,
+        offset: handoffOffset,
+        observedByteLength,
+        prefixSha256,
+        observedFingerprint,
+        dev: statDev,
+        ino: statIno,
+        parser,
+      });
+      return events;
+    }
+
     let streamed: ReturnType<typeof streamPinnedJsonlPrefixForHandoff>;
     try {
       streamed = streamPinnedJsonlPrefixForHandoff(
@@ -1330,47 +1543,7 @@ export class CodexCliAdapter implements PublisherAdapter {
           maxFileBytes: this.maxHistoryBytes,
           maxLines: this.maxHistoryLines,
         },
-        (trimmed) => {
-          const recordEvents = parser.parseLine(trimmed);
-          if (canonicalWorkspaceRoot !== undefined) {
-            const ctxCheck = verifyContextWorkspaceContainment(
-              parser.currentContext,
-              canonicalWorkspaceRoot,
-            );
-            if (!ctxCheck.allowed) {
-              throw new WorkspaceDriftError(ctxCheck.offendingPath);
-            }
-            const rawEvidence = extractCodexRawLinePathEvidence(
-              trimmed,
-              parser.activeSessionDirs,
-            );
-            if (rawEvidence.overflowed) {
-              throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);
-            }
-            if (rawEvidence.paths.length > 0) {
-              const rawCheck = verifyPathsWorkspaceContainment(
-                rawEvidence.paths,
-                canonicalWorkspaceRoot,
-              );
-              if (!rawCheck.allowed) {
-                throw new WorkspaceDriftError(rawCheck.offendingPath);
-              }
-            }
-            if (recordEvents.length > 0) {
-              const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-              if (!check.allowed) {
-                throw new WorkspaceDriftError(check.offendingPath);
-              }
-            }
-          }
-          if (recordEvents.length === 0) return;
-          if (events.length + recordEvents.length > this.maxHistoryEvents) {
-            throw new HistoryLimitError(
-              `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
-            );
-          }
-          events.push(...recordEvents);
-        },
+        consumeLine,
       );
     } catch (err) {
       if (
@@ -1385,14 +1558,26 @@ export class CodexCliAdapter implements PublisherAdapter {
       }
       throw err;
     }
-    const { handoffOffset, prefixSha256, dev, ino } = streamed;
-
+    const { handoffOffset, prefixSha256, fullFileSha256, fileSize, dev, ino } = streamed;
+    const observedFingerprint =
+      fileSize > 0
+        ? { offset: 0, length: fileSize, sha256: fullFileSha256 }
+        : undefined;
+    this.historyPins.set(session, {
+      path: session.sourceLocation,
+      dev,
+      ino,
+      observedByteLength: fileSize,
+      observedFingerprint,
+    });
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
+      observedByteLength: fileSize,
+      prefixSha256,
+      observedFingerprint,
       dev,
       ino,
-      prefixSha256,
       parser,
     });
     return events;
@@ -1403,8 +1588,6 @@ export class CodexCliAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    const pendingHandoff = this.historyHandoffs.get(session);
-
     const canonicalWorkspaceRoot =
       session.workspaceRoot !== undefined
         ? (() => {
@@ -1416,29 +1599,106 @@ export class CodexCliAdapter implements PublisherAdapter {
           })()
         : undefined;
 
-    const handoff =
-      session.startOffset === undefined &&
+    const requestedPinnedDev = normalizeFsPin(session.pinnedDev, "Source file device pin");
+    const requestedPinnedIno = normalizeFsPin(session.pinnedIno, "Source file inode pin");
+    const pendingHandoff = this.historyHandoffs.get(session);
+    const historyPin = this.historyPins.get(session);
+    const matchingHistoryPin =
+      historyPin?.path === session.sourceLocation ? historyPin : undefined;
+    const matchingPinHandoff =
       pendingHandoff !== undefined &&
-      pendingHandoff.sourceLocation === session.sourceLocation &&
-      (session.pinnedDev === undefined || sameStatId(session.pinnedDev, pendingHandoff.dev)) &&
-      (session.pinnedIno === undefined || sameStatId(session.pinnedIno, pendingHandoff.ino))
+      pendingHandoff.sourceLocation === session.sourceLocation
         ? pendingHandoff
         : undefined;
+    const pinnedDev = requestedPinnedDev ?? matchingHistoryPin?.dev;
+    const pinnedIno = requestedPinnedIno ?? matchingHistoryPin?.ino;
+    const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
 
-    if (handoff?.invalidated) {
+    const samePathAndOffsetHandoff =
+      matchingPinHandoff !== undefined &&
+      matchingPinHandoff.requestedStartOffset === session.startOffset
+        ? matchingPinHandoff
+        : undefined;
+
+    let currentDev = pinnedDev;
+    let currentIno = pinnedIno;
+    if (
+      samePathAndOffsetHandoff !== undefined &&
+      (currentDev === undefined || currentIno === undefined)
+    ) {
+      try {
+        const st = (this.fsOps?.lstatSync ?? lstatSync)(session.sourceLocation, { bigint: true });
+        if (!st.isSymbolicLink() && st.isFile()) {
+          if (currentDev === undefined) currentDev = statDevBigInt(st);
+          if (currentIno === undefined) currentIno = statInoBigInt(st);
+        }
+      } catch {
+        // Leave undefined so the retry checkpoint will not match.
+      }
+    }
+
+    const handoffMatches =
+      samePathAndOffsetHandoff !== undefined &&
+      currentDev !== undefined &&
+      currentIno !== undefined &&
+      currentDev === samePathAndOffsetHandoff.dev &&
+      currentIno === samePathAndOffsetHandoff.ino;
+    const handoff = handoffMatches ? samePathAndOffsetHandoff : undefined;
+    if (samePathAndOffsetHandoff !== undefined && !handoffMatches) {
+      const devChanged = currentDev !== samePathAndOffsetHandoff.dev;
+      const inoChanged = currentIno !== samePathAndOffsetHandoff.ino;
+      const devRefreshed =
+        !devChanged || (requestedPinnedDev !== undefined && requestedPinnedDev === currentDev);
+      const inoRefreshed =
+        !inoChanged || (requestedPinnedIno !== undefined && requestedPinnedIno === currentIno);
+      const callerRepinnedAway =
+        currentDev !== undefined &&
+        currentIno !== undefined &&
+        (devChanged || inoChanged) &&
+        devRefreshed &&
+        inoRefreshed;
+      if (!callerRepinnedAway) {
+        throw new SourceLostError("Codex transcript identity changed before checkpoint resumption");
+      }
+      this.historyHandoffs.delete(session);
+    } else if (pendingHandoff !== undefined && !handoffMatches) {
+      this.historyHandoffs.delete(session);
+    }
+    if (handoff?.checkpointInvalidated) {
       throw new SourceLostError(
-        "History handoff was invalidated by a previous failed watch; re-read history before retrying",
+        "Codex transcript content changed before retry checkpoint was captured",
       );
     }
 
-    const parser = handoff?.parser ?? new CodexSessionParser();
+    const historyPinMatchesEffectivePin =
+      matchingHistoryPin !== undefined &&
+      pinnedDev === matchingHistoryPin.dev &&
+      pinnedIno === matchingHistoryPin.ino;
+    let observedByteLength =
+      handoff !== undefined
+        ? Math.max(
+            handoff.observedByteLength,
+            historyPinMatchesEffectivePin ? matchingHistoryPin.observedByteLength : 0,
+          )
+        : historyPinMatchesEffectivePin
+          ? matchingHistoryPin.observedByteLength
+          : undefined;
+    const observedFingerprint =
+      handoff !== undefined
+        ? (handoff.observedFingerprint ??
+            (historyPinMatchesEffectivePin ? matchingHistoryPin.observedFingerprint : undefined))
+        : historyPinMatchesEffectivePin
+          ? matchingHistoryPin.observedFingerprint
+          : undefined;
+
+    const parser = handoff ? handoff.parser.clone() : new CodexSessionParser();
     let primedDev: bigint | undefined;
     let primedIno: bigint | undefined;
     let primedOffset: number | undefined;
     let primedPrefixSha256: string | undefined;
     let fromNowCutoffOffset: number | undefined;
     let deferredMissing = false;
-    if (!handoff && canonicalWorkspaceRoot !== undefined) {
+    if (!handoff && canonicalWorkspaceRoot !== undefined && !this.fsOps) {
       const explicitMaxBytes =
         session.startOffset !== undefined
           ? (session.startOffset < 0 ? 0 : session.startOffset)
@@ -1448,8 +1708,8 @@ export class CodexCliAdapter implements PublisherAdapter {
           await streamPinnedJsonlPrefixForHandoffAsync(
             session.sourceLocation,
             {
-              pinnedDev: session.pinnedDev,
-              pinnedIno: session.pinnedIno,
+              pinnedDev,
+              pinnedIno,
               maxBytes: explicitMaxBytes,
               maxFileBytes: DEFAULT_MAX_PREFIX_VERIFY_BYTES,
             },
@@ -1463,6 +1723,7 @@ export class CodexCliAdapter implements PublisherAdapter {
         primedPrefixSha256 = prefixSha256;
         primedDev = dev;
         primedIno = ino;
+        observedByteLength = Math.max(observedByteLength ?? 0, fileSize);
       } catch (err) {
         if (err instanceof HistoryLimitError) {
           throw new HistoryLimitError(
@@ -1470,8 +1731,8 @@ export class CodexCliAdapter implements PublisherAdapter {
           );
         }
         const isDeferredMissing =
-          session.pinnedDev === undefined &&
-          session.pinnedIno === undefined &&
+          pinnedDev === undefined &&
+          pinnedIno === undefined &&
           session.startOffset === undefined &&
           !(err instanceof SourceLostError) &&
           (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
@@ -1492,107 +1753,219 @@ export class CodexCliAdapter implements PublisherAdapter {
       }
     }
 
-    const expectedPrefixSha256 = primedPrefixSha256 ?? handoff?.prefixSha256;
+    this.beforeTailerStart?.();
+
+    const effectivePinnedDev = handoff !== undefined ? handoff.dev : (pinnedDev ?? primedDev);
+    const effectivePinnedIno = handoff !== undefined ? handoff.ino : (pinnedIno ?? primedIno);
+    const effectiveStrictPin =
+      strictPin || effectivePinnedDev !== undefined || effectivePinnedIno !== undefined;
+    const effectiveStartOffset =
+      primedOffset ?? (handoff !== undefined ? handoff.offset : session.startOffset);
+    const expectedPrefixSha256 =
+      primedPrefixSha256 ??
+      handoff?.prefixSha256 ??
+      (observedFingerprint &&
+      observedFingerprint.offset === 0 &&
+      observedFingerprint.length === effectiveStartOffset
+        ? observedFingerprint.sha256
+        : undefined);
+
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: deferredMissing ? "start" : "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev ?? handoff?.dev ?? primedDev,
-      pinnedIno: session.pinnedIno ?? handoff?.ino ?? primedIno,
-      startOffset: primedOffset ?? handoff?.offset ?? session.startOffset,
+      pinnedDev: effectivePinnedDev,
+      pinnedIno: effectivePinnedIno,
+      startOffset: effectiveStartOffset,
       expectedPrefixSha256,
       verifyPrefixContinuity: true,
       continuityMode: expectedPrefixSha256 !== undefined ? "full" : "anchor",
+      ...(expectedPrefixSha256 === undefined ? { anchorVerifyBytes: 0 } : {}),
+      observedByteLength,
+      observedFingerprint,
+      fsOps: this.fsOps,
     });
-    let stopped = false;
+    if (
+      handoff !== undefined &&
+      (!tailer.isOpen ||
+        tailer.openedDevBigInt !== handoff.dev ||
+        tailer.openedInoBigInt !== handoff.ino)
+    ) {
+      tailer.stop();
+      throw new SourceLostError("Codex transcript identity changed before checkpoint resumption");
+    }
     let starting = true;
-    let parserMutated = false;
+    let stopped = false;
     let startupError: Error | undefined;
-    let stop: (() => void) | undefined;
-    try {
-      const fail = (error: Error) => {
-        if (stopped) return;
+    const initialEvents: RawAgentEvent[] = handoff?.pendingEvents ? [...handoff.pendingEvents] : [];
+    const fail = (err: Error) => {
+      if (stopped) return;
+      if (starting && (effectiveStrictPin || err instanceof SourceLostError || err instanceof WorkspaceDriftError)) {
         stopped = true;
         tailer.stop();
-        if (starting) {
-          startupError ??= error;
-          return;
-        }
-        onError?.(error);
-      };
-      stop = tailer.start((line, meta) => {
-        if (stopped) return;
-        parserMutated = true;
-        const recordEvents = parser.parseLine(line);
-        if (canonicalWorkspaceRoot !== undefined) {
-          const ctxCheck = verifyContextWorkspaceContainment(
-            parser.currentContext,
-            canonicalWorkspaceRoot,
-          );
-          if (!ctxCheck.allowed) {
-            fail(new WorkspaceDriftError(ctxCheck.offendingPath));
-            return;
-          }
-          const rawEvidence = extractCodexRawLinePathEvidence(
-            line,
-            parser.activeSessionDirs,
-          );
-          if (rawEvidence.overflowed) {
-            fail(new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH));
-            return;
-          }
-          if (rawEvidence.paths.length > 0) {
-            const rawCheck = verifyPathsWorkspaceContainment(
-              rawEvidence.paths,
-              canonicalWorkspaceRoot,
-            );
-            if (!rawCheck.allowed) {
-              fail(new WorkspaceDriftError(rawCheck.offendingPath));
-              return;
-            }
-          }
-          if (recordEvents.length > 0) {
-            const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-            if (!check.allowed) {
-              fail(new WorkspaceDriftError(check.offendingPath));
-              return;
-            }
-          }
-        }
-        if (fromNowCutoffOffset !== undefined && meta.startOffset < fromNowCutoffOffset) {
-          // Boundary-crossing record began before the from_now cutoff: preserve its workspace/drift
-          // state, scrub any newly opened pre-share calls, and suppress outward emission.
-          parser.markPreShareCutoff();
-          return;
-        }
-        if (recordEvents.length === 0) return;
-        for (const ev of recordEvents) {
-          if (stopped) break;
-          onEvent(ev);
-        }
-      }, fail);
-      starting = false;
-      if (startupError) {
-        throw startupError;
+        startupError ??= err;
+        return;
       }
-      if (stopped) stop();
-    } catch (err) {
-      stopped = true;
-      if (handoff && parserMutated) {
-        handoff.invalidated = true;
-      }
-      if (stop) {
-        stop();
-      } else {
+      if (err instanceof WorkspaceDriftError) {
+        stopped = true;
         tailer.stop();
       }
+      onError?.(err);
+    };
+    let stop: () => void;
+    try {
+      stop = tailer.start(
+        (line, meta) => {
+          if (stopped) return;
+          const recordEvents = parser.parseLine(line);
+          if (canonicalWorkspaceRoot !== undefined) {
+            const ctxCheck = verifyContextWorkspaceContainment(
+              parser.currentContext,
+              canonicalWorkspaceRoot,
+            );
+            if (!ctxCheck.allowed) {
+              fail(new WorkspaceDriftError(ctxCheck.offendingPath));
+              return;
+            }
+            const rawEvidence = extractCodexRawLinePathEvidence(
+              line,
+              parser.activeSessionDirs,
+            );
+            if (rawEvidence.overflowed) {
+              fail(new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH));
+              return;
+            }
+            if (rawEvidence.paths.length > 0) {
+              const rawCheck = verifyPathsWorkspaceContainment(
+                rawEvidence.paths,
+                canonicalWorkspaceRoot,
+              );
+              if (!rawCheck.allowed) {
+                fail(new WorkspaceDriftError(rawCheck.offendingPath));
+                return;
+              }
+            }
+            if (recordEvents.length > 0) {
+              const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+              if (!check.allowed) {
+                fail(new WorkspaceDriftError(check.offendingPath));
+                return;
+              }
+            }
+          }
+          if (fromNowCutoffOffset !== undefined && meta.startOffset < fromNowCutoffOffset) {
+            // Boundary-crossing record began before the from_now cutoff: preserve its workspace/drift
+            // state, scrub any newly opened pre-share calls, and suppress outward emission.
+            parser.markPreShareCutoff();
+            return;
+          }
+          for (const ev of recordEvents) {
+            if (stopped) break;
+            if (starting) {
+              initialEvents.push(ev);
+            } else {
+              onEvent(ev);
+            }
+          }
+        },
+        fail,
+      );
+    } catch (err) {
+      stopped = true;
+      tailer.stop();
       throw err;
     }
-    if (this.historyHandoffs.get(session) === pendingHandoff) {
+    if (
+      startupError ||
+      stopped ||
+      (effectiveStrictPin && !tailer.isOpen) ||
+      (handoff !== undefined &&
+        (!tailer.isOpen ||
+          tailer.openedDevBigInt !== handoff.dev ||
+          tailer.openedInoBigInt !== handoff.ino))
+    ) {
+      stopped = true;
+      stop();
+      throw startupError ?? new SourceLostError("Codex transcript failed to open during startup");
+    }
+
+    const drainedOffset = Math.max(0, tailer.byteOffset - tailer.pendingByteLength);
+    const checkpointObservedByteLength = Math.max(
+      observedByteLength ?? 0,
+      tailer.observedByteLength,
+    );
+    const needsHistoryPinUpdate = historyPinMatchesEffectivePin && matchingHistoryPin !== undefined;
+    const checkpointDev = tailer.openedDevBigInt ?? effectivePinnedDev;
+    const checkpointIno = tailer.openedInoBigInt ?? effectivePinnedIno;
+    const saveRetryCheckpoint = (fromIndex: number) => {
+      if (checkpointDev === undefined || checkpointIno === undefined) {
+        return;
+      }
+      const captured = tailer.captureCheckpointFingerprint();
+      const observedLengthAtCheckpoint = Math.max(
+        checkpointObservedByteLength,
+        tailer.observedByteLength,
+      );
+      this.historyHandoffs.set(session, {
+        sourceLocation: session.sourceLocation,
+        offset: drainedOffset,
+        observedByteLength: observedLengthAtCheckpoint,
+        observedFingerprint: captured.fingerprint ?? observedFingerprint,
+        ...(captured.verified ? {} : { checkpointInvalidated: true }),
+        dev: checkpointDev,
+        ino: checkpointIno,
+        parser,
+        pendingEvents: initialEvents.slice(fromIndex),
+        requestedStartOffset: session.startOffset,
+      });
+    };
+
+    for (let i = 0; i < initialEvents.length; i += 1) {
+      if (stopped) {
+        try {
+          saveRetryCheckpoint(i);
+        } finally {
+          stop();
+        }
+        throw startupError ?? new SourceLostError("Codex transcript stopped during startup delivery");
+      }
+      const ev = initialEvents[i]!;
+      if (canonicalWorkspaceRoot !== undefined) {
+        const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+        if (!check.allowed) {
+          stopped = true;
+          stop();
+          throw new WorkspaceDriftError(check.offendingPath);
+        }
+      }
+      try {
+        onEvent(ev);
+      } catch (error) {
+        stopped = true;
+        try {
+          saveRetryCheckpoint(i);
+        } finally {
+          stop();
+        }
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+    }
+
+    starting = false;
+    // Only consume the one-shot offset/parser handoff AFTER the pinned tailer has opened,
+    // validated the file identity, and delivered all buffered startup events.
+    if (pendingHandoff !== undefined && this.historyHandoffs.get(session) === pendingHandoff) {
       this.historyHandoffs.delete(session);
+    }
+    if (needsHistoryPinUpdate) {
+      this.historyPins.set(session, {
+        ...matchingHistoryPin,
+        observedByteLength: Math.max(checkpointObservedByteLength, tailer.observedByteLength),
+        observedFingerprint: tailer.getTrailingFingerprint() ?? observedFingerprint,
+      });
     }
     return () => {
       stopped = true;
-      stop?.();
+      stop();
     };
   }
 }
