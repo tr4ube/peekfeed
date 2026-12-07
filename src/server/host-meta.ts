@@ -44,6 +44,13 @@ const MAX_ANCESTOR_SYMLINK_HOPS = 8;
 const HARD_LINK_UNSUPPORTED_CODES = new Set(["EXDEV", "EPERM", "ENOSYS", "EOPNOTSUPP", "ENOTSUP"]);
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
+export class HostMetadataCleanupError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "HostMetadataCleanupError";
+  }
+}
+
 export interface HostMetadata {
   localUrl: string;
   hostToken: string;
@@ -5195,11 +5202,45 @@ interface HostMetadataSnapshot {
   readonly serializedPayload: Buffer;
 }
 
+function assertMetadataString(value: unknown, field: keyof HostMetadata): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`Invalid host metadata "${field}": expected a string`);
+  }
+  return value;
+}
+
+function assertMetadataNumber(value: unknown, field: keyof HostMetadata): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError(`Invalid host metadata "${field}": expected a finite number`);
+  }
+  return value;
+}
+
 function snapshotHostMetadata(metadata: HostMetadata): HostMetadataSnapshot {
-  const copied: HostMetadata = { ...metadata };
+  if (!metadata || typeof metadata !== "object") {
+    throw new TypeError("Invalid host metadata: expected an object");
+  }
+  const localUrl = assertMetadataString(metadata.localUrl, "localUrl");
+  const hostToken = assertMetadataString(metadata.hostToken, "hostToken");
+  const ingestUrl = assertMetadataString(metadata.ingestUrl, "ingestUrl");
+  const t3IngestUrl = assertMetadataString(metadata.t3IngestUrl, "t3IngestUrl");
+  const shareUrl = assertMetadataString(metadata.shareUrl, "shareUrl");
+  const startedAt = assertMetadataNumber(metadata.startedAt, "startedAt");
+
+  // Use a null-prototype object populated with ONLY the declared primitive fields so
+  // caller-provided `toJSON`, extra enumerable properties, or `Object.prototype.toJSON`
+  // can never serialize a different `hostToken` than the snapshotted cleanup token.
+  const sanitized = Object.create(null) as HostMetadata;
+  sanitized.localUrl = localUrl;
+  sanitized.hostToken = hostToken;
+  sanitized.ingestUrl = ingestUrl;
+  sanitized.t3IngestUrl = t3IngestUrl;
+  sanitized.shareUrl = shareUrl;
+  sanitized.startedAt = startedAt;
+
   return {
-    hostToken: copied.hostToken,
-    serializedPayload: Buffer.from(`${JSON.stringify(copied)}\n`, "utf8"),
+    hostToken,
+    serializedPayload: Buffer.from(`${JSON.stringify(sanitized)}\n`, "utf8"),
   };
 }
 

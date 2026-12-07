@@ -41,6 +41,7 @@ import {
 } from "./control-file.ts";
 import {
   DEFAULT_HOST_FILE,
+  HostMetadataCleanupError,
   publishHostMetadataAsync,
   type PublishHostMetadataOptions,
 } from "./host-meta.ts";
@@ -538,6 +539,8 @@ function summarizeShare(share: RunningShare, launcherLocalUrl: string): ActiveSh
 interface DisposeShareResult {
   failedTransport?: TransportHandle;
   transportError?: TunnelTerminationError;
+  failedHostMetaRemover?: () => Promise<void> | void;
+  hostMetaError?: HostMetadataCleanupError;
 }
 
 interface PendingTransportTeardown {
@@ -547,10 +550,17 @@ interface PendingTransportTeardown {
   lastError: TunnelTerminationError;
 }
 
+interface PendingHostMetadataCleanup {
+  shareId: string;
+  remove: () => Promise<void> | void;
+  notifyOnSuccess: boolean;
+  lastError: HostMetadataCleanupError;
+}
+
 interface ActiveStartPreparation {
   abortController: AbortController;
   settled: Promise<void>;
-  getTeardownError: () => TunnelTerminationError | undefined;
+  getTeardownError: () => TunnelTerminationError | HostMetadataCleanupError | undefined;
 }
 
 function extractRetryClose(reason: unknown): (() => Promise<void>) | undefined {
@@ -576,27 +586,45 @@ function toTunnelTerminationError(reason: unknown): TunnelTerminationError {
   );
 }
 
+function toHostMetadataCleanupError(reason: unknown): HostMetadataCleanupError {
+  if (reason instanceof HostMetadataCleanupError) {
+    return reason;
+  }
+  return new HostMetadataCleanupError(
+    `Failed to remove share host metadata: ${
+      reason instanceof Error ? reason.message : String(reason)
+    }`,
+    { cause: reason },
+  );
+}
+
 async function disposeShare(
   share: RunningShare,
   opts: { removeHostMeta?: boolean; terminateReason?: string } = {},
 ): Promise<DisposeShareResult> {
   share.sidecar.stopAndTerminate(opts.terminateReason ?? "stream_stopped");
+  const shouldRemoveHostMeta =
+    opts.removeHostMeta !== false && share.removeHostMetadata !== undefined;
   const results = await Promise.allSettled([
-    opts.removeHostMeta !== false
-      ? Promise.resolve().then(() => share.removeHostMetadata?.())
+    shouldRemoveHostMeta
+      ? Promise.resolve().then(() => share.removeHostMetadata!())
       : Promise.resolve(),
     Promise.resolve().then(() => share.stopAdapter?.()),
     Promise.resolve().then(() => share.transport?.close()),
     share.sidecar.close(),
   ]);
+  const out: DisposeShareResult = {};
+  const hostMetaResult = results[0];
+  if (shouldRemoveHostMeta && hostMetaResult?.status === "rejected") {
+    out.failedHostMetaRemover = share.removeHostMetadata;
+    out.hostMetaError = toHostMetadataCleanupError(hostMetaResult.reason);
+  }
   const transportResult = results[2];
   if (share.transport && transportResult?.status === "rejected") {
-    return {
-      failedTransport: share.transport,
-      transportError: toTunnelTerminationError(transportResult.reason),
-    };
+    out.failedTransport = share.transport;
+    out.transportError = toTunnelTerminationError(transportResult.reason);
   }
-  return {};
+  return out;
 }
 
 function canonicalDir(dirPath: string): string {
@@ -628,6 +656,7 @@ export class PeekfeedLauncherServer {
   private removeControlFile?: () => void;
   private controlFilePath?: string;
   private pendingTransportClosures = new Set<PendingTransportTeardown>();
+  private pendingHostMetadataCleanups = new Set<PendingHostMetadataCleanup>();
   private activeStartPreparations = new Set<ActiveStartPreparation>();
 
   // Bootstrap & sliding session bearer state (never embedded in HTML or cookies)
@@ -782,9 +811,24 @@ export class PeekfeedLauncherServer {
     return this.pendingTransportClosures.size;
   }
 
+  getPendingHostMetadataCleanupCount(): number {
+    return this.pendingHostMetadataCleanups.size;
+  }
+
   retryPendingTransportTeardowns(): Promise<void> {
     return this.runExclusive(async () => {
       const err = await this.flushPendingTransportClosures(Array.from(this.pendingTransportClosures));
+      if (err) {
+        throw err;
+      }
+    });
+  }
+
+  retryPendingHostMetadataCleanups(): Promise<void> {
+    return this.runExclusive(async () => {
+      const err = await this.flushPendingHostMetadataCleanups(
+        Array.from(this.pendingHostMetadataCleanups),
+      );
       if (err) {
         throw err;
       }
@@ -811,6 +855,7 @@ export class PeekfeedLauncherServer {
     this.removeControlFile?.();
     this.removeControlFile = undefined;
     const previouslyPending = Array.from(this.pendingTransportClosures);
+    const previouslyPendingHostMeta = Array.from(this.pendingHostMetadataCleanups);
     const srv = this.server;
     this.server = undefined;
     const closeHttpServer = async (): Promise<void> => {
@@ -838,7 +883,7 @@ export class PeekfeedLauncherServer {
       // candidate waiting to commit inside runExclusive() can never deadlock shutdown,
       // and so any detached tunnel started during prepareAndCommitStart() is fully
       // cancelled and disposed (or tracked as a retryable pending teardown) before close() settles.
-      let inFlightTeardownError: TunnelTerminationError | undefined;
+      let inFlightTeardownError: TunnelTerminationError | HostMetadataCleanupError | undefined;
       while (this.activeStartPreparations.size > 0) {
         const batch = Array.from(this.activeStartPreparations);
         for (const prep of batch) {
@@ -852,7 +897,9 @@ export class PeekfeedLauncherServer {
 
       let stopError: unknown;
       try {
-        await this.runExclusive(() => this.stopActiveShare(previouslyPending));
+        await this.runExclusive(() =>
+          this.stopActiveShare(previouslyPending, previouslyPendingHostMeta),
+        );
       } catch (err) {
         stopError = err;
       }
@@ -866,6 +913,10 @@ export class PeekfeedLauncherServer {
       const remainingPending = this.pendingTransportClosures.values().next().value;
       if (remainingPending) {
         throw remainingPending.lastError;
+      }
+      const remainingHostMeta = this.pendingHostMetadataCleanups.values().next().value;
+      if (remainingHostMeta) {
+        throw remainingHostMeta.lastError;
       }
     };
 
@@ -1149,27 +1200,53 @@ export class PeekfeedLauncherServer {
     }
   }
 
+  private hasPendingCleanupForShare(shareId: string): boolean {
+    for (const entry of this.pendingTransportClosures) {
+      if (entry.shareId === shareId) return true;
+    }
+    for (const entry of this.pendingHostMetadataCleanups) {
+      if (entry.shareId === shareId) return true;
+    }
+    return false;
+  }
+
   private async disposeAndTrackTransport(
     share: RunningShare,
     opts: { removeHostMeta?: boolean; terminateReason?: string; notifyOnStop?: boolean },
-  ): Promise<TunnelTerminationError | undefined> {
+  ): Promise<TunnelTerminationError | HostMetadataCleanupError | undefined> {
     const result = await disposeShare(share, {
       removeHostMeta: opts.removeHostMeta,
       terminateReason: opts.terminateReason,
     });
+    const notifyOnSuccess = opts.notifyOnStop !== false;
+    let transportError: TunnelTerminationError | undefined;
+    let hostMetaError: HostMetadataCleanupError | undefined;
     if (result.failedTransport) {
-      const transportError =
+      transportError =
         result.transportError ??
         toTunnelTerminationError(new Error("Failed to close share tunnel transport"));
       this.pendingTransportClosures.add({
         shareId: share.shareId,
         handle: result.failedTransport,
-        notifyOnSuccess: opts.notifyOnStop !== false,
+        notifyOnSuccess,
         lastError: transportError,
       });
-      return transportError;
     }
-    if (opts.notifyOnStop !== false) {
+    if (result.failedHostMetaRemover) {
+      hostMetaError =
+        result.hostMetaError ??
+        toHostMetadataCleanupError(new Error("Failed to remove share host metadata"));
+      this.pendingHostMetadataCleanups.add({
+        shareId: share.shareId,
+        remove: result.failedHostMetaRemover,
+        notifyOnSuccess,
+        lastError: hostMetaError,
+      });
+    }
+    if (transportError || hostMetaError) {
+      return transportError ?? hostMetaError;
+    }
+    if (notifyOnSuccess) {
       this.notifyShareStoppedSafe();
     }
     return undefined;
@@ -1186,7 +1263,7 @@ export class PeekfeedLauncherServer {
       try {
         await entry.handle.close();
         this.pendingTransportClosures.delete(entry);
-        if (entry.notifyOnSuccess) {
+        if (entry.notifyOnSuccess && !this.hasPendingCleanupForShare(entry.shareId)) {
           this.notifyShareStoppedSafe();
         }
       } catch (err) {
@@ -1198,13 +1275,39 @@ export class PeekfeedLauncherServer {
     return firstError;
   }
 
+  private async flushPendingHostMetadataCleanups(
+    entries: readonly PendingHostMetadataCleanup[],
+  ): Promise<HostMetadataCleanupError | undefined> {
+    let firstError: HostMetadataCleanupError | undefined;
+    for (const entry of entries) {
+      if (!this.pendingHostMetadataCleanups.has(entry)) {
+        continue;
+      }
+      try {
+        await entry.remove();
+        this.pendingHostMetadataCleanups.delete(entry);
+        if (entry.notifyOnSuccess && !this.hasPendingCleanupForShare(entry.shareId)) {
+          this.notifyShareStoppedSafe();
+        }
+      } catch (err) {
+        const cleanupErr = toHostMetadataCleanupError(err);
+        entry.lastError = cleanupErr;
+        firstError ??= cleanupErr;
+      }
+    }
+    return firstError;
+  }
+
   private async stopActiveShare(
     previouslyPending: readonly PendingTransportTeardown[] = Array.from(
       this.pendingTransportClosures,
     ),
+    previouslyPendingHostMeta: readonly PendingHostMetadataCleanup[] = Array.from(
+      this.pendingHostMetadataCleanups,
+    ),
   ): Promise<void> {
     const share = this.active;
-    let teardownError: TunnelTerminationError | undefined;
+    let teardownError: TunnelTerminationError | HostMetadataCleanupError | undefined;
     if (share) {
       this.active = undefined;
       teardownError = await this.disposeAndTrackTransport(share, {
@@ -1213,8 +1316,11 @@ export class PeekfeedLauncherServer {
         notifyOnStop: true,
       });
     }
-    const pendingError = await this.flushPendingTransportClosures(previouslyPending);
-    const finalError = teardownError ?? pendingError;
+    const pendingTransportError = await this.flushPendingTransportClosures(previouslyPending);
+    const pendingHostMetaError = await this.flushPendingHostMetadataCleanups(
+      previouslyPendingHostMeta,
+    );
+    const finalError = teardownError ?? pendingTransportError ?? pendingHostMetaError;
     if (finalError) {
       throw finalError;
     }
@@ -1326,11 +1432,15 @@ export class PeekfeedLauncherServer {
     if (this.isClosing || signal?.aborted) {
       throw new HttpError(503, "Launcher is closing");
     }
-    if (this.pendingTransportClosures.size > 0) {
+    if (this.pendingTransportClosures.size > 0 || this.pendingHostMetadataCleanups.size > 0) {
       await this.runExclusive(async () => {
-        const pendingErr = await this.flushPendingTransportClosures(
+        const pendingTransportErr = await this.flushPendingTransportClosures(
           Array.from(this.pendingTransportClosures),
         );
+        const pendingHostMetaErr = await this.flushPendingHostMetadataCleanups(
+          Array.from(this.pendingHostMetadataCleanups),
+        );
+        const pendingErr = pendingTransportErr ?? pendingHostMetaErr;
         if (pendingErr) {
           throw pendingErr;
         }
@@ -2190,9 +2300,16 @@ export class PeekfeedLauncherServer {
             const matchingPending = Array.from(this.pendingTransportClosures).filter(
               (entry) => entry.shareId === targetShareId,
             );
-            if (matchingPending.length > 0) {
+            const matchingPendingHostMeta = Array.from(this.pendingHostMetadataCleanups).filter(
+              (entry) => entry.shareId === targetShareId,
+            );
+            if (matchingPending.length > 0 || matchingPendingHostMeta.length > 0) {
               await this.runExclusive(async () => {
-                const retryErr = await this.flushPendingTransportClosures(matchingPending);
+                const retryTransportErr = await this.flushPendingTransportClosures(matchingPending);
+                const retryHostMetaErr = await this.flushPendingHostMetadataCleanups(
+                  matchingPendingHostMeta,
+                );
+                const retryErr = retryTransportErr ?? retryHostMetaErr;
                 if (retryErr) {
                   throw retryErr;
                 }
@@ -2244,7 +2361,10 @@ export class PeekfeedLauncherServer {
         const result = await this.runExclusive(async () => {
           await this.stopInactiveShare();
           const pendingTeardownShareIds = Array.from(
-            new Set(Array.from(this.pendingTransportClosures, (entry) => entry.shareId)),
+            new Set([
+              ...Array.from(this.pendingTransportClosures, (entry) => entry.shareId),
+              ...Array.from(this.pendingHostMetadataCleanups, (entry) => entry.shareId),
+            ]),
           );
           if (!this.active) {
             return {
@@ -2489,12 +2609,12 @@ export class PeekfeedLauncherServer {
           agent?: string;
         } = { cancelledByRevoke: false };
         const abortController = new AbortController();
-        let inFlightTeardownError: TunnelTerminationError | undefined;
+        let inFlightTeardownError: TunnelTerminationError | HostMetadataCleanupError | undefined;
         const promise = this.prepareAndCommitStart(request, inFlightMeta, abortController.signal);
         const settled = promise.then(
           () => undefined,
           (err) => {
-            if (err instanceof TunnelTerminationError) {
+            if (err instanceof TunnelTerminationError || err instanceof HostMetadataCleanupError) {
               inFlightTeardownError = err;
             }
           },
@@ -2557,6 +2677,11 @@ export class PeekfeedLauncherServer {
         sendJson(res, 500, {
           error: error.message,
           code: "tunnel_teardown_failed",
+        });
+      } else if (error instanceof HostMetadataCleanupError) {
+        sendJson(res, 500, {
+          error: error.message,
+          code: "host_metadata_cleanup_failed",
         });
       } else {
         sendJson(res, 500, { error: "Launcher request failed" });

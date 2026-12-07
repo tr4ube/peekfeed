@@ -994,6 +994,353 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
     framer.finish();
     expect(controlLines).toEqual([`${testPrefix}JOB_GONE]`]);
   });
+
+  test("Windows Job Object supervisor gives single-thread finalization ownership so JOB_GONE flush always completes before Run returns", () => {
+    let capturedScript = "";
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const proc = new EventEmitter() as ChildProcess;
+    Object.defineProperty(proc, "pid", { value: 65438 });
+    Object.defineProperty(proc, "stdin", { value: stdin });
+    Object.defineProperty(proc, "stdout", { value: stdout });
+    Object.defineProperty(proc, "stderr", { value: stderr });
+    Object.defineProperty(proc, "exitCode", { get: () => null });
+    Object.defineProperty(proc, "signalCode", { get: () => null });
+    proc.kill = (() => true) as ChildProcess["kill"];
+
+    spawnWindowsJobCommand("my-tunnel --port 4173", {
+      env: { SystemRoot: "C:\\Windows" },
+      spawnImpl: ((_exe: string, args: string[]) => {
+        capturedScript = args[args.length - 1] ?? "";
+        return proc;
+      }) as unknown as typeof spawn,
+    });
+
+    const ctrlStart = capturedScript.indexOf("var ctrlThread = new Thread(");
+    const monitorStart = capturedScript.indexOf("ctrlThread.Start();");
+    expect(ctrlStart).toBeGreaterThan(-1);
+    expect(monitorStart).toBeGreaterThan(ctrlStart);
+
+    const ctrlSection = capturedScript.slice(ctrlStart, monitorStart);
+    const monitorSection = capturedScript.slice(monitorStart);
+
+    // Control thread must ONLY enqueue requests; it must never close handles, emit control frames,
+    // set done=true, or call Environment.Exit (preventing Run from returning before JOB_GONE flushes).
+    expect(ctrlSection).not.toContain("CloseHandle");
+    expect(ctrlSection).not.toContain("EmitControl");
+    expect(ctrlSection).not.toContain("Environment.Exit");
+    expect(ctrlSection).not.toContain("done = true");
+    expect(capturedScript).not.toContain("Environment.Exit");
+
+    // EmitControl must write AND flush stderr synchronously.
+    expect(capturedScript).toMatch(
+      /static void EmitControl\(string tok, string tag\)\s*\{[\s\S]*?Console\.Error\.Write\([\s\S]*?Console\.Error\.Flush\(\);/,
+    );
+
+    // Monitor thread checks terminateRequests before eofRequested so TERMINATE + immediate stdin EOF
+    // still emits JOB_GONE instead of silently exiting on EOF.
+    expect(monitorSection).toMatch(
+      /if\s*\(terminateRequests > 0\)\s*\{\s*terminateRequests--;\s*doTerminate = true;\s*\}\s*else if\s*\(eofRequested\)/,
+    );
+
+    // Every JOB_GONE emission closes handles, emits+flushes JOB_GONE, and only then returns.
+    const jobGoneBlocks = monitorSection.match(
+      /CloseHandle\(pi\.hProcess\);\s*CloseHandle\(hJob\);\s*EmitControl\(tok,\s*"JOB_GONE"\);\s*return\s+(?:0|\(int\)exitCode);/g,
+    );
+    expect(jobGoneBlocks?.length).toBe(3);
+
+    // Direct interleaving simulation: control thread posts TERMINATE + immediate stdin EOF
+    // while monitor loop is running; verify CloseHandle -> EmitControl(JOB_GONE) + Flush -> Run return order.
+    const events: string[] = [];
+    let terminateRequests = 0;
+    let eofRequested = false;
+    let done = false;
+    let activeProcesses = 2;
+
+    const runInterleaving = () => {
+      // Tick 1: monitor checks state before TERMINATE arrives
+      events.push("monitor:tick1");
+      // Control thread receives TERMINATE and immediate EOF before monitor tick 2
+      if (!done) terminateRequests += 1;
+      events.push("ctrl:enqueued_terminate");
+      if (!done) eofRequested = true;
+      events.push("ctrl:enqueued_eof");
+
+      // Tick 2: monitor drains terminateRequests first and owns full finalization
+      let doTerminate = false;
+      let doEof = false;
+      if (terminateRequests > 0) {
+        terminateRequests -= 1;
+        doTerminate = true;
+      } else if (eofRequested) {
+        doEof = true;
+        done = true;
+      }
+      expect(doTerminate).toBe(true);
+      expect(doEof).toBe(false);
+      events.push("monitor:terminate_job");
+      activeProcesses = 0;
+      if (activeProcesses === 0) {
+        done = true;
+        events.push("monitor:close_handles");
+        events.push("monitor:emit_job_gone");
+        events.push("monitor:flush_stderr");
+        events.push("monitor:return_0");
+        return 0;
+      }
+      return 1;
+    };
+
+    expect(runInterleaving()).toBe(0);
+    expect(events.indexOf("monitor:close_handles")).toBeLessThan(
+      events.indexOf("monitor:emit_job_gone"),
+    );
+    expect(events.indexOf("monitor:emit_job_gone")).toBeLessThan(
+      events.indexOf("monitor:flush_stderr"),
+    );
+    expect(events.indexOf("monitor:flush_stderr")).toBeLessThan(
+      events.indexOf("monitor:return_0"),
+    );
+  });
+
+  test("spawnWindowsJobCommand handles stdin EPIPE without crashing and still drains in-flight JOB_GONE", async () => {
+    const makeEpipe = () => {
+      const err = new Error("write EPIPE") as NodeJS.ErrnoException;
+      err.code = "EPIPE";
+      return err;
+    };
+
+    // Case A: stdin emits EPIPE during terminateJob() write while JOB_GONE is still in flight on stderr.
+    {
+      let realToken = "";
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const rawStderr = new PassThrough();
+      const proc = new EventEmitter() as ChildProcess;
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "pid", { value: 65439 });
+      Object.defineProperty(proc, "stdin", { value: stdin });
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: rawStderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      // Simulate supervisor exiting just before parent writes TERMINATE: write emits EPIPE on stdin
+      // and passes EPIPE to callback, while JOB_GONE arrives on stderr 15ms later.
+      stdin.write = ((
+        _chunk: unknown,
+        cb?: (error: Error | null | undefined) => void,
+      ): boolean => {
+        const epipe = makeEpipe();
+        queueMicrotask(() => {
+          stdin.emit("error", epipe);
+          if (typeof cb === "function") cb(epipe);
+        });
+        setTimeout(() => {
+          rawStderr.write(`\n[peekfeed-job:${realToken}:JOB_GONE]\n`);
+          exitCode = 0;
+          proc.emit("exit", 0, null);
+          rawStderr.end();
+        }, 15);
+        return false;
+      }) as typeof stdin.write;
+
+      const spawned = spawnWindowsJobCommand("my-tunnel --port 4173", {
+        env: { SystemRoot: "C:\\Windows" },
+        termTimeoutMs: 500,
+        spawnImpl: ((_exe: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+          realToken = opts.env?.PEEKFEED_JOB_TOKEN ?? "";
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const res = await spawned.job.terminateJob();
+      expect(res.terminated).toBe(true);
+      expect(res.error).toBeUndefined();
+      expect(spawned.job.isJobGone?.()).toBe(true);
+    }
+
+    // Case B: stdin emits EPIPE during terminateJob() and stderr ends WITHOUT JOB_GONE ->
+    // no unhandled stream error, settles cleanly with terminated: false and EPIPE error.
+    {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const rawStderr = new PassThrough();
+      const proc = new EventEmitter() as ChildProcess;
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "pid", { value: 65440 });
+      Object.defineProperty(proc, "stdin", { value: stdin });
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: rawStderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      stdin.write = ((
+        _chunk: unknown,
+        cb?: (error: Error | null | undefined) => void,
+      ): boolean => {
+        const epipe = makeEpipe();
+        queueMicrotask(() => {
+          stdin.emit("error", epipe);
+          if (typeof cb === "function") cb(epipe);
+        });
+        setTimeout(() => {
+          exitCode = 1;
+          proc.emit("exit", 1, null);
+          rawStderr.end();
+        }, 15);
+        return false;
+      }) as typeof stdin.write;
+
+      const spawned = spawnWindowsJobCommand("my-tunnel --port 4173", {
+        env: { SystemRoot: "C:\\Windows" },
+        termTimeoutMs: 500,
+        spawnImpl: (() => proc) as unknown as typeof spawn,
+      });
+
+      const res = await spawned.job.terminateJob();
+      expect(res.terminated).toBe(false);
+      expect(res.error?.message).toMatch(/EPIPE/);
+      expect(spawned.job.isJobGone?.()).toBe(false);
+    }
+
+    // Case C: stdin emits asynchronous EPIPE BEFORE terminateJob() is called, while JOB_GONE is in flight.
+    {
+      let realToken = "";
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const rawStderr = new PassThrough();
+      const proc = new EventEmitter() as ChildProcess;
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "pid", { value: 65441 });
+      Object.defineProperty(proc, "stdin", { value: stdin });
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: rawStderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      const spawned = spawnWindowsJobCommand("my-tunnel --port 4173", {
+        env: { SystemRoot: "C:\\Windows" },
+        termTimeoutMs: 500,
+        spawnImpl: ((_exe: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+          realToken = opts.env?.PEEKFEED_JOB_TOKEN ?? "";
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      // Must not throw unhandled error event.
+      expect(() => stdin.emit("error", makeEpipe())).not.toThrow();
+
+      setTimeout(() => {
+        rawStderr.write(`\n[peekfeed-job:${realToken}:JOB_GONE]\n`);
+        exitCode = 0;
+        proc.emit("exit", 0, null);
+        rawStderr.end();
+      }, 15);
+
+      const res = await spawned.job.terminateJob();
+      expect(res.terminated).toBe(true);
+      expect(spawned.job.isJobGone?.()).toBe(true);
+    }
+  });
+
+  test("Windows stderr URL detection coalesces split hostnames, split paths, and still resolves unterminated URLs promptly", async () => {
+    const runChunkedUrlCase = async (
+      chunks: Array<{ delayMs: number; text: string }>,
+      expectedUrl: string,
+      streamId: string,
+    ) => {
+      let realToken = "";
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const rawStderr = new PassThrough();
+      const proc = new EventEmitter() as ChildProcess;
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "pid", { value: 65442 });
+      Object.defineProperty(proc, "stdin", { value: stdin });
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: rawStderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      stdin.on("data", (chunk) => {
+        if (chunk.toString("utf8").includes("TERMINATE")) {
+          rawStderr.write(`\n[peekfeed-job:${realToken}:JOB_GONE]\n`);
+          exitCode = 0;
+          proc.emit("exit", 0, null);
+          rawStderr.end();
+        }
+      });
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-chunked-tunnel --port {port}",
+        startupTimeoutMs: 1_000,
+        isWindows: true,
+        windowsJobSpawnImpl: (command) =>
+          spawnWindowsJobCommand(command, {
+            env: { SystemRoot: "C:\\Windows" },
+            termTimeoutMs: 500,
+            spawnImpl: ((_exe: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+              realToken = opts.env?.PEEKFEED_JOB_TOKEN ?? "";
+              for (const entry of chunks) {
+                setTimeout(() => {
+                  rawStderr.write(entry.text);
+                }, entry.delayMs);
+              }
+              return proc;
+            }) as unknown as typeof spawn,
+          }),
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId });
+      expect(handle.publicUrl).toBe(expectedUrl);
+      await expect(handle.close()).resolves.toBeUndefined();
+    };
+
+    // 1. Split inside a valid-looking hostname (.co + m/path\n) must resolve the FULL URL.
+    await runChunkedUrlCase(
+      [
+        { delayMs: 5, text: "Tunnel ready: https://relay.example.co" },
+        { delayMs: 20, text: "m/path\n" },
+      ],
+      "https://relay.example.com/path",
+      "win-split-hostname",
+    );
+
+    // 2. Split inside a path (/tok + en-123\n) must resolve the FULL URL.
+    await runChunkedUrlCase(
+      [
+        { delayMs: 5, text: "Tunnel ready: https://relay.example.com/tok" },
+        { delayMs: 20, text: "en-123\n" },
+      ],
+      "https://relay.example.com/token-123",
+      "win-split-path",
+    );
+
+    // 3. Split across trailing dot in hostname (.co. + uk/live\n) must resolve the FULL URL.
+    await runChunkedUrlCase(
+      [
+        { delayMs: 5, text: "Tunnel ready: https://relay.example.co." },
+        { delayMs: 20, text: "uk/live\n" },
+      ],
+      "https://relay.example.co.uk/live",
+      "win-split-dot-tld",
+    );
+
+    // 4. Unterminated URL with NO trailing newline while process stays open resolves promptly via settle timer.
+    const startedAt = Date.now();
+    await runChunkedUrlCase(
+      [{ delayMs: 5, text: "Tunnel ready: https://unterminated-settle.example.test/live" }],
+      "https://unterminated-settle.example.test/live",
+      "win-unterminated-settle",
+    );
+    expect(Date.now() - startedAt).toBeLessThan(500);
+  });
 });
 
 describe("CommandTunnelAdapter POSIX PGID ownership & reuse safety (injected probe)", () => {

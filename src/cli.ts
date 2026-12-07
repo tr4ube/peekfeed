@@ -34,6 +34,7 @@ import {
 } from "./server/control-file.ts";
 import {
   DEFAULT_HOST_FILE,
+  HostMetadataCleanupError,
   publishHostMetadataAsync,
   type PublishHostMetadataOptions,
 } from "./server/host-meta.ts";
@@ -1379,7 +1380,11 @@ export async function runPicker(
       } catch (err) {
         exitCode = 1;
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[peekfeed] tunnel teardown failed: ${sanitizeTerminalText(msg)}`);
+        const label =
+          err instanceof HostMetadataCleanupError
+            ? "host metadata cleanup failed"
+            : "tunnel teardown failed";
+        console.error(`[peekfeed] ${label}: ${sanitizeTerminalText(msg)}`);
       }
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);

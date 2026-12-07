@@ -171,29 +171,18 @@ const WINDOWS_JOB_SUPERVISOR_PS_SCRIPT = [
   "    CloseHandle(pi.hThread);",
   "    object gate = new object();",
   "    bool done = false;",
+  "    bool eofRequested = false;",
+  "    int terminateRequests = 0;",
   "    var ctrlThread = new Thread(() => {",
   "      while (true) {",
   "        string line = null;",
   "        try { line = Console.In.ReadLine(); } catch { line = null; }",
   "        if (line == null) {",
-  "          lock (gate) { if (done) return; done = true; }",
-  "          TerminateJobObject(hJob, 1u); CloseHandle(pi.hProcess); CloseHandle(hJob); Environment.Exit(1); return;",
+  "          lock (gate) { if (done) return; eofRequested = true; }",
+  "          return;",
   "        }",
   "        if (line.Trim() == \"TERMINATE\") {",
-  "          lock (gate) { if (done) return; }",
-  "          if (!TerminateJobObject(hJob, 1u)) {",
-  "            EmitControl(tok, \"TERM_FAILED:win32_\" + Marshal.GetLastWin32Error());",
-  "            continue;",
-  "          }",
-  "          int waited = 0;",
-  "          while (!IsJobEmpty(hJob) && waited < 5000) { Thread.Sleep(20); waited += 20; }",
-  "          if (IsJobEmpty(hJob)) {",
-  "            lock (gate) { if (done) return; done = true; }",
-  "            CloseHandle(pi.hProcess); CloseHandle(hJob);",
-  "            EmitControl(tok, \"JOB_GONE\");",
-  "            Environment.Exit(0); return;",
-  "          }",
-  "          EmitControl(tok, \"TERM_FAILED:active_processes_remaining\");",
+  "          lock (gate) { if (done) return; terminateRequests++; }",
   "        }",
   "      }",
   "    });",
@@ -202,7 +191,39 @@ const WINDOWS_JOB_SUPERVISOR_PS_SCRIPT = [
   "    bool shellExited = false;",
   "    uint exitCode = 0;",
   "    while (true) {",
-  "      lock (gate) { if (done) return 0; }",
+  "      bool doTerminate = false;",
+  "      bool doEof = false;",
+  "      lock (gate) {",
+  "        if (terminateRequests > 0) { terminateRequests--; doTerminate = true; }",
+  "        else if (eofRequested) { doEof = true; done = true; }",
+  "      }",
+  "      if (doTerminate) {",
+  "        if (IsJobEmpty(hJob)) {",
+  "          lock (gate) { done = true; }",
+  "          CloseHandle(pi.hProcess); CloseHandle(hJob);",
+  "          EmitControl(tok, \"JOB_GONE\");",
+  "          return 0;",
+  "        }",
+  "        if (!TerminateJobObject(hJob, 1u)) {",
+  "          EmitControl(tok, \"TERM_FAILED:win32_\" + Marshal.GetLastWin32Error());",
+  "          continue;",
+  "        }",
+  "        int waited = 0;",
+  "        while (!IsJobEmpty(hJob) && waited < 5000) { Thread.Sleep(20); waited += 20; }",
+  "        if (IsJobEmpty(hJob)) {",
+  "          lock (gate) { done = true; }",
+  "          CloseHandle(pi.hProcess); CloseHandle(hJob);",
+  "          EmitControl(tok, \"JOB_GONE\");",
+  "          return 0;",
+  "        }",
+  "        EmitControl(tok, \"TERM_FAILED:active_processes_remaining\");",
+  "        continue;",
+  "      }",
+  "      if (doEof) {",
+  "        TerminateJobObject(hJob, 1u);",
+  "        CloseHandle(pi.hProcess); CloseHandle(hJob);",
+  "        return 1;",
+  "      }",
   "      if (!shellExited) {",
   "        uint waitRes = WaitForSingleObject(pi.hProcess, 50u);",
   "        if (waitRes == 0u) {",
@@ -214,7 +235,7 @@ const WINDOWS_JOB_SUPERVISOR_PS_SCRIPT = [
   "        }",
   "      }",
   "      if (IsJobEmpty(hJob)) {",
-  "        lock (gate) { if (done) return 0; done = true; }",
+  "        lock (gate) { done = true; }",
   "        CloseHandle(pi.hProcess); CloseHandle(hJob);",
   "        EmitControl(tok, \"JOB_GONE\");",
   "        return (int)exitCode;",
@@ -430,19 +451,25 @@ export function spawnWindowsJobCommand(
     },
   );
 
+  interface PendingTermWaiter {
+    resolve: (res: WindowsJobTerminationResult) => void;
+    onPipeError?: (err: Error) => void;
+  }
+
   const filteredStderr = new PassThrough();
   const controlPrefix = `[peekfeed-job:${token}:`;
   let jobGone = false;
   let supervisorExited = child.exitCode !== null || Boolean(child.signalCode);
   let stderrEnded = !child.stderr;
+  let stdinError: Error | undefined;
   let lastSupervisorError: Error | undefined;
-  let pendingTermWaiters: Array<(res: WindowsJobTerminationResult) => void> = [];
+  let pendingTermWaiters: PendingTermWaiter[] = [];
 
   const settlePendingTermWaiters = (res: WindowsJobTerminationResult) => {
     const waiters = pendingTermWaiters;
     pendingTermWaiters = [];
-    for (const resolveWaiter of waiters) {
-      resolveWaiter(res);
+    for (const waiter of waiters) {
+      waiter.resolve(res);
     }
   };
 
@@ -451,7 +478,7 @@ export function spawnWindowsJobCommand(
       settlePendingTermWaiters({ terminated: true });
       return;
     }
-    if (supervisorExited && stderrEnded) {
+    if ((supervisorExited || stdinError) && stderrEnded) {
       settlePendingTermWaiters({
         terminated: false,
         error:
@@ -460,6 +487,30 @@ export function spawnWindowsJobCommand(
       });
     }
   };
+
+  const normalizeControlPipeError = (err: unknown): Error =>
+    err instanceof Error
+      ? err
+      : new Error(`Failed to signal Windows Job Object supervisor: ${String(err)}`);
+
+  const recordControlPipeError = (err: unknown): Error => {
+    const normalized = normalizeControlPipeError(err);
+    stdinError ??= normalized;
+    lastSupervisorError ??= normalized;
+    maybeSettleStopped();
+    if (!jobGone && !stderrEnded) {
+      for (const waiter of [...pendingTermWaiters]) {
+        waiter.onPipeError?.(normalized);
+      }
+    }
+    return normalized;
+  };
+
+  if (child.stdin && typeof child.stdin.on === "function") {
+    child.stdin.on("error", (err: unknown) => {
+      recordControlPipeError(err);
+    });
+  }
 
   const handleControlLine = (line: string): boolean => {
     const trimmed = line.replace(/\r$/, "");
@@ -535,18 +586,11 @@ export function spawnWindowsJobCommand(
       if (jobGone) {
         return Promise.resolve({ terminated: true });
       }
-      const alreadyExited =
-        supervisorExited || child.exitCode !== null || Boolean(child.signalCode);
-      if (alreadyExited) {
-        supervisorExited = true;
+      const waitForStderrDrain = (fallbackError: Error): Promise<WindowsJobTerminationResult> => {
         if (stderrEnded) {
           return Promise.resolve({
-            terminated: false,
-            error:
-              lastSupervisorError ??
-              new Error(
-                "Windows Job Object supervisor exited without confirming job termination",
-              ),
+            terminated: jobGone,
+            error: jobGone ? undefined : (lastSupervisorError ?? fallbackError),
           });
         }
         return new Promise<WindowsJobTerminationResult>((resolveDone) => {
@@ -555,44 +599,76 @@ export function spawnWindowsJobCommand(
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            pendingTermWaiters = pendingTermWaiters.filter((fn) => fn !== finish);
+            pendingTermWaiters = pendingTermWaiters.filter((entry) => entry !== waiter);
             resolveDone(res);
           };
+          const waiter: PendingTermWaiter = { resolve: finish };
           const drainTimeoutMs = Math.min(termTimeoutMs, 500);
           const timer = setTimeout(() => {
             finish({
               terminated: jobGone,
-              error: jobGone
-                ? undefined
-                : (lastSupervisorError ??
-                  new Error(
-                    "Windows Job Object supervisor exited without confirming job termination",
-                  )),
+              error: jobGone ? undefined : (lastSupervisorError ?? fallbackError),
             });
           }, drainTimeoutMs);
-          pendingTermWaiters.push(finish);
+          pendingTermWaiters.push(waiter);
           maybeSettleStopped();
         });
+      };
+
+      const alreadyExited =
+        supervisorExited || child.exitCode !== null || Boolean(child.signalCode);
+      if (alreadyExited) {
+        supervisorExited = true;
+        return waitForStderrDrain(
+          new Error("Windows Job Object supervisor exited without confirming job termination"),
+        );
       }
-      if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) {
-        return Promise.resolve({
-          terminated: false,
-          error:
-            lastSupervisorError ??
+      if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded || stdinError) {
+        return waitForStderrDrain(
+          stdinError ??
             new Error(
               "Windows Job Object supervisor control pipe is closed and job termination cannot be confirmed",
             ),
-        });
+        );
       }
 
       return new Promise<WindowsJobTerminationResult>((resolveDone) => {
         let settled = false;
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
         const finish = (res: WindowsJobTerminationResult) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          pendingTermWaiters = pendingTermWaiters.filter((fn) => fn !== finish);
+          if (drainTimer !== undefined) {
+            clearTimeout(drainTimer);
+          }
+          pendingTermWaiters = pendingTermWaiters.filter((entry) => entry !== waiter);
           resolveDone(res);
+        };
+
+        const armDrainOnPipeError = (pipeErr: Error) => {
+          if (settled || jobGone) return;
+          if (stderrEnded) {
+            finish({
+              terminated: false,
+              error: lastSupervisorError ?? pipeErr,
+            });
+            return;
+          }
+          if (drainTimer === undefined) {
+            const drainTimeoutMs = Math.min(termTimeoutMs, 500);
+            drainTimer = setTimeout(() => {
+              finish({
+                terminated: jobGone,
+                error: jobGone ? undefined : (lastSupervisorError ?? pipeErr),
+              });
+            }, drainTimeoutMs);
+          }
+        };
+
+        const waiter: PendingTermWaiter = {
+          resolve: finish,
+          onPipeError: armDrainOnPipeError,
         };
 
         const timer = setTimeout(() => {
@@ -604,28 +680,18 @@ export function spawnWindowsJobCommand(
           });
         }, termTimeoutMs);
 
-        pendingTermWaiters.push(finish);
+        pendingTermWaiters.push(waiter);
         try {
           child.stdin!.write("TERMINATE\n", (writeErr) => {
             if (writeErr && !jobGone) {
-              finish({
-                terminated: false,
-                error:
-                  writeErr instanceof Error
-                    ? writeErr
-                    : new Error(`Failed to signal Windows Job Object supervisor: ${String(writeErr)}`),
-              });
+              const normalized = recordControlPipeError(writeErr);
+              armDrainOnPipeError(normalized);
             }
           });
         } catch (writeErr) {
           if (!jobGone) {
-            finish({
-              terminated: false,
-              error:
-                writeErr instanceof Error
-                  ? writeErr
-                  : new Error(`Failed to signal Windows Job Object supervisor: ${String(writeErr)}`),
-            });
+            const normalized = recordControlPipeError(writeErr);
+            armDrainOnPipeError(normalized);
           }
         }
       });
@@ -1080,21 +1146,130 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       return promise;
     };
 
+    const matchPattern =
+      urlPattern.global || urlPattern.sticky
+        ? new RegExp(urlPattern.source, urlPattern.flags.replace(/[gy]/g, ""))
+        : urlPattern;
+    const urlSettleMs = Math.min(50, Math.max(10, Math.floor(timeoutMs / 4)));
+    const URL_TERMINATOR_RE = /[\s"'<>)\]]/;
+
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let logs = "";
 
+      interface StreamScanner {
+        onData: (chunk: Buffer | string) => void;
+        onEnd: () => void;
+        clear: () => void;
+      }
+
+      const scanners: StreamScanner[] = [];
+
+      const createStreamScanner = (): StreamScanner => {
+        const decoder = new StringDecoder("utf8");
+        let streamBuf = "";
+        let settleTimer: ReturnType<typeof setTimeout> | undefined;
+        let pendingUrl: string | undefined;
+
+        const clearSettleTimer = () => {
+          if (settleTimer !== undefined) {
+            clearTimeout(settleTimer);
+            settleTimer = undefined;
+          }
+        };
+
+        const inspectBuffer = (streamEnded: boolean) => {
+          if (settled) return;
+          clearSettleTimer();
+          const m = streamBuf.match(matchPattern);
+          if (!m?.[0] || m.index === undefined) {
+            pendingUrl = undefined;
+            return;
+          }
+          const matchedUrl = m[0].replace(/\/+$/, "");
+          const matchEnd = m.index + m[0].length;
+          const trailing = streamBuf.slice(matchEnd);
+          if (streamEnded || (trailing.length > 0 && URL_TERMINATOR_RE.test(trailing))) {
+            pendingUrl = undefined;
+            finish(null, matchedUrl);
+            return;
+          }
+          pendingUrl = matchedUrl;
+          settleTimer = setTimeout(() => {
+            settleTimer = undefined;
+            if (!settled && pendingUrl) {
+              const resolved = pendingUrl;
+              pendingUrl = undefined;
+              finish(null, resolved);
+            }
+          }, urlSettleMs);
+        };
+
+        const appendText = (text: string, streamEnded: boolean) => {
+          if (settled) return;
+          if (text.length === 0 && !streamEnded) return;
+          if (text.length > 0) {
+            logs = (logs + text).slice(-4000);
+            streamBuf = (streamBuf + text).slice(-4000);
+          }
+          inspectBuffer(streamEnded);
+        };
+
+        const scanner: StreamScanner = {
+          onData(chunk: Buffer | string) {
+            const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+            appendText(text, false);
+          },
+          onEnd() {
+            const tail = decoder.end();
+            appendText(tail, true);
+          },
+          clear() {
+            clearSettleTimer();
+            pendingUrl = undefined;
+          },
+        };
+        scanners.push(scanner);
+        return scanner;
+      };
+
+      const stdoutScanner = childStdout ? createStreamScanner() : undefined;
+      const stderrScanner = childStderr ? createStreamScanner() : undefined;
+
       const onAbort = () => {
         finish(new Error("Tunnel command startup aborted"));
+      };
+
+      const onChildError = (err: Error) => {
+        finish(err);
+      };
+
+      const onChildExit = (code: number | null) => {
+        finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
       };
 
       const finish = (err: Error | null, url?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        for (const scanner of scanners) {
+          scanner.clear();
+        }
         params.signal?.removeEventListener("abort", onAbort);
-        childStdout?.off("data", onData);
-        childStderr?.off("data", onData);
+        if (stdoutScanner) {
+          childStdout?.off("data", stdoutScanner.onData);
+          childStdout?.off("end", stdoutScanner.onEnd);
+          childStdout?.off("close", stdoutScanner.onEnd);
+        }
+        if (stderrScanner) {
+          childStderr?.off("data", stderrScanner.onData);
+          childStderr?.off("end", stderrScanner.onEnd);
+          childStderr?.off("close", stderrScanner.onEnd);
+        }
+        if (typeof child.off === "function") {
+          child.off("error", onChildError);
+          child.off("exit", onChildExit);
+        }
         if (err) {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
           void closeProcess().then(
@@ -1127,25 +1302,22 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         }
       };
 
-      const onData = (chunk: Buffer | string) => {
-        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        logs = (logs + text).slice(-4000);
-        const m = text.match(urlPattern) ?? logs.match(urlPattern);
-        if (m?.[0]) {
-          finish(null, m[0].replace(/\/+$/, ""));
-        }
-      };
-
       const timer = setTimeout(() => {
         finish(new Error(`Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${logs}`));
       }, timeoutMs);
 
-      childStdout?.on("data", onData);
-      childStderr?.on("data", onData);
-      child.once("error", (err) => finish(err));
-      child.once("exit", (code) => {
-        finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
-      });
+      if (stdoutScanner && childStdout) {
+        childStdout.on("data", stdoutScanner.onData);
+        childStdout.once("end", stdoutScanner.onEnd);
+        childStdout.once("close", stdoutScanner.onEnd);
+      }
+      if (stderrScanner && childStderr) {
+        childStderr.on("data", stderrScanner.onData);
+        childStderr.once("end", stderrScanner.onEnd);
+        childStderr.once("close", stderrScanner.onEnd);
+      }
+      child.once("error", onChildError);
+      child.once("exit", onChildExit);
 
       if (params.signal) {
         if (params.signal.aborted) {

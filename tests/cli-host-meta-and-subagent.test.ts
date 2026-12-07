@@ -28,7 +28,9 @@ import { parsePortFlag, runShare } from "../src/cli.ts";
 import type { ProjectedStreamEvent, SubagentTrack } from "../src/core/model.ts";
 import { MAX_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
 import {
+  getCurrentLockProcessIdentity,
   HOST_META_LOCK_FILE,
+  HostMetadataCleanupError,
   parseAndHashDarwinPlatformUuid,
   parseAndHashLinuxMachineId,
   parseAndHashWindowsMachineGuid,
@@ -11253,6 +11255,311 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       expect(existsSync(hostMetaPath)).toBe(false);
     } finally {
       rmSync(dirReuse, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 4: launcher stop and close surface host.json lock timeout and retain remover for retry", async () => {
+    const writeActiveLock = (workspaceDir: string): string => {
+      const lockPath = resolve(workspaceDir, HOST_META_LOCK_FILE);
+      const identity = getCurrentLockProcessIdentity();
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({
+          pid: identity.pid,
+          token: `synthetic-lock-${randomUUID()}`,
+          createdAt: Date.now(),
+          hostname: identity.hostname,
+          ...(identity.machineId ? { machineId: identity.machineId } : {}),
+          ...(identity.pidNamespace ? { pidNamespace: identity.pidNamespace } : {}),
+          ...(identity.bootId ? { bootId: identity.bootId } : {}),
+          ...(identity.processStartTicks ? { processStartTicks: identity.processStartTicks } : {}),
+        })}\n`,
+        { mode: 0o600 },
+      );
+      return lockPath;
+    };
+
+    // Case A: POST /api/host/shares/:shareId/stop fails with 500 when host.lock times out,
+    // retains the metadata remover, exposes shareId in /api/launcher/active, and removes host.json on retry.
+    const dirA = makeTempDir("launcher-host-meta-stop-retry");
+    const wsA = resolve(dirA, "workspace");
+    mkdirSync(wsA, { recursive: true, mode: 0o700 });
+    chmodSync(wsA, 0o700);
+    let stopNotificationsA = 0;
+    const launcherA = new PeekfeedLauncherServer({
+      workspaceDir: wsA,
+      discoverOptions: { workspaceDir: wsA, includeDefaultAgentDirs: false },
+      disableControlFile: true,
+      consentConfigDir: resolve(dirA, "consent-config"),
+      hostMetaOptions: { lockTimeoutMs: 60 },
+      renderHtml: () => "<html></html>",
+      onShareStopped: () => {
+        stopNotificationsA += 1;
+      },
+    });
+    const hostMetaPathA = resolve(wsA, ".peekfeed", "host.json");
+    let lockPathA: string | undefined;
+
+    try {
+      const started = await launcherA.start();
+      const origin = started.localUrl;
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+      const authHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: origin,
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "same-origin",
+      };
+
+      const startRes = await fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientRequestId: "12121212-1212-4121-8121-121212121212",
+          target: { kind: "demo" },
+          online: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const summary = (await startRes.json()) as ActiveShareSummary;
+      expect(existsSync(hostMetaPathA)).toBe(true);
+
+      // Hold host.lock so removeHostMetadata times out during /stop.
+      lockPathA = writeActiveLock(wsA);
+      const failedStopRes = await fetch(`${origin}/api/host/shares/${summary.shareId}/stop`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(failedStopRes.status).toBe(500);
+      const failedStopBody = (await failedStopRes.json()) as { code?: string; error?: string };
+      expect(failedStopBody.code).toBe("host_metadata_cleanup_failed");
+      expect(failedStopBody.error).toMatch(/lock/i);
+      expect(existsSync(hostMetaPathA)).toBe(true);
+      expect(launcherA.getPendingHostMetadataCleanupCount()).toBe(1);
+      expect(stopNotificationsA).toBe(0);
+
+      // /api/launcher/active exposes the shareId needing retry cleanup.
+      const activeRes = await fetch(`${origin}/api/launcher/active`, {
+        headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+      });
+      expect(activeRes.status).toBe(200);
+      const activeBody = (await activeRes.json()) as {
+        active: boolean;
+        pendingTeardownShareIds?: string[];
+      };
+      expect(activeBody.active).toBe(false);
+      expect(activeBody.pendingTeardownShareIds).toEqual([summary.shareId]);
+
+      // Release host.lock and retry /stop -> removes host.json cleanly and fires onShareStopped.
+      unlinkSync(lockPathA);
+      lockPathA = undefined;
+
+      const retryStopRes = await fetch(`${origin}/api/host/shares/${summary.shareId}/stop`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(retryStopRes.status).toBe(200);
+      expect(await retryStopRes.json()).toEqual({
+        shareId: summary.shareId,
+        stopped: true,
+        retried: true,
+      });
+      expect(existsSync(hostMetaPathA)).toBe(false);
+      expect(launcherA.getPendingHostMetadataCleanupCount()).toBe(0);
+      expect(stopNotificationsA).toBe(1);
+    } finally {
+      if (lockPathA && existsSync(lockPathA)) {
+        unlinkSync(lockPathA);
+      }
+      await launcherA.close().catch(() => undefined);
+      rmSync(dirA, { recursive: true, force: true });
+    }
+
+    // Case B: launcher.close() rejects with HostMetadataCleanupError when host.lock times out,
+    // keeps host.json remover queued, and removes host.json cleanly on retry launcher.close().
+    const dirB = makeTempDir("launcher-host-meta-close-retry");
+    const wsB = resolve(dirB, "workspace");
+    mkdirSync(wsB, { recursive: true, mode: 0o700 });
+    chmodSync(wsB, 0o700);
+    const launcherB = new PeekfeedLauncherServer({
+      workspaceDir: wsB,
+      discoverOptions: { workspaceDir: wsB, includeDefaultAgentDirs: false },
+      disableControlFile: true,
+      consentConfigDir: resolve(dirB, "consent-config"),
+      hostMetaOptions: { lockTimeoutMs: 60 },
+      renderHtml: () => "<html></html>",
+    });
+    const hostMetaPathB = resolve(wsB, ".peekfeed", "host.json");
+    let lockPathB: string | undefined;
+
+    try {
+      const started = await launcherB.start();
+      const origin = started.localUrl;
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      const startRes = await fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "34343434-3434-4343-8343-343434343434",
+          target: { kind: "demo" },
+          online: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      expect(existsSync(hostMetaPathB)).toBe(true);
+
+      lockPathB = writeActiveLock(wsB);
+
+      // 1st close() must fail with HostMetadataCleanupError while lock is held.
+      await expect(launcherB.close()).rejects.toBeInstanceOf(HostMetadataCleanupError);
+      expect(existsSync(hostMetaPathB)).toBe(true);
+      expect(launcherB.getPendingHostMetadataCleanupCount()).toBe(1);
+
+      // 2nd close() while lock is STILL held continues rejecting and retains the remover.
+      await expect(launcherB.close()).rejects.toBeInstanceOf(HostMetadataCleanupError);
+      expect(existsSync(hostMetaPathB)).toBe(true);
+      expect(launcherB.getPendingHostMetadataCleanupCount()).toBe(1);
+
+      // Release lock -> 3rd close() succeeds and removes host.json.
+      unlinkSync(lockPathB);
+      lockPathB = undefined;
+
+      await expect(launcherB.close()).resolves.toBeUndefined();
+      expect(existsSync(hostMetaPathB)).toBe(false);
+      expect(launcherB.getPendingHostMetadataCleanupCount()).toBe(0);
+    } finally {
+      if (lockPathB && existsSync(lockPathB)) {
+        unlinkSync(lockPathB);
+      }
+      await launcherB.close().catch(() => undefined);
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 5: snapshotHostMetadata ignores custom toJSON, extra properties, and mutating getters", async () => {
+    const dir = makeTempDir("host-meta-snapshot-tojson");
+    try {
+      // Case A: sync publishHostMetadata with own toJSON returning a spoofed hostToken + extra property.
+      const wsSync = resolve(dir, "sync-own-tojson");
+      mkdirSync(wsSync, { mode: 0o700 });
+      const syncHostMetaPath = join(wsSync, ".peekfeed", "host.json");
+      const syncInput = {
+        localUrl: "http://127.0.0.1:4401",
+        hostToken: "synthetic-real-sync-token",
+        ingestUrl: "http://127.0.0.1:4401/api/host/ingest",
+        t3IngestUrl: "http://127.0.0.1:4401/api/host/ingest/t3",
+        shareUrl: "http://127.0.0.1:4402/s/sync",
+        startedAt: 1700000010000,
+        extraSecret: "should-never-be-serialized",
+        toJSON() {
+          return {
+            localUrl: "http://127.0.0.1:4401",
+            hostToken: "synthetic-spoofed-tojson-token",
+            ingestUrl: "http://127.0.0.1:4401/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:4401/api/host/ingest/t3",
+            shareUrl: "http://127.0.0.1:4402/s/sync",
+            startedAt: 1700000010000,
+          };
+        },
+      } as HostMetadata;
+
+      const removeSync = publishHostMetadata(syncInput, wsSync);
+      const publishedSync = JSON.parse(readFileSync(syncHostMetaPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(publishedSync.hostToken).toBe("synthetic-real-sync-token");
+      expect(Object.keys(publishedSync).sort()).toEqual([
+        "hostToken",
+        "ingestUrl",
+        "localUrl",
+        "shareUrl",
+        "startedAt",
+        "t3IngestUrl",
+      ]);
+      removeSync();
+      expect(existsSync(syncHostMetaPath)).toBe(false);
+
+      // Case B: async publishHostMetadataAsync with prototype toJSON + mutating hostToken getter.
+      const wsAsync = resolve(dir, "async-proto-tojson-getter");
+      mkdirSync(wsAsync, { mode: 0o700 });
+      const asyncHostMetaPath = join(wsAsync, ".peekfeed", "host.json");
+      let tokenReads = 0;
+      const proto = {
+        toJSON() {
+          return {
+            localUrl: "http://127.0.0.1:4411",
+            hostToken: "synthetic-spoofed-proto-token",
+            ingestUrl: "http://127.0.0.1:4411/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:4411/api/host/ingest/t3",
+            shareUrl: "http://127.0.0.1:4412/s/async",
+            startedAt: 1700000020000,
+          };
+        },
+      };
+      const asyncInput = Object.create(proto) as HostMetadata;
+      Object.defineProperties(asyncInput, {
+        localUrl: { enumerable: true, value: "http://127.0.0.1:4411" },
+        hostToken: {
+          enumerable: true,
+          get() {
+            tokenReads += 1;
+            return tokenReads === 1
+              ? "synthetic-real-async-token"
+              : "synthetic-mutated-second-read-token";
+          },
+        },
+        ingestUrl: { enumerable: true, value: "http://127.0.0.1:4411/api/host/ingest" },
+        t3IngestUrl: { enumerable: true, value: "http://127.0.0.1:4411/api/host/ingest/t3" },
+        shareUrl: { enumerable: true, value: "http://127.0.0.1:4412/s/async" },
+        startedAt: { enumerable: true, value: 1700000020000 },
+      });
+
+      const removeAsync = await publishHostMetadataAsync(asyncInput, wsAsync);
+      expect(tokenReads).toBe(1);
+      const publishedAsync = JSON.parse(readFileSync(asyncHostMetaPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(publishedAsync.hostToken).toBe("synthetic-real-async-token");
+      expect(Object.keys(publishedAsync).sort()).toEqual([
+        "hostToken",
+        "ingestUrl",
+        "localUrl",
+        "shareUrl",
+        "startedAt",
+        "t3IngestUrl",
+      ]);
+      await removeAsync();
+      expect(existsSync(asyncHostMetaPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
