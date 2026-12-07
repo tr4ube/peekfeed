@@ -16679,4 +16679,87 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
     expect(contAndUrlOut).not.toContain("secret.invalid");
     expect(contAndUrlOut).toContain("other: ok");
   });
+
+  test("callback literalSecretMasker mutating syntax tokens fails closed without leaking passwords, URL credentials, headers, or multiline continuations", () => {
+    // 1. Exact password reproduction: callback masker replaces "bravo password", breaking KV key recognition.
+    const pwMasker = (text: string) => text.replaceAll("bravo password", "[REDACTED:ENV]");
+    for (const input of [
+      "alpha\nbravo password=dummy_value\n",
+      "bravo password=dummy_value\n",
+    ]) {
+      const pwLog = new TunnelDiagnosticLog({ literalSecretMasker: pwMasker });
+      const collector = pwLog.createStreamCollector();
+      collector.push(input);
+      collector.flush();
+      const out = pwLog.format();
+      expect(out).not.toContain("dummy_value");
+      expect(out).not.toContain("bravo password");
+      expect(out).toContain("[REDACTED:ENV]");
+      if (input.startsWith("alpha\n")) {
+        expect(out).toContain("alpha");
+      }
+    }
+
+    // 2. Exact URL reproduction: callback masker replaces "bravo https", breaking URL scheme/userinfo/query parsing.
+    const urlMasker = (text: string) => text.replaceAll("bravo https", "[REDACTED:ENV]");
+    const urlLog = new TunnelDiagnosticLog({ literalSecretMasker: urlMasker });
+    const urlCollector = urlLog.createStreamCollector();
+    urlCollector.push(
+      "alpha\nbravo https://alice:dummy_pass@example.invalid/?token=dummy_secret\n",
+    );
+    urlCollector.flush();
+    const urlOut = urlLog.format();
+    expect(urlOut).toContain("alpha");
+    expect(urlOut).toContain("[REDACTED:ENV]");
+    expect(urlOut).not.toContain("alice");
+    expect(urlOut).not.toContain("dummy_pass");
+    expect(urlOut).not.toContain("dummy_secret");
+    expect(urlOut).not.toContain("bravo https");
+
+    // 3. Multiple callback replacements on one line cannot mask an unredacted secret in the middle.
+    const multiMatchMasker = (text: string) =>
+      text
+        .replaceAll("bravo password", "[REDACTED:ENV]")
+        .replaceAll("tail_lit", "[REDACTED:ENV]");
+    const multiLog = new TunnelDiagnosticLog({ literalSecretMasker: multiMatchMasker });
+    const multiCollector = multiLog.createStreamCollector();
+    multiCollector.push("bravo password=dummy_mid_secret tail_lit\n");
+    multiCollector.flush();
+    const multiOut = multiLog.format();
+    expect(multiOut).toBe("[REDACTED:ENV]");
+    expect(multiOut).not.toContain("dummy_mid_secret");
+
+    // 4. Post-literal redactors (Authorization, Cookie, Bearer) and CLI flags also fail closed.
+    const headerAndCliMasker = (text: string) =>
+      text
+        .replaceAll("bravo Authorization", "[REDACTED:ENV]")
+        .replaceAll("bravo Cookie", "[REDACTED:ENV]")
+        .replaceAll("bravo Bearer", "[REDACTED:ENV]")
+        .replaceAll("bravo --token", "[REDACTED:ENV]");
+    const headerLog = new TunnelDiagnosticLog({ literalSecretMasker: headerAndCliMasker });
+    const headerCollector = headerLog.createStreamCollector();
+    headerCollector.push('bravo Authorization: Digest username="u", response="dummy_digest_secret"\n');
+    headerCollector.push("bravo Cookie: session=dummy_cookie_secret\n");
+    headerCollector.push("bravo Bearer dummy_bearer_secret_1234\n");
+    headerCollector.push("bravo --token dummy_cli_secret\n");
+    headerCollector.flush();
+    const headerOut = headerLog.format();
+    expect(headerOut).not.toContain("dummy_digest_secret");
+    expect(headerOut).not.toContain("dummy_cookie_secret");
+    expect(headerOut).not.toContain("dummy_bearer_secret_1234");
+    expect(headerOut).not.toContain("dummy_cli_secret");
+
+    // 5. Continuation state (unclosed quotes and indented blocks) derived from original line still holds.
+    const contLog = new TunnelDiagnosticLog({ literalSecretMasker: pwMasker });
+    const contCollector = contLog.createStreamCollector();
+    contCollector.push('bravo password="dummy_line1\ndummy_line2"\nstatus: visible_after_callback_quote\n');
+    contCollector.push("bravo password:\n  dummy_block_secret\nstatus: visible_after_callback_block\n");
+    contCollector.flush();
+    const contOut = contLog.format();
+    expect(contOut).not.toContain("dummy_line1");
+    expect(contOut).not.toContain("dummy_line2");
+    expect(contOut).not.toContain("dummy_block_secret");
+    expect(contOut).toContain("status: visible_after_callback_quote");
+    expect(contOut).toContain("status: visible_after_callback_block");
+  });
 });

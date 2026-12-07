@@ -3102,6 +3102,41 @@ function preScrubGroupLines(
   };
 }
 
+const OPAQUE_REDACTION_PLACEHOLDER_RE = /^\[REDACTED(?::[A-Z0-9_]+)?\]$/;
+
+function isRedactionCoveredBySingleOpaqueMask(
+  cleanLine: string,
+  preMasked: string,
+  origPreText: string,
+  origScrubbed: string,
+): boolean {
+  let prefixLen = 0;
+  const minLen = Math.min(cleanLine.length, preMasked.length);
+  while (prefixLen < minLen && cleanLine.charCodeAt(prefixLen) === preMasked.charCodeAt(prefixLen)) {
+    prefixLen += 1;
+  }
+  let suffixLen = 0;
+  while (
+    suffixLen < cleanLine.length - prefixLen &&
+    suffixLen < preMasked.length - prefixLen &&
+    cleanLine.charCodeAt(cleanLine.length - 1 - suffixLen) ===
+      preMasked.charCodeAt(preMasked.length - 1 - suffixLen)
+  ) {
+    suffixLen += 1;
+  }
+  const replacement = preMasked.slice(prefixLen, preMasked.length - suffixLen);
+  if (!OPAQUE_REDACTION_PLACEHOLDER_RE.test(replacement)) {
+    return false;
+  }
+  const untouchedPrefix = cleanLine.slice(0, prefixLen);
+  const untouchedSuffix = suffixLen > 0 ? cleanLine.slice(cleanLine.length - suffixLen) : "";
+  const covered = (redacted: string) =>
+    redacted.length >= prefixLen + suffixLen &&
+    redacted.startsWith(untouchedPrefix) &&
+    redacted.endsWith(untouchedSuffix);
+  return covered(origPreText) && covered(origScrubbed);
+}
+
 function scrubDiagnosticLine(
   cleanLine: string,
   workspaceRoot?: string,
@@ -3125,19 +3160,24 @@ function scrubDiagnosticLine(
   }
 
   // When a custom opaque literal masker (without `getLiterals()`) matches the original line,
-  // derive structural continuation state from the original line while scrubbing the
-  // pre-masked text so URL/structural rewrites cannot defeat exact literal matching.
+  // derive structural continuation state from the original line while ensuring structural or
+  // post-literal redaction cannot be defeated when the callback mutates syntax tokens (e.g.,
+  // `password`, `https`, `Authorization`, `Cookie`, `Bearer`, or CLI flags).
   if (isOpaque && literalSecretMasker) {
     const preMasked = applyLiteralSecretMasker(cleanLine, literalSecretMasker);
     if (preMasked !== cleanLine) {
       const origPre = applyLineStructuralPreRedaction(cleanLine, []);
+      const origScrubbed = scrubPostLiteralStages(origPre.text, workspaceRoot);
       const maskedPre = applyLineStructuralPreRedaction(preMasked, []);
-      const text = scrubPostLiteralStages(
+      const maskedScrubbed = scrubPostLiteralStages(
         applyLiteralSecretMasker(maskedPre.text, literalSecretMasker),
         workspaceRoot,
       );
+      const safeToEmitMasked =
+        (origPre.text === cleanLine && origScrubbed === cleanLine) ||
+        isRedactionCoveredBySingleOpaqueMask(cleanLine, preMasked, origPre.text, origScrubbed);
       return {
-        text,
+        text: safeToEmitMasked ? maskedScrubbed : "[REDACTED:ENV]",
         pendingArraySecretValue: origPre.pendingArraySecretValue,
         inArrayBlockComment: origPre.inArrayBlockComment,
         secretContinuation: origPre.secretContinuation,
