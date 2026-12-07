@@ -8,6 +8,8 @@ import type {
 
 export const WIN32_CONSTANTS = {
   OBJ_CASE_INSENSITIVE: 0x00000040,
+  FILE_LIST_DIRECTORY: 0x00000001,
+  FILE_READ_DATA: 0x00000001,
   FILE_READ_ATTRIBUTES: 0x00000080,
   SYNCHRONIZE: 0x00100000,
   FILE_SHARE_READ: 0x00000001,
@@ -52,8 +54,16 @@ export const WIN32_CONSTANTS = {
   STATUS_NAME_TOO_LONG: 0xc0000106,
 } as const;
 
+/**
+ * Share-accounted read access (`FILE_LIST_DIRECTORY` / `FILE_READ_DATA` = `0x00000001`) plus
+ * `FILE_READ_ATTRIBUTES | SYNCHRONIZE` (`0x00100081`). Attribute-only opens (`0x00100080`) do
+ * not participate in Windows `IoCheckShareAccess` accounting, so omitting `FILE_SHARE_DELETE`
+ * only blocks concurrent renames/deletes when a data/list access bit is also requested.
+ */
 const DESIRED_ACCESS =
-  WIN32_CONSTANTS.FILE_READ_ATTRIBUTES | WIN32_CONSTANTS.SYNCHRONIZE;
+  WIN32_CONSTANTS.FILE_LIST_DIRECTORY |
+  WIN32_CONSTANTS.FILE_READ_ATTRIBUTES |
+  WIN32_CONSTANTS.SYNCHRONIZE;
 const ROOT_OPEN_OPTIONS =
   WIN32_CONSTANTS.FILE_DIRECTORY_FILE |
   WIN32_CONSTANTS.FILE_OPEN_REPARSE_POINT |
@@ -806,6 +816,16 @@ export function createWin32HandleOpsFromNativeBackend(
         for (const segment of localCheck.substSegments) {
           const stepOpen = openPinned(currentHandle, segment, STEP_OPEN_OPTIONS);
           if (stepOpen.kind !== "handle") {
+            if (stepOpen.kind === "missing") {
+              const parentFinalPath = queryFinalPathFromBackend(backend, currentHandle);
+              if (!parentFinalPath) {
+                return { kind: "error", code: "GET_FINAL_PATH_FAILED" };
+              }
+              const actualParentPath = extractCanonicalDriveRootFromFinalPath(parentFinalPath);
+              if (!actualParentPath || actualParentPath !== currentCanonicalPath) {
+                return { kind: "error", code: "ANCESTRY_CHANGED" };
+              }
+            }
             return stepOpen;
           }
           const nextHandle = stepOpen.handle;
@@ -881,7 +901,18 @@ export function createWin32HandleOpsFromNativeBackend(
         encodedName,
       );
       if (!isNtSuccess(status)) {
-        return mapWin32NtStatusToStepResult(status);
+        const mapped = mapWin32NtStatusToStepResult(status);
+        if (mapped.kind === "missing") {
+          const parentFinalPath = queryFinalPathFromBackend(backend, parentHandle);
+          if (!parentFinalPath) {
+            return { kind: "error", code: "GET_FINAL_PATH_FAILED" };
+          }
+          const actualParentPath = extractCanonicalDriveRootFromFinalPath(parentFinalPath);
+          if (!actualParentPath || actualParentPath !== expectedParentPath) {
+            return { kind: "error", code: "ANCESTRY_CHANGED" };
+          }
+        }
+        return mapped;
       }
 
       const handle = readPointer(outHandleBuf, 0, pointerSize);
@@ -1306,7 +1337,7 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "      Marshal.StructureToPtr(us, usPtr, false);",
   "      var oa = new OBJECT_ATTRIBUTES { Length = (uint)Marshal.SizeOf(typeof(OBJECT_ATTRIBUTES)), RootDirectory = root, ObjectName = usPtr, Attributes = 0x40u, SecurityDescriptor = IntPtr.Zero, SecurityQualityOfService = IntPtr.Zero };",
   "      IO_STATUS_BLOCK iosb;",
-  "      return NtOpenFile(out h, 0x00100080u, ref oa, out iosb, 0x3u, options);",
+  "      return NtOpenFile(out h, 0x00100081u, ref oa, out iosb, 0x3u, options);",
   "    } finally {",
   "      if (usPtr != IntPtr.Zero) Marshal.FreeHGlobal(usPtr);",
   "      Marshal.FreeHGlobal(namePtr);",
@@ -1368,7 +1399,16 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "      for (int i = 0; i < substSegments.Count; i++) {",
   "        IntPtr next;",
   "        uint segSt = OpenRelative(current, substSegments[i], 0x00204020u, out next);",
-  "        if ((int)segSt < 0) return new Hashtable { {\"ok\", false}, {\"status\", segSt} };",
+  "        if ((int)segSt < 0) {",
+  "          if (segSt == 0xC0000034u || segSt == 0xC000003Au || segSt == 0xC000000Fu) {",
+  "            string parentFp = QueryFinalPath(current);",
+  "            if (parentFp == null) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FINAL_PATH_FAILED\"} };",
+  "            string actualParentNorm = NormalizeDosFinalPath(parentFp);",
+  "            if (actualParentNorm == null || !string.Equals(actualParentNorm, currentNorm, StringComparison.Ordinal))",
+  "              return new Hashtable { {\"ok\", false}, {\"code\", \"ANCESTRY_CHANGED\"} };",
+  "          }",
+  "          return new Hashtable { {\"ok\", false}, {\"status\", segSt} };",
+  "        }",
   "        if (IsInvalidHandle(next)) return new Hashtable { {\"ok\", false}, {\"code\", \"INVALID_HANDLE\"} };",
   "        pinnedChain.Add(next);",
   "        Hashtable segErr = ValidatePinnedDirHandle(next);",
@@ -1398,7 +1438,14 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "    if (!Handles.TryGetValue(parentId, out parent)) return new Hashtable { {\"ok\", false}, {\"code\", \"INVALID_HANDLE\"} };",
   "    IntPtr h;",
   "    uint st = OpenRelative(parent, seg, 0x00204020u, out h);",
-  "    if ((int)st < 0) return new Hashtable { {\"ok\", false}, {\"status\", st} };",
+  "    if ((int)st < 0) {",
+  "      if (st == 0xC0000034u || st == 0xC000003Au || st == 0xC000000Fu) {",
+  "        string parentFp = QueryFinalPath(parent);",
+  "        if (parentFp == null) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FINAL_PATH_FAILED\"} };",
+  "        return new Hashtable { {\"ok\", false}, {\"status\", st}, {\"parentFinalPath\", parentFp} };",
+  "      }",
+  "      return new Hashtable { {\"ok\", false}, {\"status\", st} };",
+  "    }",
   "    if (IsInvalidHandle(h)) return new Hashtable { {\"ok\", false}, {\"code\", \"INVALID_HANDLE\"} };",
   "    bool keep = false;",
   "    try {",
@@ -1723,12 +1770,14 @@ function startShell() {
         started = true;
         ready = true;
         if (!dead) {
-          for (const entry of Array.from(pending.values())) {
+          for (const [reqId, entry] of Array.from(pending.entries())) {
             if (dead) break;
-            if (Atomics.load(entry.ctrl, 0) === 0) {
-              if (!writeChildStdin(proc, entry.line + "\\n")) {
-                return;
-              }
+            if (Atomics.load(entry.ctrl, 0) !== 0) {
+              pending.delete(reqId);
+              continue;
+            }
+            if (!writeChildStdin(proc, entry.line + "\\n")) {
+              return;
             }
           }
         }
@@ -1778,10 +1827,14 @@ parentPort.on("message", (msg) => {
   if (!msg || msg.type !== "request" || typeof msg.reqId !== "number" || !msg.ctrlBuf || !msg.dataBuf) {
     return;
   }
+  const ctrl = new Int32Array(msg.ctrlBuf);
+  if (Atomics.load(ctrl, 0) !== 0) {
+    return;
+  }
   const entry = {
     reqId: msg.reqId,
     line: JSON.stringify(msg.payload),
-    ctrl: new Int32Array(msg.ctrlBuf),
+    ctrl,
     dataBuf: new Uint8Array(msg.dataBuf),
   };
   if (dead) {
@@ -2149,19 +2202,31 @@ export function createSyncWorkerWin32HandleOps(
         }
         if (!res.ok) {
           if (typeof res.status === "number") {
-            return mapWin32NtStatusToStepResult(res.status);
+            const mapped = mapWin32NtStatusToStepResult(res.status);
+            if (mapped.kind === "missing") {
+              if (typeof res.parentFinalPath !== "string" || res.parentFinalPath.length === 0) {
+                return { kind: "error", code: "BRIDGE_PROTOCOL_ERROR" };
+              }
+              const actualParent = extractCanonicalDriveRootFromFinalPath(res.parentFinalPath);
+              if (!actualParent || actualParent !== expectedParentPath) {
+                return { kind: "error", code: "ANCESTRY_CHANGED" };
+              }
+            }
+            return mapped;
           }
           return { kind: "error", code: res.code ?? "BRIDGE_ERROR" };
         }
-        if (res.kind === "reparse" && typeof res.reparseBase64 === "string") {
-          if (res.parentFinalPath !== undefined) {
-            const actualParent =
-              typeof res.parentFinalPath === "string"
-                ? extractCanonicalDriveRootFromFinalPath(res.parentFinalPath)
-                : null;
-            if (!actualParent || actualParent !== expectedParentPath) {
-              return { kind: "error", code: "ANCESTRY_CHANGED" };
-            }
+        if (res.kind === "reparse") {
+          if (
+            typeof res.reparseBase64 !== "string" ||
+            typeof res.parentFinalPath !== "string" ||
+            res.parentFinalPath.length === 0
+          ) {
+            return { kind: "error", code: "BRIDGE_PROTOCOL_ERROR" };
+          }
+          const actualParent = extractCanonicalDriveRootFromFinalPath(res.parentFinalPath);
+          if (!actualParent || actualParent !== expectedParentPath) {
+            return { kind: "error", code: "ANCESTRY_CHANGED" };
           }
           const raw = Buffer.from(res.reparseBase64, "base64");
           return parseWin32ReparseDataBuffer(raw, raw.byteLength);

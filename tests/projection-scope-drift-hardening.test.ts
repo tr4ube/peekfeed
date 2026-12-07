@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import {
@@ -8492,7 +8492,12 @@ describe("Astra security & correctness regression hardening", () => {
           return lastWin32Err;
         },
         ntOpenFile(outHandleBuf, desiredAccess, oaBuf, _iosb, shareAccess, openOptions, refs) {
-          expect(desiredAccess).toBe(WIN32_CONSTANTS.FILE_READ_ATTRIBUTES | WIN32_CONSTANTS.SYNCHRONIZE);
+          expect(desiredAccess).toBe(
+            WIN32_CONSTANTS.FILE_LIST_DIRECTORY |
+              WIN32_CONSTANTS.FILE_READ_ATTRIBUTES |
+              WIN32_CONSTANTS.SYNCHRONIZE,
+          );
+          expect(desiredAccess).toBe(0x00100081);
           expect(shareAccess).toBe(WIN32_CONSTANTS.FILE_SHARE_NO_DELETE);
           expect(openOptions & WIN32_CONSTANTS.FILE_OPEN_REPARSE_POINT).toBe(WIN32_CONSTANTS.FILE_OPEN_REPARSE_POINT);
           expect(openOptions & WIN32_CONSTANTS.FILE_SYNCHRONOUS_IO_NONALERT).toBe(WIN32_CONSTANTS.FILE_SYNCHRONOUS_IO_NONALERT);
@@ -9228,7 +9233,12 @@ describe("Astra security & correctness regression hardening", () => {
       getLastError() {
         return lastErr;
       },
-      ntOpenFile(outHandleBuf, _access, oaBuf, _iosb, shareAccess, _options, refs) {
+      ntOpenFile(outHandleBuf, desiredAccess, oaBuf, _iosb, shareAccess, _options, refs) {
+        expect(desiredAccess).toBe(
+          WIN32_CONSTANTS.FILE_LIST_DIRECTORY |
+            WIN32_CONSTANTS.FILE_READ_ATTRIBUTES |
+            WIN32_CONSTANTS.SYNCHRONIZE,
+        );
         expect(shareAccess).toBe(WIN32_CONSTANTS.FILE_SHARE_NO_DELETE);
         const name = readNullTermUtf16(refs.nameUtf16Buf);
         ntOpenCalls.push(name);
@@ -9991,7 +10001,8 @@ describe("Astra security & correctness regression hardening", () => {
         '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\caf\\u00e9\\\\r\\u00e9sum\\u00e9.txt" }) + "\\n", "utf8");',
         '      return;',
         '    }',
-        '    process.stdout.write(JSON.stringify({ id: req.id, ok: false, status: 0xC0000034 }) + "\\n", "utf8");',
+        '    const parentFinalPath = req.handle === 1 ? "\\\\\\\\?\\\\C:\\\\" : "\\\\\\\\?\\\\C:\\\\caf\\u00e9";',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: false, status: 0xC0000034, parentFinalPath }) + "\\n", "utf8");',
         '    return;',
         '  }',
         '  if (req.op === "close") {',
@@ -10738,8 +10749,14 @@ describe("Astra security & correctness regression hardening", () => {
       getLastError() {
         return 0;
       },
-      ntOpenFile(outHandleBuf, _access, oaBuf, _iosb, shareAccess, _openOptions, refs) {
+      ntOpenFile(outHandleBuf, desiredAccess, oaBuf, _iosb, shareAccess, _openOptions, refs) {
         observedShareFlags.push(shareAccess);
+        expect(desiredAccess).toBe(
+          WIN32_CONSTANTS.FILE_LIST_DIRECTORY |
+            WIN32_CONSTANTS.FILE_READ_ATTRIBUTES |
+            WIN32_CONSTANTS.SYNCHRONIZE,
+        );
+        expect(desiredAccess).toBe(0x00100081);
         expect(shareAccess & WIN32_CONSTANTS.FILE_SHARE_DELETE).toBe(0);
         expect(shareAccess).toBe(WIN32_CONSTANTS.FILE_SHARE_NO_DELETE);
 
@@ -10780,6 +10797,8 @@ describe("Astra security & correctness regression hardening", () => {
         } else if (key === "c:\\ws\\sub\\secret.txt") {
           attrs = fileAttr;
           finalPath = movedSubToOutside ? "\\\\?\\C:\\outside\\sub\\secret.txt" : "\\\\?\\C:\\ws\\sub\\secret.txt";
+        } else if (key === "c:\\ws\\sub\\denied-dir") {
+          return WIN32_CONSTANTS.STATUS_ACCESS_DENIED;
         } else if (key === "c:\\ws\\sub\\link") {
           attrs = reparseAttr;
           finalPath = movedSubToOutside ? "\\\\?\\C:\\outside\\sub\\link" : "\\\\?\\C:\\ws\\sub\\link";
@@ -10849,6 +10868,20 @@ describe("Astra security & correctness regression hardening", () => {
       kind: "error",
       code: "ANCESTRY_CHANGED",
     });
+    // Missing child on a moved parent MUST ALSO fail closed with ANCESTRY_CHANGED (never `missing`).
+    expect(nativeOps.stepComponent(subRes.handle, "nonexistent-future.txt")).toEqual({
+      kind: "error",
+      code: "ANCESTRY_CHANGED",
+    });
+    // Access denial on share-accounted directory open fails closed with EACCES (no attribute-only fallback).
+    movedSubToOutside = false;
+    expect(nativeOps.stepComponent(subRes.handle, "denied-dir")).toEqual({
+      kind: "error",
+      code: "EACCES",
+    });
+    expect(nativeOps.stepComponent(subRes.handle, "nonexistent-future.txt")).toEqual({
+      kind: "missing",
+    });
     nativeOps.closeHandle(subRes.handle);
     nativeOps.closeHandle(wsRes.handle);
     nativeOps.closeHandle(rootRes.handle);
@@ -10882,6 +10915,8 @@ describe("Astra security & correctness regression hardening", () => {
     const racingFsOps: Partial<ScopeFsOps> = { win32HandleOps: racingNativeOps };
     const winOpts = { platform: "win32" as const, fsOps: racingFsOps };
     expect(isPathWithin("C:\\ws\\sub\\secret.txt", "C:\\ws", undefined, "C:\\ws", winOpts)).toBe(false);
+    // Missing leaf under a directory that moved after open MUST ALSO fail closed!
+    expect(isPathWithin("C:\\ws\\sub\\future-missing.txt", "C:\\ws", undefined, "C:\\ws", winOpts)).toBe(false);
     expect(
       verifyEventWorkspaceContainment(
         {
@@ -10906,11 +10941,14 @@ describe("Astra security & correctness regression hardening", () => {
     expect(openHandles.size).toBe(0);
     expect(observedShareFlags.length).toBeGreaterThan(0);
 
-    // Part B: PowerShell bridge script omits FILE_SHARE_DELETE (`0x3u`, never `0x7u`), verifies
-    // subst parent ancestry, returns `parentFinalPath` on reparse points, and the sync worker bridge
-    // rejects moved-directory ancestry while closing any leaked child directory handle.
-    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("NtOpenFile(out h, 0x00100080u, ref oa, out iosb, 0x3u, options)");
-    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("NtOpenFile(out h, 0x00100080u, ref oa, out iosb, 0x7u, options)");
+    // Part B: PowerShell bridge script requests share-accounted `0x00100081u` (`FILE_LIST_DIRECTORY |
+    // FILE_READ_ATTRIBUTES | SYNCHRONIZE`) without FILE_SHARE_DELETE (`0x3u`, never `0x7u` or
+    // attribute-only `0x00100080u`), verifies subst parent ancestry, returns `parentFinalPath` on
+    // reparse points and missing children, and the sync worker bridge rejects moved-directory ancestry
+    // AND omitted/malformed `parentFinalPath` while closing any leaked child directory handle.
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("NtOpenFile(out h, 0x00100081u, ref oa, out iosb, 0x3u, options)");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("0x00100080u");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("NtOpenFile(out h, 0x00100081u, ref oa, out iosb, 0x7u, options)");
     expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("HasExactParentPath(");
     expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain('{"parentFinalPath", parentFp}');
 
@@ -10951,6 +10989,34 @@ describe("Astra security & correctness regression hardening", () => {
         '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "reparse", reparseBase64: relReparseB64, parentFinalPath: "\\\\\\\\?\\\\C:\\\\outside\\\\ws" }) + "\\n");',
         '    return;',
         '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "omitted-parent-reparse") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "reparse", reparseBase64: relReparseB64 }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "empty-parent-reparse") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "reparse", reparseBase64: relReparseB64, parentFinalPath: "" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "nonstring-parent-reparse") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "reparse", reparseBase64: relReparseB64, parentFinalPath: 12345 }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "valid-reparse") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "reparse", reparseBase64: relReparseB64, parentFinalPath: "\\\\\\\\?\\\\C:\\\\ws" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "moved-missing") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: false, status: 0xC0000034, parentFinalPath: "\\\\\\\\?\\\\C:\\\\outside\\\\ws" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "omitted-parent-missing") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: false, status: 0xC0000034 }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "valid-missing") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: false, status: 0xC0000034, parentFinalPath: "\\\\\\\\?\\\\C:\\\\ws" }) + "\\n");',
+        '    return;',
+        '  }',
         '  if (req.op === "close") {',
         '    log({ closed: req.handle });',
         '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n");',
@@ -10988,6 +11054,35 @@ describe("Astra security & correctness regression hardening", () => {
         kind: "error",
         code: "ANCESTRY_CHANGED",
       });
+      // Omitted, empty, or non-string `parentFinalPath` on reparse responses MUST fail closed!
+      expect(bridgeOps!.stepComponent(bWs.handle, "omitted-parent-reparse")).toEqual({
+        kind: "error",
+        code: "BRIDGE_PROTOCOL_ERROR",
+      });
+      expect(bridgeOps!.stepComponent(bWs.handle, "empty-parent-reparse")).toEqual({
+        kind: "error",
+        code: "BRIDGE_PROTOCOL_ERROR",
+      });
+      expect(bridgeOps!.stepComponent(bWs.handle, "nonstring-parent-reparse")).toEqual({
+        kind: "error",
+        code: "BRIDGE_PROTOCOL_ERROR",
+      });
+      expect(bridgeOps!.stepComponent(bWs.handle, "valid-reparse")).toEqual({
+        kind: "reparse",
+        target: "secret.txt",
+      });
+      // Missing-child responses also require matching `parentFinalPath` evidence.
+      expect(bridgeOps!.stepComponent(bWs.handle, "moved-missing")).toEqual({
+        kind: "error",
+        code: "ANCESTRY_CHANGED",
+      });
+      expect(bridgeOps!.stepComponent(bWs.handle, "omitted-parent-missing")).toEqual({
+        kind: "error",
+        code: "BRIDGE_PROTOCOL_ERROR",
+      });
+      expect(bridgeOps!.stepComponent(bWs.handle, "valid-missing")).toEqual({
+        kind: "missing",
+      });
       bridgeOps!.closeHandle(bWs.handle);
       bridgeOps!.closeHandle(bRoot.handle);
     } finally {
@@ -11004,15 +11099,59 @@ describe("Astra security & correctness regression hardening", () => {
     expect(closedIds).toContain(99);
     expect(closedIds).toContain(2);
     expect(closedIds).toContain(1);
+
+    // Part C: On real Windows hosts, verify that an open directory handle with share-accounted
+    // `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE` (`0x00100081`) and no
+    // `FILE_SHARE_DELETE` (`0x3`) actually blocks concurrent directory rename in the kernel.
+    if (process.platform === "win32") {
+      const liveOps = getDefaultWin32HandleOps();
+      expect(liveOps).toBeDefined();
+      if (liveOps) {
+        const lockRoot = mkdtempSync(join(realpathSync(tmpdir()), "pf-win32-renamelock-"));
+        tempDirs.push(lockRoot);
+        const targetSub = join(lockRoot, "pinned-sub");
+        const renamedSub = join(lockRoot, "renamed-sub");
+        mkdirSync(targetSub, { recursive: true });
+
+        const openedHandles: unknown[] = [];
+        try {
+          const driveMatch = /^([A-Za-z]:\\)(.*)$/.exec(targetSub);
+          expect(driveMatch).not.toBeNull();
+          const rootStep = liveOps.openRootDir(driveMatch![1]!);
+          expect(rootStep.kind).toBe("dir");
+          if (rootStep.kind !== "dir") throw new Error("expected Windows root handle");
+          openedHandles.push(rootStep.handle);
+
+          let cur = rootStep.handle;
+          for (const seg of driveMatch![2]!.split(/[\\/]+/).filter(Boolean)) {
+            const nextStep = liveOps.stepComponent(cur, seg);
+            expect(nextStep.kind).toBe("dir");
+            if (nextStep.kind !== "dir") throw new Error(`expected dir handle for ${seg}`);
+            openedHandles.push(nextStep.handle);
+            cur = nextStep.handle;
+          }
+
+          // While the pinned directory handle is open, renaming the directory MUST fail.
+          expect(() => renameSync(targetSub, renamedSub)).toThrow();
+        } finally {
+          for (let i = openedHandles.length - 1; i >= 0; i -= 1) {
+            liveOps.closeHandle(openedHandles[i]);
+          }
+        }
+        // Once all handles are closed, renaming succeeds cleanly.
+        renameSync(targetSub, renamedSub);
+      }
+    }
   });
 
   test("66. broken child stdin pipe (EPIPE) and Worker error events retire the bridge generation cleanly without terminating the host", async () => {
     const dir = createFixtureDir();
 
-    // Part A: Child closes its read end of stdin (fd 0) while staying alive, and a large initial
-    // script write triggers a real kernel EPIPE on `proc.stdin`. The worker MUST catch the pipe
-    // error via `proc.stdin.on("error")` (never crashing the host), fail the pending request
-    // immediately (NOT timing out), and tear down the child process.
+    // Part A: Child records its PID trace and immediately breaks its stdin pipe (closes fd 0 while
+    // staying alive on POSIX; closes fd 0 and exits immediately on Windows) while a large initial
+    // script write is in flight on `proc.stdin`. The worker MUST catch the pipe/exit error (never
+    // crashing the host or falling back to `BRIDGE_TIMEOUT`), fail the pending request immediately,
+    // and tear down the child process.
     const epipeTracePath = join(dir, "epipe-trace.jsonl");
     const epipeChildPath = join(dir, "epipe-child.cjs");
     writeFileSync(
@@ -11022,7 +11161,8 @@ describe("Astra security & correctness regression hardening", () => {
         `const tracePath = ${JSON.stringify(epipeTracePath)};`,
         'const pid = process.pid;',
         'fs.appendFileSync(tracePath, JSON.stringify({ started: true, pid }) + "\\n");',
-        'setInterval(() => {}, 1000);',
+        'try { fs.closeSync(0); } catch {}',
+        'process.exit(0);',
       ].join("\n"),
       "utf8",
     );
@@ -11033,18 +11173,18 @@ describe("Astra security & correctness regression hardening", () => {
             args: [epipeChildPath],
             cwd: dir,
             script: "x".repeat(200_000),
-            initTimeoutMs: 2_000,
+            initTimeoutMs: 5_000,
             callTimeoutMs: 500,
           }
         : {
             executablePath: "/bin/sh",
             args: [
               "-c",
-              `exec 0<&-; echo '{"started":true,"pid":'$$'}' >> ${JSON.stringify(epipeTracePath)}; sleep 10`,
+              `echo '{"started":true,"pid":'$$'}' >> ${JSON.stringify(epipeTracePath)}; exec 0<&-; exec sleep 10`,
             ],
             cwd: dir,
             script: "x".repeat(200_000),
-            initTimeoutMs: 2_000,
+            initTimeoutMs: 5_000,
             callTimeoutMs: 500,
           },
     );
@@ -11055,24 +11195,23 @@ describe("Astra security & correctness regression hardening", () => {
       const elapsedMs = Date.now() - startedAt;
       expect(res.kind).toBe("error");
       if (res.kind === "error") {
-        // On POSIX, EPIPE MUST fail immediately via proc.stdin error handling (never timeout).
-        if (process.platform !== "win32") {
-          expect(["POWERSHELL_UNAVAILABLE", "BRIDGE_EXITED", "BRIDGE_DEAD"]).toContain(res.code);
-          expect(elapsedMs).toBeLessThan(1_500);
-        }
+        // On BOTH Windows and POSIX, broken pipe / immediate exit MUST fail via pipe/exit error
+        // handling and NEVER pass through ordinary `BRIDGE_TIMEOUT` cleanup.
+        expect(["POWERSHELL_UNAVAILABLE", "BRIDGE_EXITED", "BRIDGE_DEAD"]).toContain(res.code);
+        expect(res.code).not.toBe("BRIDGE_TIMEOUT");
+        expect(elapsedMs).toBeLessThan(4_000);
       }
 
-      // Broken child process MUST be torn down by the worker on pipe error.
-      const rows = existsSyncSafe(epipeTracePath)
-        ? readFileSync(epipeTracePath, "utf8")
-            .trim()
-            .split("\n")
-            .filter(Boolean)
-            .map((l) => JSON.parse(l) as { pid?: number })
-        : [];
-      if (rows.length > 0 && typeof rows[0]?.pid === "number") {
-        expect(await waitForPidExit(rows[0]!.pid, 2_000)).toBe(true);
-      }
+      // PID trace MUST be present and the broken child process MUST be torn down by the worker.
+      expect(existsSyncSafe(epipeTracePath)).toBe(true);
+      const rows = readFileSync(epipeTracePath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { pid?: number });
+      expect(rows.length).toBeGreaterThan(0);
+      expect(typeof rows[0]?.pid).toBe("number");
+      expect(await waitForPidExit(rows[0]!.pid!, 2_000)).toBe(true);
     } finally {
       epipeOps!.shutdown();
     }
@@ -11324,6 +11463,144 @@ describe("Astra security & correctness regression hardening", () => {
     }
     reusable!.shutdown();
     expect(process.listenerCount("exit")).toBe(baselineCount);
+  });
+
+  test("69. pre-readiness timeout with retireOnTimeout: false evicts cancelled startup requests from worker pending map and drops already-cancelled requests on arrival", async () => {
+    const dir = createFixtureDir();
+    const tracePath = join(dir, "pre-ready-timeout-trace.jsonl");
+    const childPath = join(dir, "pre-ready-timeout-child.cjs");
+    writeFileSync(
+      childPath,
+      [
+        'const fs = require("node:fs");',
+        'const readline = require("node:readline");',
+        `const tracePath = ${JSON.stringify(tracePath)};`,
+        'const pid = process.pid;',
+        'const log = (entry) => fs.appendFileSync(tracePath, JSON.stringify({ pid, ...entry }) + "\\n");',
+        'log({ started: true });',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  log({ op: req.op, id: req.id });',
+        '  if (req.op === "openRoot") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 1, finalPath: "\\\\\\\\?\\\\C:\\\\" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\" + req.segment }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "close") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n");',
+        '  }',
+        '});',
+        'setTimeout(() => {',
+        '  log({ readySent: true });',
+        '  process.stdout.write(JSON.stringify({ ready: true }) + "\\n");',
+        '}, 450);',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const { Worker } = await import("node:worker_threads");
+    let liveWorker: InstanceType<typeof Worker> | null = null;
+    const inspectPending = async (): Promise<{ size: number; keys: number[]; ready: boolean }> => {
+      if (!liveWorker) throw new Error("expected live worker");
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timed out inspecting worker pending map")), 2_000);
+        const onMessage = (msg: unknown) => {
+          const rec = msg as { type?: string; size?: number; keys?: number[]; ready?: boolean };
+          if (rec && rec.type === "__test_pending_snapshot") {
+            clearTimeout(timer);
+            liveWorker?.off("message", onMessage);
+            resolve({ size: rec.size ?? -1, keys: rec.keys ?? [], ready: Boolean(rec.ready) });
+          }
+        };
+        liveWorker!.on("message", onMessage);
+        liveWorker!.postMessage({ type: "__test_inspect_pending" });
+      });
+    };
+
+    const delayedOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [childPath],
+      cwd: dir,
+      initTimeoutMs: 150,
+      callTimeoutMs: 2_000,
+      retireOnTimeout: false,
+      workerFactoryForTesting: (code, opts) => {
+        const instrumentedCode = `${code}\nparentPort.on("message", (m) => { if (m && m.type === "__test_inspect_pending") { parentPort.postMessage({ type: "__test_pending_snapshot", size: pending.size, keys: Array.from(pending.keys()), ready }); } });\n`;
+        const w = new Worker(instrumentedCode, opts);
+        liveWorker = w;
+        return w;
+      },
+    });
+    expect(delayedOps).toBeDefined();
+    try {
+      // Request 1 arrives before child emits `ready` and times out at 150ms.
+      expect(delayedOps!.openRootDir("C:\\")).toEqual({
+        kind: "error",
+        code: "BRIDGE_TIMEOUT",
+      });
+
+      // Wait for the child to emit `{ ready: true }` and the worker to drain its startup queue.
+      let snapshot = await inspectPending();
+      for (let attempt = 0; attempt < 80 && !snapshot.ready; attempt += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        snapshot = await inspectPending();
+      }
+      expect(snapshot.ready).toBe(true);
+      // Timed-out pre-readiness request MUST have been deleted from `pending` (no buffer leak).
+      expect(snapshot.size).toBe(0);
+      expect(snapshot.keys).toEqual([]);
+
+      // Also verify an already-cancelled request arriving at the worker is never inserted into
+      // `pending` and never written to the child process.
+      const preCancelledCtrl = new SharedArrayBuffer(8);
+      Atomics.store(new Int32Array(preCancelledCtrl), 0, 2);
+      const preCancelledData = new SharedArrayBuffer(256);
+      liveWorker!.postMessage({
+        type: "request",
+        reqId: 999,
+        payload: { id: 999, op: "openRoot", ntPath: "\\??\\C:\\" },
+        ctrlBuf: preCancelledCtrl,
+        dataBuf: preCancelledData,
+      });
+      const afterCancelledSnapshot = await inspectPending();
+      expect(afterCancelledSnapshot.size).toBe(0);
+      expect(afterCancelledSnapshot.keys).toEqual([]);
+
+      // A subsequent request on the SAME reused bridge succeeds cleanly.
+      const rootRes = delayedOps!.openRootDir("C:\\");
+      expect(rootRes.kind).toBe("dir");
+      if (rootRes.kind !== "dir") throw new Error("expected reused bridge dir");
+      expect(delayedOps!.stepComponent(rootRes.handle, "after-ready.txt")).toEqual({
+        kind: "file",
+        canonicalName: "after-ready.txt",
+      });
+      delayedOps!.closeHandle(rootRes.handle);
+
+      const finalSnapshot = await inspectPending();
+      expect(finalSnapshot.size).toBe(0);
+      expect(finalSnapshot.keys).toEqual([]);
+    } finally {
+      delayedOps!.shutdown();
+    }
+
+    const traceRows = readFileSync(tracePath, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { pid: number; started?: boolean; op?: string; id?: number });
+    const uniquePids = new Set(traceRows.map((r) => r.pid));
+    // Reused the exact same single child process across the pre-ready timeout and subsequent calls.
+    expect(uniquePids.size).toBe(1);
+    // Neither timed-out reqId 1 nor pre-cancelled reqId 999 was ever sent to the child process.
+    const seenIds = traceRows.map((r) => r.id).filter((id): id is number => typeof id === "number");
+    expect(seenIds).not.toContain(1);
+    expect(seenIds).not.toContain(999);
+    expect(seenIds).toContain(2);
   });
 });
 
