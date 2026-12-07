@@ -361,4 +361,93 @@ export class RedactionPipeline {
       }
     }
   }
+
+  redactProjectedEvent(
+    event: ProjectedStreamEvent,
+    disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
+  ): ProjectedStreamEvent {
+    const acc = new RedactionAccumulator();
+    acc.merge(event.redactions.count, event.redactions.categories);
+    const clean = (value: string | undefined): string | undefined =>
+      value === undefined ? undefined : this.redactText(value, disclosure, acc);
+    const cleanStr = (value: string): string => this.redactText(value, disclosure, acc);
+
+    switch (event.kind) {
+      case "goal_update":
+        return {
+          ...event,
+          payload: {
+            ...event.payload,
+            goal: cleanStr(event.payload.goal),
+          },
+          redactions: acc.toReport(),
+        };
+
+      case "activity":
+        return {
+          ...event,
+          payload: {
+            ...event.payload,
+            toolName: cleanStr(event.payload.toolName),
+            summary: cleanStr(event.payload.summary),
+            filePath: clean(event.payload.filePath),
+            command: clean(event.payload.command),
+            diffSummary: clean(event.payload.diffSummary),
+            diffPatch: clean(event.payload.diffPatch),
+            rawStdout: clean(event.payload.rawStdout),
+            rawFileContent: clean(event.payload.rawFileContent),
+          },
+          redactions: acc.toReport(),
+        };
+
+      case "file_change":
+        return {
+          ...event,
+          payload: {
+            ...event.payload,
+            filePath: cleanStr(event.payload.filePath),
+            diffSummary: clean(event.payload.diffSummary),
+            diffPatch: clean(event.payload.diffPatch),
+            rawFileContent: clean(event.payload.rawFileContent),
+          },
+          redactions: acc.toReport(),
+        };
+
+      case "chat": {
+        const attachments = event.payload.attachments?.map((att) => ({
+          ...att,
+          name: cleanStr(att.name),
+          summary: clean(att.summary),
+        }));
+        return {
+          ...event,
+          payload: {
+            ...event.payload,
+            speaker: {
+              ...event.payload.speaker,
+              name: cleanStr(event.payload.speaker.name),
+              id: clean(event.payload.speaker.id),
+            },
+            text: cleanStr(event.payload.text),
+            attachments,
+          },
+          redactions: acc.toReport(),
+        };
+      }
+
+      case "subagent_summary":
+        return {
+          ...event,
+          payload: {
+            ...event.payload,
+            title: cleanStr(event.payload.title),
+            touchedFiles: event.payload.touchedFiles.map(cleanStr),
+            summary: clean(event.payload.summary),
+            transcript: clean(event.payload.transcript),
+            toolLog: clean(event.payload.toolLog),
+          },
+          redactions: acc.toReport(),
+        };
+    }
+  }
 }

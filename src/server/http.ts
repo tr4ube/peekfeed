@@ -14,7 +14,7 @@ import {
   type ProjectedStreamEvent,
   type RawAgentEvent,
 } from "../core/model.ts";
-import { AccessDeniedError, SharedStreamSession } from "../core/stream.ts";
+import { AccessDeniedError, isValidTimestampMs, SharedStreamSession } from "../core/stream.ts";
 import {
   handleMcpJsonRpcRequest,
   LocalGuestStreamClient,
@@ -392,8 +392,7 @@ function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent {
   }
   if (
     !isNonEmptyString(candidate.id) ||
-    typeof candidate.ts !== "number" ||
-    !Number.isFinite(candidate.ts) ||
+    !isValidTimestampMs(candidate.ts) ||
     typeof candidate.kind !== "string" ||
     !isValidEventContext(candidate.context)
   ) {

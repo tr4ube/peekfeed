@@ -3406,6 +3406,7 @@ ${SHARED_VIEWER_JS}
       let totalAdded = 0;
       let reachedEnd = false;
       let baselineRev = null;
+      let stagedMaxSeq = 0;
       const stagedReceived = authoritative ? [] : null;
       const stagedById = authoritative ? new Map() : null;
       const stagedSeenNoIdSeqs = authoritative ? new Set() : null;
@@ -3442,8 +3443,8 @@ ${SHARED_VIEWER_JS}
               if (!ev || !isEventAllowedByDisclosure(ev, disclosureLevel)) continue;
               const safeEv = sanitizeEventForClientDisclosure(ev, disclosureLevel);
               const incomingLatest = eventLatestSeq(safeEv);
-              if (incomingLatest != null && incomingLatest > maxSeenSeq) {
-                maxSeenSeq = incomingLatest;
+              if (incomingLatest != null && incomingLatest > stagedMaxSeq) {
+                stagedMaxSeq = incomingLatest;
               }
               const res = upsertEventRecord(
                 stagedReceived,
@@ -3468,7 +3469,11 @@ ${SHARED_VIEWER_JS}
             }
           }
           const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
-          if (nextCursor > maxSeenSeq) maxSeenSeq = nextCursor;
+          if (authoritative) {
+            if (nextCursor > stagedMaxSeq) stagedMaxSeq = nextCursor;
+          } else if (nextCursor > maxSeenSeq) {
+            maxSeenSeq = nextCursor;
+          }
           if (freshEvents.length === 0 || nextCursor <= cursor) {
             reachedEnd = true;
             break;
@@ -3500,9 +3505,11 @@ ${SHARED_VIEWER_JS}
               if (liveLatest == null || liveLatest <= cursor) continue;
               if (!isEventAllowedByDisclosure(liveEv, disclosureLevel)) continue;
               const safeLiveEv = sanitizeEventForClientDisclosure(liveEv, disclosureLevel);
+              if (liveLatest > stagedMaxSeq) stagedMaxSeq = liveLatest;
               upsertEventRecord(received, byEventId, seenNoIdSeqs, safeLiveEv);
             }
           }
+          maxSeenSeq = stagedMaxSeq;
           if (baselineRev !== null) {
             lastDisclosureRevision = baselineRev;
           }

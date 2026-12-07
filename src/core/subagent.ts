@@ -49,6 +49,20 @@ export class SubagentTracker {
     }
   }
 
+  rescrub(redact: (text: string) => string): void {
+    for (const node of this.nodes.values()) {
+      node.title = redact(node.title);
+      if (node.finalSummary !== undefined) {
+        node.finalSummary = redact(node.finalSummary);
+      }
+      const nextFiles = new Set<string>();
+      for (const filePath of node.touchedFiles) {
+        nextFiles.add(redact(filePath));
+      }
+      node.touchedFiles = nextFiles;
+    }
+  }
+
   getTrack(childId: string): SubagentTrack | undefined {
     const node = this.nodes.get(childId);
     if (!node) {

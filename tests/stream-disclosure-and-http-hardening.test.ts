@@ -352,14 +352,50 @@ describe("Bug 3: finite TTL enforcement in SharedStreamSession and HTTP extend/t
       expect(() => session.setTtlFromNow(bad)).toThrow();
     }
 
-    // Overflowing expiresAt + additionalMs is rejected.
-    const hugeClockSession = new SharedStreamSession({
+    // Overflowing expiresAt + additionalMs or now + ttlMs is rejected on an active session
+    // with a representable clock and strictly future initial expiry, leaving expiry unchanged.
+    const activeClock = 1_700_000_000_000;
+    const activeSession = new SharedStreamSession({
       publisher: { kind: "custom" },
-      clock: () => 1e308,
-      ttlMs: 1000,
+      clock: () => activeClock,
+      ttlMs: 10_000,
     });
-    expect(() => hugeClockSession.extendTtl(1e308)).toThrow();
-    expect(() => hugeClockSession.setTtlFromNow(1e308)).toThrow();
+    const activeOriginalExpiry = activeSession.getStream().expiresAt;
+    expect(activeOriginalExpiry).toBe(activeClock + 10_000);
+    expect(activeOriginalExpiry).toBeGreaterThan(activeClock);
+    expect(activeSession.getState()).toBe("active");
+    expect(activeSession.getHostPreviewStatus().state).toBe("active");
+
+    for (const overflowing of [
+      Number.MAX_VALUE,
+      Number.POSITIVE_INFINITY,
+      8_640_000_000_000_000,
+      8_640_000_000_000_001,
+    ]) {
+      expect(() => activeSession.extendTtl(overflowing)).toThrow("additionalMs must be positive");
+      expect(activeSession.getStream().expiresAt).toBe(activeOriginalExpiry);
+      expect(activeSession.getState()).toBe("active");
+
+      expect(() => activeSession.setTtlFromNow(overflowing)).toThrow("ttlMs must be a positive number");
+      expect(activeSession.getStream().expiresAt).toBe(activeOriginalExpiry);
+      expect(activeSession.getState()).toBe("active");
+    }
+
+    // Boundary check near MAX_JS_DATE_MS: session is strictly active, +1ms over max fails while exact max succeeds.
+    const nearMaxClock = 8_640_000_000_000_000 - 10_000;
+    const nearMaxSession = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      clock: () => nearMaxClock,
+      ttlMs: 5_000,
+    });
+    expect(nearMaxSession.getState()).toBe("active");
+    expect(nearMaxSession.getHostPreviewStatus().state).toBe("active");
+    expect(nearMaxSession.getStream().expiresAt).toBe(nearMaxClock + 5_000);
+    expect(() => nearMaxSession.extendTtl(5_001)).toThrow("additionalMs must be positive");
+    expect(nearMaxSession.getStream().expiresAt).toBe(nearMaxClock + 5_000);
+    expect(() => nearMaxSession.setTtlFromNow(10_001)).toThrow("ttlMs must be a positive number");
+    expect(nearMaxSession.getStream().expiresAt).toBe(nearMaxClock + 5_000);
+    expect(nearMaxSession.extendTtl(5_000)).toBe(8_640_000_000_000_000);
 
     // Original session expiry stayed intact and still expires normally.
     expect(session.getStream().expiresAt).toBe(originalExpiry);
@@ -1802,6 +1838,407 @@ describe("Viewer disclosure resync and backlog pagination hardening", () => {
       expect("transcript" in afterStatusCollapse!.payload).toBe(false);
       expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_POLL_TOOLLOG_HIDE");
       expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_POLL_TRANSCRIPT_HIDE");
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("failed multi-page authoritative resync (page 1 HTTP 200, page 2 HTTP 503) does not advance maxSeenSeq prematurely and retry recovers all events", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+      maxBufferedEvents: 1200,
+    });
+    session.expandSubagent("child-multipage");
+
+    // Seed initial event (seq 1) with expandable subagent logs.
+    expect(
+      session.ingest({
+        id: "sub-mp-1",
+        ts: 1_700_000_001_000,
+        kind: "subagent_event",
+        parentEventId: "p-mp",
+        childId: "child-multipage",
+        title: "Multi-page Worker",
+        status: "done",
+        summary: "Initial summary",
+        rawTranscript: "SYNTHETIC_MULTIPAGE_REVOKED_TRANSCRIPT",
+        rawToolLog: "SYNTHETIC_MULTIPAGE_REVOKED_TOOLLOG",
+      }).status,
+    ).toBe("emitted");
+
+    let guestId = "";
+    let failPage2With503 = false;
+    let eventsFetches = 0;
+
+    const { api, getEl, eventSources, timers } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "MultiPageViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-multipage-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        eventsFetches += 1;
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        if (failPage2With503 && afterSeq >= 500) {
+          return {
+            ok: false,
+            status: 503,
+            json: async () => ({ error: "Page 2 temporarily unavailable" }),
+          };
+        }
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(eventSources.length).toBe(1);
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    expect(api.getMaxSeq()).toBe(1);
+    expect(api.getReceived().find((e) => e.id === "sub-mp-1")?.payload.toolLog).toBe(
+      "SYNTHETIC_MULTIPAGE_REVOKED_TOOLLOG",
+    );
+
+    // Add 600 more events (seq 2..601) so authoritative resync spans 2 pages (1..500, 501..601).
+    for (let i = 2; i <= 601; i += 1) {
+      expect(
+        session.ingest({
+          id: `mp-ev-${i}`,
+          ts: 1_700_000_000_000 + i * 1000,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: `Multi-page step ${i}`,
+        }).status,
+      ).toBe("emitted");
+    }
+
+    // Collapse subagent and force page 2 (afterSeq >= 500) to fail with HTTP 503 while page 1 returns HTTP 200.
+    session.collapseSubagent("child-multipage");
+    failPage2With503 = true;
+    const fetchesBefore = eventsFetches;
+
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Page 1 succeeded (200) and page 2 failed (503).
+    expect(eventsFetches - fetchesBefore).toBeGreaterThanOrEqual(2);
+    // Critical invariant: global maxSeenSeq MUST NOT have been advanced to 500 by the aborted page 1!
+    expect(api.getMaxSeq()).toBe(1);
+    expect(api.getReceived()).toHaveLength(1);
+    // Revoked fields remain stripped fail-closed.
+    const failedSub = api.getReceived().find((e) => e.id === "sub-mp-1");
+    expect(failedSub!.payload.logsHidden).toBe(true);
+    expect("toolLog" in failedSub!.payload).toBe(false);
+    expect("transcript" in failedSub!.payload).toBe(false);
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_MULTIPAGE_REVOKED_TOOLLOG");
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_MULTIPAGE_REVOKED_TRANSCRIPT");
+    expect(timers.getPendingTimeouts().some((t) => t.ms === 300)).toBe(true);
+
+    // Server recovers -> trigger retry timer and verify ALL 601 events are recovered with zero skipped events!
+    failPage2With503 = false;
+    expect(timers.runMatchingTimeout((ms) => ms === 300)).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(api.getMaxSeq()).toBe(601);
+    expect(api.getReceived()).toHaveLength(601);
+    expect(api.getReceived().map((e) => e.seq)).toEqual(
+      Array.from({ length: 601 }, (_, idx) => idx + 1),
+    );
+    const recoveredSub = api.getReceived().find((e) => e.id === "sub-mp-1");
+    expect(recoveredSub!.payload.logsHidden).toBe(true);
+    expect("toolLog" in recoveredSub!.payload).toBe(false);
+    expect("transcript" in recoveredSub!.payload).toBe(false);
+    expect(getEl("g-feed").innerHTML).not.toContain("SYNTHETIC_MULTIPAGE_REVOKED_TOOLLOG");
+  });
+});
+
+describe("Retroactive PII redaction when enabling redactPii: true", () => {
+  test("setDisclosure({ redactPii: true }) scrubs retained events, derived status, subagents, diffs, search, and /context.md for new guests and notifies listeners", async () => {
+    const dummyEmail = "alice.demo@example.test";
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: `sess-${dummyEmail}` },
+      title: `Session for ${dummyEmail}`,
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: {
+        level: "activity_plus_chat",
+        includeSubagentLogs: true,
+        includeRawStdout: true,
+        includeRawFileContent: true,
+        attachmentPolicy: "auto_share",
+        redactPii: false,
+      },
+    });
+
+    // Ingest events containing synthetic PII while redactPii is false.
+    expect(
+      session.ingest({
+        id: "pii-goal",
+        ts: 1_700_000_001_000,
+        kind: "goal_update",
+        goal: `Help ${dummyEmail} debug build`,
+      }).status,
+    ).toBe("emitted");
+    expect(
+      session.ingest({
+        id: "pii-msg",
+        ts: 1_700_000_002_000,
+        kind: "message",
+        role: "user",
+        speaker: { name: `User ${dummyEmail}`, kind: "human", id: dummyEmail },
+        text: `Please reply to ${dummyEmail} with updates`,
+        attachments: [makeAttachment(`report-${dummyEmail}.txt`, "synthetic attachment body")],
+      }).status,
+    ).toBe("emitted");
+    expect(
+      session.ingest({
+        id: "pii-tool",
+        ts: 1_700_000_003_000,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: `Checked contact ${dummyEmail}`,
+        filePath: `notes/${dummyEmail}.md`,
+        command: `echo ${dummyEmail}`,
+        diffSummary: `Updated ${dummyEmail}`,
+        rawStdout: `stdout: ${dummyEmail}`,
+      }).status,
+    ).toBe("emitted");
+    expect(
+      session.ingest({
+        id: "pii-fc",
+        ts: 1_700_000_004_000,
+        kind: "file_change",
+        filePath: `contacts/${dummyEmail}.txt`,
+        changeType: "modify",
+        diffSummary: `Changed ${dummyEmail}`,
+        rawFileContent: `owner=${dummyEmail}`,
+      }).status,
+    ).toBe("emitted");
+    expect(
+      session.ingest({
+        id: "pii-sub",
+        ts: 1_700_000_005_000,
+        kind: "subagent_event",
+        parentEventId: "pii-tool",
+        childId: "child-pii",
+        title: `Helper for ${dummyEmail}`,
+        status: "done",
+        touchedFiles: [`sub/${dummyEmail}.log`],
+        summary: `Emailed ${dummyEmail}`,
+        rawTranscript: `Transcript mentioning ${dummyEmail}`,
+        rawToolLog: `ToolLog mentioning ${dummyEmail}`,
+      }).status,
+    ).toBe("emitted");
+
+    // Sanity check: before toggling redactPii, dummyEmail is present.
+    expect(session.getHostPreviewStatus().currentGoal).toContain(dummyEmail);
+    expect(session.renderMarkdownContext()).toContain(dummyEmail);
+
+    const revBefore = session.getDisclosureRevision();
+    const disclosureNotifs: string[] = [];
+    session.subscribeDisclosure((level) => disclosureNotifs.push(level));
+
+    // Toggle redactPii -> true!
+    session.setDisclosure({ redactPii: true });
+    expect(session.getDisclosureRevision()).toBe(revBefore + 1);
+    expect(disclosureNotifs).toHaveLength(1);
+
+    // Admit a brand-new guest over HTTP and verify dummyEmail does NOT appear anywhere.
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    const { localUrl } = await sidecar.start();
+    try {
+      const knockRes = await fetch(`${localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "NewGuestAfterRedactPii" }),
+      });
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+      const guestHeaders = { Authorization: `Bearer ${guestToken}` };
+
+      const statusRes = await fetch(`${localUrl}/api/stream/status`, { headers: guestHeaders });
+      expect(statusRes.status).toBe(200);
+      const statusText = await statusRes.text();
+      expect(statusText).not.toContain(dummyEmail);
+      expect(statusText).toContain("[REDACTED:EMAIL]");
+
+      const eventsRes = await fetch(`${localUrl}/api/stream/events?afterSeq=0&limit=50`, {
+        headers: guestHeaders,
+      });
+      expect(eventsRes.status).toBe(200);
+      const eventsText = await eventsRes.text();
+      expect(eventsText).not.toContain(dummyEmail);
+      expect(eventsText).toContain("[REDACTED:EMAIL]");
+
+      const diffRes = await fetch(`${localUrl}/api/stream/diff`, { headers: guestHeaders });
+      expect(diffRes.status).toBe(200);
+      expect(await diffRes.text()).not.toContain(dummyEmail);
+
+      const searchRes = await fetch(
+        `${localUrl}/api/stream/search?q=${encodeURIComponent(dummyEmail)}`,
+        { headers: guestHeaders },
+      );
+      expect(searchRes.status).toBe(200);
+      const searchBody = (await searchRes.json()) as { events: unknown[] };
+      expect(searchBody.events).toHaveLength(0);
+
+      const contextRes = await fetch(`${localUrl}/context.md`, { headers: guestHeaders });
+      expect(contextRes.status).toBe(200);
+      const contextText = await contextRes.text();
+      expect(contextText).not.toContain(dummyEmail);
+      expect(contextText).toContain("[REDACTED:EMAIL]");
+    } finally {
+      await sidecar.close();
+    }
+  });
+});
+
+describe("Timestamp bounds validation for JS Date range", () => {
+  test("ingest-batch and ingest reject out-of-range timestamps (e.g. 1e20) atomically with HTTP 400 and keep /context.md healthy", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    expect(
+      session.ingest({
+        id: "baseline-ts-goal",
+        ts: 1_700_000_000_000,
+        kind: "goal_update",
+        goal: "Healthy baseline goal",
+      }).status,
+    ).toBe("emitted");
+
+    // Direct session.ingest also drops out-of-range timestamps defensively.
+    expect(
+      session.ingest({
+        id: "direct-bad-ts",
+        ts: 1e20,
+        kind: "goal_update",
+        goal: "Should be dropped",
+      }),
+    ).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    const { localUrl } = await sidecar.start();
+    try {
+      const hostHeaders = {
+        Authorization: `Bearer ${sidecar.hostToken}`,
+        "Content-Type": "application/json",
+      };
+
+      for (const badTs of [1e20, -1e20, 8_640_000_000_000_001, -8_640_000_000_000_001]) {
+        const batchPayload = {
+          events: [
+            {
+              id: `valid-alongside-${badTs}`,
+              ts: 1_700_000_001_000,
+              kind: "goal_update",
+              goal: "Valid sibling must not be applied",
+            },
+            {
+              id: `invalid-ts-${badTs}`,
+              ts: badTs,
+              kind: "goal_update",
+              goal: "Out of range Date timestamp",
+            },
+          ],
+        };
+
+        for (const endpoint of ["/api/host/ingest-batch", "/api/host/ingest"]) {
+          const res = await fetch(`${localUrl}${endpoint}`, {
+            method: "POST",
+            headers: hostHeaders,
+            body: JSON.stringify(batchPayload),
+          });
+          expect(res.status).toBe(400);
+        }
+
+        const singleRes = await fetch(`${localUrl}/api/host/ingest`, {
+          method: "POST",
+          headers: hostHeaders,
+          body: JSON.stringify(batchPayload.events[1]),
+        });
+        expect(singleRes.status).toBe(400);
+      }
+
+      // Neither the valid sibling nor the out-of-range event was applied.
+      expect(session.getHostPreviewEvents().map((e) => e.id)).toEqual(["baseline-ts-goal"]);
+      expect(session.getHostPreviewStatus().currentGoal).toBe("Healthy baseline goal");
+
+      // /context.md stays healthy and renders HTTP 200 cleanly.
+      const contextRes = await fetch(`${localUrl}/context.md`);
+      expect(contextRes.status).toBe(200);
+      const md = await contextRes.text();
+      expect(md).toContain("Healthy baseline goal");
+
+      // Boundary valid JS Date timestamps (+/-8.64e15) are accepted and render safely on /context.md.
+      const boundaryRes = await fetch(`${localUrl}/api/host/ingest-batch`, {
+        method: "POST",
+        headers: hostHeaders,
+        body: JSON.stringify({
+          events: [
+            { id: "ts-max", ts: 8_640_000_000_000_000, kind: "goal_update", goal: "Max Date boundary" },
+            { id: "ts-min", ts: -8_640_000_000_000_000, kind: "message", role: "assistant", text: "Min Date boundary" },
+          ],
+        }),
+      });
+      expect(boundaryRes.status).toBe(200);
+      const contextAfterBoundary = await fetch(`${localUrl}/context.md`);
+      expect(contextAfterBoundary.status).toBe(200);
+      const mdAfter = await contextAfterBoundary.text();
+      expect(mdAfter).toContain("Max Date boundary");
+      expect(mdAfter).toContain("Min Date boundary");
     } finally {
       await sidecar.close();
     }

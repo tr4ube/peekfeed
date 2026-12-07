@@ -64,6 +64,26 @@ export interface CreateStreamOptions {
   clock?: () => number;
 }
 
+export const MAX_JS_DATE_MS = 8_640_000_000_000_000;
+
+export function isValidTimestampMs(ts: unknown): ts is number {
+  return (
+    typeof ts === "number" &&
+    Number.isFinite(ts) &&
+    Math.abs(ts) <= MAX_JS_DATE_MS &&
+    !Number.isNaN(new Date(ts).getTime())
+  );
+}
+
+function formatEventTimeUtc(ts: number): string {
+  if (!isValidTimestampMs(ts)) {
+    return "unknown";
+  }
+  const iso = new Date(ts).toISOString();
+  const tIndex = iso.indexOf("T");
+  return tIndex >= 0 ? iso.slice(tIndex + 1, tIndex + 9) : iso;
+}
+
 export type IngestResult =
   | { status: "emitted"; event: ProjectedStreamEvent; deliveredTo: string[] }
   | {
@@ -71,6 +91,7 @@ export type IngestResult =
       reason:
         | "stream_expired"
         | "stream_stopped"
+        | "invalid_timestamp"
         | NonNullable<ScopeEvaluation["reason"]>
         | DropReason;
     };
@@ -202,7 +223,7 @@ export class SharedStreamSession {
     this.clock = options.clock ?? Date.now;
     const now = this.clock();
     const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || !Number.isFinite(now + ttlMs)) {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || !isValidTimestampMs(now + ttlMs)) {
       throw new Error("ttlMs must be a positive number");
     }
 
@@ -279,10 +300,14 @@ export class SharedStreamSession {
   }
 
   setDisclosure(patch: Partial<DisclosureConfig>): DisclosureConfig {
+    const prevRedactPii = this.stream.disclosure.redactPii;
     this.stream.disclosure = {
       ...this.stream.disclosure,
       ...patch,
     };
+    if (!prevRedactPii && this.stream.disclosure.redactPii) {
+      this.rescrubRetainedState();
+    }
     if (patch.attachmentPolicy !== undefined) {
       this.syncAttachmentFlags();
     }
@@ -400,7 +425,7 @@ export class SharedStreamSession {
       throw new Error(`Cannot set TTL when stream is ${this.stream.state}`);
     }
     const now = this.clock();
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || !Number.isFinite(now + ttlMs)) {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || !isValidTimestampMs(now + ttlMs)) {
       throw new Error("ttlMs must be a positive number");
     }
     this.stream.expiresAt = now + ttlMs;
@@ -415,7 +440,7 @@ export class SharedStreamSession {
     if (
       !Number.isFinite(additionalMs) ||
       additionalMs <= 0 ||
-      !Number.isFinite(this.stream.expiresAt + additionalMs)
+      !isValidTimestampMs(this.stream.expiresAt + additionalMs)
     ) {
       throw new Error("additionalMs must be positive");
     }
@@ -556,6 +581,9 @@ export class SharedStreamSession {
     }
     if (this.stream.state === "stopped") {
       return { status: "dropped", reason: "stream_stopped" };
+    }
+    if (!isValidTimestampMs(rawEvent.ts)) {
+      return { status: "dropped", reason: "invalid_timestamp" };
     }
 
     const scopeResult = evaluateScope(rawEvent, this.stream.scope);
@@ -710,7 +738,7 @@ export class SharedStreamSession {
       lines.push(`(no events yet)`);
     } else {
       for (const ev of events) {
-        const t = new Date(ev.ts).toISOString().slice(11, 19);
+        const t = formatEventTimeUtc(ev.ts);
         if (ev.kind === "chat") {
           const speakerLabel = ev.payload.speaker?.name ?? ev.payload.role;
           const attNotes = (ev.payload.attachments ?? [])
@@ -799,6 +827,56 @@ export class SharedStreamSession {
   }
 
   // --- Internal helpers ---
+
+  private rescrubRetainedState(): void {
+    const disclosure = this.stream.disclosure;
+    for (let i = 0; i < this.events.length; i += 1) {
+      const scrubbed = this.pipeline.redactProjectedEvent(this.events[i]!, disclosure);
+      this.events[i] = scrubbed;
+      if (scrubbed.kind === "chat" && scrubbed.payload.attachments) {
+        for (const att of scrubbed.payload.attachments) {
+          const entry = this.storedAttachments.get(att.id);
+          if (entry) {
+            entry.projected = att;
+            entry.stored.name = att.name;
+          }
+        }
+      }
+    }
+    if (this.currentGoal !== undefined) {
+      this.currentGoal = this.redactForDisplay(this.currentGoal);
+    }
+    this.subagents.rescrub((text) => this.redactForDisplay(text));
+    const rebuiltSummaries = new Map<string, DiffFileSummary>();
+    for (const summary of this.fileSummaries.values()) {
+      const safePath = this.redactForDisplay(summary.filePath);
+      const safeDiffSummary =
+        summary.lastDiffSummary !== undefined
+          ? this.redactForDisplay(summary.lastDiffSummary)
+          : undefined;
+      const existing = rebuiltSummaries.get(safePath);
+      if (!existing) {
+        rebuiltSummaries.set(safePath, {
+          ...summary,
+          filePath: safePath,
+          lastDiffSummary: safeDiffSummary,
+        });
+      } else {
+        existing.touchCount += summary.touchCount;
+        if (summary.lastUpdatedAt >= existing.lastUpdatedAt) {
+          existing.lastChangeType = summary.lastChangeType;
+          existing.lastUpdatedAt = summary.lastUpdatedAt;
+          if (safeDiffSummary !== undefined) {
+            existing.lastDiffSummary = safeDiffSummary;
+          }
+        }
+      }
+    }
+    this.fileSummaries.clear();
+    for (const [k, v] of rebuiltSummaries) {
+      this.fileSummaries.set(k, v);
+    }
+  }
 
   private notifyDisclosureListeners(): void {
     this.disclosureRevision += 1;
