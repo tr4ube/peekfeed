@@ -90,6 +90,7 @@ export interface StreamStatusSnapshot {
   state: StreamLifecycleState;
   admissionMode: AdmissionMode;
   disclosure: DisclosureConfig;
+  disclosureRevision?: number;
   allowedGuestViews: GuestViewMode[];
   freshness?: StreamFreshness;
   createdAt: number;
@@ -193,6 +194,7 @@ export class SharedStreamSession {
   private readonly storedAttachments = new Map<string, { stored: StoredAttachment; projected: ProjectedAttachment }>();
   private storedAttachmentBytes = 0;
   private readonly maxBufferedEvents: number;
+  private disclosureRevision = 0;
   private nextSeq = 1;
   private currentGoal?: string;
 
@@ -317,6 +319,10 @@ export class SharedStreamSession {
 
   getExpandedSubagentIds(): string[] {
     return Array.from(this.expandedSubagentIds);
+  }
+
+  getDisclosureRevision(): number {
+    return this.disclosureRevision;
   }
 
   approveAttachment(attachmentId: string): boolean {
@@ -654,6 +660,7 @@ export class SharedStreamSession {
       state: this.stream.state,
       admissionMode: this.stream.admissionMode,
       disclosure: { ...this.stream.disclosure },
+      disclosureRevision: this.disclosureRevision,
       allowedGuestViews: allowedGuestViewsForDisclosure(level),
       freshness: this.stream.freshness ? { ...this.stream.freshness } : undefined,
       createdAt: this.stream.createdAt,
@@ -794,6 +801,7 @@ export class SharedStreamSession {
   // --- Internal helpers ---
 
   private notifyDisclosureListeners(): void {
+    this.disclosureRevision += 1;
     for (const listener of this.disclosureListeners) {
       listener(this.stream.disclosure.level);
     }

@@ -2125,8 +2125,9 @@ ${SHARED_VIEWER_JS}
       },
     });
 
-    function computeFeedSignature(events, level) {
-      return level + "|" + events.map((ev) => {
+    function computeFeedSignature(events, level, disclosureRevision) {
+      const revPart = typeof disclosureRevision === "number" ? ":" + String(disclosureRevision) : "";
+      return level + revPart + "|" + events.map((ev) => {
         const p = ev.payload || {};
         const attSig = Array.isArray(p.attachments)
           ? p.attachments.map((a) => String(a.id) + ":" + (a.shared ? "1" : "0")).join(",")
@@ -2213,7 +2214,7 @@ ${SHARED_VIEWER_JS}
       document.getElementById("live-wait").classList.toggle("hidden", !isActive);
 
       const visibleEvents = collapseEventsById((data.events || []).filter((e) => e.kind !== "goal_update"));
-      const nextSig = computeFeedSignature(visibleEvents, latestDisclosureLevel);
+      const nextSig = computeFeedSignature(visibleEvents, latestDisclosureLevel, st.disclosureRevision);
       if (nextSig !== lastFeedSig) {
         lastFeedSig = nextSig;
         latestVisibleEvents = visibleEvents;
@@ -2913,10 +2914,13 @@ ${SHARED_VIEWER_JS}
     let unreadCount = 0;
     let lastDisclosureLevel = null;
     let lastDisclosureSignature = null;
+    let lastDisclosureRevision = null;
     let hasReceivedSseDisclosure = false;
     let syncEpoch = 0;
     let activeResyncLiveBuffer = null;
     let activeResyncEpoch = -1;
+    let disclosureResyncRetryTimer = null;
+    const MAX_DISCLOSURE_RESYNC_RETRIES = 5;
     let initialBacklogSettled = false;
     let liveStarted = false;
     let maxSeenSeq = 0;
@@ -2979,7 +2983,15 @@ ${SHARED_VIEWER_JS}
       scrollToLatest(true);
     });
 
+    function clearDisclosureResyncRetry() {
+      if (disclosureResyncRetryTimer !== null) {
+        clearTimeout(disclosureResyncRetryTimer);
+        disclosureResyncRetryTimer = null;
+      }
+    }
+
     function stopLiveBackgroundTasks() {
+      clearDisclosureResyncRetry();
       if (fallbackPollTimer !== null) {
         clearInterval(fallbackPollTimer);
         fallbackPollTimer = null;
@@ -2997,6 +3009,9 @@ ${SHARED_VIEWER_JS}
         activeEventSource = null;
       }
     }
+
+    window.addEventListener("pagehide", stopLiveBackgroundTasks);
+    window.addEventListener("beforeunload", stopLiveBackgroundTasks);
 
     function setHeaderState(state) {
       streamState = state || "stopped";
@@ -3273,17 +3288,63 @@ ${SHARED_VIEWER_JS}
       return parts.filter(Boolean).join(" ").toLowerCase().indexOf(qLower) !== -1;
     }
 
-    function sanitizeEventForClientDisclosure(ev, level) {
-      if (
-        level === "activity_only" &&
-        ev &&
-        ev.kind === "subagent_summary" &&
-        ev.payload &&
-        ev.payload.transcript !== undefined
-      ) {
-        const nextPayload = Object.assign({}, ev.payload);
-        delete nextPayload.transcript;
-        return Object.assign({}, ev, { payload: nextPayload });
+    function sanitizeEventForClientDisclosure(ev, level, failClosedRevocable) {
+      if (!ev || !ev.payload) return ev;
+      if (ev.kind === "subagent_summary") {
+        if (failClosedRevocable) {
+          const nextPayload = Object.assign({}, ev.payload);
+          delete nextPayload.transcript;
+          delete nextPayload.toolLog;
+          nextPayload.logsHidden = true;
+          return Object.assign({}, ev, { payload: nextPayload });
+        }
+        if (level === "activity_only" && ev.payload.transcript !== undefined) {
+          const nextPayload = Object.assign({}, ev.payload);
+          delete nextPayload.transcript;
+          return Object.assign({}, ev, { payload: nextPayload });
+        }
+      } else if (failClosedRevocable && ev.kind === "activity") {
+        if (ev.payload.rawStdout !== undefined || ev.payload.rawFileContent !== undefined) {
+          const nextPayload = Object.assign({}, ev.payload);
+          const suppressed = Array.isArray(nextPayload.suppressedFields)
+            ? nextPayload.suppressedFields.slice()
+            : [];
+          if (nextPayload.rawStdout !== undefined) {
+            delete nextPayload.rawStdout;
+            if (!suppressed.includes("rawStdout")) suppressed.push("rawStdout");
+          }
+          if (nextPayload.rawFileContent !== undefined) {
+            delete nextPayload.rawFileContent;
+            if (!suppressed.includes("rawFileContent")) suppressed.push("rawFileContent");
+          }
+          nextPayload.suppressedFields = suppressed;
+          return Object.assign({}, ev, { payload: nextPayload });
+        }
+      } else if (failClosedRevocable && ev.kind === "file_change") {
+        if (ev.payload.rawFileContent !== undefined) {
+          const nextPayload = Object.assign({}, ev.payload);
+          delete nextPayload.rawFileContent;
+          const suppressed = Array.isArray(nextPayload.suppressedFields)
+            ? nextPayload.suppressedFields.slice()
+            : [];
+          if (!suppressed.includes("rawFileContent")) suppressed.push("rawFileContent");
+          nextPayload.suppressedFields = suppressed;
+          return Object.assign({}, ev, { payload: nextPayload });
+        }
+      } else if (failClosedRevocable && ev.kind === "chat" && Array.isArray(ev.payload.attachments)) {
+        let changedAtt = false;
+        const safeAtts = ev.payload.attachments.map((att) => {
+          if (!att || (!att.shared && att.url === undefined)) return att;
+          changedAtt = true;
+          const copy = Object.assign({}, att, { shared: false });
+          delete copy.url;
+          return copy;
+        });
+        if (changedAtt) {
+          return Object.assign({}, ev, {
+            payload: Object.assign({}, ev.payload, { attachments: safeAtts }),
+          });
+        }
       }
       return ev;
     }
@@ -3306,7 +3367,8 @@ ${SHARED_VIEWER_JS}
       return res.changed;
     }
 
-    function pruneClientStateForDisclosure(level) {
+    function pruneClientStateForDisclosure(level, opts) {
+      const failClosedRevocable = Boolean(opts && opts.failClosedRevocable);
       if (level === "chat_only") {
         activeFilesList = [];
         selectedFileFilter = null;
@@ -3320,7 +3382,7 @@ ${SHARED_VIEWER_JS}
       for (let i = 0; i < prev.length; i += 1) {
         const ev = prev[i];
         if (!isEventAllowedByDisclosure(ev, level)) continue;
-        const safeEv = sanitizeEventForClientDisclosure(ev, level);
+        const safeEv = sanitizeEventForClientDisclosure(ev, level, failClosedRevocable);
         const evLatest = eventLatestSeq(safeEv);
         if (evLatest != null && evLatest > nextMax) nextMax = evLatest;
         upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv);
@@ -3343,6 +3405,7 @@ ${SHARED_VIEWER_JS}
       let latestGoal = null;
       let totalAdded = 0;
       let reachedEnd = false;
+      let baselineRev = null;
       const stagedReceived = authoritative ? [] : null;
       const stagedById = authoritative ? new Map() : null;
       const stagedSeenNoIdSeqs = authoritative ? new Set() : null;
@@ -3361,9 +3424,17 @@ ${SHARED_VIEWER_JS}
             { headers: { "Authorization": "Bearer " + guestToken } },
           );
           if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
-          if (!eventsRes.ok) return { aborted: true, totalAdded };
+          if (!eventsRes.ok) return { aborted: true, totalAdded, status: eventsRes.status };
           const payload = await eventsRes.json();
           if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+          if (typeof payload.disclosureRevision === "number") {
+            if (authoritative) {
+              if (baselineRev === null) baselineRev = payload.disclosureRevision;
+              else if (payload.disclosureRevision !== baselineRev) return { aborted: true, totalAdded };
+            } else if (lastDisclosureRevision === null) {
+              lastDisclosureRevision = payload.disclosureRevision;
+            }
+          }
           const freshEvents = Array.isArray(payload.events) ? payload.events : [];
           for (let i = 0; i < freshEvents.length; i += 1) {
             const ev = freshEvents[i];
@@ -3432,6 +3503,9 @@ ${SHARED_VIEWER_JS}
               upsertEventRecord(received, byEventId, seenNoIdSeqs, safeLiveEv);
             }
           }
+          if (baselineRev !== null) {
+            lastDisclosureRevision = baselineRev;
+          }
         }
       } finally {
         if (authoritative && activeResyncLiveBuffer === liveBuffer) {
@@ -3459,27 +3533,69 @@ ${SHARED_VIEWER_JS}
       }
     }
 
-    async function resyncAfterDisclosureChange(epoch) {
-      const activeEpoch = typeof epoch === "number" ? epoch : ++syncEpoch;
-      pruneClientStateForDisclosure(disclosureLevel);
+    function scheduleDisclosureResyncRetry(expectedEpoch, nextAttempt) {
+      clearDisclosureResyncRetry();
+      if (streamState !== "active" || !guestToken) return;
+      if (expectedEpoch !== syncEpoch) return;
+      if (nextAttempt > MAX_DISCLOSURE_RESYNC_RETRIES) return;
+      const delayMs = Math.min(5000, 300 * Math.pow(2, Math.max(0, nextAttempt - 1)));
+      disclosureResyncRetryTimer = setTimeout(() => {
+        disclosureResyncRetryTimer = null;
+        if (streamState !== "active" || !guestToken || expectedEpoch !== syncEpoch) return;
+        void resyncAfterDisclosureChange(expectedEpoch, nextAttempt);
+      }, delayMs);
+    }
 
+    async function resyncAfterDisclosureChange(epoch, retryAttempt) {
+      const attempt = typeof retryAttempt === "number" && retryAttempt >= 0 ? retryAttempt : 0;
+      const activeEpoch = typeof epoch === "number" ? epoch : ++syncEpoch;
+      clearDisclosureResyncRetry();
+      pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+
+      let succeeded = false;
+      let terminalAuthError = false;
       try {
         const statusRes = await fetch("/api/stream/status", {
           headers: { "Authorization": "Bearer " + guestToken },
         });
         if (activeEpoch !== syncEpoch) return;
+        if (statusRes.status === 403) {
+          terminalAuthError = true;
+          try {
+            const { code } = await statusRes.json();
+            if (activeEpoch !== syncEpoch) return;
+            if (code === "STREAM_EXPIRED") applyLifetimeSnapshot({ state: "expired", remainingMs: 0 });
+            if (code === "STREAM_STOPPED") applyLifetimeSnapshot({ state: "stopped", remainingMs: 0 });
+          } catch {}
+          return;
+        }
         if (statusRes.ok) {
           const st = await statusRes.json();
           if (activeEpoch !== syncEpoch) return;
           applyStatusSnapshot(st, { fromResync: true });
+        } else {
+          scheduleRefreshStatus(500);
         }
 
         // Reconcile the full retained authorized backlog via forward cursor pagination.
         const result = await fetchAuthorizedBacklog(activeEpoch, { authoritative: true });
-        if (result.aborted || activeEpoch !== syncEpoch) return;
+        if (activeEpoch !== syncEpoch) return;
+        if (!result.aborted) {
+          succeeded = true;
+        } else if (result.status === 403) {
+          terminalAuthError = true;
+        }
       } catch {}
       if (activeEpoch !== syncEpoch) return;
-      pruneClientStateForDisclosure(disclosureLevel);
+      if (succeeded) {
+        clearDisclosureResyncRetry();
+        pruneClientStateForDisclosure(disclosureLevel);
+        return;
+      }
+      pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+      if (!terminalAuthError) {
+        scheduleDisclosureResyncRetry(activeEpoch, attempt + 1);
+      }
     }
 
     function applyStatusSnapshot(st, opts) {
@@ -3502,14 +3618,24 @@ ${SHARED_VIEWER_JS}
       document.getElementById("g-goal").innerHTML = st.currentGoal ? hl(st.currentGoal) : "セッションを待機中...";
 
       const nextLevel = st.disclosure && st.disclosure.level;
-      const nextDisclosureSig = st.disclosure ? JSON.stringify(st.disclosure) : null;
+      const nextDisclosureRev = typeof st.disclosureRevision === "number" ? st.disclosureRevision : null;
+      const nextDisclosureSig = st.disclosure
+        ? JSON.stringify(st.disclosure) + "|rev:" + (nextDisclosureRev !== null ? String(nextDisclosureRev) : "")
+        : (nextDisclosureRev !== null ? "rev:" + String(nextDisclosureRev) : null);
+      const revisionChangedLive = Boolean(
+        nextDisclosureRev !== null &&
+        lastDisclosureRevision !== null &&
+        nextDisclosureRev !== lastDisclosureRevision
+      );
       const disclosureChangedLive = Boolean(
         (nextLevel && lastDisclosureLevel !== null && nextLevel !== lastDisclosureLevel) ||
-        (nextDisclosureSig !== null && lastDisclosureSignature !== null && nextDisclosureSig !== lastDisclosureSignature)
+        (nextDisclosureSig !== null && lastDisclosureSignature !== null && nextDisclosureSig !== lastDisclosureSignature) ||
+        revisionChangedLive
       );
       const stricterOnBoot = Boolean(nextLevel && lastDisclosureLevel === null && nextLevel !== disclosureLevel);
       if (nextLevel) lastDisclosureLevel = nextLevel;
       if (nextDisclosureSig !== null) lastDisclosureSignature = nextDisclosureSig;
+      if (nextDisclosureRev !== null) lastDisclosureRevision = nextDisclosureRev;
       applyAllowedViews(st.allowedGuestViews, nextLevel);
       activeFilesList =
         disclosureLevel === "chat_only"
@@ -3520,7 +3646,7 @@ ${SHARED_VIEWER_JS}
 
       if (!fromResync && disclosureChangedLive) {
         const nextEpoch = ++syncEpoch;
-        pruneClientStateForDisclosure(disclosureLevel);
+        pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
         void resyncAfterDisclosureChange(nextEpoch);
       } else if (!fromResync && stricterOnBoot && received.length > 0) {
         pruneClientStateForDisclosure(disclosureLevel);
@@ -3642,11 +3768,20 @@ ${SHARED_VIEWER_JS}
         if (typeof payload.nextCursor === "number" && payload.nextCursor > maxSeenSeq) {
           maxSeenSeq = payload.nextCursor;
         }
-        if (payload.disclosureLevel && payload.disclosureLevel !== disclosureLevel) {
+        const nextPollRev = typeof payload.disclosureRevision === "number" ? payload.disclosureRevision : null;
+        const disclosureLevelChanged = Boolean(payload.disclosureLevel && payload.disclosureLevel !== disclosureLevel);
+        const disclosureRevChanged = Boolean(
+          nextPollRev !== null && lastDisclosureRevision !== null && nextPollRev !== lastDisclosureRevision
+        );
+        if (nextPollRev !== null && lastDisclosureRevision === null) {
+          lastDisclosureRevision = nextPollRev;
+        }
+        if (disclosureLevelChanged || disclosureRevChanged) {
           const nextEpoch = ++syncEpoch;
           applyAllowedViews(payload.allowedGuestViews, payload.disclosureLevel);
-          lastDisclosureLevel = payload.disclosureLevel;
-          pruneClientStateForDisclosure(payload.disclosureLevel);
+          if (payload.disclosureLevel) lastDisclosureLevel = payload.disclosureLevel;
+          if (nextPollRev !== null) lastDisclosureRevision = nextPollRev;
+          pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
           void resyncAfterDisclosureChange(nextEpoch);
           return;
         }
@@ -3854,7 +3989,7 @@ ${SHARED_VIEWER_JS}
         const epoch = ++syncEpoch;
         applyAllowedViews(data.allowedGuestViews, data.level);
         lastDisclosureLevel = data.level;
-        pruneClientStateForDisclosure(data.level);
+        pruneClientStateForDisclosure(data.level, { failClosedRevocable: true });
         void resyncAfterDisclosureChange(epoch);
       });
 

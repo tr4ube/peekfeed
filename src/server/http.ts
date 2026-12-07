@@ -1378,6 +1378,7 @@ export class PeekfeedSidecarServer {
             events,
             nextCursor,
             disclosureLevel: level,
+            disclosureRevision: this.session.getDisclosureRevision(),
             allowedGuestViews: allowedGuestViewsForDisclosure(level),
           });
           return;
