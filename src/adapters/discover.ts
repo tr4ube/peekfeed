@@ -34,6 +34,7 @@ export interface DiscoveredSession {
 
 export interface DiscoverSessionsOptions {
   workspaceDir?: string;
+  homeDir?: string;
   claudeProjectsDir?: string;
   codexSessionsDir?: string;
   /** Explicit Antigravity root. When a consent store is supplied, this limits scanning to that grant. */
@@ -85,9 +86,35 @@ const EMPTY_CONSENT_SNAPSHOT: DirectoryConsentSnapshot = {
 };
 
 const TRUNCATED_DISCOVERY_RESULTS = new WeakSet<readonly DiscoveredSession[]>();
-const UNREADABLE_IO_ERROR_CODES = new Set(["EIO", "EACCES", "EPERM", "EMFILE", "ENFILE", "EBUSY", "EAGAIN"]);
+const UNREADABLE_IO_ERROR_CODES = new Set([
+  "EIO",
+  "EACCES",
+  "EPERM",
+  "EMFILE",
+  "ENFILE",
+  "EBUSY",
+  "EAGAIN",
+  "ESTALE",
+  "ENOMEM",
+]);
+const NON_IO_PATH_ERROR_CODES = new Set([
+  "ENOENT",
+  "ENOTDIR",
+  "ELOOP",
+  "ENAMETOOLONG",
+  "EINVAL",
+  "ERR_INVALID_ARG_VALUE",
+]);
+
+class IndeterminateDiscoveryIoError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "IndeterminateDiscoveryIoError";
+  }
+}
 
 function isUnreadableCandidateIoError(error: unknown): boolean {
+  if (error instanceof IndeterminateDiscoveryIoError) return true;
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return typeof code === "string" && UNREADABLE_IO_ERROR_CODES.has(code);
 }
@@ -325,13 +352,40 @@ function withVerifiedSource<T>(
   }
 }
 
+function readWindowExact(
+  fd: number,
+  buffer: Buffer,
+  targetBytes: number,
+  offset: number,
+): number {
+  let totalRead = 0;
+  while (totalRead < targetBytes) {
+    let bytesRead: number;
+    try {
+      bytesRead = readSync(fd, buffer, totalRead, targetBytes - totalRead, offset + totalRead);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "EINTR") continue;
+      throw new IndeterminateDiscoveryIoError("Failed reading discovery metadata window", { cause: error });
+    }
+    if (bytesRead <= 0) {
+      throw new IndeterminateDiscoveryIoError(
+        `Unexpected EOF while reading discovery metadata window (${totalRead}/${targetBytes} bytes at offset ${offset})`,
+      );
+    }
+    totalRead += bytesRead;
+  }
+  return totalRead;
+}
+
 function metadataForFile(
   fd: number,
   size: number,
   agent: "claude" | "codex",
 ): { cwd?: string; branch?: string } {
-  const buffer = Buffer.alloc(METADATA_BYTES);
-  const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
+  const targetBytes = Math.min(size, METADATA_BYTES);
+  if (targetBytes <= 0) return {};
+  const buffer = Buffer.alloc(targetBytes);
+  const bytesRead = readWindowExact(fd, buffer, targetBytes, 0);
   const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
   if (bytesRead < size) lines.pop();
 
@@ -361,15 +415,39 @@ function canonicalDirectory(path: string): VerifiedPath | undefined {
     const canonical = realpathSync.native(path);
     const stat = lstatSync(canonical);
     if (stat.isDirectory()) return { path: canonical, stat };
-  } catch {
-    // Directories can disappear during discovery.
+  } catch (error) {
+    if (isMissingOrNotDir(error)) {
+      return undefined;
+    }
+    if (isUnreadableCandidateIoError(error)) {
+      throw error;
+    }
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (typeof code !== "string" || !NON_IO_PATH_ERROR_CODES.has(code)) {
+      throw new IndeterminateDiscoveryIoError(`Failed resolving directory ${path}`, { cause: error });
+    }
+    // Benign invalid or circular paths resolve as absent.
+  }
+}
+
+function safeLstatOptional(target: string): Stats | undefined {
+  try {
+    return lstatSync(target);
+  } catch (error) {
+    if (isMissingOrNotDir(error)) return undefined;
+    if (isUnreadableCandidateIoError(error)) throw error;
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (typeof code === "string" && NON_IO_PATH_ERROR_CODES.has(code)) {
+      return undefined;
+    }
+    throw new IndeterminateDiscoveryIoError(`Failed inspecting path ${target}`, { cause: error });
   }
 }
 
 function findProjectRoot(path: string, home: string): string | undefined {
-  let dir = lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ? path : dirname(path);
+  let dir = safeLstatOptional(path)?.isDirectory() ? path : dirname(path);
   while (dir !== home && dirname(dir) !== dir) {
-    const git = lstatSync(join(dir, ".git"), { throwIfNoEntry: false });
+    const git = safeLstatOptional(join(dir, ".git"));
     if (git?.isDirectory() || git?.isFile()) return dir;
     dir = dirname(dir);
   }
@@ -391,11 +469,13 @@ function metadataForAntigravity(
   fd: number,
   size: number,
   workspace: VerifiedPath | undefined,
+  homeDir = homedir(),
 ): { root?: VerifiedPath; allPathsInWorkspace: boolean } {
   const length = Math.min(size, ANTIGRAVITY_METADATA_BYTES);
+  if (length <= 0) return { allPathsInWorkspace: false };
   const start = size - length;
   const buffer = Buffer.alloc(length);
-  const bytesRead = readSync(fd, buffer, 0, length, start);
+  const bytesRead = readWindowExact(fd, buffer, length, start);
   const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
   // At a nonzero offset, the first line might be a fragment.
   if (start > 0) lines.shift();
@@ -415,12 +495,14 @@ function metadataForAntigravity(
       // Skip malformed lines.
     }
   }
+  if (extracted.size === 0) return { allPathsInWorkspace: false };
 
   try {
     const paths = [...extracted].map(canonicalizePath);
     const allPathsInWorkspace = workspace !== undefined && paths.length > 0 &&
       paths.every((path) => isWithin(workspace.path, path));
-    const home = canonicalDirectory(homedir())?.path ?? homedir();
+    const resolvedHomeDir = resolve(homeDir);
+    const home = canonicalDirectory(resolvedHomeDir)?.path ?? resolvedHomeDir;
     const resolvedRoots = paths.map((path) => findProjectRoot(path, home));
     const hasSomeGitRoot = resolvedRoots.some((root) => root !== undefined);
     const hasMissingGitRoot = resolvedRoots.some((root) => root === undefined);
@@ -437,7 +519,14 @@ function metadataForAntigravity(
     }
     // No-Git fallback applies ONLY when ALL extracted paths lack a Git root and every one is contained.
     return { root: allPathsInWorkspace ? workspace : undefined, allPathsInWorkspace };
-  } catch {
+  } catch (error) {
+    if (isUnreadableCandidateIoError(error)) {
+      throw error;
+    }
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (typeof code !== "string" || !NON_IO_PATH_ERROR_CODES.has(code)) {
+      throw new IndeterminateDiscoveryIoError("Failed resolving Antigravity workspace paths", { cause: error });
+    }
     return { allPathsInWorkspace: false };
   }
 }
@@ -672,7 +761,10 @@ function scanAntigravityDirectory(
           descriptor: buildAntigravityDescriptor(filePath, stat.mtimeMs),
           consentDir: rootPath,
         });
-      } catch {
+      } catch (error) {
+        if (!isMissingOrNotDir(error)) {
+          budget.truncated = true;
+        }
         // Skip incomplete, inaccessible, or unsafe transcript paths.
       }
     }
@@ -740,7 +832,10 @@ function scanGenericDirectory(
           descriptor: buildGenericDescriptor(filePath, stat.mtimeMs),
           workspaceLocalGeneric: workspaceLocal,
         });
-      } catch {
+      } catch (error) {
+        if (!isMissingOrNotDir(error)) {
+          budget.truncated = true;
+        }
         // The entry can change after reading the directory.
       }
     }
@@ -770,18 +865,30 @@ export async function discoverSessionsWithMeta(
   if (limit <= 0) return { sessions: [], truncated: false };
 
   const workspaceDir = resolve(options.workspaceDir ?? process.cwd());
+  const homeDir = options.homeDir !== undefined ? resolve(options.homeDir) : homedir();
   const workspaceStreamDir = join(workspaceDir, ".peekfeed");
-  const realWorkspace = canonicalDirectory(workspaceDir);
+  let rootResolutionErrored = false;
+  const resolveRootDirectory = (path: string): VerifiedPath | undefined => {
+    try {
+      return canonicalDirectory(path);
+    } catch (error) {
+      if (isUnreadableCandidateIoError(error)) {
+        rootResolutionErrored = true;
+      }
+      return undefined;
+    }
+  };
+  const realWorkspace = resolveRootDirectory(workspaceDir);
   const useDefaults = options.includeDefaultAgentDirs ?? (
     options.claudeProjectsDir === undefined &&
     options.codexSessionsDir === undefined &&
     options.genericDirs === undefined
   );
-  const claudeDir = options.claudeProjectsDir ?? (useDefaults ? join(homedir(), ".claude", "projects") : undefined);
-  const codexDir = options.codexSessionsDir ?? (useDefaults ? join(homedir(), ".codex", "sessions") : undefined);
+  const claudeDir = options.claudeProjectsDir ?? (useDefaults ? join(homeDir, ".claude", "projects") : undefined);
+  const codexDir = options.codexSessionsDir ?? (useDefaults ? join(homeDir, ".codex", "sessions") : undefined);
 
-  const claudeRoot = claudeDir === undefined ? undefined : canonicalDirectory(claudeDir);
-  const codexRoot = codexDir === undefined ? undefined : canonicalDirectory(codexDir);
+  const claudeRoot = claudeDir === undefined ? undefined : resolveRootDirectory(claudeDir);
+  const codexRoot = codexDir === undefined ? undefined : resolveRootDirectory(codexDir);
 
   let consentSnapshot = options.consentStore ? safeConsentSnapshot(options.consentStore) : undefined;
   const antigravityRoots: VerifiedPath[] = [];
@@ -797,14 +904,14 @@ export async function discoverSessionsWithMeta(
         break;
       }
       inspectedGrants++;
-      const root = canonicalDirectory(grant.realpath);
+      const root = resolveRootDirectory(grant.realpath);
       if (!root || seenAntigravityRoots.has(root.path)) continue;
       if (consentSnapshot && !consentSnapshot.hasValidConsent("antigravity", grant.realpath)) continue;
       seenAntigravityRoots.add(root.path);
       antigravityRoots.push(root);
     }
   } else {
-    const root = canonicalDirectory(options.antigravityBrainDir);
+    const root = resolveRootDirectory(options.antigravityBrainDir);
     if (root && (!consentSnapshot || consentSnapshot.hasValidConsent("antigravity", options.antigravityBrainDir))) {
       seenAntigravityRoots.add(root.path);
       antigravityRoots.push(root);
@@ -812,7 +919,7 @@ export async function discoverSessionsWithMeta(
   }
 
   const workspaceGenericRoot = (() => {
-    const root = canonicalDirectory(workspaceStreamDir);
+    const root = resolveRootDirectory(workspaceStreamDir);
     if (!root || !realWorkspace || root.path !== join(realWorkspace.path, ".peekfeed")) return undefined;
     return root;
   })();
@@ -827,7 +934,7 @@ export async function discoverSessionsWithMeta(
       break;
     }
     inspectedGenericDirs++;
-    const root = canonicalDirectory(dir);
+    const root = resolveRootDirectory(dir);
     if (!root || seenGenericRoots.has(root.path)) continue;
     seenGenericRoots.add(root.path);
     extraGenericRoots.push(root);
@@ -840,7 +947,10 @@ export async function discoverSessionsWithMeta(
     antigravityRoots.length +
     extraGenericRoots.length;
   if (sourceCount === 0) {
-    return { sessions: [], truncated: consentRootsTruncated || extraGenericRootsTruncated };
+    return {
+      sessions: [],
+      truncated: rootResolutionErrored || consentRootsTruncated || extraGenericRootsTruncated,
+    };
   }
 
   const isFiniteLimit = Number.isFinite(limit);
@@ -975,7 +1085,12 @@ export async function discoverSessionsWithMeta(
         }));
       } else {
         collect(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
-          const { root: project, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, realWorkspace);
+          const { root: project, allPathsInWorkspace } = metadataForAntigravity(
+            fd,
+            source.stat.size,
+            realWorkspace,
+            homeDir,
+          );
           const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
           return describeSession(candidate.descriptor, "antigravity", source, matchesWorkspace, project);
         }));
@@ -989,6 +1104,7 @@ export async function discoverSessionsWithMeta(
   }
 
   const truncated =
+    rootResolutionErrored ||
     consentRootsTruncated ||
     extraGenericRootsTruncated ||
     scanBudget.truncated ||
@@ -1052,10 +1168,11 @@ export function analyzeDiscoveredSessions(
 
 export async function resolveExplicitSourcePath(
   rawPath: string,
-  options: { workspaceDir: string; consentStore?: DirectoryConsentStore },
+  options: { workspaceDir: string; consentStore?: DirectoryConsentStore; homeDir?: string },
 ): Promise<DiscoveredSession> {
   const workspace = canonicalDirectory(options.workspaceDir);
   if (!workspace) throw new Error("Cannot verify workspace directory");
+  const homeDir = options.homeDir !== undefined ? resolve(options.homeDir) : homedir();
   const suppliedPath = isAbsolute(rawPath) ? rawPath : `${workspace.path}${sep}${rawPath}`;
   const path = resolve(workspace.path, rawPath);
   if (!suppliedPath.endsWith(".jsonl")) throw new Error("Source path must be a .jsonl file");
@@ -1072,7 +1189,7 @@ export async function resolveExplicitSourcePath(
   }
   return withVerifiedSource(path, (source, fd) => {
     if (consent) {
-      const { root, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, workspace);
+      const { root, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, workspace, homeDir);
       if (!matchesAntigravityWorkspace(workspace, root, allPathsInWorkspace)) {
         throw new Error("Cannot verify Antigravity source belongs to this workspace");
       }

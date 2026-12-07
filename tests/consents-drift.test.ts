@@ -225,12 +225,15 @@ describe("Antigravity discovery", () => {
   });
 
   test("without Git requires at least one absolute path and canonical containment of every path", async () => {
-    // Use the system temp directory so the checkout's own .git is outside the ancestor walk.
-    const root = fixture(tmpdir());
+    // Establish a deterministic Git-root search boundary inside the synthetic fixture so host
+    // filesystem state (such as /tmp/.git) cannot influence ancestor traversal.
+    const outer = fixture(tmpdir());
+    mkdirSync(join(outer, ".git"));
+    const root = join(outer, "sandbox");
     const workspaceDir = join(root, "repo");
     const foreign = join(root, "foreign");
     const brain = join(root, "brain");
-    mkdirSync(workspaceDir);
+    mkdirSync(workspaceDir, { recursive: true });
     mkdirSync(foreign);
     mkdirSync(brain);
     symlinkSync(foreign, join(workspaceDir, "escape"), "dir");
@@ -247,7 +250,12 @@ describe("Antigravity discovery", () => {
       "symlink.jsonl": planner({ Path: join(workspaceDir, "escape", "new.ts") }),
     };
     for (const [file, record] of Object.entries(records)) writeFileSync(join(brain, file), record);
-    const sessions = await discoverSessions({ workspaceDir, consentStore, includeDefaultAgentDirs: false });
+    const sessions = await discoverSessions({
+      workspaceDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
     expect(sessions).toHaveLength(4);
     expect(sessions[0]).toMatchObject({ sessionId: "inside", resolvedWorkspaceDir: workspaceDir, resolvable: true });
     for (const session of sessions.slice(1)) {

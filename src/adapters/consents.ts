@@ -20,9 +20,23 @@ const RECLAIM_LOCK_PREFIX = ".consents.lock.reclaim.";
 const MAX_RECLAIM_GENERATIONS = 32;
 const LOCK_TIMEOUT_MS = 5_000;
 const LOCK_CORRUPT_GRACE_MS = 2_000;
+const LOCK_RELEASE_MAX_ATTEMPTS = 5;
+const LOCK_RELEASE_BASE_BACKOFF_MS = 10;
 const MAX_LOCK_FILE_BYTES = 4096;
 const MAX_POSIX_DB_BYTES = 4 * 1024 * 1024;
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+const RETRYABLE_LOCK_RELEASE_ERROR_CODES = new Set([
+  "EIO",
+  "EINTR",
+  "EAGAIN",
+  "EBUSY",
+  "EMFILE",
+  "ENFILE",
+  "EACCES",
+  "EPERM",
+  "ESTALE",
+  "ENOMEM",
+]);
 
 export type ConsentStatId = number | string;
 export type GroupMemberLookup = (gid: bigint) => Iterable<bigint> | null | undefined;
@@ -115,6 +129,11 @@ const SNAPSHOT_META = new WeakMap<DirectoryConsentSnapshot, SnapshotMetadata>();
 
 function missing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function isRetryableLockReleaseError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && RETRYABLE_LOCK_RELEASE_ERROR_CODES.has(code);
 }
 
 function currentUid(): bigint | undefined {
@@ -1386,72 +1405,85 @@ export class DirectoryConsentStore {
   private releaseLock(lock: AcquiredLock, lockPath: string = this.lockPath): void {
     const uid = currentUid();
     try {
-      // Independently reverify configDir, pinned inode, mode, uid, PID, token, and namespace
-      // even if an earlier verifyHeldLock aborted on a transient read error.
-      this.assertSafeConfigLocation();
-      const currentDir = checkedConfigDir(this.configDir, false, this.lookupGroupMembers, this.checkNoExtendedAcl);
-      if (!currentDir || !sameIdentity(currentDir, lock.configStat) || (currentDir.mode & 0o777n) !== 0o700n) {
-        return;
-      }
+      for (let attempt = 1; attempt <= LOCK_RELEASE_MAX_ATTEMPTS; attempt++) {
+        try {
+          // Independently reverify configDir, pinned inode, mode, uid, PID, token, and namespace
+          // on every attempt (including after transient read/unlink errors) before unlinking.
+          this.assertSafeConfigLocation();
+          const currentDir = checkedConfigDir(this.configDir, false, this.lookupGroupMembers, this.checkNoExtendedAcl);
+          if (!currentDir || !sameIdentity(currentDir, lock.configStat) || (currentDir.mode & 0o777n) !== 0o700n) {
+            return;
+          }
 
-      if (lock.fd !== undefined) {
-        const pinned = fstatSync(lock.fd, { bigint: true });
-        if (
-          !pinned.isFile() ||
-          !sameIdentity(pinned, lock.lockStat) ||
-          pinned.nlink === 0n ||
-          (pinned.mode & 0o777n) !== 0o600n ||
-          (uid !== undefined && pinned.uid !== uid)
-        ) {
+          if (lock.fd !== undefined) {
+            const pinned = fstatSync(lock.fd, { bigint: true });
+            if (
+              !pinned.isFile() ||
+              !sameIdentity(pinned, lock.lockStat) ||
+              pinned.nlink === 0n ||
+              (pinned.mode & 0o777n) !== 0o600n ||
+              (uid !== undefined && pinned.uid !== uid)
+            ) {
+              return;
+            }
+          }
+
+          const currentFile = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+          if (
+            !currentFile ||
+            !currentFile.isFile() ||
+            !sameIdentity(currentFile, lock.lockStat) ||
+            (currentFile.mode & 0o777n) !== 0o600n ||
+            (uid !== undefined && currentFile.uid !== uid)
+          ) {
+            return;
+          }
+
+          const readFd = openSync(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          try {
+            const opened = fstatSync(readFd, { bigint: true });
+            if (
+              !opened.isFile() ||
+              !sameIdentity(opened, lock.lockStat) ||
+              opened.nlink === 0n ||
+              (opened.mode & 0o777n) !== 0o600n ||
+              (uid !== undefined && opened.uid !== uid)
+            ) {
+              return;
+            }
+            const raw = readBoundedUtf8(readFd, MAX_LOCK_FILE_BYTES);
+            const meta = parseLockMetadata(raw);
+            if (
+              !meta ||
+              meta.pid !== lock.pid ||
+              meta.token !== lock.token ||
+              meta.bootId !== lock.bootId ||
+              meta.pidNs !== lock.pidNs
+            ) {
+              return;
+            }
+          } finally {
+            closeSync(readFd);
+          }
+
+          if (process.platform === "win32" && lock.fd !== undefined) {
+            closeQuietly(lock.fd);
+            lock.fd = undefined;
+          }
+          unlinkSync(lockPath);
           return;
+        } catch (error) {
+          if (missing(error)) {
+            // Confirmed absent (ENOENT); safe to finish cleanup and close lock.fd.
+            return;
+          }
+          if (!isRetryableLockReleaseError(error) || attempt >= LOCK_RELEASE_MAX_ATTEMPTS) {
+            // Ignore cleanup errors so the original error is never masked and foreign/swapped locks stay untouched.
+            return;
+          }
+          sleepSync(LOCK_RELEASE_BASE_BACKOFF_MS * attempt);
         }
       }
-
-      const currentFile = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
-      if (
-        !currentFile ||
-        !currentFile.isFile() ||
-        !sameIdentity(currentFile, lock.lockStat) ||
-        (currentFile.mode & 0o777n) !== 0o600n ||
-        (uid !== undefined && currentFile.uid !== uid)
-      ) {
-        return;
-      }
-
-      const readFd = openSync(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        const opened = fstatSync(readFd, { bigint: true });
-        if (
-          !opened.isFile() ||
-          !sameIdentity(opened, lock.lockStat) ||
-          opened.nlink === 0n ||
-          (opened.mode & 0o777n) !== 0o600n ||
-          (uid !== undefined && opened.uid !== uid)
-        ) {
-          return;
-        }
-        const raw = readBoundedUtf8(readFd, MAX_LOCK_FILE_BYTES);
-        const meta = parseLockMetadata(raw);
-        if (
-          !meta ||
-          meta.pid !== lock.pid ||
-          meta.token !== lock.token ||
-          meta.bootId !== lock.bootId ||
-          meta.pidNs !== lock.pidNs
-        ) {
-          return;
-        }
-      } finally {
-        closeSync(readFd);
-      }
-
-      if (process.platform === "win32" && lock.fd !== undefined) {
-        closeQuietly(lock.fd);
-        lock.fd = undefined;
-      }
-      unlinkSync(lockPath);
-    } catch {
-      // Ignore cleanup errors so the original error is never masked and foreign/swapped locks stay untouched.
     } finally {
       if (lock.fd !== undefined) {
         closeQuietly(lock.fd);

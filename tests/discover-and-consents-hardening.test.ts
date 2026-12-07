@@ -3679,4 +3679,612 @@ describe("consents.ts hardening", () => {
     unlinkSync(lockPath);
     expect(realKill).toBeTypeOf("function");
   });
+
+  test("marks discovery truncated when per-candidate lstatSync fails with EACCES/EIO in Antigravity and generic scanners while ignoring vanished ENOENT entries", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const brainDir = join(root, "brain");
+    const extraGenericDir = join(root, "generic-extra");
+    const wsGenericDir = join(workspaceDir, ".peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    mkdirSync(extraGenericDir, { recursive: true });
+    mkdirSync(wsGenericDir, { recursive: true });
+    const srcFile = join(workspaceDir, "index.ts");
+    writeFileSync(srcFile, "export const v = 1;\n");
+
+    const now = Date.now();
+    // Antigravity: one visible transcript, one nested transcript whose lstat will fail, and one non-transcript dir (ENOENT on .system_generated).
+    const agGood = join(brainDir, "good.jsonl");
+    writeFileSync(agGood, planner({ Path: srcFile }));
+    const agNestedDir = join(brainDir, "conv-fail");
+    const agNestedTranscript = join(agNestedDir, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(agNestedTranscript), { recursive: true });
+    writeFileSync(agNestedTranscript, planner({ Path: srcFile }));
+    mkdirSync(join(brainDir, "empty-conv-dir"), { recursive: true });
+
+    // Generic: workspace-local and extra generic transcripts.
+    const wsGenGood = writeJsonl(join(wsGenericDir, "good.jsonl"), now, { id: "1", ts: 1, kind: "message", role: "user", text: "ok" });
+    const wsGenFail = writeJsonl(join(wsGenericDir, "fail.jsonl"), now - 1000, { id: "2", ts: 2, kind: "message", role: "user", text: "fail" });
+    const extraGenGood = writeJsonl(join(extraGenericDir, "extra-good.jsonl"), now, { id: "3", ts: 3, kind: "message", role: "user", text: "ok" });
+    const extraGenFail = writeJsonl(join(extraGenericDir, "extra-fail.jsonl"), now - 1000, { id: "4", ts: 4, kind: "message", role: "user", text: "fail" });
+
+    const realLstat = fs.lstatSync;
+    let failTarget: string | undefined;
+    let failCode: "EACCES" | "EIO" | "ENOENT" = "EACCES";
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation((target, ...rest) => {
+      if (failTarget && String(target) === failTarget) {
+        const err = new Error(`Synthetic ${failCode} on ${target}`) as NodeJS.ErrnoException;
+        err.code = failCode;
+        throw err;
+      }
+      return realLstat(target, ...(rest as [fs.StatSyncOptions?]));
+    });
+
+    try {
+      // Baseline: empty-conv-dir triggers ENOENT on .system_generated, which must NOT truncate discovery.
+      const agBaseline = await discoverSessionsWithMeta({
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(agBaseline.truncated).toBe(false);
+      expect(agBaseline.sessions.filter((s) => s.agent === "antigravity")).toHaveLength(2);
+
+      // 1. scanAntigravityDirectory: EACCES on nested .system_generated/logs/transcript.jsonl marks truncated: true.
+      failTarget = agNestedTranscript;
+      failCode = "EACCES";
+      const agFailRes = await discoverSessionsWithMeta({
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(agFailRes.truncated).toBe(true);
+      expect(analyzeDiscoveredSessions(agFailRes.sessions, undefined, { truncated: agFailRes.truncated }).focusId).toBeNull();
+      expect(pickBestWorkspaceSession(agFailRes.sessions, { truncated: agFailRes.truncated })).toBeUndefined();
+
+      // 2. scanAntigravityDirectory: EIO on .system_generated subdirectory also marks truncated: true.
+      failTarget = join(agNestedDir, ".system_generated");
+      failCode = "EIO";
+      const agSubdirEio = await discoverSessionsWithMeta({
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(agSubdirEio.truncated).toBe(true);
+
+      // 3. scanGenericDirectory (workspace-local .peekfeed): EIO on one candidate marks truncated: true.
+      failTarget = wsGenFail;
+      failCode = "EIO";
+      const wsGenFailRes = await discoverSessionsWithMeta({
+        workspaceDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(wsGenFailRes.truncated).toBe(true);
+      expect(wsGenFailRes.sessions.some((s) => s.sourceLocation === wsGenGood)).toBe(true);
+      expect(analyzeDiscoveredSessions(wsGenFailRes.sessions, undefined, { truncated: wsGenFailRes.truncated }).focusId).toBeNull();
+
+      // 4. scanGenericDirectory (extraGenericRoots): EACCES on one candidate marks truncated: true.
+      failTarget = extraGenFail;
+      failCode = "EACCES";
+      const extraGenFailRes = await discoverSessionsWithMeta({
+        workspaceDir,
+        genericDirs: [extraGenericDir],
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(extraGenFailRes.truncated).toBe(true);
+      expect(extraGenFailRes.sessions.some((s) => s.sourceLocation === extraGenGood)).toBe(true);
+
+      // 5. Vanished entry (ENOENT) between readdir and lstat does NOT falsely mark truncated: true.
+      failTarget = extraGenFail;
+      failCode = "ENOENT";
+      const vanishedRes = await discoverSessionsWithMeta({
+        workspaceDir,
+        genericDirs: [extraGenericDir],
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(vanishedRes.truncated).toBe(false);
+    } finally {
+      lstatSpy.mockRestore();
+    }
+  });
+
+  test("propagates workspace and root resolution EIO/EACCES errors to truncated discovery and refuses false unique bind while preserving missing-path handling", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const subWorkspace = join(workspaceDir, "packages", "app");
+    const deletedWorkspace = join(root, "deleted-workspace");
+    const claudeDir = join(root, "claude-projects");
+    const brainDir = join(root, "brain");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(subWorkspace, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    const appFile = join(subWorkspace, "main.ts");
+    writeFileSync(appFile, "export const ok = true;\n");
+
+    const now = Date.now();
+    const nonce = generateBindNonce();
+    // Two Claude candidates: cand1 references workspaceDir directly; cand2 references subWorkspace (eligible!).
+    // Both execute the bind nonce; cand3 references a deleted path (ENOENT) which must NOT truncate discovery.
+    const cand1 = writeJsonl(join(claudeDir, "proj", "cand1.jsonl"), now, {
+      type: "assistant",
+      cwd: workspaceDir,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+    const cand2 = writeJsonl(join(claudeDir, "proj", "cand2.jsonl"), now - 1000, {
+      type: "assistant",
+      cwd: subWorkspace,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+    writeJsonl(join(claudeDir, "proj", "deleted-cwd.jsonl"), now - 2000, {
+      type: "assistant",
+      cwd: deletedWorkspace,
+      gitBranch: "main",
+      message: { role: "assistant", content: [] },
+    });
+
+    // Antigravity transcript referencing appFile inside workspaceDir.
+    writeFileSync(join(brainDir, "ag.jsonl"), planner({ Path: appFile }));
+
+    // Baseline: deletedWorkspace triggers ENOENT in canonicalDirectory, leaving truncated: false.
+    const baseline = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(baseline.truncated).toBe(false);
+    expect(baseline.sessions.filter((s) => s.matchesWorkspace)).toHaveLength(2);
+    expect(baseline.sessions.find((s) => s.sessionId === "deleted-cwd")?.resolvable).toBe(false);
+
+    const realRealpathNative = fs.realpathSync.native;
+    const realLstat = fs.lstatSync;
+    let failRealpathTarget: string | undefined;
+    let failLstatTarget: string | undefined;
+
+    const realpathSpy = spyOn(fs.realpathSync, "native").mockImplementation((target, ...rest) => {
+      if (failRealpathTarget && String(target) === failRealpathTarget) {
+        const err = new Error(`Synthetic EIO resolving ${target}`) as NodeJS.ErrnoException;
+        err.code = "EIO";
+        throw err;
+      }
+      return realRealpathNative(target, ...(rest as [fs.EncodingOption?]));
+    });
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation((target, ...rest) => {
+      if (failLstatTarget && String(target) === failLstatTarget) {
+        const err = new Error(`Synthetic EIO stating ${target}`) as NodeJS.ErrnoException;
+        err.code = "EIO";
+        throw err;
+      }
+      return realLstat(target, ...(rest as [fs.StatSyncOptions?]));
+    });
+
+    try {
+      // 1. Transient EIO resolving cand2's cwd -> truncated: true, focusId: null, and findSessionByBindNonce throws IncompleteBindScanError (refuses false unique bind to cand1!).
+      failRealpathTarget = subWorkspace;
+      const claudeCwdEio = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(claudeCwdEio.truncated).toBe(true);
+      expect(claudeCwdEio.sessions.some((s) => s.sourceLocation === cand1)).toBe(true);
+      expect(claudeCwdEio.sessions.some((s) => s.sourceLocation === cand2)).toBe(false);
+      expect(analyzeDiscoveredSessions(claudeCwdEio.sessions, undefined, { truncated: claudeCwdEio.truncated }).focusId).toBeNull();
+      expect(pickBestWorkspaceSession(claudeCwdEio.sessions, { truncated: claudeCwdEio.truncated })).toBeUndefined();
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+
+      // 2. Transient EIO resolving claudeProjectsDir root itself (sourceCount === 0) -> truncated: true.
+      failRealpathTarget = claudeDir;
+      const rootEio = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(rootEio).toEqual({ sessions: [], truncated: true });
+
+      // 3. Transient EIO resolving workspaceDir itself -> truncated: true.
+      failRealpathTarget = workspaceDir;
+      const wsRootEio = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(wsRootEio.truncated).toBe(true);
+
+      // 4. Antigravity path resolution hitting EIO in canonicalizePath (realpathSync.native) -> truncated: true.
+      failRealpathTarget = appFile;
+      const agRealpathEio = await discoverSessionsWithMeta({
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(agRealpathEio.truncated).toBe(true);
+
+      // 5. Antigravity Git-root walk hitting EIO in lstatSync(join(dir, ".git")) -> truncated: true.
+      failRealpathTarget = undefined;
+      failLstatTarget = join(workspaceDir, ".git");
+      const agGitWalkEio = await discoverSessionsWithMeta({
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(agGitWalkEio.truncated).toBe(true);
+    } finally {
+      realpathSpy.mockRestore();
+      lstatSpy.mockRestore();
+    }
+  });
+
+  test("loops short readSync chunks to read full metadata windows in Claude, Codex, and Antigravity and marks unexpected EOF truncated", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const foreignDir = join(root, "foreign");
+    const claudeDir = join(root, "claude");
+    const codexDir = join(root, "codex");
+    const brainDir = join(root, "brain");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(foreignDir, ".git"), { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(codexDir, { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const wsFile = join(workspaceDir, "index.ts");
+    const foreignFile = join(foreignDir, "other.ts");
+    writeFileSync(wsFile, "export const ws = 1;\n");
+    writeFileSync(foreignFile, "export const foreign = 2;\n");
+
+    const now = Date.now();
+    // Claude transcript where line 1 is padding and line 2 has cwd (so a 24-byte short read would miss cwd).
+    const claudeFile = writeJsonl(
+      join(claudeDir, "proj", "claude-short.jsonl"),
+      now,
+      { type: "summary", summary: "synthetic-padding-line-before-cwd" },
+      { type: "user", cwd: workspaceDir, gitBranch: "feat/short-read", message: { role: "user", content: "hi" } },
+    );
+    // Codex transcript where line 1 is non-meta and line 2 is session_meta with cwd.
+    const codexFile = writeJsonl(
+      join(codexDir, "2026", "01", "01", "codex-short.jsonl"),
+      now - 1000,
+      { type: "event_msg", payload: { type: "agent_message", message: "padding-before-session-meta" } },
+      { type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "feat/codex-short" } } },
+    );
+    // Antigravity transcript where line 1 matches workspaceDir and line 2 introduces a conflicting foreign path.
+    // A single short read returning only line 1 would falsely classify this session as matching workspaceDir!
+    const agLine1 = planner({ Path: wsFile });
+    const agLine2 = planner({ Path: foreignFile });
+    const agConflictFile = join(brainDir, "ag-short-conflict.jsonl");
+    writeFileSync(agConflictFile, agLine1 + agLine2);
+
+    const claudeStat = lstatSync(claudeFile);
+    const codexStat = lstatSync(codexFile);
+    const agStat = lstatSync(agConflictFile);
+    const realReadSync = fs.readSync;
+
+    // 1. Force chunked short reads (19 bytes max for Claude/Codex, exact agLine1 boundary for Antigravity) + one EINTR retry.
+    let eintrInjected = false;
+    let agReads = 0;
+    const shortReadSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (typeof position === "number" && typeof length === "number") {
+        try {
+          const st = fs.fstatSync(fd);
+          if (st.dev === claudeStat.dev && st.ino === claudeStat.ino) {
+            if (!eintrInjected) {
+              eintrInjected = true;
+              const err = new Error("Synthetic EINTR") as NodeJS.ErrnoException;
+              err.code = "EINTR";
+              throw err;
+            }
+            return realReadSync(fd, buffer, offset, Math.min(length, 19), position);
+          }
+          if (st.dev === codexStat.dev && st.ino === codexStat.ino) {
+            return realReadSync(fd, buffer, offset, Math.min(length, 19), position);
+          }
+          if (st.dev === agStat.dev && st.ino === agStat.ino) {
+            agReads++;
+            // First call returns ONLY line 1 (matching workspace); second call returns line 2 (conflicting foreign).
+            const cap = agReads === 1 ? Buffer.byteLength(agLine1, "utf8") : length;
+            return realReadSync(fd, buffer, offset, Math.min(length, cap), position);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EINTR") throw err;
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+
+    try {
+      const res = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: codexDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(eintrInjected).toBe(true);
+      expect(agReads).toBeGreaterThanOrEqual(2);
+      expect(res.truncated).toBe(false);
+
+      const claudeSession = res.sessions.find((s) => s.sourceLocation === claudeFile);
+      expect(claudeSession).toMatchObject({
+        matchesWorkspace: true,
+        resolvedWorkspaceDir: workspaceDir,
+        branch: "feat/short-read",
+      });
+
+      const codexSession = res.sessions.find((s) => s.sourceLocation === codexFile);
+      expect(codexSession).toMatchObject({
+        matchesWorkspace: true,
+        resolvedWorkspaceDir: workspaceDir,
+        branch: "feat/codex-short",
+      });
+
+      // Because readWindowExact looped past the short read, the conflicting line 2 was detected!
+      const agSession = res.sessions.find((s) => s.sourceLocation === agConflictFile);
+      expect(agSession).toMatchObject({
+        matchesWorkspace: false,
+        resolvable: false,
+      });
+      expect(agSession?.resolvedWorkspaceDir).toBeUndefined();
+    } finally {
+      shortReadSpy.mockRestore();
+    }
+
+    // 2. Unexpected EOF (bytesRead === 0 before targetBytes) marks discovery truncated: true for BOTH metadataForFile and metadataForAntigravity.
+    const seenFds = new Set<number>();
+    let targetIno = claudeStat.ino;
+    let targetDev = claudeStat.dev;
+    const eofSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (typeof position === "number" && typeof length === "number") {
+        try {
+          const st = fs.fstatSync(fd);
+          if (st.dev === targetDev && st.ino === targetIno) {
+            if (!seenFds.has(fd)) {
+              seenFds.add(fd);
+              return realReadSync(fd, buffer, offset, Math.min(length, 16), position);
+            }
+            return 0; // Unexpected EOF before targetBytes
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+
+    try {
+      // Claude unexpected EOF -> truncated: true
+      const claudeEof = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(claudeEof.truncated).toBe(true);
+
+      // Codex unexpected EOF -> truncated: true
+      seenFds.clear();
+      targetIno = codexStat.ino;
+      targetDev = codexStat.dev;
+      const codexEof = await discoverSessionsWithMeta({
+        workspaceDir,
+        codexSessionsDir: codexDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(codexEof.truncated).toBe(true);
+
+      // Antigravity unexpected EOF -> truncated: true (never accepts partial match!)
+      seenFds.clear();
+      targetIno = agStat.ino;
+      targetDev = agStat.dev;
+      const agEof = await discoverSessionsWithMeta({
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(agEof.truncated).toBe(true);
+      expect(agEof.sessions.find((s) => s.sourceLocation === agConflictFile)).toBeUndefined();
+    } finally {
+      eofSpy.mockRestore();
+    }
+  });
+
+  test("retries transient EIO during releaseLock (both read and unlink) while keeping lock.fd pinned open and revalidating ownership", () => {
+    const root = fixture();
+    const configDir = join(root, "release-lock-retry", "peekfeed");
+    const brainA = join(root, "brain-a");
+    const brainB = join(root, "brain-b");
+    const brainC = join(root, "brain-c");
+    mkdirSync(brainA);
+    mkdirSync(brainB);
+    mkdirSync(brainC);
+
+    const store = createConsentStore({ configDir, lockTimeoutMs: 250 });
+    const lockPath = join(configDir, ".consents.lock");
+    const consentsPath = join(configDir, "consents.json");
+
+    // Case 1: One-shot EIO on readSync inside releaseLock itself (strictly AFTER renameSync persisted consents.json).
+    const realRenameSync = fs.renameSync;
+    const realReadSync = fs.readSync;
+    const realUnlinkSync = fs.unlinkSync;
+    const realFstatSync = fs.fstatSync;
+    const realCloseSync = fs.closeSync;
+    let renamed = false;
+    let readFailedInRelease = false;
+    let pinnedLockFd: number | undefined;
+    let pinnedLockFdClosedBeforeRetry = false;
+    let pinnedLockFdVerifiedOnRetry = false;
+
+    const renameSpy1 = spyOn(fs, "renameSync").mockImplementation((oldPath, newPath) => {
+      const result = realRenameSync(oldPath, newPath);
+      if (String(newPath) === consentsPath) {
+        renamed = true;
+      }
+      return result;
+    });
+    const readSpy1 = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (renamed && !readFailedInRelease && existsSync(lockPath)) {
+        try {
+          const lockStat = lstatSync(lockPath, { bigint: true });
+          const fdStat = realFstatSync(fd, { bigint: true });
+          if (fdStat.dev === lockStat.dev && fdStat.ino === lockStat.ino) {
+            readFailedInRelease = true;
+            const err = new Error("Synthetic one-shot EIO reading lock in releaseLock") as NodeJS.ErrnoException;
+            err.code = "EIO";
+            throw err;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EIO") throw err;
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+    const fstatSpy1 = spyOn(fs, "fstatSync").mockImplementation((fd, options) => {
+      const res = realFstatSync(fd, options as Parameters<typeof fs.fstatSync>[1]);
+      if (renamed && existsSync(lockPath)) {
+        const lockStat = lstatSync(lockPath, { bigint: true });
+        if (BigInt(res.dev) === lockStat.dev && BigInt(res.ino) === lockStat.ino) {
+          if (!readFailedInRelease && pinnedLockFd === undefined) {
+            // First fstatSync on the lock inode inside releaseLock is the pinned lock.fd!
+            pinnedLockFd = fd;
+          } else if (readFailedInRelease && pinnedLockFd !== undefined && fd === pinnedLockFd) {
+            pinnedLockFdVerifiedOnRetry = true;
+          }
+        }
+      }
+      return res;
+    });
+    const closeSpy1 = spyOn(fs, "closeSync").mockImplementation((fd) => {
+      if (pinnedLockFd !== undefined && fd === pinnedLockFd && existsSync(lockPath)) {
+        pinnedLockFdClosedBeforeRetry = true;
+      }
+      return realCloseSync(fd);
+    });
+
+    let grantA: DirectoryConsent;
+    try {
+      grantA = store.grant("antigravity", brainA);
+    } finally {
+      renameSpy1.mockRestore();
+      readSpy1.mockRestore();
+      fstatSpy1.mockRestore();
+      closeSpy1.mockRestore();
+    }
+
+    expect(renamed).toBe(true);
+    expect(readFailedInRelease).toBe(true);
+    expect(pinnedLockFd).toBeDefined();
+    expect(pinnedLockFdClosedBeforeRetry).toBe(false);
+    expect(pinnedLockFdVerifiedOnRetry).toBe(true);
+    // Lock was cleanly released on retry despite the one-shot read EIO in releaseLock!
+    expect(existsSync(lockPath)).toBe(false);
+    expect(store.list()).toEqual([grantA]);
+    // Subsequent grant/revoke in the SAME process succeeds immediately.
+    const grantB = store.grant("antigravity", brainB);
+    expect(store.list()).toEqual([grantA, grantB]);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // Case 2: One-shot EIO on unlinkSync(lockPath) inside releaseLock itself.
+    let unlinkFailedOnce = false;
+    let revalidatedReadsAfterUnlinkEio = 0;
+    const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation((target) => {
+      if (!unlinkFailedOnce && String(target) === lockPath) {
+        unlinkFailedOnce = true;
+        const err = new Error("Synthetic one-shot EIO unlinking lock in releaseLock") as NodeJS.ErrnoException;
+        err.code = "EIO";
+        throw err;
+      }
+      return realUnlinkSync(target);
+    });
+    const readSpy2 = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (unlinkFailedOnce && existsSync(lockPath)) {
+        try {
+          const lockStat = lstatSync(lockPath, { bigint: true });
+          const fdStat = realFstatSync(fd, { bigint: true });
+          if (fdStat.dev === lockStat.dev && fdStat.ino === lockStat.ino) {
+            revalidatedReadsAfterUnlinkEio++;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+
+    try {
+      expect(store.revoke(grantA.id)).toEqual(grantA);
+    } finally {
+      unlinkSpy.mockRestore();
+      readSpy2.mockRestore();
+    }
+
+    expect(unlinkFailedOnce).toBe(true);
+    // Retry performed full ownership revalidation (reading lock metadata) before the second unlinkSync!
+    expect(revalidatedReadsAfterUnlinkEio).toBeGreaterThan(0);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(store.list()).toEqual([grantB]);
+    // Immediate subsequent grant & revoke in the SAME process succeed without lock timeout.
+    const grantC = store.grant("antigravity", brainC);
+    expect(store.list()).toEqual([grantB, grantC]);
+    expect(store.revoke(grantB.id)).toEqual(grantB);
+    expect(store.revoke(grantC.id)).toEqual(grantC);
+    expect(store.list()).toEqual([]);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // Case 3: If a foreign lock swaps in after a transient unlink EIO, retry revalidation refuses to unlink the foreign lock.
+    let swappedOnUnlink = false;
+    const foreignPayload = JSON.stringify({ pid: 999999, token: "foreign-lock", createdAt: Date.now() }) + "\n";
+    const swapUnlinkSpy = spyOn(fs, "unlinkSync").mockImplementation((target) => {
+      if (!swappedOnUnlink && String(target) === lockPath) {
+        swappedOnUnlink = true;
+        // Replace lockPath with a brand-new foreign inode while returning transient EIO.
+        const foreignTmp = join(configDir, ".foreign-lock.tmp");
+        writeFileSync(foreignTmp, foreignPayload, { mode: 0o600 });
+        realRenameSync(foreignTmp, lockPath);
+        const err = new Error("Synthetic EIO before swap detected") as NodeJS.ErrnoException;
+        err.code = "EIO";
+        throw err;
+      }
+      return realUnlinkSync(target);
+    });
+    try {
+      store.grant("antigravity", brainA);
+    } finally {
+      swapUnlinkSpy.mockRestore();
+    }
+    expect(swappedOnUnlink).toBe(true);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(readFileSync(lockPath, "utf8")).toBe(foreignPayload);
+    realUnlinkSync(lockPath);
+  });
 });
