@@ -1766,7 +1766,15 @@ function cleanupStagingDirectory(
             recheckStageDir.dev === stageDirIdentity.dev &&
             recheckStageDir.ino === stageDirIdentity.ino
           ) {
-            unlinkSync(stageFile);
+            const recheckStageFile = lstatSync(stageFile);
+            if (
+              !recheckStageFile.isSymbolicLink() &&
+              recheckStageFile.isFile() &&
+              recheckStageFile.dev === stageFileIdentity.dev &&
+              recheckStageFile.ino === stageFileIdentity.ino
+            ) {
+              unlinkSync(stageFile);
+            }
           }
         }
       } catch {
@@ -1836,7 +1844,15 @@ async function cleanupStagingDirectoryAsync(
             recheckStageDir.dev === stageDirIdentity.dev &&
             recheckStageDir.ino === stageDirIdentity.ino
           ) {
-            unlinkSync(stageFile);
+            const recheckStageFile = lstatSync(stageFile);
+            if (
+              !recheckStageFile.isSymbolicLink() &&
+              recheckStageFile.isFile() &&
+              recheckStageFile.dev === stageFileIdentity.dev &&
+              recheckStageFile.ino === stageFileIdentity.ino
+            ) {
+              unlinkSync(stageFile);
+            }
           }
         }
       } catch {
@@ -2150,7 +2166,19 @@ function unlinkRegularFileIfMatching(
     if (expectedStat && (st.dev !== expectedStat.dev || st.ino !== expectedStat.ino)) {
       return;
     }
+    const expectedDev = expectedStat?.dev ?? st.dev;
+    const expectedIno = expectedStat?.ino ?? st.ino;
     if (!isValidatedDirectoryUnchanged(validatedDir, aclPass)) {
+      return;
+    }
+    assertValidatedDirectoryStatOnly(validatedDir);
+    const recheck = lstatSync(filePath);
+    if (
+      recheck.isSymbolicLink() ||
+      !recheck.isFile() ||
+      recheck.dev !== expectedDev ||
+      recheck.ino !== expectedIno
+    ) {
       return;
     }
     unlinkSync(filePath);
@@ -2176,10 +2204,21 @@ async function unlinkRegularFileIfMatchingAsync(
     if (expectedStat && (st.dev !== expectedStat.dev || st.ino !== expectedStat.ino)) {
       return;
     }
+    const expectedDev = expectedStat?.dev ?? st.dev;
+    const expectedIno = expectedStat?.ino ?? st.ino;
     if (!(await isValidatedDirectoryUnchangedAsync(validatedDir, aclPass))) {
       return;
     }
     assertValidatedDirectoryStatOnly(validatedDir);
+    const recheck = lstatSync(filePath);
+    if (
+      recheck.isSymbolicLink() ||
+      !recheck.isFile() ||
+      recheck.dev !== expectedDev ||
+      recheck.ino !== expectedIno
+    ) {
+      return;
+    }
     unlinkSync(filePath);
   } catch {
     // Ignore cleanup errors (e.g. ENOENT if already removed).
@@ -2464,6 +2503,7 @@ async function tryCreateOwnedLockFileDirectAsync(
   await assertValidatedDirectoryAsync(validatedDir, aclPass);
   const lockToken = randomBytes(16).toString("hex");
   const identity = await getEffectiveLockProcessIdentityAsync(hooks);
+  assertValidatedDirectoryStatOnly(validatedDir);
   let fd: number | undefined;
   try {
     fd = openSync(
@@ -2585,6 +2625,7 @@ function tryCreateOwnedLockFile(
   let fallbackToDirectCreate = false;
 
   try {
+    assertValidatedDirectoryStatOnly(validatedDir);
     try {
       fd = openSync(
         stagingPath,
@@ -2746,6 +2787,7 @@ async function tryCreateOwnedLockFileAsync(
   let fallbackToDirectCreate = false;
 
   try {
+    assertValidatedDirectoryStatOnly(validatedDir);
     try {
       fd = openSync(
         stagingPath,
@@ -3309,10 +3351,11 @@ function stageHostMetadata(
       );
     }
     stageDirIdentity = { dev: stageDirStat.dev, ino: stageDirStat.ino };
-    assertValidatedDirectory(validatedDir, aclPass);
-
     temporaryFile = resolve(temporaryDirectory, "host.json");
     const payload = Buffer.from(`${JSON.stringify(metadata)}\n`, "utf8");
+    assertValidatedDirectory(validatedDir, aclPass);
+    assertValidatedDirectoryStatOnly(validatedDir);
+    assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity);
     const fd = openSync(
       temporaryFile,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
@@ -3420,11 +3463,12 @@ async function stageHostMetadataAsync(
       );
     }
     stageDirIdentity = { dev: stageDirStat.dev, ino: stageDirStat.ino };
-    await assertValidatedDirectoryAsync(validatedDir, aclPass);
-    assertValidatedDirectoryStatOnly(validatedDir);
-
     temporaryFile = resolve(temporaryDirectory, "host.json");
     const payload = Buffer.from(`${JSON.stringify(metadata)}\n`, "utf8");
+    await assertValidatedDirectoryAsync(validatedDir, aclPass);
+    // Zero awaits between final synchronous `.peekfeed` + `stageDir` verification and `openSync`.
+    assertValidatedDirectoryStatOnly(validatedDir);
+    assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity);
     const fd = openSync(
       temporaryFile,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),

@@ -4326,6 +4326,161 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("publishHostMetadataAsync rechecks stageDir identity synchronously before openSync so a symlink swap during async validation never creates or writes outside .peekfeed", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("host-meta-stage-dir-symlink-toctou");
+    const ws = resolve(dir, "ws");
+    const peekfeedDir = resolve(ws, ".peekfeed");
+    const outsideTarget = resolve(dir, "outside-target");
+    const movedStageRoot = resolve(dir, "moved-stage");
+    mkdirSync(ws, { mode: 0o700 });
+    mkdirSync(outsideTarget, { mode: 0o700 });
+    mkdirSync(movedStageRoot, { mode: 0o700 });
+
+    try {
+      let swappedStageDir: string | undefined;
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-stage-symlink-toctou", 46431), ws, {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAclAsync: async (checkedPath) => {
+            if (checkedPath === peekfeedDir && !swappedStageDir) {
+              const stageEntries = readdirSync(peekfeedDir).filter((name) =>
+                name.startsWith("host-"),
+              );
+              if (stageEntries.length === 0) {
+                // Advance the clock before mkdtempSync so `.peekfeed`'s ctime changes even on
+                // coarse-resolution filesystems, ensuring the post-mkdtempSync validation awaits here.
+                await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+              } else {
+                const stageName = stageEntries[0]!;
+                const stageDir = resolve(peekfeedDir, stageName);
+                swappedStageDir = stageDir;
+                renameSync(stageDir, resolve(movedStageRoot, stageName));
+                symlinkSync(outsideTarget, stageDir);
+              }
+            }
+            return "none";
+          },
+        }),
+      ).rejects.toThrow(/staging directory is not a real directory/);
+
+      expect(swappedStageDir).toBeDefined();
+      expect(existsSync(resolve(outsideTarget, "host.json"))).toBe(false);
+      expect(readdirSync(outsideTarget)).toEqual([]);
+      expect(existsSync(resolve(peekfeedDir, "host.json"))).toBe(false);
+      expect(lstatSync(swappedStageDir!).isSymbolicLink()).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("cleanupStagingDirectoryAsync rechecks staged file type, dev, and inode synchronously before unlinkSync so a replacement file or symlink swapped during async cleanup is preserved", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("host-meta-cleanup-stage-file-toctou");
+    try {
+      // Case 1: Regular file with a different inode replaces stageFile during the async validation
+      // between the initial lstat(stageFile) and unlinkSync(stageFile).
+      const ws1 = resolve(dir, "ws-regular");
+      const peekfeedDir1 = resolve(ws1, ".peekfeed");
+      mkdirSync(ws1, { mode: 0o700 });
+
+      let inCleanup1 = false;
+      let stageFile1: string | undefined;
+      let cleanupChecks1 = 0;
+      let replaced1 = false;
+      const replacementContent = "synthetic-replacement-must-survive\n";
+
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-cleanup-file-toctou-1", 46432), ws1, {
+          platformOverride: "darwin",
+          assertCanPublishMetadata: () => {
+            throw new Error("simulated publish abort before rename");
+          },
+          onBeforeStageCleanup: ({ stageFile }) => {
+            inCleanup1 = true;
+            stageFile1 = stageFile;
+          },
+          checkDirectoryExtendedAclAsync: async (checkedPath) => {
+            if (inCleanup1 && checkedPath === peekfeedDir1 && stageFile1) {
+              cleanupChecks1 += 1;
+              if (cleanupChecks1 === 1) {
+                // Bump `.peekfeed` ctime (preserving 0700 mode) during the first cleanup check so
+                // the second validation after lstat(stageFile) must re-await this hook.
+                await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+                chmodSync(peekfeedDir1, 0o700);
+              } else if (cleanupChecks1 === 2 && !replaced1) {
+                replaced1 = true;
+                const originalIno = lstatSync(stageFile1).ino;
+                const replacementTmp = resolve(dir, "replacement-stage-file");
+                writeFileSync(replacementTmp, replacementContent, { mode: 0o600 });
+                renameSync(replacementTmp, stageFile1);
+                expect(lstatSync(stageFile1).ino).not.toBe(originalIno);
+              }
+            }
+            return "none";
+          },
+        }),
+      ).rejects.toThrow(/simulated publish abort before rename/);
+
+      expect(replaced1).toBe(true);
+      expect(stageFile1).toBeDefined();
+      expect(existsSync(stageFile1!)).toBe(true);
+      expect(readFileSync(stageFile1!, "utf8")).toBe(replacementContent);
+      expect(existsSync(resolve(peekfeedDir1, "host.json"))).toBe(false);
+
+      // Case 2: Symlink replaces stageFile during that same async validation window.
+      const ws2 = resolve(dir, "ws-symlink");
+      const peekfeedDir2 = resolve(ws2, ".peekfeed");
+      const externalFile = resolve(dir, "external-keep.txt");
+      mkdirSync(ws2, { mode: 0o700 });
+      writeFileSync(externalFile, "external-target-must-survive\n", { mode: 0o600 });
+
+      let inCleanup2 = false;
+      let stageFile2: string | undefined;
+      let cleanupChecks2 = 0;
+      let replaced2 = false;
+
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-cleanup-file-toctou-2", 46433), ws2, {
+          platformOverride: "darwin",
+          assertCanPublishMetadata: () => {
+            throw new Error("simulated publish abort before rename");
+          },
+          onBeforeStageCleanup: ({ stageFile }) => {
+            inCleanup2 = true;
+            stageFile2 = stageFile;
+          },
+          checkDirectoryExtendedAclAsync: async (checkedPath) => {
+            if (inCleanup2 && checkedPath === peekfeedDir2 && stageFile2) {
+              cleanupChecks2 += 1;
+              if (cleanupChecks2 === 1) {
+                await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+                chmodSync(peekfeedDir2, 0o700);
+              } else if (cleanupChecks2 === 2 && !replaced2) {
+                replaced2 = true;
+                unlinkSync(stageFile2);
+                symlinkSync(externalFile, stageFile2);
+              }
+            }
+            return "none";
+          },
+        }),
+      ).rejects.toThrow(/simulated publish abort before rename/);
+
+      expect(replaced2).toBe(true);
+      expect(stageFile2).toBeDefined();
+      expect(lstatSync(stageFile2!).isSymbolicLink()).toBe(true);
+      expect(readFileSync(externalFile, "utf8")).toBe("external-target-must-survive\n");
+      expect(existsSync(resolve(peekfeedDir2, "host.json"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("SubagentTracker.getTree() cycle safety", () => {
