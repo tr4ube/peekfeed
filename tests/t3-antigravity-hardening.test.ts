@@ -14504,10 +14504,11 @@ describe("Antigravity transcript adapter hardening", () => {
       fsOps: brainFsOps,
     });
     expect(discovered).toHaveLength(1);
-    expect(discovered[0]?.authorizedRootDev).toBe(ID_A);
-    expect(discovered[0]?.authorizedRootIno).toBe(ID_A);
-    expect(discovered[0]?.dev).toBe(ID_A);
-    expect(discovered[0]?.ino).toBe(ID_B);
+    expect(discovered[0]?.authorizedRootDev).toBe(ID_A.toString());
+    expect(discovered[0]?.authorizedRootIno).toBe(ID_A.toString());
+    expect(discovered[0]?.dev).toBe(ID_A.toString());
+    expect(discovered[0]?.ino).toBe(ID_B.toString());
+    expect(() => JSON.stringify(discovered[0])).not.toThrow();
 
     // Adjacent 64-bit brainDir inode change (ID_A -> ID_B) fails closed in discoverSessions!
     currentBrainIno = ID_B;
@@ -14541,7 +14542,9 @@ describe("Antigravity transcript adapter hardening", () => {
 
     // 4. DirectoryConsentStore treats legacy unsafe numeric dev/ino as unauthorized (never bricking
     //    the store or matching consent checks) while allowing revocation/re-grant and accepting lossless decimal strings.
-    const configDir = join(fixture, "consent-cfg");
+    const consentRoot = mkdtempSync(join(tmpdir(), "pf-agy-consent-64-"));
+    fixtureDirs.push(consentRoot);
+    const configDir = join(consentRoot, "consent-cfg");
     mkdirSync(configDir, { mode: 0o700 });
     const consentFile = join(configDir, "consents.json");
     writeFileSync(
@@ -16487,7 +16490,9 @@ describe("Antigravity transcript adapter hardening", () => {
       "utf8",
     );
 
-    const consentConfigDir = join(fixture, "consent-config");
+    const consentRoot = mkdtempSync(join(tmpdir(), "pf-agy-consent-"));
+    fixtureDirs.push(consentRoot);
+    const consentConfigDir = join(consentRoot, "consent-config");
     const consentStore = new DirectoryConsentStore({ configDir: consentConfigDir });
     consentStore.grant("antigravity", brainDir);
 
@@ -20843,6 +20848,119 @@ describe("Antigravity transcript adapter hardening", () => {
       if (res.status === "emitted" && res.event.kind === "subagent_summary") {
         expect(res.event.payload.summary).toBe(expectedSummary);
         expect(res.event.payload.transcript).toBeUndefined();
+        expect(JSON.stringify(res.event)).not.toContain("amber valley");
+        expect(JSON.stringify(res.event)).not.toContain("creek token");
+        expect(JSON.stringify(res.event)).not.toContain("private follow-up");
+      }
+    }
+  });
+
+  test("Astra PR25 High Finding: standalone CR (\\r) and Unicode line separators (\\u2028, \\u2029) preserve first-line boundary during multiline subagent summary redaction", () => {
+    const separators = [
+      { label: "cr", sep: "\r" },
+      { label: "ls", sep: "\u2028" },
+      { label: "ps", sep: "\u2029" },
+    ] as const;
+
+    for (const { label, sep } of separators) {
+      const multilineSecret = `amber valley${sep}creek token`;
+      const rawText = `Step: amber valley${sep}creek token private follow-up`;
+
+      // 1. End-to-end via T3IngestState -> SharedStreamSession (includeSubagentLogs: false).
+      const thread = { threadId: `thr-unicode-eol-${label}` };
+      const ingest = new T3IngestState();
+      const page = ingest.ingestPage(
+        {
+          thread,
+          hasMore: false,
+          nextPosition: 1,
+          items: [
+            threadItem(1, {
+              itemId: `sub-eol-${label}`,
+              type: "subagent",
+              subagentId: `node:eol-${label}`,
+              runId: `run:eol-${label}`,
+              title: `Worker ${label}`,
+              status: "completed",
+              text: rawText,
+              textTruncated: false,
+              nextTextOffset: null,
+              updatedAt: "2026-12-08T01:25:00.000Z",
+            }),
+          ],
+        },
+        { threadId: thread.threadId },
+      );
+      expect(page.updates).toHaveLength(1);
+      const parsed = page.updates[0]!;
+      expect(parsed.kind).toBe("subagent_event");
+      if (parsed.kind === "subagent_event") {
+        expect(parsed.summary).toBe("Step: amber valley");
+        expect(parsed.rawTranscript).toBe(rawText);
+      }
+
+      const session = new SharedStreamSession({
+        title: `Subagent ${label} Boundary Test`,
+        publisher: { kind: "custom", sessionId: `sub-eol-${label}` },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: {
+          level: "activity_plus_chat",
+          includeSubagentLogs: false,
+          includeRawStdout: false,
+          includeRawFileContent: false,
+          redactPii: true,
+        },
+        admissionMode: "auto",
+        envLiterals: [multilineSecret],
+      });
+      session.ingest(parsed);
+
+      const projected = session.getHostPreviewEvents();
+      const subagentStatus = session.getHostPreviewStatus().subagents;
+      const serialized = JSON.stringify({ events: projected, subagents: subagentStatus });
+
+      expect(serialized).not.toContain("amber valley");
+      expect(serialized).not.toContain("creek token");
+      expect(serialized).not.toContain("private follow-up");
+
+      const ev = projected.find((e) => e.id === `sub-eol-${label}`);
+      expect(ev?.kind).toBe("subagent_summary");
+      if (ev?.kind === "subagent_summary") {
+        expect(ev.payload.logsHidden).toBe(true);
+        expect(ev.payload.transcript).toBeUndefined();
+        expect(ev.payload.summary).toBe("Step: [REDACTED:ENV]");
+        expect(ev.redactions.categories).toContain("env_literal");
+      }
+
+      // 2. Direct RedactionPipeline.project check under includeSubagentLogs: false.
+      const pipeline = new RedactionPipeline({ envLiterals: [multilineSecret] });
+      const res = pipeline.project(
+        {
+          id: `direct-eol-${label}`,
+          ts: "2026-12-08T01:25:00.000Z",
+          kind: "subagent_event",
+          parentEventId: "parent-1",
+          childId: `child-${label}`,
+          title: `Direct Worker ${label}`,
+          status: "done",
+          summary: "Step: amber valley",
+          rawTranscript: rawText,
+        },
+        1,
+        {
+          level: "activity_plus_chat",
+          includeSubagentLogs: false,
+          includeRawStdout: false,
+          includeRawFileContent: false,
+          redactPii: true,
+          attachmentPolicy: "metadata_only",
+        },
+      );
+      expect(res.status).toBe("emitted");
+      if (res.status === "emitted" && res.event.kind === "subagent_summary") {
+        expect(res.event.payload.logsHidden).toBe(true);
+        expect(res.event.payload.transcript).toBeUndefined();
+        expect(res.event.payload.summary).toBe("Step: [REDACTED:ENV]");
         expect(JSON.stringify(res.event)).not.toContain("amber valley");
         expect(JSON.stringify(res.event)).not.toContain("creek token");
         expect(JSON.stringify(res.event)).not.toContain("private follow-up");

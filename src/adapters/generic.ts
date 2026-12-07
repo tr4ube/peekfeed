@@ -2,21 +2,32 @@ import { lstatSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
+  canonicalizeWorkspaceRoot,
+  checkRecordBatchContainment,
+  WorkspaceDriftError,
+} from "./drift-guard.ts";
+import {
   statDevBigInt,
   statInoBigInt,
   statSizeNumber,
   toFsIdentityValue,
 } from "./fs-identity.ts";
-import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import {
+  computeByteFingerprint,
   computeHistoryObservedFingerprint,
+  DEFAULT_MAX_HISTORY_BYTES,
+  DEFAULT_MAX_HISTORY_EVENTS,
+  DEFAULT_MAX_HISTORY_LINES,
+  HistoryLimitError,
   JsonlFileTailer,
   normalizeFsPin,
   readPinnedFile,
   SourceLostError,
+  streamPinnedJsonlPrefixForHandoff,
   type ObservedByteFingerprint,
   type PinnedFsOps,
 } from "./jsonl-tailer.ts";
+import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 const VALID_KINDS = new Set([
   "goal_update",
@@ -50,6 +61,7 @@ interface GenericHistoryHandoff {
   sourceLocation: string;
   offset: number;
   observedByteLength: number;
+  prefixSha256?: string;
   observedFingerprint?: ObservedByteFingerprint;
   checkpointInvalidated?: boolean;
   dev: bigint;
@@ -63,6 +75,9 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
+  private readonly maxHistoryBytes: number;
+  private readonly maxHistoryLines: number;
+  private readonly maxHistoryEvents: number;
   private readonly beforeTailerStart?: () => void;
   private readonly fsOps?: PinnedFsOps;
   private readonly historyPins = new WeakMap<
@@ -77,14 +92,22 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   >();
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, GenericHistoryHandoff>();
 
-  constructor(options: {
-    filePath?: string;
-    pollIntervalMs?: number;
-    beforeTailerStart?: () => void;
-    fsOps?: PinnedFsOps;
-  } = {}) {
+  constructor(
+    options: {
+      filePath?: string;
+      pollIntervalMs?: number;
+      maxHistoryBytes?: number;
+      maxHistoryLines?: number;
+      maxHistoryEvents?: number;
+      beforeTailerStart?: () => void;
+      fsOps?: PinnedFsOps;
+    } = {},
+  ) {
     this.filePath = options.filePath;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+    this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
+    this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
     this.beforeTailerStart = options.beforeTailerStart;
     this.fsOps = options.fsOps;
   }
@@ -124,75 +147,179 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const { raw, stat } = readPinnedFile(session.sourceLocation, {
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
-      fsOps: this.fsOps,
-    });
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
     const events: RawAgentEvent[] = [];
     let seq = 0;
 
-    let cursor = 0;
-    let nlIdx = raw.indexOf(0x0a, cursor);
-    while (nlIdx !== -1) {
-      let lineEnd = nlIdx;
-      if (lineEnd > cursor && raw[lineEnd - 1] === 0x0d) {
-        lineEnd -= 1;
+    if (this.fsOps) {
+      const { raw, stat } = readPinnedFile(session.sourceLocation, {
+        pinnedDev: session.pinnedDev,
+        pinnedIno: session.pinnedIno,
+        fsOps: this.fsOps,
+      });
+      if (raw.length > this.maxHistoryBytes) {
+        throw new HistoryLimitError(
+          `Transcript history exceeds maximum size of ${this.maxHistoryBytes} bytes; share with --from-now instead`,
+        );
       }
-      const trimmed = raw.subarray(cursor, lineEnd).toString("utf8").trim();
-      if (trimmed) {
-        seq += 1;
-        const ev = parseGenericEventLine(trimmed, seq);
-        if (ev) {
-          events.push(ev);
+      let linesSeen = 0;
+      let cursor = 0;
+      let nlIdx = raw.indexOf(0x0a, cursor);
+      while (nlIdx !== -1) {
+        linesSeen += 1;
+        if (linesSeen > this.maxHistoryLines) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum line count of ${this.maxHistoryLines}; share with --from-now instead`,
+          );
         }
-      }
-      cursor = nlIdx + 1;
-      nlIdx = raw.indexOf(0x0a, cursor);
-    }
-
-    let handoffOffset = raw.length;
-    if (cursor < raw.length) {
-      const trimmed = raw.subarray(cursor).toString("utf8").trim();
-      if (trimmed) {
-        let isValidJson = false;
-        try {
-          JSON.parse(trimmed);
-          isValidJson = true;
-        } catch {
-          isValidJson = false;
+        let lineEnd = nlIdx;
+        if (lineEnd > cursor && raw[lineEnd - 1] === 0x0d) {
+          lineEnd -= 1;
         }
-        if (isValidJson) {
+        const trimmed = raw.subarray(cursor, lineEnd).toString("utf8").trim();
+        if (trimmed) {
           seq += 1;
           const ev = parseGenericEventLine(trimmed, seq);
           if (ev) {
+            if (canonicalWorkspaceRoot !== undefined) {
+              const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+              if (!check.allowed) {
+                throw new WorkspaceDriftError(check.offendingPath);
+              }
+            }
+            if (events.length + 1 > this.maxHistoryEvents) {
+              throw new HistoryLimitError(
+                `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+              );
+            }
             events.push(ev);
           }
-        } else {
-          // Leave offset at the start of an incomplete trailing line so watch() parses it once finished.
-          handoffOffset = cursor;
+        }
+        cursor = nlIdx + 1;
+        nlIdx = raw.indexOf(0x0a, cursor);
+      }
+
+      let handoffOffset = raw.length;
+      if (cursor < raw.length) {
+        linesSeen += 1;
+        if (linesSeen > this.maxHistoryLines) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum line count of ${this.maxHistoryLines}; share with --from-now instead`,
+          );
+        }
+        const trimmed = raw.subarray(cursor).toString("utf8").trim();
+        if (trimmed) {
+          let isValidJson = false;
+          try {
+            JSON.parse(trimmed);
+            isValidJson = true;
+          } catch {
+            isValidJson = false;
+          }
+          if (isValidJson) {
+            seq += 1;
+            const ev = parseGenericEventLine(trimmed, seq);
+            if (ev) {
+              if (canonicalWorkspaceRoot !== undefined) {
+                const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+                if (!check.allowed) {
+                  throw new WorkspaceDriftError(check.offendingPath);
+                }
+              }
+              if (events.length + 1 > this.maxHistoryEvents) {
+                throw new HistoryLimitError(
+                  `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+                );
+              }
+              events.push(ev);
+            }
+          } else {
+            handoffOffset = cursor;
+          }
         }
       }
+
+      const observedByteLength = Math.max(statSizeNumber(stat), raw.length);
+      const observedFingerprint = computeHistoryObservedFingerprint(raw, handoffOffset);
+      const prefixSha256 =
+        handoffOffset > 0 ? computeByteFingerprint(raw, 0, handoffOffset)?.sha256 : undefined;
+      const statDev = statDevBigInt(stat);
+      const statIno = statInoBigInt(stat);
+      this.historyPins.set(session, {
+        path: session.sourceLocation,
+        dev: statDev,
+        ino: statIno,
+        observedByteLength,
+        observedFingerprint,
+      });
+      this.historyHandoffs.set(session, {
+        sourceLocation: session.sourceLocation,
+        offset: handoffOffset,
+        observedByteLength,
+        prefixSha256,
+        observedFingerprint,
+        dev: statDev,
+        ino: statIno,
+        seq,
+      });
+      return events;
     }
 
-    const observedByteLength = Math.max(statSizeNumber(stat), raw.length);
-    const observedFingerprint = computeHistoryObservedFingerprint(raw, handoffOffset);
-    const statDev = statDevBigInt(stat);
-    const statIno = statInoBigInt(stat);
+    const { handoffOffset, prefixSha256, fullFileSha256, fileSize, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+      session.sourceLocation,
+      {
+        pinnedDev: session.pinnedDev,
+        pinnedIno: session.pinnedIno,
+        maxFileBytes: this.maxHistoryBytes,
+        maxLines: this.maxHistoryLines,
+      },
+      (trimmed) => {
+        seq += 1;
+        const ev = parseGenericEventLine(trimmed, seq);
+        if (ev) {
+          if (canonicalWorkspaceRoot !== undefined) {
+            const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+            if (!check.allowed) {
+              throw new WorkspaceDriftError(check.offendingPath);
+            }
+          }
+          if (events.length + 1 > this.maxHistoryEvents) {
+            throw new HistoryLimitError(
+              `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+            );
+          }
+          events.push(ev);
+        }
+      },
+    );
+    const observedFingerprint =
+      fileSize > 0
+        ? { offset: 0, length: fileSize, sha256: fullFileSha256 }
+        : undefined;
     this.historyPins.set(session, {
       path: session.sourceLocation,
-      dev: statDev,
-      ino: statIno,
-      observedByteLength,
+      dev,
+      ino,
+      observedByteLength: fileSize,
       observedFingerprint,
     });
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
-      observedByteLength,
+      observedByteLength: fileSize,
+      prefixSha256,
       observedFingerprint,
-      dev: statDev,
-      ino: statIno,
+      dev,
+      ino,
       seq,
     });
     return events;
@@ -203,6 +330,17 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
+
     const requestedPinnedDev = normalizeFsPin(session.pinnedDev, "Source file device pin");
     const requestedPinnedIno = normalizeFsPin(session.pinnedIno, "Source file inode pin");
     const pendingHandoff = this.historyHandoffs.get(session);
@@ -245,7 +383,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       currentIno !== undefined &&
       currentDev === samePathAndOffsetHandoff.dev &&
       currentIno === samePathAndOffsetHandoff.ino;
-    let handoff = handoffMatches ? samePathAndOffsetHandoff : undefined;
+    const handoff = handoffMatches ? samePathAndOffsetHandoff : undefined;
     if (samePathAndOffsetHandoff !== undefined && !handoffMatches) {
       const devChanged = currentDev !== samePathAndOffsetHandoff.dev;
       const inoChanged = currentIno !== samePathAndOffsetHandoff.ino;
@@ -299,6 +437,14 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     const effectivePinnedIno = handoff !== undefined ? handoff.ino : pinnedIno;
     const effectiveStrictPin =
       strictPin || effectivePinnedDev !== undefined || effectivePinnedIno !== undefined;
+    const expectedPrefixSha256 =
+      handoff?.prefixSha256 !== undefined
+        ? handoff.prefixSha256
+        : observedFingerprint &&
+            observedFingerprint.offset === 0 &&
+            observedFingerprint.length === (handoff !== undefined ? handoff.offset : session.startOffset)
+          ? observedFingerprint.sha256
+          : undefined;
 
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
@@ -306,6 +452,10 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       pinnedDev: effectivePinnedDev,
       pinnedIno: effectivePinnedIno,
       startOffset: handoff !== undefined ? handoff.offset : session.startOffset,
+      expectedPrefixSha256,
+      verifyPrefixContinuity: true,
+      continuityMode: expectedPrefixSha256 !== undefined ? "full" : "anchor",
+      ...(expectedPrefixSha256 === undefined ? { anchorVerifyBytes: 0 } : {}),
       observedByteLength,
       observedFingerprint,
       fsOps: this.fsOps,
@@ -324,6 +474,20 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     let stopped = false;
     let startupError: Error | undefined;
     const initialEvents: RawAgentEvent[] = handoff?.pendingEvents ? [...handoff.pendingEvents] : [];
+    const fail = (err: Error) => {
+      if (stopped) return;
+      if (starting && (effectiveStrictPin || err instanceof SourceLostError || err instanceof WorkspaceDriftError)) {
+        stopped = true;
+        tailer.stop();
+        startupError ??= err;
+        return;
+      }
+      if (err instanceof WorkspaceDriftError) {
+        stopped = true;
+        tailer.stop();
+      }
+      onError?.(err);
+    };
     let stop: () => void;
     try {
       stop = tailer.start(
@@ -332,6 +496,13 @@ export class GenericJsonlAdapter implements PublisherAdapter {
           seq += 1;
           const ev = parseGenericEventLine(line, seq);
           if (ev) {
+            if (canonicalWorkspaceRoot !== undefined) {
+              const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+              if (!check.allowed) {
+                fail(new WorkspaceDriftError(check.offendingPath));
+                return;
+              }
+            }
             if (starting) {
               initialEvents.push(ev);
             } else {
@@ -339,16 +510,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
             }
           }
         },
-        (err) => {
-          if (stopped) return;
-          if (starting && (effectiveStrictPin || err instanceof SourceLostError)) {
-            stopped = true;
-            tailer.stop();
-            startupError = err;
-            return;
-          }
-          onError?.(err);
-        },
+        fail,
       );
     } catch (err) {
       stopped = true;
@@ -409,8 +571,17 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         }
         throw startupError ?? new SourceLostError("Generic transcript stopped during startup delivery");
       }
+      const ev = initialEvents[i]!;
+      if (canonicalWorkspaceRoot !== undefined) {
+        const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+        if (!check.allowed) {
+          stopped = true;
+          stop();
+          throw new WorkspaceDriftError(check.offendingPath);
+        }
+      }
       try {
-        onEvent(initialEvents[i]!);
+        onEvent(ev);
       } catch (error) {
         stopped = true;
         try {
@@ -425,7 +596,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     starting = false;
     // Only consume the one-shot offset/sequence handoff AFTER the pinned tailer has opened,
     // validated the file identity, and delivered all buffered startup events.
-    if (pendingHandoff !== undefined) {
+    if (pendingHandoff !== undefined && this.historyHandoffs.get(session) === pendingHandoff) {
       this.historyHandoffs.delete(session);
     }
     if (needsHistoryPinUpdate) {

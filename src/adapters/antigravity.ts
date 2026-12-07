@@ -11,8 +11,15 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
+import type { EventContext, RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
+import {
+  canonicalizeWorkspaceRoot,
+  checkRecordBatchContainment,
+  OVERFLOW_OFFENDING_PATH,
+  verifyPathsWorkspaceContainment,
+  WorkspaceDriftError,
+} from "./drift-guard.ts";
 import {
   statDevBigInt,
   statInoBigInt,
@@ -23,13 +30,20 @@ import {
   type FsIdentityValue,
 } from "./fs-identity.ts";
 import {
+  computeByteFingerprint,
   computeHistoryObservedFingerprint,
+  DEFAULT_MAX_HISTORY_BYTES,
+  DEFAULT_MAX_HISTORY_EVENTS,
+  DEFAULT_MAX_HISTORY_LINES,
+  HistoryLimitError,
   JsonlFileTailer,
   normalizeFsPin,
   SourceLostError,
+  streamPinnedJsonlPrefixForHandoff,
   type ObservedByteFingerprint,
   type PinnedFsOps,
 } from "./jsonl-tailer.ts";
+import { statMtimeMs } from "./stat-id.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface AntigravityFsOps extends PinnedFsOps {
@@ -49,6 +63,9 @@ export interface AntigravityAdapterOptions {
   /** Pinned inode ID of `brainDir` captured at discovery/selection time. */
   pinnedBrainDirIno?: FsIdentityValue;
   pollIntervalMs?: number;
+  maxHistoryBytes?: number;
+  maxHistoryLines?: number;
+  maxHistoryEvents?: number;
   /**
    * Test seam: invoked after pre-watch identity checks pass and right before `new JsonlFileTailer`
    * runs its initial pinned open, so tests can deterministically simulate a file swap in that window.
@@ -156,6 +173,162 @@ function childIdForTask(taskId: string): string {
   return `agy-task-${createHash("sha256").update(taskId).digest("hex").slice(0, 32)}`;
 }
 
+export interface AntigravityToolCallPathEvidence {
+  /** All extracted and cwd-composed paths for live containment checking. */
+  allPaths: string[];
+  /** Absolute paths, including relative `Path` composed against absolute `Cwd`/`cwd`. */
+  absolutePaths: string[];
+  /** True when a relative `Cwd`/`cwd` or a relative `Path` lacking any absolute `Cwd`/`cwd` was present. */
+  hasUnanchoredRelative: boolean;
+}
+
+export function extractAntigravityToolCallPathEvidence(
+  args: Record<string, unknown> | undefined,
+): AntigravityToolCallPathEvidence {
+  if (!args) {
+    return { allPaths: [], absolutePaths: [], hasUnanchoredRelative: false };
+  }
+  const cwdPrimary = nonEmptyString(args.Cwd);
+  const cwdAlt = nonEmptyString(args.cwd);
+  const filePath = nonEmptyString(args.Path);
+  const cwds = [cwdPrimary, cwdAlt].filter((base): base is string => base !== undefined);
+  const allPaths: string[] = [];
+  const absolutePaths: string[] = [];
+  const addAll = (candidate: string | undefined) => {
+    if (candidate !== undefined && !allPaths.includes(candidate)) {
+      allPaths.push(candidate);
+    }
+  };
+  const addAbs = (candidate: string | undefined) => {
+    if (candidate !== undefined && isAbsolute(candidate) && !absolutePaths.includes(candidate)) {
+      absolutePaths.push(candidate);
+    }
+  };
+  addAll(cwdPrimary);
+  addAll(cwdAlt);
+  addAbs(cwdPrimary);
+  addAbs(cwdAlt);
+
+  let hasUnanchoredRelative =
+    (cwdPrimary !== undefined && !isAbsolute(cwdPrimary)) ||
+    (cwdAlt !== undefined && !isAbsolute(cwdAlt));
+
+  if (filePath !== undefined) {
+    if (isAbsolute(filePath)) {
+      addAll(filePath);
+      addAbs(filePath);
+    } else if (cwds.length > 0) {
+      let anchoredToAbsoluteBase = false;
+      for (const base of cwds) {
+        const composed = `${base}${base.endsWith(sep) || base.endsWith("/") ? "" : sep}${filePath}`;
+        addAll(composed);
+        if (isAbsolute(base)) {
+          addAbs(composed);
+          anchoredToAbsoluteBase = true;
+        }
+      }
+      if (!anchoredToAbsoluteBase) {
+        hasUnanchoredRelative = true;
+      }
+    } else {
+      // No Cwd/cwd present: keep bare relative Path for workspace-root containment check,
+      // and mark unanchored so discovery fails closed.
+      addAll(filePath);
+      hasUnanchoredRelative = true;
+    }
+  }
+  return { allPaths, absolutePaths, hasUnanchoredRelative };
+}
+
+function extractToolCallPaths(args: Record<string, unknown> | undefined): string[] {
+  return extractAntigravityToolCallPathEvidence(args).allPaths;
+}
+
+/** Maximum distinct path strings retained from a single Antigravity record before failing closed. */
+export const MAX_ANTIGRAVITY_DISTINCT_PATHS_PER_RECORD = 64;
+/** Maximum total path references retained across all emitted events of a single Antigravity record. */
+export const MAX_ANTIGRAVITY_PATH_REFS_PER_RECORD = 512;
+
+export interface AntigravityRawLinePathEvidence {
+  paths: string[];
+  overflowed: boolean;
+}
+
+function extractAntigravityRecordPathEvidence(
+  record: Record<string, unknown>,
+  maxDistinctPaths = MAX_ANTIGRAVITY_DISTINCT_PATHS_PER_RECORD,
+): AntigravityRawLinePathEvidence {
+  if (record.type !== "PLANNER_RESPONSE" || !Array.isArray(record.tool_calls)) {
+    return { paths: [], overflowed: false };
+  }
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const call of record.tool_calls) {
+    const args = asRecord(asRecord(call)?.args);
+    for (const path of extractToolCallPaths(args)) {
+      if (!seen.has(path)) {
+        if (paths.length >= maxDistinctPaths) {
+          return { paths, overflowed: true };
+        }
+        seen.add(path);
+        paths.push(path);
+      }
+    }
+  }
+  return { paths, overflowed: false };
+}
+
+export function extractAntigravityRawLinePathEvidence(
+  rawLine: string,
+  maxDistinctPaths = MAX_ANTIGRAVITY_DISTINCT_PATHS_PER_RECORD,
+): AntigravityRawLinePathEvidence {
+  let record: Record<string, unknown> | undefined;
+  try {
+    record = asRecord(JSON.parse(rawLine));
+  } catch {
+    return { paths: [], overflowed: false };
+  }
+  return record
+    ? extractAntigravityRecordPathEvidence(record, maxDistinctPaths)
+    : { paths: [], overflowed: false };
+}
+
+export function extractAntigravityRawLinePaths(rawLine: string): string[] {
+  return extractAntigravityRawLinePathEvidence(rawLine).paths;
+}
+
+function mergeExtraPaths(
+  context: EventContext | undefined,
+  extra: readonly string[],
+): EventContext | undefined {
+  if (extra.length === 0) return context;
+  const merged: string[] = context?.extraPaths ? [...context.extraPaths] : [];
+  const seen = new Set<string>(merged);
+  if (context?.repoPath !== undefined) seen.add(context.repoPath);
+  for (const path of extra) {
+    if (!seen.has(path)) {
+      seen.add(path);
+      merged.push(path);
+    }
+  }
+  if (merged.length === 0) return context;
+  return {
+    ...(context ?? {}),
+    extraPaths: merged,
+  };
+}
+
+function collectEventPathRefs(event: RawAgentEvent): string[] {
+  const refs: string[] = [];
+  if (event.context?.repoPath !== undefined) refs.push(event.context.repoPath);
+  if (event.context?.sourcePath !== undefined) refs.push(event.context.sourcePath);
+  if (event.context?.extraPaths) refs.push(...event.context.extraPaths);
+  if ((event.kind === "tool_call" || event.kind === "file_change") && event.filePath !== undefined) {
+    refs.push(event.filePath);
+  }
+  return refs;
+}
+
 function parseToolCall(
   call: unknown,
   id: string,
@@ -167,35 +340,52 @@ function parseToolCall(
   if (!name) return undefined;
   const args = asRecord(tool?.args);
   const filePath = nonEmptyString(args?.Path);
-  const cwd = nonEmptyString(args?.Cwd ?? args?.cwd);
+  const cwdPrimary = nonEmptyString(args?.Cwd);
+  const cwdAlt = nonEmptyString(args?.cwd);
+  const cwd = cwdPrimary ?? cwdAlt;
+  const allCallPaths = extractToolCallPaths(args);
   const summary = scrubText(unwrapArgString(args?.toolSummary));
-  const context = cwd ? { repoPath: cwd } : undefined;
+  const buildContext = (emittedFilePath?: string): EventContext | undefined => {
+    const extraPaths = allCallPaths.filter(
+      (path) => path !== cwd && path !== emittedFilePath,
+    );
+    if (!cwd && extraPaths.length === 0) return undefined;
+    return {
+      ...(cwd ? { repoPath: cwd } : {}),
+      ...(extraPaths.length > 0 ? { extraPaths } : {}),
+    };
+  };
 
   switch (name) {
     case "edit_file":
-    case "write_file":
+    case "write_file": {
       if (!filePath) return undefined;
+      const context = buildContext(filePath);
       return {
         id, ts, kind: "file_change", filePath,
         ...(context ? { context } : {}),
         changeType: name === "write_file" ? "create" : "modify",
         diffSummary: name,
       };
+    }
     case "run_command": {
       const command = nonEmptyString(args?.CommandLine);
       const shortCommand = scrubText(command).slice(0, 80);
+      const context = buildContext(undefined);
       return {
         id, ts, kind: "tool_call", toolName: name, command,
         ...(context ? { context } : {}),
         summary: summary || shortCommand || "run_command call",
       };
     }
-    case "read_file":
+    case "read_file": {
+      const context = buildContext(filePath);
       return {
         id, ts, kind: "tool_call", toolName: name, filePath,
         ...(context ? { context } : {}),
         summary: filePath ? `Read ${filePath}` : "read_file call",
       };
+    }
     case "update_steps": {
       let rawSteps: unknown = args?.steps;
       if (typeof rawSteps === "string") {
@@ -203,6 +393,7 @@ function parseToolCall(
       }
       if (!Array.isArray(rawSteps)) break;
       const steps = rawSteps.map(asRecord);
+      const context = buildContext(undefined);
       const goal = scrubText(steps.find((step) => step?.status === "in_progress")?.title);
       if (goal) return { id, ts, kind: "goal_update", goal, ...(context ? { context } : {}) };
       const done = steps.filter((step) => step?.status === "done" || step?.status === "completed").length;
@@ -212,6 +403,7 @@ function parseToolCall(
     case "invoke_subagent": {
       const role = scrubText(unwrapArgString(args?.Role));
       const taskId = nonEmptyString(args?.taskId);
+      const context = buildContext(undefined);
       return {
         id, ts, kind: "subagent_event", parentEventId,
         childId: taskId ? childIdForTask(taskId) : id,
@@ -222,23 +414,55 @@ function parseToolCall(
       };
     }
   }
+  const context = buildContext(filePath);
   return { id, ts, kind: "tool_call", toolName: name, summary: summary || `${name} call`, filePath, ...(context ? { context } : {}) };
 }
 
 export class AntigravitySessionParser {
   private readonly unindexedPrefix: string;
   private unindexedSequence: number;
+  private _lastRecordOverflowed = false;
+  private _overflowCount = 0;
 
-  constructor(unindexedPrefix = `agy-unindexed-${randomUUID()}`, unindexedSequence = 0) {
+  constructor(
+    unindexedPrefix = `agy-unindexed-${randomUUID()}`,
+    unindexedSequence = 0,
+    lastRecordOverflowed = false,
+    overflowCount = 0,
+  ) {
     this.unindexedPrefix = unindexedPrefix;
     this.unindexedSequence = unindexedSequence;
+    this._lastRecordOverflowed = lastRecordOverflowed;
+    this._overflowCount = overflowCount;
   }
 
   clone(): AntigravitySessionParser {
-    return new AntigravitySessionParser(this.unindexedPrefix, this.unindexedSequence);
+    return new AntigravitySessionParser(
+      this.unindexedPrefix,
+      this.unindexedSequence,
+      this._lastRecordOverflowed,
+      this._overflowCount,
+    );
+  }
+
+  /** True when the most recent `parseLine()` call failed closed due to path evidence overflow. */
+  get lastRecordOverflowed(): boolean {
+    return this._lastRecordOverflowed;
+  }
+
+  /** Total number of records that failed closed due to path evidence overflow on this parser. */
+  get overflowCount(): number {
+    return this._overflowCount;
+  }
+
+  private recordOverflow(): RawAgentEvent[] {
+    this._lastRecordOverflowed = true;
+    this._overflowCount += 1;
+    return [];
   }
 
   parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+    this._lastRecordOverflowed = false;
     let record: Record<string, unknown> | undefined;
     try {
       record = asRecord(JSON.parse(rawLine));
@@ -276,12 +500,66 @@ export class AntigravitySessionParser {
     const text = scrubText(record.content);
     const messageId = `${baseId}-assistant`;
     if (text) events.push({ id: messageId, ts, kind: "message", role: "assistant", text });
+
+    const distinctPaths = new Set<string>();
+    const droppedPaths: string[] = [];
+    const seenDropped = new Set<string>();
+    let ownPathRefs = 0;
+
+    const trackDistinctPath = (path: string): boolean => {
+      if (distinctPaths.has(path)) return true;
+      if (distinctPaths.size >= MAX_ANTIGRAVITY_DISTINCT_PATHS_PER_RECORD) {
+        return false;
+      }
+      distinctPaths.add(path);
+      return true;
+    };
+
     if (Array.isArray(record.tool_calls)) {
-      record.tool_calls.forEach((call, i) => {
+      for (let i = 0; i < record.tool_calls.length; i += 1) {
+        const call = record.tool_calls[i];
         const id = `${baseId}-${i}`;
         const event = parseToolCall(call, id, ts, text ? messageId : id);
-        if (event) events.push(event);
-      });
+        if (event) {
+          const eventRefs = collectEventPathRefs(event);
+          for (const path of eventRefs) {
+            if (!trackDistinctPath(path)) {
+              return this.recordOverflow();
+            }
+          }
+          ownPathRefs += eventRefs.length;
+          events.push(event);
+        } else {
+          const args = asRecord(asRecord(call)?.args);
+          for (const path of extractToolCallPaths(args)) {
+            if (!trackDistinctPath(path)) {
+              return this.recordOverflow();
+            }
+            if (!seenDropped.has(path)) {
+              seenDropped.add(path);
+              droppedPaths.push(path);
+            }
+          }
+        }
+        if (
+          ownPathRefs + events.length * droppedPaths.length >
+          MAX_ANTIGRAVITY_PATH_REFS_PER_RECORD
+        ) {
+          return this.recordOverflow();
+        }
+      }
+    }
+    if (droppedPaths.length > 0 && events.length > 0) {
+      if (
+        ownPathRefs + events.length * droppedPaths.length >
+        MAX_ANTIGRAVITY_PATH_REFS_PER_RECORD
+      ) {
+        return this.recordOverflow();
+      }
+      for (const event of events) {
+        const merged = mergeExtraPaths(event.context, droppedPaths);
+        if (merged) event.context = merged;
+      }
     }
     return events;
   }
@@ -330,6 +608,7 @@ interface AntigravityHistoryHandoff {
   ino: bigint;
   offset: number;
   observedByteLength: number;
+  prefixSha256?: string;
   observedFingerprint?: ObservedByteFingerprint;
   checkpointInvalidated?: boolean;
   parser: AntigravitySessionParser;
@@ -394,6 +673,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   private readonly pinnedBrainDirDev?: bigint;
   private readonly pinnedBrainDirIno?: bigint;
   private readonly pollIntervalMs: number;
+  private readonly maxHistoryBytes: number;
+  private readonly maxHistoryLines: number;
+  private readonly maxHistoryEvents: number;
   private readonly beforeTailerStart?: () => void;
   private readonly beforeTailerDrain?: () => void;
   private readonly fsOps?: AntigravityFsOps;
@@ -446,6 +728,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     this.pinnedBrainDirDev = pinnedBrainDirDev;
     this.pinnedBrainDirIno = pinnedBrainDirIno;
     this.pollIntervalMs = options.pollIntervalMs ?? 200;
+    this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+    this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
+    this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
     this.beforeTailerStart = options.beforeTailerStart;
     this.beforeTailerDrain = options.beforeTailerDrain;
   }
@@ -543,7 +828,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           const { path, stat } = checkedSource(filePath, root, this.fsOps);
           this.assertBrainRootUnchanged(brainRoot, "during discovery");
           sessions.push(
-            describeFile(path, undefined, statMtimeMsNumber(stat), {
+            describeFile(path, undefined, statMtimeMs(stat), {
               dev: statDevBigInt(stat),
               ino: statInoBigInt(stat),
             }),
@@ -559,132 +844,266 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
     const brainRoot = this.canonicalBrainDir();
-    const { path, stat } = checkedSource(session.sourceLocation, brainRoot?.path, this.fsOps);
+    const { path, stat, firstSize } = checkedSource(session.sourceLocation, brainRoot?.path, this.fsOps);
     assertPinnedIdentity(stat, session);
-    const fsOpen = this.fsOps?.openSync ?? openSync;
-    const fsFstat = this.fsOps?.fstatSync ?? fstatSync;
-    const fsReadFile = this.fsOps?.readFileSync ?? readFileSync;
-    const fsClose = this.fsOps?.closeSync ?? closeSync;
-    const fd = fsOpen(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    let raw: Buffer;
-    let fdStat: BigIntStats;
-    let observedByteLength: number;
-    try {
-      fdStat = fsFstat(fd, { bigint: true });
-      if (!sameFile(fdStat, stat)) throw new Error("Antigravity transcript changed before history read");
-      if (statNlinkBigInt(fdStat) === 0n) {
-        throw new SourceLostError("Antigravity transcript was unlinked before history read");
-      }
-      assertPinnedIdentity(fdStat, session);
-      this.assertBrainRootUnchanged(brainRoot, "before history read");
-      const prePathSize = statSizeNumber(stat);
-      const preFdSize = statSizeNumber(fdStat);
-      if (preFdSize < prePathSize) {
-        throw new SourceLostError("Antigravity transcript shrunk before history read");
-      }
-      let highObservedSize = Math.max(prePathSize, preFdSize);
-      raw = fsReadFile(fd);
-      if (raw.length < highObservedSize) {
-        throw new SourceLostError("Antigravity transcript shrunk during history read");
-      }
-      highObservedSize = Math.max(highObservedSize, raw.length);
-
-      const afterFdStat = fsFstat(fd, { bigint: true });
-      if (!sameFile(afterFdStat, fdStat) || statNlinkBigInt(afterFdStat) === 0n) {
-        throw new SourceLostError("Antigravity transcript changed or was unlinked during history read");
-      }
-      const afterFdSize = statSizeNumber(afterFdStat);
-      if (afterFdSize < highObservedSize) {
-        throw new SourceLostError("Antigravity transcript shrunk during history read");
-      }
-      highObservedSize = Math.max(highObservedSize, afterFdSize);
-      this.assertBrainRootUnchanged(brainRoot, "during history read");
-      let afterSource: { path: string; stat: BigIntStats; firstSize: number };
-      try {
-        afterSource = checkedSource(
-          session.sourceLocation,
-          brainRoot?.path,
-          this.fsOps,
-          highObservedSize,
-        );
-      } catch (err) {
-        if (err instanceof SourceLostError) throw err;
-        throw new SourceLostError(
-          err instanceof Error
-            ? `Antigravity transcript changed during history read: ${err.message}`
-            : "Antigravity transcript changed during history read",
-        );
-      }
-      if (afterSource.path !== path || !sameFile(afterSource.stat, fdStat)) {
-        throw new SourceLostError("Antigravity transcript changed during history read");
-      }
-      assertPinnedIdentity(afterSource.stat, session);
-      const afterPathSize = statSizeNumber(afterSource.stat);
-      if (afterSource.firstSize < highObservedSize || afterPathSize < highObservedSize) {
-        throw new SourceLostError("Antigravity transcript shrunk after history read");
-      }
-      observedByteLength = Math.max(highObservedSize, afterSource.firstSize, afterPathSize);
-      this.assertBrainRootUnchanged(brainRoot, "after history read");
-    } finally {
-      fsClose(fd);
-    }
-
     const parser = new AntigravitySessionParser();
     const events: RawAgentEvent[] = [];
-    let cursor = 0;
-    let nlIdx = raw.indexOf(0x0a, cursor);
-    while (nlIdx !== -1) {
-      let lineEnd = nlIdx;
-      if (lineEnd > cursor && raw[lineEnd - 1] === 0x0d) {
-        lineEnd -= 1;
-      }
-      const line = raw.subarray(cursor, lineEnd).toString("utf8").trim();
-      if (line) {
-        events.push(...parser.parseLine(line));
-      }
-      cursor = nlIdx + 1;
-      nlIdx = raw.indexOf(0x0a, cursor);
-    }
 
-    let handoffOffset = cursor;
-    if (cursor < raw.length) {
-      const trailing = raw.subarray(cursor).toString("utf8").trim();
-      if (trailing) {
-        let validJson = false;
+    const consumeLine = (trimmed: string) => {
+      if (canonicalWorkspaceRoot !== undefined) {
+        const rawEvidence = extractAntigravityRawLinePathEvidence(trimmed);
+        if (rawEvidence.overflowed) {
+          throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);
+        }
+        if (rawEvidence.paths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawEvidence.paths, canonicalWorkspaceRoot);
+          if (!rawCheck.allowed) {
+            throw new WorkspaceDriftError(rawCheck.offendingPath);
+          }
+        }
+      }
+      const recordEvents = parser.parseLine(trimmed);
+      if (parser.lastRecordOverflowed) {
+        if (canonicalWorkspaceRoot !== undefined) {
+          throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);
+        }
+        return;
+      }
+      if (recordEvents.length === 0) return;
+      if (canonicalWorkspaceRoot !== undefined) {
+        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+        if (!check.allowed) {
+          throw new WorkspaceDriftError(check.offendingPath);
+        }
+      }
+      if (events.length + recordEvents.length > this.maxHistoryEvents) {
+        throw new HistoryLimitError(
+          `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+        );
+      }
+      events.push(...recordEvents);
+    };
+
+    if (this.fsOps) {
+      const fsOpen = this.fsOps?.openSync ?? openSync;
+      const fsFstat = this.fsOps?.fstatSync ?? fstatSync;
+      const fsReadFile = this.fsOps?.readFileSync ?? readFileSync;
+      const fsClose = this.fsOps?.closeSync ?? closeSync;
+      const fd = fsOpen(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+      let raw: Buffer;
+      let fdStat: BigIntStats;
+      let observedByteLength: number;
+      try {
+        fdStat = fsFstat(fd, { bigint: true });
+        if (!sameFile(fdStat, stat)) throw new Error("Antigravity transcript changed before history read");
+        if (statNlinkBigInt(fdStat) === 0n) {
+          throw new SourceLostError("Antigravity transcript was unlinked before history read");
+        }
+        assertPinnedIdentity(fdStat, session);
+        this.assertBrainRootUnchanged(brainRoot, "before history read");
+        const prePathSize = Math.max(firstSize, statSizeNumber(stat));
+        const preFdSize = statSizeNumber(fdStat);
+        if (preFdSize < prePathSize) {
+          throw new SourceLostError("Antigravity transcript shrunk before history read");
+        }
+        let highObservedSize = Math.max(prePathSize, preFdSize);
+        if (highObservedSize > this.maxHistoryBytes) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum size of ${this.maxHistoryBytes} bytes; share with --from-now instead`,
+          );
+        }
+        raw = fsReadFile(fd);
+        if (raw.length < highObservedSize) {
+          throw new SourceLostError("Antigravity transcript shrunk during history read");
+        }
+        highObservedSize = Math.max(highObservedSize, raw.length);
+        if (raw.length > this.maxHistoryBytes) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum size of ${this.maxHistoryBytes} bytes; share with --from-now instead`,
+          );
+        }
+
+        const afterFdStat = fsFstat(fd, { bigint: true });
+        if (!sameFile(afterFdStat, fdStat) || statNlinkBigInt(afterFdStat) === 0n) {
+          throw new SourceLostError("Antigravity transcript changed or was unlinked during history read");
+        }
+        const afterFdSize = statSizeNumber(afterFdStat);
+        if (afterFdSize < highObservedSize) {
+          throw new SourceLostError("Antigravity transcript shrunk during history read");
+        }
+        highObservedSize = Math.max(highObservedSize, afterFdSize);
+        this.assertBrainRootUnchanged(brainRoot, "during history read");
+        let afterSource: { path: string; stat: BigIntStats; firstSize: number };
         try {
-          JSON.parse(trailing);
-          validJson = true;
-        } catch {
-          validJson = false;
+          afterSource = checkedSource(
+            session.sourceLocation,
+            brainRoot?.path,
+            this.fsOps,
+            highObservedSize,
+          );
+        } catch (err) {
+          if (err instanceof SourceLostError) throw err;
+          throw new SourceLostError(
+            err instanceof Error
+              ? `Antigravity transcript changed during history read: ${err.message}`
+              : "Antigravity transcript changed during history read",
+          );
         }
-        if (validJson) {
-          events.push(...parser.parseLine(trailing));
-          handoffOffset = raw.length;
+        if (afterSource.path !== path || !sameFile(afterSource.stat, fdStat)) {
+          throw new SourceLostError("Antigravity transcript changed during history read");
+        }
+        assertPinnedIdentity(afterSource.stat, session);
+        const afterPathSize = statSizeNumber(afterSource.stat);
+        if (afterSource.firstSize < highObservedSize || afterPathSize < highObservedSize) {
+          throw new SourceLostError("Antigravity transcript shrunk after history read");
+        }
+        observedByteLength = Math.max(highObservedSize, afterSource.firstSize, afterPathSize);
+        this.assertBrainRootUnchanged(brainRoot, "after history read");
+      } finally {
+        fsClose(fd);
+      }
+
+      let linesSeen = 0;
+      let cursor = 0;
+      let nlIdx = raw.indexOf(0x0a, cursor);
+      while (nlIdx !== -1) {
+        linesSeen += 1;
+        if (linesSeen > this.maxHistoryLines) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum line count of ${this.maxHistoryLines}; share with --from-now instead`,
+          );
+        }
+        let lineEnd = nlIdx;
+        if (lineEnd > cursor && raw[lineEnd - 1] === 0x0d) {
+          lineEnd -= 1;
+        }
+        const line = raw.subarray(cursor, lineEnd).toString("utf8").trim();
+        if (line) {
+          consumeLine(line);
+        }
+        cursor = nlIdx + 1;
+        nlIdx = raw.indexOf(0x0a, cursor);
+      }
+
+      let handoffOffset = cursor;
+      if (cursor < raw.length) {
+        linesSeen += 1;
+        if (linesSeen > this.maxHistoryLines) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum line count of ${this.maxHistoryLines}; share with --from-now instead`,
+          );
+        }
+        const trailing = raw.subarray(cursor).toString("utf8").trim();
+        if (trailing) {
+          let validJson = false;
+          try {
+            JSON.parse(trailing);
+            validJson = true;
+          } catch {
+            validJson = false;
+          }
+          if (validJson) {
+            consumeLine(trailing);
+            handoffOffset = raw.length;
+          }
         }
       }
+
+      const observedFingerprint = computeHistoryObservedFingerprint(raw, handoffOffset);
+      const prefixSha256 =
+        handoffOffset > 0 ? computeByteFingerprint(raw, 0, handoffOffset)?.sha256 : undefined;
+      const fdDev = statDevBigInt(fdStat);
+      const fdIno = statInoBigInt(fdStat);
+      this.historyPins.set(session, {
+        path,
+        dev: fdDev,
+        ino: fdIno,
+        observedByteLength,
+        observedFingerprint,
+      });
+      this.historyHandoffs.set(session, {
+        path,
+        dev: fdDev,
+        ino: fdIno,
+        offset: handoffOffset,
+        observedByteLength,
+        prefixSha256,
+        observedFingerprint,
+        parser,
+      });
+      return events;
     }
 
-    const observedFingerprint = computeHistoryObservedFingerprint(raw, handoffOffset);
-    const fdDev = statDevBigInt(fdStat);
-    const fdIno = statInoBigInt(fdStat);
+    this.assertBrainRootUnchanged(brainRoot, "before history read");
+    const preObservedSize = Math.max(firstSize, statSizeNumber(stat));
+    const { handoffOffset, prefixSha256, fullFileSha256, fileSize, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+      path,
+      {
+        pinnedDev: session.pinnedDev ?? stat.dev,
+        pinnedIno: session.pinnedIno ?? stat.ino,
+        maxFileBytes: this.maxHistoryBytes,
+        maxLines: this.maxHistoryLines,
+      },
+      consumeLine,
+    );
+    if (fileSize < preObservedSize) {
+      throw new SourceLostError("Antigravity transcript shrunk during history read");
+    }
+    const highObservedSize = Math.max(preObservedSize, fileSize);
+    this.assertBrainRootUnchanged(brainRoot, "during history read");
+    let post: { path: string; stat: BigIntStats; firstSize: number };
+    try {
+      post = checkedSource(session.sourceLocation, brainRoot?.path, this.fsOps, highObservedSize);
+    } catch (err) {
+      if (err instanceof SourceLostError) throw err;
+      throw new SourceLostError(
+        err instanceof Error
+          ? `Antigravity transcript changed during history read: ${err.message}`
+          : "Antigravity transcript changed during history read",
+      );
+    }
+    if (post.path !== path || post.stat.dev !== dev || post.stat.ino !== ino) {
+      throw new SourceLostError("Antigravity transcript changed during history read");
+    }
+    assertPinnedIdentity(post.stat, session);
+    const postSize = statSizeNumber(post.stat);
+    if (post.firstSize < highObservedSize || postSize < highObservedSize) {
+      throw new SourceLostError("Antigravity transcript shrunk after history read");
+    }
+    const observedByteLength = Math.max(highObservedSize, post.firstSize, postSize);
+    this.assertBrainRootUnchanged(brainRoot, "after history read");
+    const observedFingerprint =
+      fileSize > 0
+        ? { offset: 0, length: fileSize, sha256: fullFileSha256 }
+        : undefined;
     this.historyPins.set(session, {
       path,
-      dev: fdDev,
-      ino: fdIno,
+      dev,
+      ino,
       observedByteLength,
       observedFingerprint,
     });
     this.historyHandoffs.set(session, {
       path,
-      dev: fdDev,
-      ino: fdIno,
+      dev,
+      ino,
       offset: handoffOffset,
       observedByteLength,
+      prefixSha256,
       observedFingerprint,
       parser,
     });
-
     return events;
   }
 
@@ -693,6 +1112,17 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
+
     const requestedPinnedDev = normalizeFsPin(
       session.pinnedDev,
       "Antigravity transcript device pin",
@@ -809,12 +1239,25 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       throw err;
     }
 
+    const expectedPrefixSha256 =
+      handoff?.prefixSha256 !== undefined
+        ? handoff.prefixSha256
+        : observedFingerprint &&
+            observedFingerprint.offset === 0 &&
+            observedFingerprint.length === startOffset
+          ? observedFingerprint.sha256
+          : undefined;
+
     const tailer = new JsonlFileTailer(path, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev,
       pinnedIno,
       startOffset,
+      expectedPrefixSha256,
+      verifyPrefixContinuity: true,
+      continuityMode: expectedPrefixSha256 !== undefined ? "full" : "anchor",
+      ...(expectedPrefixSha256 === undefined ? { anchorVerifyBytes: 0 } : {}),
       observedByteLength,
       observedFingerprint,
       fsOps: this.fsOps,
@@ -845,7 +1288,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       stopped = true;
       tailer.stop();
       if (starting) {
-        startupError = error;
+        startupError ??= error;
         return;
       }
       onError?.(error);
@@ -877,7 +1320,36 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           fail(error instanceof Error ? error : new Error(String(error)));
           return;
         }
-        for (const event of parser.parseLine(line)) {
+        if (canonicalWorkspaceRoot !== undefined) {
+          const rawEvidence = extractAntigravityRawLinePathEvidence(line);
+          if (rawEvidence.overflowed) {
+            fail(new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH));
+            return;
+          }
+          if (rawEvidence.paths.length > 0) {
+            const rawCheck = verifyPathsWorkspaceContainment(rawEvidence.paths, canonicalWorkspaceRoot);
+            if (!rawCheck.allowed) {
+              fail(new WorkspaceDriftError(rawCheck.offendingPath));
+              return;
+            }
+          }
+        }
+        const recordEvents = parser.parseLine(line);
+        if (parser.lastRecordOverflowed) {
+          if (canonicalWorkspaceRoot !== undefined) {
+            fail(new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH));
+          }
+          return;
+        }
+        if (recordEvents.length === 0) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            fail(new WorkspaceDriftError(check.offendingPath));
+            return;
+          }
+        }
+        for (const event of recordEvents) {
           if (stopped) break;
           if (starting) {
             initialEvents.push(event);
@@ -969,8 +1441,17 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         }
         throw startupError ?? new SourceLostError("Antigravity transcript stopped during startup delivery");
       }
+      const ev = initialEvents[i]!;
+      if (canonicalWorkspaceRoot !== undefined) {
+        const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+        if (!check.allowed) {
+          stopped = true;
+          stop();
+          throw new WorkspaceDriftError(check.offendingPath);
+        }
+      }
       try {
-        onEvent(initialEvents[i]!);
+        onEvent(ev);
       } catch (error) {
         stopped = true;
         try {
@@ -983,7 +1464,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     }
 
     starting = false;
-    if (candidate) {
+    if (candidate && this.historyHandoffs.get(session) === candidate) {
       this.historyHandoffs.delete(session);
     }
     if (needsHistoryPinUpdate) {

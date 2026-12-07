@@ -12264,6 +12264,7 @@ describe("Web UI Hardening regressions", () => {
                 snapshotId: "snap-ambig",
                 focus: "ambiguous",
                 ambiguous: true,
+                ambiguousPins: ["pin_1", "pin_2"],
                 sessions: [
                   { id: "s1", pin: "pin_1", agent: "claude", title: "S1", matchesWorkspace: true },
                   { id: "s2", pin: "pin_2", agent: "claude", title: "S2", matchesWorkspace: true },

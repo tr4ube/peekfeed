@@ -64,16 +64,21 @@ async function setup(
   } = {},
 ) {
   void sessPath;
+  const consentHomeDir = join(root, "home");
+  mkdirSync(consentHomeDir, { recursive: true });
   const consentConfigDir = join(root, "config", "peekfeed");
-  let consentStore: DirectoryConsentStore | undefined;
+  const consentStore = new DirectoryConsentStore({
+    configDir: consentConfigDir,
+    homeDir: consentHomeDir,
+  });
   if (options.antigravityBrainDir) {
-    consentStore = new DirectoryConsentStore({ configDir: consentConfigDir });
     consentStore.grant("antigravity", options.antigravityBrainDir);
   }
   launcher = new PeekfeedLauncherServer({
     workspaceDir,
     discoverOptions: {
       workspaceDir,
+      homeDir: consentHomeDir,
       claudeProjectsDir: options.antigravityBrainDir ? join(root, "claude-absent") : claudeDir,
       codexSessionsDir: join(root, "codex-absent"),
       antigravityBrainDir: options.antigravityBrainDir,

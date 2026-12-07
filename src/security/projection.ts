@@ -98,21 +98,21 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
+function isLineBreakChar(ch: string | undefined): boolean {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
 function findFirstNonEmptyLineSpan(text: string): FirstLineSpan | undefined {
   let pos = 0;
   while (pos <= text.length) {
     let lineEnd = pos;
-    while (lineEnd < text.length) {
-      const ch = text[lineEnd];
-      if (ch === "\n" || (ch === "\r" && text[lineEnd + 1] === "\n")) {
-        break;
-      }
+    while (lineEnd < text.length && !isLineBreakChar(text[lineEnd])) {
       lineEnd += 1;
     }
     const eolEnd =
       lineEnd >= text.length
         ? text.length
-        : text[lineEnd] === "\r"
+        : text[lineEnd] === "\r" && text[lineEnd + 1] === "\n"
           ? lineEnd + 2
           : lineEnd + 1;
     const trimmed = text.slice(pos, lineEnd).trim();
@@ -384,11 +384,14 @@ export class RedactionPipeline {
       return envMaskCheck;
     };
 
-    // Fast path: the original first-line newline survived intact immediately after redactedHead.
+    // Fast path: the original first-line separator survived intact immediately after redactedHead.
     // When redactedHead has no [REDACTED:...] token, this proves no redaction crossed lineEnd;
     // when it does, also confirm envMasker did not cross lineEnd (prevents placeholder spoofing).
-    if (
+    const hasPreservedEolAfterHead =
       fullRedacted.startsWith(`${redactedHead}${rawEol}`) &&
+      !(rawEol === "\r" && fullRedacted[redactedHead.length + 1] === "\n");
+    if (
+      hasPreservedEolAfterHead &&
       (!hasRedactionToken(redactedHead) || !getEnvMaskCheck().crossed)
     ) {
       if (precomputedTranscript === undefined && headAcc.count > 0) {

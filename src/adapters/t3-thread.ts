@@ -1034,7 +1034,10 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
       // masking and secret scrubbing BEFORE imposing any display length limit.
       const isTruncated = item.textTruncated === true;
       const text = !isTruncated && typeof item.text === "string" ? item.text.trim() : "";
-      const firstLine = text.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim();
+      const firstLine = text
+        .split(/\r\n|[\r\n\u2028\u2029]/)
+        .find((line) => line.trim().length > 0)
+        ?.trim();
       const summary = isTruncated
         ? (explicitSummary ?? title)
         : (firstLine ?? explicitSummary ?? title);
