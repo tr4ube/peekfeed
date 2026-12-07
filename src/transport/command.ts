@@ -5,6 +5,8 @@ const GENERIC_HTTPS_URL_RE =
   /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?(?:\/[^\s"'`<>\{\}|?\x00-\x1f\x7f]*)?(?:\?[^\s"'`<>\{\}|\x00-\x1f\x7f]+)?/i;
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_LOG_CHARS = 4000;
+const MAX_URL_CANDIDATE_CHARS = 4096;
+const TRAILING_ALWAYS_TRIM = new Set(['"', "'", "`", "<", ">", "|", ",", ";", ".", "!", "?", ":"]);
 /**
  * Characters that cleanly delimit the end of a URL match in CLI output:
  * hard token boundaries (whitespace/newline, quotes/backtick, angle/curly brackets, pipe,
@@ -19,34 +21,41 @@ const TRAILING_SOFT_PUNCT_RE = /^[.!?:,;)\]]+$/;
  * Strips trailing sentence/framing punctuation that may be consumed by URL patterns
  * (e.g. a trailing period in "Visit https://example.test/live." or unmatched closing
  * brackets/quotes from a custom urlPattern) without removing balanced brackets or
- * interior dots like "/live.html".
+ * interior dots like "/live.html". Runs in linear O(n) time.
  */
-function trimTrailingUrlPunctuation(raw: string): string {
-  let trimmed = raw;
-  for (;;) {
-    const prev = trimmed;
-    trimmed = trimmed.replace(/["'`<>|,;.!?:]+$/, "");
-    for (const [open, close] of [
-      ["(", ")"],
-      ["[", "]"],
-      ["{", "}"],
-    ] as const) {
-      while (trimmed.endsWith(close)) {
-        let balance = 0;
-        for (const ch of trimmed) {
-          if (ch === open) balance += 1;
-          else if (ch === close) balance -= 1;
-        }
-        if (balance < 0) {
-          trimmed = trimmed.slice(0, -1);
-        } else {
-          break;
-        }
-      }
-    }
-    if (trimmed === prev) break;
+export function trimTrailingUrlPunctuation(raw: string): string {
+  let parenBalance = 0;
+  let squareBalance = 0;
+  let curlyBalance = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 40 /* ( */) parenBalance += 1;
+    else if (ch === 41 /* ) */) parenBalance -= 1;
+    else if (ch === 91 /* [ */) squareBalance += 1;
+    else if (ch === 93 /* ] */) squareBalance -= 1;
+    else if (ch === 123 /* { */) curlyBalance += 1;
+    else if (ch === 125 /* } */) curlyBalance -= 1;
   }
-  return trimmed;
+
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1]!;
+    if (TRAILING_ALWAYS_TRIM.has(ch)) {
+      end -= 1;
+    } else if (ch === ")" && parenBalance < 0) {
+      parenBalance += 1;
+      end -= 1;
+    } else if (ch === "]" && squareBalance < 0) {
+      squareBalance += 1;
+      end -= 1;
+    } else if (ch === "}" && curlyBalance < 0) {
+      curlyBalance += 1;
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end === raw.length ? raw : raw.slice(0, end);
 }
 
 function isValidCandidateUrl(candidate: string): boolean {
@@ -92,6 +101,8 @@ export interface CommandTunnelOptions {
    * (L2) listener port so the never-tunneled host-control listener (L1) can't be exposed.
    */
   expectedLocalPort?: number;
+  /** Optional teardown overrides for deterministic unit tests. */
+  terminateOptions?: TerminateOptions;
 }
 
 const IS_WINDOWS = process.platform === "win32";
@@ -171,6 +182,8 @@ function destroyStdio(child: ChildProcess): void {
 export interface TerminateOptions {
   isWindows?: boolean;
   taskkill?: (pid: number) => Promise<TaskkillResult>;
+  termGraceMs?: number;
+  killWaitMs?: number;
 }
 
 /** Tears down the tunnel process tree. Rejects if teardown could not be confirmed. */
@@ -181,31 +194,57 @@ export async function terminate(
 ): Promise<void> {
   const isWindows = opts.isWindows ?? IS_WINDOWS;
   const taskkill = opts.taskkill ?? ((p: number) => runTaskkill(p));
+  const termGraceMs = opts.termGraceMs ?? TERM_GRACE_MS;
+  const killWaitMs = opts.killWaitMs ?? KILL_WAIT_MS;
   const pid = child.pid;
   const leaderGoneAtStart = child.exitCode !== null || !!child.signalCode;
 
   try {
     if (isWindows) {
-      // Always attempt the tree kill: the leader may have exited while descendants survive.
-      const res = pid !== undefined ? await taskkill(pid) : { code: null as number | null };
-      if (res.code !== 0) {
-        // Re-read leader state: it may have exited while taskkill was running.
-        const leaderGone = child.exitCode !== null || !!child.signalCode;
-        if (!leaderGone) {
-          // Tree kill failed with a live leader: fall back to killing it and wait for exit.
+      if (pid === undefined) {
+        if (!leaderGoneAtStart) {
           try {
             child.kill();
           } catch {
             // ignore
           }
-          await waitForExit(child, TERM_GRACE_MS);
+          await waitForExit(child, termGraceMs);
           if (child.exitCode === null && !child.signalCode) {
             throw new Error("Failed to terminate tunnel process: leader did not exit");
           }
-        } else if (res.code !== TASKKILL_NOT_FOUND) {
-          // Leader already exited; "not found" (128) means the tree is gone, anything else is real.
+        }
+      } else {
+        // Always attempt the tree kill: the leader may have exited while descendants survive.
+        const res = await taskkill(pid);
+        if (res.code !== 0) {
+          // Only treat TASKKILL_NOT_FOUND (128) as confirmed gone when the child had already
+          // exited cleanly before teardown was even requested.
+          if (leaderGoneAtStart && child.exitCode === 0 && res.code === TASKKILL_NOT_FOUND) {
+            return;
+          }
+          const detail = res.error ? `error: ${res.error.message}` : `exit code ${res.code}`;
+          // Re-read leader state: it may have exited while taskkill was running.
+          const leaderGone = child.exitCode !== null || !!child.signalCode;
+          if (!leaderGone) {
+            // Best-effort fallback to stop the leader itself, but still reject because
+            // leader-only termination cannot confirm descendants were terminated.
+            try {
+              child.kill();
+            } catch {
+              // ignore
+            }
+            await waitForExit(child, termGraceMs);
+            if (child.exitCode === null && !child.signalCode) {
+              throw new Error(
+                `Failed to confirm tunnel process tree termination (taskkill ${detail}); fallback leader kill did not confirm exit`,
+              );
+            }
+            throw new Error(
+              `Failed to confirm tunnel process tree termination (taskkill ${detail}); fallback only killed leader so descendants may still be running`,
+            );
+          }
           throw new Error(
-            `Failed to terminate tunnel process tree (taskkill ${res.error ? `error: ${res.error.message}` : `exit code ${res.code}`})`,
+            `Failed to confirm tunnel process tree termination (taskkill ${detail})`,
           );
         }
       }
@@ -215,27 +254,58 @@ export async function terminate(
       // group was observed fully gone at leader exit, which avoids signalling a recycled pgid.
       if (!groupKnownGone()) {
         signalGroup(pid, "SIGTERM");
-        if (!(await waitForGroupGone(pid, TERM_GRACE_MS))) {
+        if (!(await waitForGroupGone(pid, termGraceMs))) {
           signalGroup(pid, "SIGKILL");
-          if (!(await waitForGroupGone(pid, KILL_WAIT_MS))) {
+          if (!(await waitForGroupGone(pid, killWaitMs))) {
             throw new Error("Failed to terminate tunnel process group");
           }
         }
       }
     } else if (!leaderGoneAtStart) {
       // No pid (e.g. injected spawn stub): fall back to signalling the child directly.
-      const exited = waitForExit(child, TERM_GRACE_MS);
+      const exited = waitForExit(child, termGraceMs);
+      let termFailed: unknown;
+      let termSignaled: boolean | undefined;
       try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
+        termSignaled = child.kill("SIGTERM");
+      } catch (err) {
+        termFailed = err;
       }
-      await exited;
       if (child.exitCode === null && !child.signalCode) {
+        if (termFailed !== undefined || termSignaled === false) {
+          const detail =
+            termFailed instanceof Error
+              ? termFailed.message
+              : termFailed !== undefined
+                ? String(termFailed)
+                : "kill returned false";
+          throw new Error(`Failed to send SIGTERM to tunnel process: ${detail}`);
+        }
+        await exited;
+      }
+      if (child.exitCode === null && !child.signalCode) {
+        const killExited = waitForExit(child, killWaitMs);
+        let killFailed: unknown;
+        let killSignaled: boolean | undefined;
         try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
+          killSignaled = child.kill("SIGKILL");
+        } catch (err) {
+          killFailed = err;
+        }
+        if (child.exitCode === null && !child.signalCode) {
+          if (killFailed !== undefined || killSignaled === false) {
+            const detail =
+              killFailed instanceof Error
+                ? killFailed.message
+                : killFailed !== undefined
+                  ? String(killFailed)
+                  : "kill returned false";
+            throw new Error(`Failed to send SIGKILL to tunnel process: ${detail}`);
+          }
+          await killExited;
+        }
+        if (child.exitCode === null && !child.signalCode) {
+          throw new Error("Failed to confirm tunnel process termination after SIGKILL");
         }
       }
     }
@@ -246,14 +316,27 @@ export async function terminate(
 
 const stopping = new WeakMap<ChildProcess, Promise<void>>();
 
-/** Idempotent teardown; every caller gets the exact same promise (rejects if teardown fails). */
-function stopProcess(child: ChildProcess, groupKnownGone: () => boolean): Promise<void> {
-  let p = stopping.get(child);
-  if (!p) {
-    p = terminate(child, groupKnownGone);
-    stopping.set(child, p);
+/**
+ * Idempotent teardown: concurrent callers receive the same in-flight promise,
+ * and failed attempts are evicted so subsequent retries re-signal and re-attempt teardown.
+ */
+function stopProcess(
+  child: ChildProcess,
+  groupKnownGone: () => boolean,
+  opts?: TerminateOptions,
+): Promise<void> {
+  const existing = stopping.get(child);
+  if (existing) {
+    return existing;
   }
-  return p;
+  const wrapped = terminate(child, groupKnownGone, opts).catch((err) => {
+    if (stopping.get(child) === wrapped) {
+      stopping.delete(child);
+    }
+    throw err;
+  });
+  stopping.set(child, wrapped);
+  return wrapped;
 }
 
 /**
@@ -339,7 +422,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         detachListeners();
         if (err) {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
-          void stopProcess(child, groupKnownGone).then(
+          void stopProcess(child, groupKnownGone, this.options.terminateOptions).then(
             () => rejectUrl(err),
             (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
           );
@@ -368,7 +451,10 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           let endOfStreamCandidate: string | undefined;
           for (const m of searchText.matchAll(searchPattern)) {
             if (!m[0] || m.index === undefined) continue;
-            const trimmed = trimTrailingUrlPunctuation(m[0]);
+            const oversized = m[0].length > MAX_URL_CANDIDATE_CHARS;
+            const boundedRaw = oversized ? m[0].slice(0, MAX_URL_CANDIDATE_CHARS) : m[0];
+            const trimmed = trimTrailingUrlPunctuation(boundedRaw);
+            if (oversized && trimmed.length === MAX_URL_CANDIDATE_CHARS) continue;
             const candidate = trimmed.replace(/\/+$/, "");
             if (!isValidCandidateUrl(candidate)) continue;
             const matchEnd = m.index + trimmed.length;
@@ -428,8 +514,20 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     return {
       mode: "local_tunnel",
       publicUrl,
-      // Not `async`: every caller must receive the exact same promise.
-      close: () => (closePromise ??= stopProcess(child, groupKnownGone)),
+      // Not `async`: concurrent callers receive the exact same promise; evict on rejection so retries re-signal.
+      close: () => {
+        if (closePromise) {
+          return closePromise;
+        }
+        const attempt = stopProcess(child, groupKnownGone, this.options.terminateOptions).catch((err) => {
+          if (closePromise === attempt) {
+            closePromise = undefined;
+          }
+          throw err;
+        });
+        closePromise = attempt;
+        return attempt;
+      },
     };
   }
 }

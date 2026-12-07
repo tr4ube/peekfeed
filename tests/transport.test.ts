@@ -349,9 +349,43 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     expect(killed).toEqual([]);
   });
 
-  test("leader alive + taskkill failure falls back to child.kill()", async () => {
+  test("leader alive + taskkill failure falls back to child.kill() and still rejects with unconfirmed tree termination", async () => {
     const { child, killed } = fakeChild(false);
-    await terminate(child, () => false, win(async () => ({ code: null, error: new Error("boom") })));
+    await expect(
+      terminate(child, () => false, win(async () => ({ code: null, error: new Error("boom") }))),
+    ).rejects.toThrow(/process tree.*descendants may still be running/i);
     expect(killed).toEqual(["kill"]);
+  });
+
+  test("leader alive + taskkill non-zero exit falls back to child.kill() and rejects", async () => {
+    const { child, killed } = fakeChild(false);
+    await expect(
+      terminate(child, () => false, win(async () => ({ code: 1 }))),
+    ).rejects.toThrow(/taskkill exit code 1.*descendants may still be running/i);
+    expect(killed).toEqual(["kill"]);
+  });
+
+  test("leader alive + exits before taskkill runs (code 128) still rejects because descendants are unconfirmed", async () => {
+    const { child, killed } = fakeChild(false);
+    const taskkill = async () => {
+      (child as any).exitCode = 0;
+      return { code: 128 };
+    };
+    await expect(terminate(child, () => false, win(taskkill))).rejects.toThrow(/taskkill exit code 128/);
+    expect(killed).toEqual([]);
+  });
+
+  test("leader already exited with non-zero code + taskkill not-found (128) rejects", async () => {
+    const { child } = fakeChild(true);
+    (child as any).exitCode = 3;
+    await expect(terminate(child, () => false, win(async () => ({ code: 128 })))).rejects.toThrow(
+      /taskkill exit code 128/,
+    );
+  });
+
+  test("taskkill exit code 0 confirms tree termination and resolves without leader fallback", async () => {
+    const { child, killed } = fakeChild(false);
+    await terminate(child, () => false, win(async () => ({ code: 0 })));
+    expect(killed).toEqual([]);
   });
 });

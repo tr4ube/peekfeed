@@ -15,7 +15,12 @@ import {
 import { dirname, join, resolve } from "node:path";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
-const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.trycloudflare\.com/gi;
+const CF_URL_PREFIX_CHAR_RE = /[a-z0-9+.-]/i;
+const CF_HARD_DELIMITER_RE =
+  /^(?:[\s"'`<>\{\}|\/?#\x00-\x1f\x7f]|[.!?:,;)\]]+(?=[\s"'`<>\{\}|\/?#\x00-\x1f\x7f]))/;
+const CF_TRAILING_SOFT_PUNCT_RE = /^[.!?:,;)\]]+$/;
+const MAX_LOG_CHARS = 4000;
 const TERM_GRACE_MS = 2500;
 const KILL_GRACE_MS = 1000;
 
@@ -177,9 +182,30 @@ export async function ensureCloudflaredBinary(options: {
   return dest;
 }
 
+function scanTryCloudflareUrl(text: string): {
+  delimited?: string;
+  pendingAtEnd?: string;
+} {
+  TRY_CLOUDFLARE_URL_RE.lastIndex = 0;
+  let pendingAtEnd: string | undefined;
+  for (const m of text.matchAll(TRY_CLOUDFLARE_URL_RE)) {
+    if (!m[0] || m.index === undefined) continue;
+    if (m.index > 0 && CF_URL_PREFIX_CHAR_RE.test(text[m.index - 1]!)) continue;
+    const candidate = m[0];
+    const trailing = text.slice(m.index + candidate.length);
+    if (CF_HARD_DELIMITER_RE.test(trailing)) {
+      return { delimited: candidate };
+    }
+    if (trailing.length === 0 || CF_TRAILING_SOFT_PUNCT_RE.test(trailing)) {
+      pendingAtEnd = candidate;
+    }
+  }
+  return { pendingAtEnd };
+}
+
 export function extractTryCloudflareUrl(output: string): string | undefined {
-  const match = output.match(TRY_CLOUDFLARE_URL_RE);
-  return match?.[0];
+  const { delimited, pendingAtEnd } = scanTryCloudflareUrl(output);
+  return delimited ?? pendingAtEnd;
 }
 
 function hasChildExited(child: ChildProcess): boolean {
@@ -394,10 +420,12 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let capturedLogs = "";
+      const streamCleanups: Array<() => void> = [];
 
       const detachListeners = () => {
-        child.stdout?.off("data", onChunk);
-        child.stderr?.off("data", onChunk);
+        for (const cleanup of streamCleanups) {
+          cleanup();
+        }
         child.off("error", onError);
         child.off("exit", onExit);
       };
@@ -424,15 +452,43 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         }
       };
 
-      const onChunk = (chunk: Buffer | string) => {
-        if (settled) return;
-        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        const searchText = capturedLogs + text;
-        capturedLogs = searchText.slice(-4000);
-        const found = extractTryCloudflareUrl(searchText);
-        if (found) {
-          finish(null, found);
-        }
+      const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
+        if (!stream) return;
+        let streamLogs = "";
+        let pendingUrl: string | undefined;
+
+        const onChunk = (chunk: Buffer | string) => {
+          if (settled) return;
+          const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+          capturedLogs = (capturedLogs + text).slice(-MAX_LOG_CHARS);
+          // Search each stream independently (never concatenate stdout with stderr) and require
+          // a complete, delimited hostname before resolving.
+          const searchText = streamLogs + text;
+          streamLogs = searchText.slice(-MAX_LOG_CHARS);
+          const { delimited, pendingAtEnd } = scanTryCloudflareUrl(searchText);
+          if (delimited) {
+            finish(null, delimited);
+            return;
+          }
+          pendingUrl = pendingAtEnd;
+        };
+
+        const onStreamEnd = () => {
+          if (settled) return;
+          if (pendingUrl) {
+            finish(null, pendingUrl);
+          }
+        };
+
+        stream.on("data", onChunk);
+        stream.once("end", onStreamEnd);
+        stream.once("close", onStreamEnd);
+
+        streamCleanups.push(() => {
+          stream.off("data", onChunk);
+          stream.off("end", onStreamEnd);
+          stream.off("close", onStreamEnd);
+        });
       };
 
       const onError = (err: Error) => {
@@ -455,8 +511,8 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         );
       }, timeoutMs);
 
-      child.stdout?.on("data", onChunk);
-      child.stderr?.on("data", onChunk);
+      attachStream(child.stdout);
+      attachStream(child.stderr);
       child.once("error", onError);
       child.once("exit", onExit);
     });

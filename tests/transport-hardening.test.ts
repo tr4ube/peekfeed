@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -13,21 +14,26 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { spawn as realSpawn, type ChildProcess, type spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { cleanupShareResources, createShutdownHandler } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { appendUrlPath } from "../src/core/url.ts";
 import { handleHostControlRoute, PeekfeedSidecarServer } from "../src/server/http.ts";
+import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 import {
   CloudflareTunnelAdapter,
   CommandTunnelAdapter,
   ensureCloudflaredBinary,
+  extractTryCloudflareUrl,
   getLocalCloudflaredPath,
   resolveCloudflaredBinary,
   terminateChild,
+  trimTrailingUrlPunctuation,
 } from "../src/transport/index.ts";
 import { formatDiscordShareMessage } from "../src/web/discord.ts";
+import { renderGuestUiHtml } from "../src/web/ui.ts";
 
 interface ControlledFakeChild {
   proc: ChildProcess;
@@ -1212,7 +1218,30 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
   posixTest(
     "CLI share --json generates valid contextUrl and discordShareText for direct-query tunnel URLs",
     async () => {
-      const tempHome = mkdtempSync(join(tmpdir(), "peekfeed-cli-query-url-"));
+      const repoRoot = resolve(import.meta.dir, "..");
+      const cliPath = resolve(repoRoot, "src", "cli.ts");
+      const realHostMetaPath = join(repoRoot, ".peekfeed", "host.json");
+      const realHostMetaBefore = existsSync(realHostMetaPath)
+        ? readFileSync(realHostMetaPath, "utf8")
+        : null;
+
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-cli-query-url-"));
+      const fakeHome = join(tempRoot, "home");
+      const fakeWorkspace = join(tempRoot, "workspace");
+      mkdirSync(fakeHome, { recursive: true });
+      mkdirSync(fakeWorkspace, { recursive: true });
+      writeFileSync(
+        join(fakeWorkspace, ".env"),
+        "SYNTHETIC_TEST_TOKEN=synthetic-isolated-secret-value-9999\n",
+        "utf8",
+      );
+
+      const cleanEnv: Record<string, string> = {
+        HOME: fakeHome,
+        TMPDIR: tmpdir(),
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      };
+
       try {
         const cases = [
           {
@@ -1230,18 +1259,20 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
             process.execPath,
             [
               "run",
-              "src/cli.ts",
+              cliPath,
               "share",
               "--demo",
               "--no-tui",
               "--json",
               "--auto",
+              "--workspace",
+              fakeWorkspace,
               "--tunnel-cmd",
               `printf '${tunnelUrl}\\n'; sleep 30`,
             ],
             {
-              cwd: process.cwd(),
-              env: { ...process.env, HOME: tempHome },
+              cwd: fakeWorkspace,
+              env: cleanEnv,
               stdio: ["ignore", "pipe", "pipe"],
             },
           );
@@ -1275,12 +1306,20 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
               contextUrl: string;
               discordShareText: string;
               guestAgentPrompt: string;
+              envLiteralsArmed: number;
             };
             expect(payload.shareUrl).toBe(tunnelUrl);
             expect(payload.contextUrl).toBe(expectedContextUrl);
             expect(payload.guestAgentPrompt).toContain(expectedContextUrl);
             expect(payload.discordShareText).toContain(expectedContextUrl);
             expect(payload.contextUrl).not.toContain("?mode=live/context.md");
+            expect(payload.envLiteralsArmed).toBe(1);
+            // Metadata was written in the isolated synthetic workspace, never in the real repo root.
+            expect(existsSync(join(fakeWorkspace, ".peekfeed", "host.json"))).toBe(true);
+            const realHostMetaDuring = existsSync(realHostMetaPath)
+              ? readFileSync(realHostMetaPath, "utf8")
+              : null;
+            expect(realHostMetaDuring).toBe(realHostMetaBefore);
           } finally {
             proc.kill("SIGTERM");
             await new Promise<void>((resolveExit) => {
@@ -1304,8 +1343,565 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
           }
         }
       } finally {
-        rmSync(tempHome, { recursive: true, force: true });
+        rmSync(tempRoot, { recursive: true, force: true });
       }
+      const realHostMetaAfter = existsSync(realHostMetaPath)
+        ? readFileSync(realHostMetaPath, "utf8")
+        : null;
+      expect(realHostMetaAfter).toBe(realHostMetaBefore);
     },
   );
+});
+
+describe("Regression tests for review findings (URL merging, Cloudflare framing, O(n) trim, teardown retries)", () => {
+  test("appendUrlPath replaces colliding endpoint params (afterSeq, token) while preserving routing params", () => {
+    const eventsUrl = new URL(
+      appendUrlPath(
+        "https://demo.example.test?route=edge1&afterSeq=0&token=stale-tok",
+        "/api/stream/events?afterSeq=42&limit=50",
+      ),
+    );
+    expect(eventsUrl.pathname).toBe("/api/stream/events");
+    expect(eventsUrl.searchParams.get("route")).toBe("edge1");
+    expect(eventsUrl.searchParams.getAll("afterSeq")).toEqual(["42"]);
+    expect(eventsUrl.searchParams.get("limit")).toBe("50");
+
+    const contextUrl = new URL(
+      appendUrlPath(
+        "https://demo.example.test/prefix?route=edge1&token=stale-1&token=stale-2",
+        "/context.md?token=fresh-guest-tok",
+      ),
+    );
+    expect(contextUrl.pathname).toBe("/prefix/context.md");
+    expect(contextUrl.searchParams.get("route")).toBe("edge1");
+    expect(contextUrl.searchParams.getAll("token")).toEqual(["fresh-guest-tok"]);
+
+    // Multi-value endpoint params replace colliding base keys without dropping repeated endpoint values.
+    const multiUrl = new URL(
+      appendUrlPath(
+        "https://demo.example.test?route=edge1&tag=old",
+        "/api/stream/events?tag=a&tag=b",
+      ),
+    );
+    expect(multiUrl.searchParams.get("route")).toBe("edge1");
+    expect(multiUrl.searchParams.getAll("tag")).toEqual(["a", "b"]);
+  });
+
+  test("guest UI inline appendSharePath replaces colliding token/afterSeq while preserving routing params", () => {
+    const html = renderGuestUiHtml({ shareUrl: "https://demo.example.test?route=edge1&token=stale" });
+    const match = html.match(/function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/);
+    expect(match).not.toBeNull();
+    const appendSharePath = new Function(`${match![0]}; return appendSharePath;`)() as (
+      urlStr: string,
+      suffixPath: string,
+      extraQuery?: string,
+    ) => string;
+
+    const ctxUrl = new URL(
+      appendSharePath(
+        "https://demo.example.test?route=edge1&token=stale-tok",
+        "/context.md",
+        "token=fresh-tok",
+      ),
+    );
+    expect(ctxUrl.pathname).toBe("/context.md");
+    expect(ctxUrl.searchParams.get("route")).toBe("edge1");
+    expect(ctxUrl.searchParams.getAll("token")).toEqual(["fresh-tok"]);
+
+    const eventsUrl = new URL(
+      appendSharePath(
+        "https://demo.example.test?route=edge1&afterSeq=0",
+        "/api/stream/events?afterSeq=99",
+      ),
+    );
+    expect(eventsUrl.pathname).toBe("/api/stream/events");
+    expect(eventsUrl.searchParams.get("route")).toBe("edge1");
+    expect(eventsUrl.searchParams.getAll("afterSeq")).toEqual(["99"]);
+  });
+
+  test("CloudflareTunnelAdapter keeps stdout/stderr independent and requires a complete delimited hostname", async () => {
+    // 1. Cross-stream fragments must NEVER be concatenated to fabricate a URL.
+    const fakeSplitStream = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSplitStream = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeSplitStream.stdout.write("https://cross-stream"), 5);
+        setTimeout(() => fakeSplitStream.stderr.write("-fake.trycloudflare.com\n"), 15);
+        setTimeout(
+          () => fakeSplitStream.stderr.write("INF | https://real-single-1.trycloudflare.com |\n"),
+          35,
+        );
+        return fakeSplitStream.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSplit = await adapterSplitStream.start({ localPort: 4173, streamId: "s-cf-split" });
+    expect(handleSplit.publicUrl).toBe("https://real-single-1.trycloudflare.com");
+    await handleSplit.close();
+
+    // 2. Incomplete hostname chunk followed by adversarial suffix (.attacker.test) must NOT resolve early.
+    const fakeAdversarial = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    let resolvedEarly = false;
+    const adapterAdversarial = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeAdversarial.stderr.write("https://prefix-1.trycloudflare.com"), 5);
+        setTimeout(() => {
+          expect(resolvedEarly).toBe(false);
+          fakeAdversarial.stderr.write(".attacker.test\n");
+        }, 35);
+        setTimeout(
+          () => fakeAdversarial.stderr.write("https://valid-host-2.trycloudflare.com/path\n"),
+          55,
+        );
+        return fakeAdversarial.proc;
+      }) as unknown as typeof spawn,
+    });
+    const adversarialPromise = adapterAdversarial.start({ localPort: 4173, streamId: "s-cf-adv" });
+    void adversarialPromise.then(() => {
+      resolvedEarly = true;
+    });
+    const handleAdv = await adversarialPromise;
+    expect(handleAdv.publicUrl).toBe("https://valid-host-2.trycloudflare.com");
+    await handleAdv.close();
+
+    // 3. Complete hostname delimited in a subsequent chunk resolves only after the delimiter arrives.
+    const fakeDelayedDelim = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    let resolvedBeforeDelim = false;
+    const adapterDelayedDelim = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeDelayedDelim.stderr.write("https://delayed-3.trycloudflare.com"), 5);
+        setTimeout(() => {
+          expect(resolvedBeforeDelim).toBe(false);
+          fakeDelayedDelim.stderr.write("  |\n");
+        }, 35);
+        return fakeDelayedDelim.proc;
+      }) as unknown as typeof spawn,
+    });
+    const delayedPromise = adapterDelayedDelim.start({ localPort: 4173, streamId: "s-cf-delim" });
+    void delayedPromise.then(() => {
+      resolvedBeforeDelim = true;
+    });
+    const handleDelim = await delayedPromise;
+    expect(handleDelim.publicUrl).toBe("https://delayed-3.trycloudflare.com");
+    await handleDelim.close();
+
+    // 4. EOF cleanly terminates an otherwise undelimited hostname at end of stream.
+    const fakeEof = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterEof = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeEof.stderr.write("https://eof-4.trycloudflare.com");
+          fakeEof.stderr.end();
+        }, 5);
+        return fakeEof.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleEof = await adapterEof.start({ localPort: 4173, streamId: "s-cf-eof" });
+    expect(handleEof.publicUrl).toBe("https://eof-4.trycloudflare.com");
+    await handleEof.close();
+
+    // 5. extractTryCloudflareUrl rejects extended/fabricated hostnames and accepts delimited ones.
+    expect(extractTryCloudflareUrl("https://sub.trycloudflare.com.evil.test")).toBeUndefined();
+    expect(extractTryCloudflareUrl("https://sub.trycloudflare.com-evil.test")).toBeUndefined();
+    expect(extractTryCloudflareUrl("https://sub.trycloudflare.company.test")).toBeUndefined();
+    expect(extractTryCloudflareUrl("https://sub.trycloudflare.com:8443")).toBeUndefined();
+    expect(extractTryCloudflareUrl("https://-bad.trycloudflare.com")).toBeUndefined();
+    expect(extractTryCloudflareUrl("https://bad-.trycloudflare.com")).toBeUndefined();
+    expect(
+      extractTryCloudflareUrl("https://sub.trycloudflare.com.evil.test https://good-9.trycloudflare.com/"),
+    ).toBe("https://good-9.trycloudflare.com");
+  });
+
+  test("trimTrailingUrlPunctuation and CommandTunnelAdapter handle huge trailing closing brackets in O(n) time", async () => {
+    const hugeTrailing = `https://demo.example.test/live${")".repeat(50_000)}`;
+    const t0 = performance.now();
+    expect(trimTrailingUrlPunctuation(hugeTrailing)).toBe("https://demo.example.test/live");
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(250);
+
+    const balancedWithHugeTrailing = `https://demo.example.test/live(a)[0]${")".repeat(20_000)}${"]".repeat(20_000)}`;
+    expect(trimTrailingUrlPunctuation(balancedWithHugeTrailing)).toBe(
+      "https://demo.example.test/live(a)[0]",
+    );
+
+    const fakeHuge = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterHuge = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeHuge.stdout.write(`https://fast-trim.example.test/live${")".repeat(20_000)}\n`);
+        }, 5);
+        return fakeHuge.proc;
+      }) as unknown as typeof spawn,
+    });
+    const t1 = performance.now();
+    const handleHuge = await adapterHuge.start({ localPort: 4173, streamId: "s-huge-parens" });
+    expect(handleHuge.publicUrl).toBe("https://fast-trim.example.test/live");
+    expect(performance.now() - t1).toBeLessThan(1000);
+    await handleHuge.close();
+
+    // Oversized non-punctuation candidate (>4096 chars) is ignored without truncating it into a bogus URL.
+    const fakeOversized = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterOversized = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeOversized.stdout.write(
+            `https://oversized.example.test/${"a".repeat(5000)}\nhttps://good-after.example.test/live\n`,
+          );
+        }, 5);
+        return fakeOversized.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleOversized = await adapterOversized.start({ localPort: 4173, streamId: "s-oversized" });
+    expect(handleOversized.publicUrl).toBe("https://good-after.example.test/live");
+    await handleOversized.close();
+  });
+
+  test("CommandTunnelAdapter.close() evicts rejected closePromise so retry re-signals and succeeds", async () => {
+    // Case A: POSIX / signal failure retry.
+    let attempt = 0;
+    const fake = createControlledFakeChild({
+      onKill: (sig) => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error("EPERM synthetic failure");
+        }
+        if (sig === "SIGTERM") {
+          queueMicrotask(() => fake.emitExit(0, null));
+        }
+        return true;
+      },
+    });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fake.stdout.write("https://cmd-retry.example.test\n"));
+        return fake.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: { isWindows: false, termGraceMs: 50, killWaitMs: 50 },
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "s-cmd-retry" });
+    await expect(handle.close()).rejects.toThrow(/EPERM synthetic failure/);
+    expect(fake.signals).toEqual(["SIGTERM"]);
+    expect(fake.hasExited()).toBe(false);
+
+    // Retry must NOT return the stale rejected promise; it must re-signal SIGTERM and resolve.
+    const retryPromise = handle.close();
+    await retryPromise;
+    expect(fake.signals).toEqual(["SIGTERM", "SIGTERM"]);
+    expect(fake.hasExited()).toBe(true);
+    expect(handle.close()).toBe(retryPromise);
+
+    // Case B: Windows taskkill failure -> rejects (even after leader fallback) and evicts cache for retry.
+    let taskkillCalls = 0;
+    const fakeWin = createControlledFakeChild({ pid: 7777, exitOnTermDelayMs: 0 });
+    const winAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fakeWin.stdout.write("https://win-retry.example.test\n"));
+        return fakeWin.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: true,
+        termGraceMs: 50,
+        taskkill: async () => {
+          taskkillCalls += 1;
+          if (taskkillCalls === 1) {
+            return { code: 1 };
+          }
+          return { code: 0 };
+        },
+      },
+    });
+    const winHandle = await winAdapter.start({ localPort: 4173, streamId: "s-win-retry" });
+    await expect(winHandle.close()).rejects.toThrow(/process tree.*descendants may still be running/i);
+    expect(taskkillCalls).toBe(1);
+    expect(fakeWin.signals).toEqual(["SIGTERM"]);
+
+    await winHandle.close();
+    expect(taskkillCalls).toBe(2);
+  });
+
+  test("PeekfeedLauncherServer surfaces transport teardown failures, still closes listeners, and retries cleanly", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-launcher-teardown-"));
+    try {
+      // Case A: launcher.close() fails on transport.close(), still closes HTTP listeners, and succeeds on retry.
+      let closeAttempts = 0;
+      let expectedStreamIdA = "";
+      const launcherA = new PeekfeedLauncherServer({
+        workspaceDir: tempDir,
+        port: 0,
+        disableControlFile: true,
+        consentConfigDir: join(tempDir, "consent-a"),
+        renderHtml: () => "<html></html>",
+        tunnelFactory: async ({ streamId }) => {
+          expectedStreamIdA = streamId;
+          return {
+            mode: "local_tunnel",
+            publicUrl: "https://teardown-a.example.test",
+            close: async () => {
+              closeAttempts += 1;
+              if (closeAttempts === 1) {
+                throw new Error("synthetic tunnel close failure A");
+              }
+            },
+          };
+        },
+        publicInfoFetcher: async () =>
+          new Response(JSON.stringify({ streamId: expectedStreamIdA }), { status: 200 }),
+      });
+
+      const startedA = await launcherA.start();
+      const originA = startedA.localUrl;
+      const bootResA = await fetch(`${originA}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: originA,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: startedA.bootstrapToken }),
+      });
+      expect(bootResA.status).toBe(200);
+      const { sessionBearer: bearerA } = (await bootResA.json()) as { sessionBearer: string };
+
+      const startResA = await fetch(`${originA}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Origin: originA,
+          Authorization: `Bearer ${bearerA}`,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "11111111-1111-4111-8111-111111111111",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      });
+      expect(startResA.status).toBe(200);
+      const shareA = (await startResA.json()) as { shareId: string; localUrl: string };
+      expect((await fetch(`${shareA.localUrl}/api/info`)).status).toBe(200);
+
+      // First launcher.close(): must reject with transport error, yet BOTH listeners must already be closed.
+      await expect(launcherA.close()).rejects.toThrow(/synthetic tunnel close failure A/);
+      expect(closeAttempts).toBe(1);
+      await expect(fetch(`${shareA.localUrl}/api/info`)).rejects.toThrow();
+      await expect(fetch(`${originA}/`)).rejects.toThrow();
+
+      // Retry launcher.close(): re-invokes transport.close() and resolves cleanly.
+      await launcherA.close();
+      expect(closeAttempts).toBe(2);
+
+      // Case B: POST /api/host/shares/:shareId/stop surfaces 500 on transport failure, closes L2, and succeeds on retry.
+      let stopCloseAttempts = 0;
+      let expectedStreamIdB = "";
+      const launcherB = new PeekfeedLauncherServer({
+        workspaceDir: tempDir,
+        port: 0,
+        disableControlFile: true,
+        consentConfigDir: join(tempDir, "consent-b"),
+        renderHtml: () => "<html></html>",
+        tunnelFactory: async ({ streamId }) => {
+          expectedStreamIdB = streamId;
+          return {
+            mode: "local_tunnel",
+            publicUrl: "https://teardown-b.example.test",
+            close: async () => {
+              stopCloseAttempts += 1;
+              if (stopCloseAttempts === 1) {
+                throw new Error("synthetic tunnel close failure B");
+              }
+            },
+          };
+        },
+        publicInfoFetcher: async () =>
+          new Response(JSON.stringify({ streamId: expectedStreamIdB }), { status: 200 }),
+      });
+
+      try {
+        const startedB = await launcherB.start();
+        const originB = startedB.localUrl;
+        const bootResB = await fetch(`${originB}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            Origin: originB,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: startedB.bootstrapToken }),
+        });
+        const { sessionBearer: bearerB } = (await bootResB.json()) as { sessionBearer: string };
+
+        const startResB = await fetch(`${originB}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            Origin: originB,
+            Authorization: `Bearer ${bearerB}`,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId: "22222222-2222-4222-8222-222222222222",
+            target: { kind: "demo" },
+            online: true,
+          }),
+        });
+        expect(startResB.status).toBe(200);
+        const shareB = (await startResB.json()) as { shareId: string; localUrl: string };
+
+        const stopFailRes = await fetch(
+          `${originB}/api/host/shares/${encodeURIComponent(shareB.shareId)}/stop`,
+          {
+            method: "POST",
+            headers: {
+              Origin: originB,
+              Authorization: `Bearer ${bearerB}`,
+              "Content-Type": "application/json",
+              "Sec-Fetch-Site": "same-origin",
+            },
+            body: "{}",
+          },
+        );
+        expect(stopFailRes.status).toBe(500);
+        const failBody = (await stopFailRes.json()) as { error: string };
+        expect(failBody.error).toContain("synthetic tunnel close failure B");
+        expect(stopCloseAttempts).toBe(1);
+        // Guest sidecar listener MUST have been closed despite transport failure.
+        await expect(fetch(`${shareB.localUrl}/api/info`)).rejects.toThrow();
+
+        // Retry stop succeeds now that transport.close() resolves on attempt 2.
+        const stopOkRes = await fetch(
+          `${originB}/api/host/shares/${encodeURIComponent(shareB.shareId)}/stop`,
+          {
+            method: "POST",
+            headers: {
+              Origin: originB,
+              Authorization: `Bearer ${bearerB}`,
+              "Content-Type": "application/json",
+              "Sec-Fetch-Site": "same-origin",
+            },
+            body: "{}",
+          },
+        );
+        expect(stopOkRes.status).toBe(200);
+        expect(stopCloseAttempts).toBe(2);
+      } finally {
+        await launcherB.close();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("CLI cleanupShareResources and createShutdownHandler close both HTTP listeners on transport failure, propagate error, and allow retry", async () => {
+    const session = new SharedStreamSession({
+      id: "s-cli-teardown",
+      title: "CLI teardown test",
+      admissionMode: "auto",
+      disclosure: { level: "all" },
+    });
+    const guestSidecar = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      hostToken: "test-host-token-cli-teardown",
+      listenerMode: "guest_only",
+    });
+    const hostServer = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      hostToken: "test-host-token-cli-teardown",
+      listenerMode: "combined",
+      guestSidecar,
+    });
+    const guestStarted = await guestSidecar.start();
+    const hostStarted = await hostServer.start();
+
+    let metaRemoves = 0;
+    let adapterStopCalls = 0;
+    let transportCloseCalls = 0;
+    let successCalls = 0;
+    const failures: string[] = [];
+
+    let removeHostMetadata: (() => void) | undefined = () => {
+      metaRemoves += 1;
+    };
+    let adapterStops: Array<() => Promise<void> | void> = [
+      () => {
+        adapterStopCalls += 1;
+      },
+    ];
+    let transportHandle: { mode: "local_tunnel"; publicUrl: string; close: () => Promise<void> } | undefined =
+      {
+        mode: "local_tunnel",
+        publicUrl: "https://cli-teardown.example.test",
+        close: async () => {
+          transportCloseCalls += 1;
+          if (transportCloseCalls === 1) {
+            throw new Error("synthetic CLI tunnel close failure");
+          }
+        },
+      };
+
+    const shutdown = createShutdownHandler({
+      cleanup: () =>
+        cleanupShareResources({
+          getRemoveHostMetadata: () => removeHostMetadata,
+          clearRemoveHostMetadata: () => {
+            removeHostMetadata = undefined;
+          },
+          stopSidecars: () => {
+            guestSidecar.stopAndTerminate("stream_stopped");
+            hostServer.stopAndTerminate("stream_stopped");
+          },
+          getAdapterStops: () => adapterStops,
+          setAdapterStops: (remaining) => {
+            adapterStops = remaining;
+          },
+          getTransportHandle: () => transportHandle,
+          clearTransportHandle: () => {
+            transportHandle = undefined;
+          },
+          closeGuestSidecar: () => guestSidecar.close(),
+          closeHostServer: () => hostServer.close(),
+        }),
+      onSuccess: () => {
+        successCalls += 1;
+      },
+      onFailure: (err) => {
+        failures.push(err.message);
+      },
+    });
+
+    // Attempt 1: transport close fails, yet BOTH HTTP listeners, metadata cleanup, and adapter stops still run!
+    await expect(shutdown()).rejects.toThrow(/synthetic CLI tunnel close failure/);
+    expect(transportCloseCalls).toBe(1);
+    expect(metaRemoves).toBe(1);
+    expect(adapterStopCalls).toBe(1);
+    expect(successCalls).toBe(0);
+    expect(failures).toEqual(["synthetic CLI tunnel close failure"]);
+    expect(transportHandle).toBeDefined();
+    await expect(fetch(`${guestStarted.localUrl}/api/info`)).rejects.toThrow();
+    await expect(fetch(`${hostStarted.localUrl}/api/info`)).rejects.toThrow();
+
+    // Attempt 2 (retry): shutdown guard was reset, transport.close() is re-invoked, and cleanup succeeds.
+    await shutdown();
+    expect(transportCloseCalls).toBe(2);
+    expect(metaRemoves).toBe(1);
+    expect(adapterStopCalls).toBe(1);
+    expect(transportHandle).toBeUndefined();
+    expect(successCalls).toBe(1);
+  });
 });

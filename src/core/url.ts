@@ -22,6 +22,9 @@ export function appendUrlPath(baseUrl: string, suffixPath: string): string {
     url.hash = "";
     if (suffixQuery) {
       const extraParams = new URLSearchParams(suffixQuery);
+      for (const key of new Set(extraParams.keys())) {
+        url.searchParams.delete(key);
+      }
       for (const [key, value] of extraParams.entries()) {
         url.searchParams.append(key, value);
       }

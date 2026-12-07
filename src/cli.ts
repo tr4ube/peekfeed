@@ -121,6 +121,146 @@ interface ParsedArgs {
   flags: Record<string, string | boolean>;
 }
 
+export interface ShareCleanupTargets {
+  getRemoveHostMetadata: () => (() => void) | undefined;
+  clearRemoveHostMetadata: () => void;
+  stopSidecars: () => void;
+  getAdapterStops: () => Array<() => Promise<void> | void>;
+  setAdapterStops: (remaining: Array<() => Promise<void> | void>) => void;
+  getTransportHandle: () => TransportHandle | undefined;
+  clearTransportHandle: () => void;
+  closeGuestSidecar: () => Promise<void>;
+  closeHostServer: () => Promise<void>;
+}
+
+/**
+ * Attempts every teardown step (host metadata cleanup, sidecar termination, adapter stops,
+ * tunnel transport close, and both HTTP listeners) using settlement so one failure never skips
+ * remaining cleanups. Retains failed cleanups for retry and propagates any failure.
+ */
+export async function cleanupShareResources(targets: ShareCleanupTargets): Promise<void> {
+  const errors: Error[] = [];
+  const pushError = (err: unknown) => {
+    errors.push(err instanceof Error ? err : new Error(String(err)));
+  };
+
+  const removeMeta = targets.getRemoveHostMetadata();
+  if (removeMeta) {
+    try {
+      removeMeta();
+      targets.clearRemoveHostMetadata();
+    } catch (err) {
+      pushError(err);
+    }
+  }
+
+  try {
+    targets.stopSidecars();
+  } catch (err) {
+    pushError(err);
+  }
+
+  const stops = targets.getAdapterStops();
+  const transport = targets.getTransportHandle();
+
+  const [adapterResults, transportResult, guestResult, hostResult] = await Promise.all([
+    Promise.allSettled(stops.map((stop) => Promise.resolve().then(() => stop()))),
+    transport
+      ? Promise.resolve()
+          .then(() => transport.close())
+          .then(
+            () => ({ status: "fulfilled" as const }),
+            (reason) => ({ status: "rejected" as const, reason }),
+          )
+      : Promise.resolve({ status: "fulfilled" as const }),
+    Promise.resolve()
+      .then(() => targets.closeGuestSidecar())
+      .then(
+        () => ({ status: "fulfilled" as const }),
+        (reason) => ({ status: "rejected" as const, reason }),
+      ),
+    Promise.resolve()
+      .then(() => targets.closeHostServer())
+      .then(
+        () => ({ status: "fulfilled" as const }),
+        (reason) => ({ status: "rejected" as const, reason }),
+      ),
+  ]);
+
+  const remainingStops: Array<() => Promise<void> | void> = [];
+  for (let i = 0; i < adapterResults.length; i += 1) {
+    const result = adapterResults[i]!;
+    if (result.status === "rejected") {
+      remainingStops.push(stops[i]!);
+      pushError(result.reason);
+    }
+  }
+  targets.setAdapterStops(remainingStops);
+
+  if (transportResult.status === "fulfilled") {
+    if (transport) {
+      targets.clearTransportHandle();
+    }
+  } else {
+    pushError(transportResult.reason);
+  }
+
+  if (guestResult.status === "rejected") {
+    pushError(guestResult.reason);
+  }
+  if (hostResult.status === "rejected") {
+    pushError(hostResult.reason);
+  }
+
+  if (errors.length === 1) {
+    throw errors[0]!;
+  }
+  if (errors.length > 1) {
+    throw new AggregateError(
+      errors,
+      `Teardown failed: ${errors.map((e) => e.message).join("; ")}`,
+    );
+  }
+}
+
+/**
+ * Coordinates idempotent shutdown while resetting the in-flight guard on failure so a subsequent
+ * call or signal can retry teardown instead of silently dropping it.
+ */
+export function createShutdownHandler(options: {
+  beforeCleanup?: () => void;
+  cleanup: () => Promise<void>;
+  onSuccess?: () => void;
+  onFailure?: (error: Error) => void;
+}): () => Promise<void> {
+  let inFlight: Promise<void> | undefined;
+  let completed = false;
+
+  return () => {
+    if (completed) {
+      return Promise.resolve();
+    }
+    if (inFlight) {
+      return inFlight;
+    }
+    const attempt = (async () => {
+      options.beforeCleanup?.();
+      await options.cleanup();
+      completed = true;
+      options.onSuccess?.();
+    })().catch((err) => {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (inFlight === attempt) {
+        inFlight = undefined;
+      }
+      options.onFailure?.(error);
+      throw error;
+    });
+    inFlight = attempt;
+    return attempt;
+  };
+}
+
 const TRUSTED_PEEKFEED_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export function parseCliArgs(argv: string[]): ParsedArgs {
@@ -537,17 +677,30 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const t3IngestUrl = `${ingestUrl}/t3`;
 
   let transportHandle: TransportHandle | undefined;
-  const adapterStops: Array<() => Promise<void> | void> = [];
+  let adapterStops: Array<() => Promise<void> | void> = [];
   let removeHostMetadata: (() => void) | undefined;
 
-  const cleanupResources = async () => {
-    removeHostMetadata?.();
-    guestSidecar.stopAndTerminate("stream_stopped");
-    hostServer.stopAndTerminate("stream_stopped");
-    await Promise.allSettled(adapterStops.map((stop) => Promise.resolve().then(() => stop())));
-    await transportHandle?.close();
-    await Promise.allSettled([guestSidecar.close(), hostServer.close()]);
-  };
+  const cleanupResources = () =>
+    cleanupShareResources({
+      getRemoveHostMetadata: () => removeHostMetadata,
+      clearRemoveHostMetadata: () => {
+        removeHostMetadata = undefined;
+      },
+      stopSidecars: () => {
+        guestSidecar.stopAndTerminate("stream_stopped");
+        hostServer.stopAndTerminate("stream_stopped");
+      },
+      getAdapterStops: () => adapterStops,
+      setAdapterStops: (remaining) => {
+        adapterStops = remaining;
+      },
+      getTransportHandle: () => transportHandle,
+      clearTransportHandle: () => {
+        transportHandle = undefined;
+      },
+      closeGuestSidecar: () => guestSidecar.close(),
+      closeHostServer: () => hostServer.close(),
+    });
 
   try {
     if (tunnelCmd) {
@@ -670,7 +823,13 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       startedAt: now,
     });
   } catch (err) {
-    await cleanupResources();
+    try {
+      await cleanupResources();
+    } catch (cleanupErr) {
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      const cleanupMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      throw new Error(`${baseMsg}\nCleanup failed: ${cleanupMsg}`);
+    }
     throw err;
   }
 
@@ -726,28 +885,40 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   let stopTui: (() => void) | undefined;
   let expiryWatcher: ReturnType<typeof setInterval> | undefined;
-  let shuttingDown = false;
 
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    if (expiryWatcher) {
-      clearInterval(expiryWatcher);
-      expiryWatcher = undefined;
-    }
-    stopTui?.();
-    await cleanupResources();
-    process.exit(0);
+  const shutdown = createShutdownHandler({
+    beforeCleanup: () => {
+      if (expiryWatcher) {
+        clearInterval(expiryWatcher);
+        expiryWatcher = undefined;
+      }
+      stopTui?.();
+      stopTui = undefined;
+    },
+    cleanup: cleanupResources,
+    onSuccess: () => {
+      process.exit(0);
+    },
+    onFailure: (error) => {
+      process.exitCode = 1;
+      console.error(`[peekfeed] Shutdown cleanup failed: ${sanitizeTerminalText(error.message)}`);
+    },
+  });
+
+  const triggerShutdown = () => {
+    void shutdown().catch(() => {
+      // Failure is logged and recorded via process.exitCode = 1; guard resets so retry works.
+    });
   };
 
   expiryWatcher = setInterval(() => {
     if (session.getState() !== "active") {
-      void shutdown();
+      triggerShutdown();
     }
   }, 5000);
 
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", triggerShutdown);
+  process.on("SIGTERM", triggerShutdown);
 
   const contextUrl = appendUrlPath(shareUrl, "/context.md");
   const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
@@ -1070,12 +1241,23 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     console.log(`  Press Ctrl+C to stop.\n`);
   }
 
-  const shutdown = async () => {
-    await launcher.close();
-    process.exit(0);
+  const shutdown = createShutdownHandler({
+    cleanup: () => launcher.close(),
+    onSuccess: () => {
+      process.exit(0);
+    },
+    onFailure: (error) => {
+      process.exitCode = 1;
+      console.error(`[peekfeed] Shutdown cleanup failed: ${sanitizeTerminalText(error.message)}`);
+    },
+  });
+  const triggerShutdown = () => {
+    void shutdown().catch(() => {
+      // Failure is logged and recorded via process.exitCode = 1; guard resets so retry works.
+    });
   };
-  process.once("SIGINT", () => void shutdown());
-  process.once("SIGTERM", () => void shutdown());
+  process.on("SIGINT", triggerShutdown);
+  process.on("SIGTERM", triggerShutdown);
 }
 
 async function main(): Promise<void> {

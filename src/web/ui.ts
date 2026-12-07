@@ -3096,20 +3096,28 @@ ${SHARED_VIEWER_JS}
     }
 
     function appendSharePath(urlStr, suffixPath, extraQuery) {
-      const normalizedSuffix = suffixPath.startsWith("/") ? suffixPath : "/" + suffixPath;
+      const qIdx = suffixPath.indexOf("?");
+      const rawPath = qIdx === -1 ? suffixPath : suffixPath.slice(0, qIdx);
+      const inlineQuery = qIdx === -1 ? "" : suffixPath.slice(qIdx + 1);
+      const normalizedSuffix = rawPath.startsWith("/") ? rawPath : "/" + rawPath;
+      const mergedExtra = [inlineQuery, extraQuery || ""].filter(Boolean).join("&");
       try {
         const u = new URL(urlStr);
         u.pathname = u.pathname.replace(/\\/+$/, "") + normalizedSuffix;
         u.hash = "";
-        if (extraQuery) {
-          for (const [k, v] of new URLSearchParams(extraQuery).entries()) {
+        if (mergedExtra) {
+          const extraParams = new URLSearchParams(mergedExtra);
+          for (const k of new Set(extraParams.keys())) {
+            u.searchParams.delete(k);
+          }
+          for (const [k, v] of extraParams.entries()) {
             u.searchParams.append(k, v);
           }
         }
         return u.toString();
       } catch {
         const fallback = urlStr.replace(/\\/+$/, "") + normalizedSuffix;
-        return extraQuery ? fallback + "?" + extraQuery : fallback;
+        return mergedExtra ? fallback + "?" + mergedExtra : fallback;
       }
     }
 
