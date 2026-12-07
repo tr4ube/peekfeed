@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { normalizeBaseUrl } from "../core/url.ts";
+import { TunnelDiagnosticLog } from "./diagnostics.ts";
 import type {
   StreamTransportAdapter,
   TransportHandle,
@@ -10,7 +11,6 @@ import type {
 const GENERIC_HTTPS_URL_RE =
   /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?(?:\/[^\s"'`<>\{\}|?#\x00-\x1f\x7f]*)?(?:\?[^\s"'`<>\{\}|#\x00-\x1f\x7f]*)?(?:#[^\s"'`<>\{\}|\x00-\x1f\x7f]*)?/i;
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
-const MAX_LOG_CHARS = 4000;
 const MAX_URL_CANDIDATE_CHARS = 4096;
 const MAX_STREAM_CARRY_CHARS = MAX_URL_CANDIDATE_CHARS + 256;
 const TRAILING_ALWAYS_TRIM = new Set(['"', "'", "`", "<", ">", "|", ",", ";", ".", "!", "?", ":"]);
@@ -686,7 +686,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
-      let logs = "";
+      const diagnostics = new TunnelDiagnosticLog();
       let openOutputStreams = 0;
       let pendingCommandExitCode: number | null | undefined;
       let commandExitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -743,6 +743,11 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         }
       };
 
+      const formatDiagnosticSuffix = () => {
+        const output = diagnostics.format();
+        return output ? ` Output (redacted):\n${output}` : "";
+      };
+
       const onError = (err: Error) => {
         finish(err);
       };
@@ -751,7 +756,9 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         if (code === 0 && pendingReaders.some((read) => read() !== undefined)) {
           return;
         }
-        finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
+        finish(
+          new Error(`Tunnel command exited early (code=${code ?? "null"}).${formatDiagnosticSuffix()}`),
+        );
       };
 
       const scheduleCommandExit = (code: number | null) => {
@@ -796,12 +803,13 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         openOutputStreams += 1;
         let streamClosed = false;
         const decoder = new StringDecoder("utf8");
+        const streamDiagnostics = diagnostics.createStreamCollector();
         let streamLogs = "";
         let pendingUrl: string | undefined;
 
         const processText = (text: string) => {
           if (settled || text.length === 0) return;
-          logs = (logs + text).slice(-MAX_LOG_CHARS);
+          streamDiagnostics.push(text);
           // Search the retained tail plus the full incoming chunk before truncating so a
           // complete URL followed by >MAX_STREAM_CARRY_CHARS of diagnostics in one chunk is not lost,
           // and retain enough carry-over context for a full MAX_URL_CANDIDATE_CHARS URL plus prefix.
@@ -873,7 +881,11 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const timer = setTimeout(() => {
-        finish(new Error(`Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${logs}`));
+        finish(
+          new Error(
+            `Timed out after ${timeoutMs}ms waiting for tunnel URL.${formatDiagnosticSuffix()}`,
+          ),
+        );
       }, timeoutMs);
 
       attachStream(child.stdout);

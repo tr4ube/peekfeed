@@ -561,7 +561,7 @@ Commands:
 `);
 }
 
-async function knockAndWaitForApproval(
+export async function knockAndWaitForApproval(
   baseUrl: string,
   guestName: string,
   agentName: string,
@@ -571,6 +571,7 @@ async function knockAndWaitForApproval(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ guestName, agentName }),
+    redirect: "error",
   });
   if (!knockRes.ok) {
     throw new Error(`Knock failed: ${knockRes.status} ${sanitizeTerminalText(await knockRes.text())}`);
@@ -592,8 +593,10 @@ async function knockAndWaitForApproval(
     const statusRes = await fetch(
       appendUrlPath(baseUrl, `/api/knock/${encodeURIComponent(guestId)}/status`),
       {
-      headers: { Authorization: `Bearer ${guestToken}` },
-    });
+        headers: { Authorization: `Bearer ${guestToken}` },
+        redirect: "error",
+      },
+    );
     if (!statusRes.ok) {
       throw new Error(`Approval check failed: ${statusRes.status}`);
     }

@@ -59,6 +59,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
         Authorization: `Bearer ${this.guestToken}`,
         Accept: "application/json",
       },
+      redirect: "error",
     });
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;

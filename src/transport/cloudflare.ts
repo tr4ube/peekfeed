@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { TunnelDiagnosticLog } from "./diagnostics.ts";
 import type {
   StreamTransportAdapter,
   TransportHandle,
@@ -554,7 +555,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
-      let capturedLogs = "";
+      const diagnostics = new TunnelDiagnosticLog({ workspaceRoot: this.options.workspaceDir });
       const streamCleanups: Array<() => void> = [];
 
       const detachListeners = () => {
@@ -598,6 +599,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         if (!stream) return;
         let streamClosed = false;
         const decoder = new StringDecoder("utf8");
+        const streamDiagnostics = diagnostics.createStreamCollector();
         let streamLogs = "";
         let priorPrefix = "";
         let priorActiveOuterUrl = false;
@@ -605,7 +607,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
 
         const processText = (text: string) => {
           if (settled || text.length === 0) return;
-          capturedLogs = (capturedLogs + text).slice(-MAX_LOG_CHARS);
+          streamDiagnostics.push(text);
           // Search each stream independently (never concatenate stdout with stderr) and require
           // a standalone, delimited hostname before resolving.
           const searchText = streamLogs + text;
@@ -670,6 +672,11 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         });
       };
 
+      const formatDiagnosticSuffix = () => {
+        const output = diagnostics.format();
+        return output ? ` Output (redacted):\n${output}` : "";
+      };
+
       const onError = (err: Error) => {
         finish(new Error(`Failed to launch cloudflared: ${err.message}`));
       };
@@ -677,7 +684,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
         finish(
           new Error(
-            `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}). Output:\n${capturedLogs.trim()}`,
+            `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}).${formatDiagnosticSuffix()}`,
           ),
         );
       };
@@ -685,7 +692,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       const timer = setTimeout(() => {
         finish(
           new Error(
-            `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL. Output:\n${capturedLogs.trim()}`,
+            `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL.${formatDiagnosticSuffix()}`,
           ),
         );
       }, timeoutMs);

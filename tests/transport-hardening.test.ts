@@ -24,6 +24,7 @@ import {
   createSafeShutdownTrigger,
   createShutdownHandler,
   createTransportStartupTracker,
+  knockAndWaitForApproval,
 } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { appendUrlPath, normalizeBaseUrl, quotePosixShellArg } from "../src/core/url.ts";
@@ -35,6 +36,7 @@ import { HostTerminalTui } from "../src/tui/host-tui.ts";
 import {
   CloudflareTunnelAdapter,
   CommandTunnelAdapter,
+  TunnelDiagnosticLog,
   ensureCloudflaredBinary,
   extractTryCloudflareUrl,
   getLocalCloudflaredPath,
@@ -6164,4 +6166,342 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+});
+
+describe("Tunnel startup error diagnostic redaction (synthetic)", () => {
+  const SYNTHETIC_SECRETS = {
+    bearerPart1: "syn_bearer_partA_",
+    bearerPart2: "partB_9876543210",
+    apiKeyPart1: "sk-proj-syntheticKey",
+    apiKeyPart2: "Tail1234567890abcdef",
+    connUser: "synproxyuser",
+    connPassPart1: "synPassPart1_",
+    connPassPart2: "synPassPart2",
+    querySecret: "syn_query_secret_val_42",
+    homeUser: "synthetic_alice_dev",
+    unterminatedPart1: "syn_unterminated_tok_",
+    unterminatedPart2: "tail_fragment_9999",
+    pemBodyLine: "MIIEpAIBAAKCAQEA7syntheticPrivateKeyBodyLine1234567890abcd",
+    flagTokenPart1: "syn_cli_flag_",
+    flagTokenPart2: "secret_token_777",
+  };
+
+  function assertNoSecretsLeaked(message: string): void {
+    const forbidden = [
+      SYNTHETIC_SECRETS.bearerPart1,
+      SYNTHETIC_SECRETS.bearerPart2,
+      SYNTHETIC_SECRETS.bearerPart1 + SYNTHETIC_SECRETS.bearerPart2,
+      SYNTHETIC_SECRETS.apiKeyPart1,
+      SYNTHETIC_SECRETS.apiKeyPart2,
+      SYNTHETIC_SECRETS.apiKeyPart1 + SYNTHETIC_SECRETS.apiKeyPart2,
+      SYNTHETIC_SECRETS.connUser,
+      SYNTHETIC_SECRETS.connPassPart1,
+      SYNTHETIC_SECRETS.connPassPart2,
+      SYNTHETIC_SECRETS.connPassPart1 + SYNTHETIC_SECRETS.connPassPart2,
+      SYNTHETIC_SECRETS.querySecret,
+      SYNTHETIC_SECRETS.homeUser,
+      SYNTHETIC_SECRETS.unterminatedPart1,
+      SYNTHETIC_SECRETS.unterminatedPart2,
+      SYNTHETIC_SECRETS.unterminatedPart1 + SYNTHETIC_SECRETS.unterminatedPart2,
+      SYNTHETIC_SECRETS.pemBodyLine,
+      SYNTHETIC_SECRETS.flagTokenPart1,
+      SYNTHETIC_SECRETS.flagTokenPart2,
+      SYNTHETIC_SECRETS.flagTokenPart1 + SYNTHETIC_SECRETS.flagTokenPart2,
+    ];
+    for (const secret of forbidden) {
+      expect(message).not.toContain(secret);
+    }
+  }
+
+  function writeSplitSyntheticCredentials(stdout: PassThrough, stderr: PassThrough): void {
+    // 1. Bearer token split across writes with ANSI codes embedded inside the line.
+    stderr.write(`ERR auth header: Authorization: Bearer \x1b[31m${SYNTHETIC_SECRETS.bearerPart1}`);
+    stderr.write(`${SYNTHETIC_SECRETS.bearerPart2}\x1b[0m\n`);
+    // 2. API key + personal home path split across writes on stdout.
+    stdout.write(`Loading /home/${SYNTHETIC_SECRETS.homeUser}/.config/tunnel with ${SYNTHETIC_SECRETS.apiKeyPart1}`);
+    stdout.write(`${SYNTHETIC_SECRETS.apiKeyPart2}\n`);
+    // 3. Connection string + query secret split across writes.
+    stderr.write(
+      `Proxy socks5://${SYNTHETIC_SECRETS.connUser}:${SYNTHETIC_SECRETS.connPassPart1}`,
+    );
+    stderr.write(
+      `${SYNTHETIC_SECRETS.connPassPart2}@proxy.example.test:1080 http://api.example.test/auth?sig=${SYNTHETIC_SECRETS.querySecret}\n`,
+    );
+    // 4. CLI secret flag split across writes.
+    stdout.write(`Running tunnel --authtoken=${SYNTHETIC_SECRETS.flagTokenPart1}`);
+    stdout.write(`${SYNTHETIC_SECRETS.flagTokenPart2} --region test\n`);
+    // 5. Multi-line PEM private key block.
+    stderr.write("-----BEGIN RSA PRIVATE KEY-----\n");
+    stderr.write(`${SYNTHETIC_SECRETS.pemBodyLine}\n`);
+    stderr.write("-----END RSA PRIVATE KEY-----\n");
+    // 6. Unfinished trailing fragment WITHOUT newline containing split credentials.
+    stderr.write(`partial token=${SYNTHETIC_SECRETS.unterminatedPart1}`);
+    stderr.write(`${SYNTHETIC_SECRETS.unterminatedPart2}`);
+  }
+
+  test("CommandTunnelAdapter early exit redacts split credentials and withholds unfinished trailing fragments", async () => {
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          writeSplitSyntheticCredentials(fake.stdout, fake.stderr);
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let err: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-cmd-exit-redact" });
+    } catch (caught) {
+      err = caught;
+    }
+
+    expect(err).toBeInstanceOf(Error);
+    const message = (err as Error).message;
+    expect(message).toMatch(/Tunnel command exited early \(code=1\)/);
+    expect(message).toContain("[REDACTED:BEARER]");
+    expect(message).toContain("[REDACTED:HOME]");
+    expect(message).toContain("[REDACTED:API_KEY]");
+    expect(message).toContain("[REDACTED:CREDENTIALS]");
+    expect(message).toContain("[REDACTED:QUERY]");
+    expect(message).toContain("[REDACTED:PRIVATE_KEY]");
+    expect(message).not.toContain("\x1b");
+    assertNoSecretsLeaked(message);
+  });
+
+  test("CommandTunnelAdapter timeout redacts split credentials and withholds unfinished trailing fragments", async () => {
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 80,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          writeSplitSyntheticCredentials(fake.stdout, fake.stderr);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let err: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-cmd-timeout-redact" });
+    } catch (caught) {
+      err = caught;
+    }
+
+    expect(err).toBeInstanceOf(Error);
+    const message = (err as Error).message;
+    expect(message).toMatch(/Timed out after 80ms waiting for tunnel URL/);
+    expect(message).toContain("[REDACTED:BEARER]");
+    expect(message).toContain("[REDACTED:HOME]");
+    expect(message).toContain("[REDACTED:API_KEY]");
+    expect(message).toContain("[REDACTED:CREDENTIALS]");
+    expect(message).toContain("[REDACTED:QUERY]");
+    expect(message).toContain("[REDACTED:PRIVATE_KEY]");
+    expect(message).not.toContain("\x1b");
+    assertNoSecretsLeaked(message);
+  });
+
+  test("CloudflareTunnelAdapter early exit redacts split credentials and withholds unfinished trailing fragments", async () => {
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CloudflareTunnelAdapter({
+      binaryPath: process.execPath,
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          writeSplitSyntheticCredentials(fake.stdout, fake.stderr);
+          fake.emitExit(2, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let err: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-cf-exit-redact" });
+    } catch (caught) {
+      err = caught;
+    }
+
+    expect(err).toBeInstanceOf(Error);
+    const message = (err as Error).message;
+    expect(message).toMatch(/cloudflared exited before publishing a URL \(code=2, signal=null\)/);
+    expect(message).toContain("[REDACTED:BEARER]");
+    expect(message).toContain("[REDACTED:HOME]");
+    expect(message).toContain("[REDACTED:API_KEY]");
+    expect(message).toContain("[REDACTED:CREDENTIALS]");
+    expect(message).toContain("[REDACTED:QUERY]");
+    expect(message).toContain("[REDACTED:PRIVATE_KEY]");
+    expect(message).not.toContain("\x1b");
+    assertNoSecretsLeaked(message);
+  });
+
+  test("CloudflareTunnelAdapter timeout redacts split credentials and withholds unfinished trailing fragments", async () => {
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CloudflareTunnelAdapter({
+      binaryPath: process.execPath,
+      startupTimeoutMs: 80,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          writeSplitSyntheticCredentials(fake.stdout, fake.stderr);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let err: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-cf-timeout-redact" });
+    } catch (caught) {
+      err = caught;
+    }
+
+    expect(err).toBeInstanceOf(Error);
+    const message = (err as Error).message;
+    expect(message).toMatch(/Timed out after 80ms waiting for Cloudflare Quick Tunnel URL/);
+    expect(message).toContain("[REDACTED:BEARER]");
+    expect(message).toContain("[REDACTED:HOME]");
+    expect(message).toContain("[REDACTED:API_KEY]");
+    expect(message).toContain("[REDACTED:CREDENTIALS]");
+    expect(message).toContain("[REDACTED:QUERY]");
+    expect(message).toContain("[REDACTED:PRIVATE_KEY]");
+    expect(message).not.toContain("\x1b");
+    assertNoSecretsLeaked(message);
+  });
+
+  test("TunnelDiagnosticLog bounds size AFTER redaction and drops oversized lines without splitting secrets", () => {
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 200, maxLineChars: 120, maxPendingLineChars: 512 });
+    const stream = log.createStreamCollector();
+
+    // Oversized line carrying a synthetic credential must be dropped entirely, never sliced mid-secret.
+    stream.push(`${"A".repeat(480)} Bearer syn_oversized_secret_1234567890${"B".repeat(100)}\n`);
+
+    // Multiple complete lines pushing past maxTotalChars must evict oldest complete lines after redaction.
+    for (let i = 0; i < 10; i += 1) {
+      stream.push(`line-${i}: token=syn_loop_secret_${i}_abcdef123456\n`);
+    }
+
+    // Unfinished trailing line with secret is never emitted.
+    stream.push("unfinished Bearer syn_trailing_unflushed_9999");
+
+    const formatted = log.format();
+    expect(formatted.length).toBeLessThanOrEqual(200);
+    expect(formatted).not.toContain("syn_oversized_secret_1234567890");
+    expect(formatted).not.toContain("syn_trailing_unflushed_9999");
+    for (let i = 0; i < 10; i += 1) {
+      expect(formatted).not.toContain(`syn_loop_secret_${i}_abcdef123456`);
+    }
+    expect(formatted).toContain("line-9: token=[REDACTED:SECRET]");
+  });
+});
+
+describe("Guest HTTP client redirect rejection (307/308 cross-origin protection)", () => {
+  async function startLoopbackServer(
+    handler: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void,
+  ): Promise<{ url: string; close: () => Promise<void> }> {
+    const server = createServer(handler);
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(0, "127.0.0.1", () => resolveListen());
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Expected numeric loopback address");
+    }
+    return {
+      url: `http://127.0.0.1:${addr.port}`,
+      close: () =>
+        new Promise<void>((resolveClose) => {
+          server.close(() => resolveClose());
+        }),
+    };
+  }
+
+  for (const statusCode of [307, 308] as const) {
+    test(`knockAndWaitForApproval rejects ${statusCode} redirect on POST /api/knock and never hits redirect target`, async () => {
+      let sinkRequests = 0;
+      const sink = await startLoopbackServer((_req, res) => {
+        sinkRequests += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ guestId: "stolen", guestToken: "stolen", state: "approved" }));
+      });
+      const redirector = await startLoopbackServer((req, res) => {
+        res.writeHead(statusCode, { Location: `${sink.url}${req.url ?? "/"}` });
+        res.end();
+      });
+
+      try {
+        await expect(
+          knockAndWaitForApproval(redirector.url, "SyntheticGuest", "synthetic-agent", () => {}),
+        ).rejects.toThrow();
+        expect(sinkRequests).toBe(0);
+      } finally {
+        await Promise.all([redirector.close(), sink.close()]);
+      }
+    });
+
+    test(`knockAndWaitForApproval rejects ${statusCode} redirect on GET /api/knock/:id/status poll and never leaks Bearer token`, async () => {
+      let sinkRequests = 0;
+      const sink = await startLoopbackServer((_req, res) => {
+        sinkRequests += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ state: "approved", streamState: "active" }));
+      });
+      const redirector = await startLoopbackServer((req, res) => {
+        if (req.method === "POST" && req.url === "/api/knock") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              guestId: "guest-syn-1",
+              guestToken: "syn-guest-bearer-token-do-not-forward",
+              state: "pending",
+            }),
+          );
+          return;
+        }
+        res.writeHead(statusCode, { Location: `${sink.url}${req.url ?? "/"}` });
+        res.end();
+      });
+
+      try {
+        await expect(
+          knockAndWaitForApproval(redirector.url, "SyntheticGuest", "synthetic-agent", () => {}),
+        ).rejects.toThrow();
+        expect(sinkRequests).toBe(0);
+      } finally {
+        await Promise.all([redirector.close(), sink.close()]);
+      }
+    });
+
+    test(`RemoteHttpStreamClient rejects ${statusCode} redirects on all authenticated endpoints and never leaks Bearer token`, async () => {
+      let sinkRequests = 0;
+      const sink = await startLoopbackServer((_req, res) => {
+        sinkRequests += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ events: [], files: [] }));
+      });
+      const redirector = await startLoopbackServer((req, res) => {
+        res.writeHead(statusCode, { Location: `${sink.url}${req.url ?? "/"}` });
+        res.end();
+      });
+
+      try {
+        const client = new RemoteHttpStreamClient(
+          redirector.url,
+          "syn-mcp-bearer-token-do-not-forward",
+        );
+        await expect(client.getStatus()).rejects.toThrow();
+        await expect(client.getRecentEvents({ afterSeq: 0, limit: 10 })).rejects.toThrow();
+        await expect(client.getDiffSummary()).rejects.toThrow();
+        await expect(client.searchEvents("test")).rejects.toThrow();
+        expect(sinkRequests).toBe(0);
+      } finally {
+        await Promise.all([redirector.close(), sink.close()]);
+      }
+    });
+  }
 });
