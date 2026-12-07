@@ -5,8 +5,6 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { AntigravityTranscriptAdapter } from "./antigravity.ts";
-import { ClaudeCodeAdapter } from "./claude.ts";
-import { CodexCliAdapter } from "./codex.ts";
 import type { DirectoryConsent, DirectoryConsentStore } from "./consents.ts";
 import { canonicalizePath, isWithin } from "./drift-guard.ts";
 import { GenericJsonlAdapter } from "./generic.ts";
@@ -57,6 +55,10 @@ const METADATA_BYTES = 64 * 1024;
 const ANTIGRAVITY_METADATA_BYTES = 1024 * 1024;
 const DEFAULT_DISCOVER_LIMIT = 30;
 const DEFAULT_AMBIGUITY_WINDOW_MS = 5 * 60 * 1000;
+const MAX_SCANNED_ENTRIES = 4096;
+const MAX_CANDIDATE_POOL_CAP = 512;
+const MAX_METADATA_READS_CAP = 256;
+const MAX_UNBOUNDED_METADATA_READS = 4096;
 
 function safeListConsents(store?: DirectoryConsentStore): DirectoryConsent[] {
   if (!store) return [];
@@ -86,6 +88,146 @@ function normalizeWindowMs(windowMs: number): number {
 interface VerifiedPath {
   path: string;
   stat: Stats;
+}
+
+interface DiscoveryCandidate {
+  agent: DiscoveredAgentKind;
+  rootPath: string;
+  sourceLocation: string;
+  mtimeMs: number;
+  descriptor: SessionDescriptor;
+  workspaceLocalGeneric?: boolean;
+  consentDir?: string;
+}
+
+class BoundedCandidatePool {
+  private readonly items = new Map<string, DiscoveryCandidate>();
+  private readonly cap: number;
+
+  constructor(cap: number) {
+    this.cap = cap;
+  }
+
+  add(candidate: DiscoveryCandidate): void {
+    const key = `${candidate.agent}:${candidate.sourceLocation}`;
+    const existing = this.items.get(key);
+    if (existing) {
+      if (candidate.workspaceLocalGeneric || !existing.workspaceLocalGeneric) {
+        this.items.set(key, candidate);
+      }
+      return;
+    }
+    this.items.set(key, candidate);
+    if (this.items.size >= this.cap * 2) {
+      this.compact();
+    }
+  }
+
+  has(agent: DiscoveredAgentKind, sourceLocation: string): boolean {
+    return this.items.has(`${agent}:${sourceLocation}`);
+  }
+
+  toSortedArray(): DiscoveryCandidate[] {
+    const sorted = [...this.items.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (sorted.length > this.cap) {
+      sorted.length = this.cap;
+    }
+    return sorted;
+  }
+
+  private compact(): void {
+    const top = this.toSortedArray();
+    this.items.clear();
+    for (const item of top) {
+      this.items.set(`${item.agent}:${item.sourceLocation}`, item);
+    }
+  }
+}
+
+class BoundedSessionCollector {
+  private readonly matching: DiscoveredSession[] = [];
+  private readonly nonMatching: DiscoveredSession[] = [];
+  private readonly limit: number;
+
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  private maxNonMatching(): number {
+    if (!Number.isFinite(this.limit)) return Number.POSITIVE_INFINITY;
+    return Math.max(0, this.limit - this.matching.length);
+  }
+
+  private insertSorted(target: DiscoveredSession[], session: DiscoveredSession, cap: number): void {
+    const existingIndex = target.findIndex((item) => item.id === session.id);
+    if (existingIndex !== -1) {
+      target.splice(existingIndex, 1);
+    }
+    let idx = target.length;
+    while (idx > 0 && target[idx - 1]!.updatedAt < session.updatedAt) {
+      idx--;
+    }
+    if (idx < cap) {
+      target.splice(idx, 0, session);
+      if (target.length > cap) {
+        target.length = cap;
+      }
+    }
+  }
+
+  add(session: DiscoveredSession): void {
+    if (this.limit <= 0) return;
+
+    const matchingIdx = this.matching.findIndex((item) => item.id === session.id);
+    if (matchingIdx !== -1) {
+      if (!session.matchesWorkspace) return;
+      this.insertSorted(this.matching, session, this.limit);
+      return;
+    }
+
+    const nonMatchingIdx = this.nonMatching.findIndex((item) => item.id === session.id);
+    if (session.matchesWorkspace) {
+      if (nonMatchingIdx !== -1) {
+        this.nonMatching.splice(nonMatchingIdx, 1);
+      }
+      this.insertSorted(this.matching, session, this.limit);
+      const allowedNonMatching = this.maxNonMatching();
+      if (this.nonMatching.length > allowedNonMatching) {
+        this.nonMatching.length = allowedNonMatching;
+      }
+      return;
+    }
+
+    const allowedNonMatching = this.maxNonMatching();
+    if (allowedNonMatching <= 0) return;
+    if (nonMatchingIdx !== -1) {
+      this.insertSorted(this.nonMatching, session, allowedNonMatching);
+      return;
+    }
+    if (
+      this.nonMatching.length >= allowedNonMatching &&
+      session.updatedAt <= this.nonMatching[allowedNonMatching - 1]!.updatedAt
+    ) {
+      return;
+    }
+    this.insertSorted(this.nonMatching, session, allowedNonMatching);
+  }
+
+  canStopForMtime(candidateMtimeMs: number): boolean {
+    if (!Number.isFinite(this.limit) || this.matching.length < this.limit) return false;
+    return candidateMtimeMs <= this.matching[this.limit - 1]!.updatedAt;
+  }
+
+  canAcceptNonMatchingMtime(candidateMtimeMs: number): boolean {
+    const allowed = this.maxNonMatching();
+    if (allowed <= 0) return false;
+    if (!Number.isFinite(allowed) || this.nonMatching.length < allowed) return true;
+    return candidateMtimeMs > this.nonMatching[allowed - 1]!.updatedAt;
+  }
+
+  results(): DiscoveredSession[] {
+    return [...this.matching, ...this.nonMatching];
+  }
 }
 
 function withVerifiedSource<T>(
@@ -267,7 +409,207 @@ function describeSession(
   };
 }
 
+function buildAgentDescriptor(
+  agent: "claude" | "codex",
+  filePath: string,
+  mtimeMs: number,
+): SessionDescriptor {
+  const sessionId = basename(filePath, ".jsonl");
+  return {
+    kind: agent,
+    sessionId,
+    title: agent === "claude" ? `Claude Code (${sessionId})` : `Codex CLI (${sessionId})`,
+    updatedAt: mtimeMs,
+    sourceLocation: filePath,
+  };
+}
+
+function buildGenericDescriptor(filePath: string, mtimeMs: number): SessionDescriptor {
+  const sessionId = basename(filePath, ".jsonl");
+  return {
+    kind: "custom",
+    sessionId,
+    title: `Generic Stream (${sessionId})`,
+    updatedAt: mtimeMs,
+    sourceLocation: filePath,
+  };
+}
+
+function buildAntigravityDescriptor(filePath: string, mtimeMs: number): SessionDescriptor {
+  const logDir = dirname(filePath);
+  const generatedDir = dirname(logDir);
+  const nestedTranscript = basename(filePath) === "transcript.jsonl" &&
+    basename(logDir) === "logs" && basename(generatedDir) === ".system_generated";
+  const sessionId = nestedTranscript ? basename(dirname(generatedDir)) : basename(filePath, ".jsonl");
+  return {
+    kind: "custom",
+    sessionId,
+    title: `Antigravity (${sessionId})`,
+    updatedAt: mtimeMs,
+    sourceLocation: filePath,
+  };
+}
+
+interface ScanBudget {
+  totalRemaining: number;
+}
+
+function scanAgentDirectory(
+  agent: "claude" | "codex",
+  rootPath: string,
+  maxDepth: number,
+  sourceEntryLimit: number,
+  budget: ScanBudget,
+  pool: BoundedCandidatePool,
+): void {
+  let sourceScanned = 0;
+  const walk = (dir: string, depth: number) => {
+    if (sourceScanned >= sourceEntryLimit || budget.totalRemaining <= 0) return;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    // Reverse-sort directory names so date-partitioned trees (e.g. Codex YYYY/MM/DD) visit newest folders first.
+    if (entries.length > 1 && depth < maxDepth) {
+      entries.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    }
+    for (const entry of entries) {
+      if (sourceScanned >= sourceEntryLimit || budget.totalRemaining <= 0) return;
+      sourceScanned++;
+      budget.totalRemaining--;
+
+      const full = join(dir, entry);
+      let stat: Stats;
+      try {
+        stat = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) {
+        if (depth < maxDepth) {
+          walk(full, depth + 1);
+        }
+        continue;
+      }
+      if (!stat.isFile() || !entry.endsWith(".jsonl")) continue;
+      if (agent === "claude" && entry.startsWith("agent-")) continue;
+      if (!isWithin(rootPath, full)) continue;
+
+      pool.add({
+        agent,
+        rootPath,
+        sourceLocation: full,
+        mtimeMs: stat.mtimeMs,
+        descriptor: buildAgentDescriptor(agent, full, stat.mtimeMs),
+      });
+    }
+  };
+  walk(rootPath, 0);
+}
+
+function scanAntigravityDirectory(
+  rootPath: string,
+  consentStore: DirectoryConsentStore | undefined,
+  sourceEntryLimit: number,
+  budget: ScanBudget,
+  pool: BoundedCandidatePool,
+): void {
+  let sourceScanned = 0;
+  let entries;
+  try {
+    entries = readdirSync(rootPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (sourceScanned >= sourceEntryLimit || budget.totalRemaining <= 0) return;
+    sourceScanned++;
+    budget.totalRemaining--;
+
+    if (consentStore && !consentStore.hasValidConsent("antigravity", rootPath)) return;
+    try {
+      let filePath = join(rootPath, entry.name);
+      if (entry.isDirectory()) {
+        const generated = join(filePath, ".system_generated");
+        const logs = join(generated, "logs");
+        const generatedStat = lstatSync(generated);
+        if (generatedStat.isSymbolicLink() || !generatedStat.isDirectory()) continue;
+        const logsStat = lstatSync(logs);
+        if (logsStat.isSymbolicLink() || !logsStat.isDirectory()) continue;
+        filePath = join(logs, "transcript.jsonl");
+      } else if (!entry.isFile() || !entry.name.endsWith(".jsonl")) {
+        continue;
+      }
+
+      const stat = lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      if (!isWithin(rootPath, filePath)) continue;
+
+      pool.add({
+        agent: "antigravity",
+        rootPath,
+        sourceLocation: filePath,
+        mtimeMs: stat.mtimeMs,
+        descriptor: buildAntigravityDescriptor(filePath, stat.mtimeMs),
+        consentDir: rootPath,
+      });
+    } catch {
+      // Skip incomplete, inaccessible, or unsafe transcript paths.
+    }
+  }
+}
+
+function scanGenericDirectory(
+  rootPath: string,
+  workspaceLocal: boolean,
+  sourceEntryLimit: number,
+  budget: ScanBudget,
+  pool: BoundedCandidatePool,
+  workspaceGenericPool?: BoundedCandidatePool,
+): void {
+  let sourceScanned = 0;
+  let entries;
+  try {
+    entries = readdirSync(rootPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (sourceScanned >= sourceEntryLimit || budget.totalRemaining <= 0) return;
+    sourceScanned++;
+    budget.totalRemaining--;
+
+    if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+    const filePath = join(rootPath, entry.name);
+    if (!workspaceLocal && workspaceGenericPool?.has("generic", filePath)) continue;
+    try {
+      const stat = lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      if (!isWithin(rootPath, filePath)) continue;
+
+      pool.add({
+        agent: "generic",
+        rootPath,
+        sourceLocation: filePath,
+        mtimeMs: stat.mtimeMs,
+        descriptor: buildGenericDescriptor(filePath, stat.mtimeMs),
+        workspaceLocalGeneric: workspaceLocal,
+      });
+    } catch {
+      // The entry can change after readdir.
+    }
+  }
+}
+
 export async function discoverSessions(options: DiscoverSessionsOptions = {}): Promise<DiscoveredSession[]> {
+  const limit = normalizeLimit(options.limit);
+  if (limit <= 0) return [];
+
   const workspaceDir = resolve(options.workspaceDir ?? process.cwd());
   const workspaceStreamDir = join(workspaceDir, ".peekfeed");
   const realWorkspace = canonicalDirectory(workspaceDir);
@@ -278,90 +620,152 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
   );
   const claudeDir = options.claudeProjectsDir ?? (useDefaults ? join(homedir(), ".claude", "projects") : undefined);
   const codexDir = options.codexSessionsDir ?? (useDefaults ? join(homedir(), ".codex", "sessions") : undefined);
-  const sessions = new Map<string, DiscoveredSession>();
-  const add = (session: DiscoveredSession) => {
-    if (session.matchesWorkspace || !sessions.get(session.id)?.matchesWorkspace) sessions.set(session.id, session);
-  };
 
-  const discoverAgent = async (agent: "claude" | "codex", dir: string | undefined) => {
-    const root = dir === undefined ? undefined : canonicalDirectory(dir);
-    if (!root) return;
-    const adapter = agent === "claude"
-      ? new ClaudeCodeAdapter({ projectsDir: root.path })
-      : new CodexCliAdapter({ sessionsDir: root.path });
-
-    for (const descriptor of await adapter.discoverSessions()) {
-      if (!isWithin(root.path, descriptor.sourceLocation)) continue;
-      try {
-        add(withVerifiedSource(descriptor.sourceLocation, (source, fd) => {
-          const { cwd, branch } = metadataForFile(fd, source.stat.size, agent);
-          const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
-          const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace.path, realCwd.path));
-          const workspaceHint = realCwd ? basename(realCwd.path) : cwd ? basename(cwd) : undefined;
-          return describeSession(descriptor, agent, source, matchesWorkspace, realCwd, branch, workspaceHint);
-        }));
-      } catch {
-        // Ignore unsafe or unreadable sources.
-      }
-    }
-  };
-
-  const discoverAntigravity = async (dir: string) => {
-    const root = canonicalDirectory(dir);
-    if (!root || (options.consentStore && !options.consentStore.hasValidConsent("antigravity", dir))) return;
-    const adapter = new AntigravityTranscriptAdapter({ brainDir: root.path });
-    for (const descriptor of await adapter.discoverSessions()) {
-      if (!isWithin(root.path, descriptor.sourceLocation)) continue;
-      if (options.consentStore && !options.consentStore.hasValidConsent("antigravity", root.path)) return;
-      try {
-        add(withVerifiedSource(descriptor.sourceLocation, (source, fd) => {
-          const { root: project, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, realWorkspace);
-          const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
-          return describeSession(descriptor, "antigravity", source, matchesWorkspace, project);
-        }));
-      } catch {
-        // Ignore unsafe or unreadable sources.
-      }
-    }
-  };
+  const claudeRoot = claudeDir === undefined ? undefined : canonicalDirectory(claudeDir);
+  const codexRoot = codexDir === undefined ? undefined : canonicalDirectory(codexDir);
 
   const antigravityDirs = options.antigravityBrainDir === undefined
     ? safeListConsents(options.consentStore).map((grant) => grant.realpath)
     : [options.antigravityBrainDir];
-  await Promise.all([
-    discoverAgent("claude", claudeDir),
-    discoverAgent("codex", codexDir),
-    ...antigravityDirs.map(discoverAntigravity),
-  ]);
-
-  // Only the workspace-local scan is implicit. Explicit generic roots can live elsewhere.
-  const genericDirs = new Set([...(options.genericDirs ?? []), workspaceStreamDir].map((path) => resolve(path)));
-  for (const dir of genericDirs) {
+  const antigravityRoots: VerifiedPath[] = [];
+  const seenAntigravityRoots = new Set<string>();
+  for (const dir of antigravityDirs) {
     const root = canonicalDirectory(dir);
-    if (!root) continue;
-    const matchesWorkspace = dir === workspaceStreamDir;
-    if (matchesWorkspace && (!realWorkspace || root.path !== join(realWorkspace.path, ".peekfeed"))) continue;
+    if (!root || seenAntigravityRoots.has(root.path)) continue;
+    if (options.consentStore && !options.consentStore.hasValidConsent("antigravity", dir)) continue;
+    seenAntigravityRoots.add(root.path);
+    antigravityRoots.push(root);
+  }
+
+  const workspaceGenericRoot = (() => {
+    const root = canonicalDirectory(workspaceStreamDir);
+    if (!root || !realWorkspace || root.path !== join(realWorkspace.path, ".peekfeed")) return undefined;
+    return root;
+  })();
+
+  const extraGenericRoots: VerifiedPath[] = [];
+  const seenGenericRoots = new Set<string>(workspaceGenericRoot ? [workspaceGenericRoot.path] : []);
+  for (const dir of new Set((options.genericDirs ?? []).map((path) => resolve(path)))) {
+    const root = canonicalDirectory(dir);
+    if (!root || seenGenericRoots.has(root.path)) continue;
+    seenGenericRoots.add(root.path);
+    extraGenericRoots.push(root);
+  }
+
+  const sourceCount =
+    (workspaceGenericRoot ? 1 : 0) +
+    (claudeRoot ? 1 : 0) +
+    (codexRoot ? 1 : 0) +
+    antigravityRoots.length +
+    extraGenericRoots.length;
+  if (sourceCount === 0) return [];
+
+  const isFiniteLimit = Number.isFinite(limit);
+  const workspacePoolCap = isFiniteLimit
+    ? Math.min(MAX_CANDIDATE_POOL_CAP, Math.max(limit * 2, 16))
+    : MAX_SCANNED_ENTRIES;
+  const generalPoolCap = isFiniteLimit
+    ? Math.min(MAX_CANDIDATE_POOL_CAP, Math.max(limit * 8, 64))
+    : MAX_SCANNED_ENTRIES;
+  const maxMetadataReads = isFiniteLimit
+    ? Math.min(MAX_METADATA_READS_CAP, Math.max(limit * 4, 32))
+    : MAX_UNBOUNDED_METADATA_READS;
+
+  const perSourceEntryLimit = Math.max(256, Math.floor(MAX_SCANNED_ENTRIES / sourceCount));
+  const scanBudget: ScanBudget = { totalRemaining: MAX_SCANNED_ENTRIES };
+  const workspaceGenericPool = new BoundedCandidatePool(workspacePoolCap);
+  const generalPool = new BoundedCandidatePool(generalPoolCap);
+
+  if (workspaceGenericRoot) {
+    scanGenericDirectory(workspaceGenericRoot.path, true, perSourceEntryLimit, scanBudget, workspaceGenericPool);
+  }
+  if (claudeRoot) {
+    scanAgentDirectory("claude", claudeRoot.path, 2, perSourceEntryLimit, scanBudget, generalPool);
+  }
+  if (codexRoot) {
+    scanAgentDirectory("codex", codexRoot.path, 4, perSourceEntryLimit, scanBudget, generalPool);
+  }
+  for (const root of antigravityRoots) {
+    scanAntigravityDirectory(root.path, options.consentStore, perSourceEntryLimit, scanBudget, generalPool);
+  }
+  for (const root of extraGenericRoots) {
+    scanGenericDirectory(
+      root.path,
+      false,
+      perSourceEntryLimit,
+      scanBudget,
+      generalPool,
+      workspaceGenericPool,
+    );
+  }
+
+  const collector = new BoundedSessionCollector(limit);
+
+  // Verify workspace-local generic candidates first (no file-content metadata reads required).
+  for (const candidate of workspaceGenericPool.toSortedArray()) {
+    if (collector.canStopForMtime(candidate.mtimeMs)) break;
     try {
-      for (const entry of readdirSync(root.path, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-        const path = join(root.path, entry.name);
-        try {
-          add(withVerifiedSource(path, (source) => describeSession(
-            GenericJsonlAdapter.descriptorForFile(path), "generic", source,
-            matchesWorkspace, matchesWorkspace ? realWorkspace : undefined,
-          )));
-        } catch {
-          // The entry can change after readdir.
-        }
-      }
+      collector.add(withVerifiedSource(candidate.sourceLocation, (source) => describeSession(
+        candidate.descriptor, "generic", source, true, realWorkspace,
+      )));
     } catch {
-      // Ignore missing or unreadable directories.
+      // Ignore unsafe or disappearing sources.
     }
   }
 
-  return [...sessions.values()]
-    .sort((a, b) => Number(b.matchesWorkspace) - Number(a.matchesWorkspace) || b.updatedAt - a.updatedAt)
-    .slice(0, normalizeLimit(options.limit));
+  // Evaluate remaining candidates newest-first under a strict metadata-read work budget.
+  let metadataReads = 0;
+  for (const candidate of generalPool.toSortedArray()) {
+    if (collector.canStopForMtime(candidate.mtimeMs)) break;
+
+    if (candidate.agent === "generic") {
+      if (!collector.canAcceptNonMatchingMtime(candidate.mtimeMs)) continue;
+      try {
+        collector.add(withVerifiedSource(candidate.sourceLocation, (source) => describeSession(
+          candidate.descriptor, "generic", source, false, undefined,
+        )));
+      } catch {
+        // Ignore unsafe or disappearing sources.
+      }
+      continue;
+    }
+
+    if (metadataReads >= maxMetadataReads) break;
+    if (candidate.agent === "antigravity" && options.consentStore && candidate.consentDir) {
+      if (!options.consentStore.hasValidConsent("antigravity", candidate.consentDir)) continue;
+    }
+
+    metadataReads++;
+    try {
+      if (candidate.agent === "claude" || candidate.agent === "codex") {
+        collector.add(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
+          const { cwd, branch } = metadataForFile(fd, source.stat.size, candidate.agent as "claude" | "codex");
+          const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
+          const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace.path, realCwd.path));
+          const workspaceHint = realCwd ? basename(realCwd.path) : cwd ? basename(cwd) : undefined;
+          return describeSession(
+            candidate.descriptor,
+            candidate.agent,
+            source,
+            matchesWorkspace,
+            realCwd,
+            branch,
+            workspaceHint,
+          );
+        }));
+      } else {
+        collector.add(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
+          const { root: project, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, realWorkspace);
+          const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
+          return describeSession(candidate.descriptor, "antigravity", source, matchesWorkspace, project);
+        }));
+      }
+    } catch {
+      // Ignore unsafe or unreadable sources.
+    }
+  }
+
+  return collector.results();
 }
 
 export function pickBestWorkspaceSession(sessions: readonly DiscoveredSession[]): DiscoveredSession | undefined {
