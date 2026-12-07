@@ -77,6 +77,18 @@ const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const FALLBACK_MIME_TYPE = "application/octet-stream";
 const RFC6838_MIME_RE =
   /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}$/;
+const STANDARD_MIME_TOP_LEVEL_TYPES = new Set([
+  "application",
+  "audio",
+  "example",
+  "font",
+  "image",
+  "message",
+  "model",
+  "multipart",
+  "text",
+  "video",
+]);
 
 function decodeAttachment(encoded: string): Buffer {
   const decoded = Buffer.from(encoded, "base64");
@@ -180,27 +192,61 @@ export class RedactionPipeline {
       return FALLBACK_MIME_TYPE;
     }
     const semiIdx = input.indexOf(";");
-    const essence = (semiIdx >= 0 ? input.slice(0, semiIdx) : input).trim();
-    if (!RFC6838_MIME_RE.test(essence)) {
+    const rawBase = (semiIdx >= 0 ? input.slice(0, semiIdx) : input).trim();
+    if (!RFC6838_MIME_RE.test(rawBase)) {
       return FALLBACK_MIME_TYPE;
     }
-    const scrubbedOriginal = this.redactText(essence, disclosure, acc);
-    if (scrubbedOriginal !== essence) {
+    const normalized = rawBase.toLowerCase();
+    if (this.envMasker.mask(rawBase).count > 0 || this.envMasker.mask(normalized).count > 0) {
+      acc?.add("env_literal");
       return FALLBACK_MIME_TYPE;
     }
-    const normalized = essence.toLowerCase();
-    if (normalized !== essence) {
-      const scrubbedLower = this.redactText(normalized, disclosure, acc);
-      if (scrubbedLower !== normalized) {
-        return FALLBACK_MIME_TYPE;
+    // Scrub both original casing (for case-sensitive prefixes/JWTs/high-entropy tokens)
+    // and normalized lowercase (for uppercase spellings of lowercase-prefix API keys).
+    // For standard IANA top-level types, inspect only the subtype so an uppercase type
+    // like "APPLICATION/x-pkcs7-certificates" cannot combine with a benign digit-bearing
+    // subtype into a false-positive high-entropy token.
+    const slashIdx = rawBase.indexOf("/");
+    const normalizedType = normalized.slice(0, slashIdx);
+    const isStandardTopLevel = STANDARD_MIME_TOP_LEVEL_TYPES.has(normalizedType);
+    const rawSubtype = rawBase.slice(slashIdx + 1);
+    const normalizedSubtype = normalized.slice(slashIdx + 1);
+    const targets: string[] = [
+      isStandardTopLevel ? rawSubtype : rawBase,
+    ];
+    const normalizedTarget = isStandardTopLevel ? normalizedSubtype : normalized;
+    if (normalizedTarget !== targets[0]) {
+      targets.push(normalizedTarget);
+    }
+    if (normalizedSubtype.startsWith("x-")) {
+      const bareRaw = rawSubtype.slice(2);
+      const bareNorm = normalizedSubtype.slice(2);
+      if (bareRaw) {
+        targets.push(bareRaw);
+      }
+      if (bareNorm && bareNorm !== bareRaw) {
+        targets.push(bareNorm);
       }
     }
-    const subtype = normalized.slice(normalized.indexOf("/") + 1);
-    if (subtype.startsWith("x-")) {
-      const bareExperimental = subtype.slice(2);
-      if (bareExperimental && this.redactText(bareExperimental, disclosure, acc) !== bareExperimental) {
-        return FALLBACK_MIME_TYPE;
+    const scrubOptions = {
+      redactPii: disclosure.redactPii,
+      redactHighEntropy: this.redactHighEntropy,
+      redactLocalPaths: false,
+    };
+    let maxCount = 0;
+    const categories = new Set<RedactionCategory>();
+    for (const target of targets) {
+      const res = scrubSecretsAndPii(target, scrubOptions);
+      if (res.count > 0) {
+        maxCount = Math.max(maxCount, res.count);
+        for (const cat of res.categories) {
+          categories.add(cat);
+        }
       }
+    }
+    if (maxCount > 0) {
+      acc?.merge(maxCount, Array.from(categories));
+      return FALLBACK_MIME_TYPE;
     }
     return normalized;
   }

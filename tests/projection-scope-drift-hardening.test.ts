@@ -2623,4 +2623,234 @@ describe("Astra security & correctness regression hardening", () => {
     expect(cleanSubRes.event.payload.childId).toBe("sub-2");
     expect(cleanSubRes.event.redactions.count).toBe(0);
   });
+
+  test("11. attachment MIME sanitization scrubs API keys, high-entropy secrets, and PII even under summary_only while preserving benign MIME types", () => {
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: "/work/demo-repo",
+    });
+    const summaryOnlyDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      attachmentPolicy: "summary_only" as const,
+      redactPii: true,
+    };
+
+    const secretCases: Array<{
+      label: string;
+      mimeType: string;
+      secretFragment: string;
+      expectedCategory: string;
+    }> = [
+      {
+        label: "lowercase-slack-xoxb",
+        mimeType: "application/x-xoxb-1234567890-abcdef12345",
+        secretFragment: "xoxb-1234567890-abcdef12345",
+        expectedCategory: "api_key",
+      },
+      {
+        label: "lowercase-github-ghp",
+        mimeType: "application/vnd.ghp_abcdefghijklmnopqrstuvwxyz",
+        secretFragment: "ghp_abcdefghijklmnopqrstuvwxyz",
+        expectedCategory: "api_key",
+      },
+      {
+        label: "lowercase-npm-token",
+        mimeType: "text/x-npm_abcdefghijklmnopqrstuvwxyz",
+        secretFragment: "npm_abcdefghijklmnopqrstuvwxyz",
+        expectedCategory: "api_key",
+      },
+      {
+        label: "lowercase-github-pat",
+        mimeType: "application/x-github_pat_synthetic1234567890ab",
+        secretFragment: "github_pat_synthetic1234567890ab",
+        expectedCategory: "api_key",
+      },
+      {
+        label: "lowercase-sk-live",
+        mimeType: "application/x-sk-live-synthetic1234567890",
+        secretFragment: "sk-live-synthetic1234567890",
+        expectedCategory: "api_key",
+      },
+      {
+        label: "lowercase-rk-live",
+        mimeType: "application/x-rk_live_synthetic12345678",
+        secretFragment: "rk_live_synthetic12345678",
+        expectedCategory: "api_key",
+      },
+      {
+        label: "uppercase-ghp-normalized",
+        mimeType: "APPLICATION/X-GHP_ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        secretFragment: "ghp_abcdefghijklmnopqrstuvwxyz",
+        expectedCategory: "api_key",
+      },
+      {
+        label: "mixed-case-aiza",
+        mimeType: "application/x-AIzaSyDummy0123456789abcdef",
+        secretFragment: "aizasydummy0123456789abcdef",
+        expectedCategory: "api_key",
+      },
+      {
+        label: "mixed-case-akia",
+        mimeType: "application/x-AKIA0123456789ABCDEF",
+        secretFragment: "akia0123456789abcdef",
+        expectedCategory: "api_key",
+      },
+      {
+        label: "high-entropy-subtype",
+        mimeType: "application/x-AbCd1234EfGh5678IjKl9012MnOp3456",
+        secretFragment: "abcd1234efgh5678ijkl9012mnop3456",
+        expectedCategory: "high_entropy",
+      },
+      {
+        label: "high-entropy-nonstandard-split",
+        mimeType: "AbCd1234EfGh56/78IjKl9012MnOp3456",
+        secretFragment: "78ijkl9012mnop3456",
+        expectedCategory: "high_entropy",
+      },
+      {
+        label: "pii-phone-subtype",
+        mimeType: "application/vnd.090-1234-5678",
+        secretFragment: "090-1234-5678",
+        expectedCategory: "pii_phone",
+      },
+    ];
+
+    for (const tc of secretCases) {
+      const res = pipeline.project(
+        {
+          id: `m-mime-${tc.label}`,
+          ts: 100,
+          kind: "message",
+          role: "assistant",
+          text: "Attached file",
+          attachments: [
+            {
+              id: `att-${tc.label}`,
+              name: "file.bin",
+              mimeType: tc.mimeType,
+              kind: "file",
+              dataBase64: Buffer.from("ok").toString("base64"),
+            },
+          ],
+        },
+        1,
+        summaryOnlyDisclosure,
+      );
+      expect(res.status).toBe("emitted");
+      if (res.status !== "emitted" || res.event.kind !== "chat") {
+        throw new Error(`Expected emitted chat event for ${tc.label}`);
+      }
+      const att = res.event.payload.attachments![0]!;
+      expect(att.shared).toBe(false);
+      expect(att.mimeType).toBe("application/octet-stream");
+      expect(JSON.stringify(res.event).toLowerCase()).not.toContain(tc.secretFragment);
+      expect(res.event.redactions.count).toBeGreaterThanOrEqual(1);
+      expect(res.event.redactions.categories).toContain(tc.expectedCategory);
+    }
+
+    // Respects disclosure.redactPii = false for PII-only MIME subtypes while still blocking API keys.
+    const piiOffRes = pipeline.project(
+      {
+        id: "m-mime-pii-off",
+        ts: 101,
+        kind: "message",
+        role: "assistant",
+        text: "PII toggle check",
+        attachments: [
+          { id: "a-phone", name: "a.bin", mimeType: "application/vnd.090-1234-5678", kind: "file" },
+          { id: "a-key", name: "b.bin", mimeType: "text/x-npm_abcdefghijklmnopqrstuvwxyz", kind: "file" },
+        ],
+      },
+      2,
+      { ...summaryOnlyDisclosure, redactPii: false },
+    );
+    expect(piiOffRes.status).toBe("emitted");
+    if (piiOffRes.status !== "emitted" || piiOffRes.event.kind !== "chat") {
+      throw new Error("Expected emitted chat event");
+    }
+    expect(piiOffRes.event.payload.attachments![0]!.mimeType).toBe("application/vnd.090-1234-5678");
+    expect(piiOffRes.event.payload.attachments![1]!.mimeType).toBe("application/octet-stream");
+    expect(piiOffRes.event.redactions.categories).toEqual(["api_key"]);
+
+    // Respects redactHighEntropy = false on pipeline for high-entropy-only subtypes.
+    const lowEntropyPipeline = new RedactionPipeline({ redactHighEntropy: false });
+    const highEntropyOffRes = lowEntropyPipeline.project(
+      {
+        id: "m-mime-entropy-off",
+        ts: 102,
+        kind: "message",
+        role: "assistant",
+        text: "Entropy toggle check",
+        attachments: [
+          {
+            id: "a-ent",
+            name: "e.bin",
+            mimeType: "application/x-AbCd1234EfGh5678IjKl9012MnOp3456",
+            kind: "file",
+          },
+        ],
+      },
+      3,
+      summaryOnlyDisclosure,
+    );
+    expect(highEntropyOffRes.status).toBe("emitted");
+    if (highEntropyOffRes.status !== "emitted" || highEntropyOffRes.event.kind !== "chat") {
+      throw new Error("Expected emitted chat event");
+    }
+    expect(highEntropyOffRes.event.payload.attachments![0]!.mimeType).toBe(
+      "application/x-abcd1234efgh5678ijkl9012mnop3456",
+    );
+    expect(highEntropyOffRes.event.redactions.count).toBe(0);
+
+    // Common benign MIME types (including long OOXML and mixed-case standard headers) pass through intact.
+    const benignCases: Array<{ input: string; expected: string }> = [
+      { input: "image/png", expected: "image/png" },
+      { input: "application/json", expected: "application/json" },
+      {
+        input: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        expected: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      },
+      {
+        input: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        expected: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      },
+      {
+        input: "application/vnd.ms-excel.sheet.macroEnabled.12",
+        expected: "application/vnd.ms-excel.sheet.macroenabled.12",
+      },
+      { input: "image/svg+xml", expected: "image/svg+xml" },
+      { input: "IMAGE/SVG+XML", expected: "image/svg+xml" },
+      { input: "text/plain", expected: "text/plain" },
+      { input: "application/x-tar", expected: "application/x-tar" },
+      { input: "APPLICATION/x-pkcs7-certificates", expected: "application/x-pkcs7-certificates" },
+      { input: "APPLICATION/x-bzip2-compressed", expected: "application/x-bzip2-compressed" },
+    ];
+
+    for (const tc of benignCases) {
+      const res = pipeline.project(
+        {
+          id: `m-benign-${tc.expected}`,
+          ts: 103,
+          kind: "message",
+          role: "assistant",
+          text: "Benign attachment",
+          attachments: [
+            {
+              id: `att-${tc.expected}`,
+              name: "file.dat",
+              mimeType: tc.input,
+              kind: "file",
+            },
+          ],
+        },
+        4,
+        summaryOnlyDisclosure,
+      );
+      expect(res.status).toBe("emitted");
+      if (res.status !== "emitted" || res.event.kind !== "chat") {
+        throw new Error(`Expected emitted chat event for ${tc.input}`);
+      }
+      expect(res.event.payload.attachments![0]!.mimeType).toBe(tc.expected);
+      expect(res.event.redactions.count).toBe(0);
+    }
+  });
 });
