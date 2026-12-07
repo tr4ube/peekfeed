@@ -7,6 +7,7 @@ import {
   SharedStreamSession,
 } from "../src/core/stream.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
 import { renderGuestUiHtml } from "../src/index.ts";
 
 function makeAttachment(name: string, text: string): RawAttachment {
@@ -1027,6 +1028,11 @@ function createGuestUiHarness(
     status: number;
     json: () => Promise<unknown>;
   }>,
+  options?: {
+    ogTitle?: string;
+    ogDescription?: string;
+    documentTitle?: string;
+  },
 ) {
   const html = renderGuestUiHtml({ shareUrl: "https://guest.example.test" });
   const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), (m) => m[1] ?? "");
@@ -1079,6 +1085,7 @@ function createGuestUiHarness(
 
   const eventSources: Array<{
     url: string;
+    closed: boolean;
     emit: (type: string, data?: unknown) => void;
     close: () => void;
   }> = [];
@@ -1086,41 +1093,72 @@ function createGuestUiHarness(
   class FakeEventSource {
     readonly url: string;
     private readonly listeners = new Map<string, Array<(ev: { data: string }) => void>>();
+    private readonly record: {
+      url: string;
+      closed: boolean;
+      emit: (type: string, data?: unknown) => void;
+      close: () => void;
+    };
     constructor(url: string) {
       this.url = url;
-      eventSources.push({
+      this.record = {
         url,
+        closed: false,
         emit: (type: string, data?: unknown) => {
           const handlers = this.listeners.get(type) ?? [];
           const payload = { data: data === undefined ? "" : JSON.stringify(data) };
           for (const h of handlers) h(payload);
         },
-        close: () => {},
-      });
+        close: () => {
+          this.record.closed = true;
+        },
+      };
+      eventSources.push(this.record);
     }
     addEventListener(type: string, fn: (ev: { data: string }) => void) {
       const list = this.listeners.get(type) ?? [];
       list.push(fn);
       this.listeners.set(type, list);
     }
-    close() {}
+    close() {
+      this.record.closed = true;
+    }
   }
 
+  const metaTags = new Map<string, { content: string; setAttribute: (k: string, v: string) => void; getAttribute: (k: string) => string }>();
+  const initMeta = (prop: string, initialContent: string) => {
+    const tag = {
+      content: initialContent,
+      setAttribute: (k: string, v: string) => {
+        if (k === "content") tag.content = String(v);
+      },
+      getAttribute: (k: string) => (k === "content" ? tag.content : ""),
+    };
+    metaTags.set(prop, tag);
+  };
+  initMeta("og:title", options?.ogTitle ?? "peekfeed — Shared Session");
+  initMeta("og:description", options?.ogDescription ?? "Read-only live agent session");
+
   const fakeDoc = {
+    title: options?.documentTitle ?? "peekfeed — Shared Session",
     visibilityState: "visible",
     body: { dataset: { shareUrl: "https://guest.example.test" } },
     documentElement: { scrollHeight: 1200 },
     getElementById: (id: string) => getEl(id),
+    querySelector: (selector: string) => {
+      const match = /^meta\[property="([^"]+)"\]$/.exec(selector);
+      return match ? (metaTags.get(match[1]!) ?? null) : null;
+    },
     querySelectorAll: () => [],
     addEventListener: () => {},
     createElement: () => makeEl(),
   };
 
-  const windowListeners = new Map<string, Array<() => void>>();
+  const windowListeners = new Map<string, Array<(ev?: unknown) => void>>();
   const fakeWin = {
     scrollY: 1200,
     innerHeight: 800,
-    addEventListener: (type: string, fn: () => void) => {
+    addEventListener: (type: string, fn: (ev?: unknown) => void) => {
       const list = windowListeners.get(type) ?? [];
       list.push(fn);
       windowListeners.set(type, list);
@@ -1240,12 +1278,17 @@ function createGuestUiHarness(
       return false;
     },
     getPendingIntervalCount: () => scheduledIntervals.size,
-    triggerWindowEvent: (type: string) => {
-      for (const fn of windowListeners.get(type) ?? []) fn();
+    triggerWindowEvent: (type: string, event?: unknown) => {
+      for (const fn of windowListeners.get(type) ?? []) fn(event);
     },
   };
 
-  return { api, getEl, eventSources, timers };
+  const doc = {
+    getTitle: () => fakeDoc.title,
+    getMeta: (prop: string) => metaTags.get(prop)?.content ?? "",
+  };
+
+  return { api, getEl, eventSources, timers, doc };
 }
 
 describe("Viewer disclosure resync and backlog pagination hardening", () => {
@@ -1332,6 +1375,7 @@ describe("Viewer disclosure resync and backlog pagination hardening", () => {
     // Simulate initial SSE disclosure + a previously cached event that will later be absent from the authoritative backlog.
     es.emit("disclosure", {
       level: "activity_plus_chat",
+      disclosureRevision: session.getDisclosureRevision(),
       allowedGuestViews: ["all", "chat_only", "activity_only"],
     });
     es.emit("stream_event", {
@@ -3323,6 +3367,894 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
       expect(getEl("g-goal").innerHTML).toContain("Newer Backlog Goal after status fetch");
     } finally {
       unsubscribe();
+    }
+  });
+});
+
+describe("Astra re-review round 2: 9 hardening fixes", () => {
+  test("Finding 1: top-level event id is redacted via redactIdentifier across all 5 event kinds and matches subagent parentEventId (live and retrospective)", () => {
+    const parentEmail = "parent.ev@example.test";
+    const goalEmail = "goal.ev@example.test";
+    const fileEmail = "file.ev@example.test";
+    const chatEmail = "chat.ev@example.test";
+    const subEmail = "sub.ev@example.test";
+    const allEmails = [parentEmail, goalEmail, fileEmail, chatEmail, subEmail];
+
+    const runScenario = (retrospective: boolean) => {
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { level: "activity_plus_chat", redactPii: !retrospective },
+      });
+      const guest = session.knock({ guestName: "Viewer" });
+
+      session.ingest({
+        id: `ev-goal-${goalEmail}`,
+        ts: 1_700_000_001_000,
+        kind: "goal_update",
+        goal: "Ship event ID redaction",
+      });
+      session.ingest({
+        id: `ev-tool-${parentEmail}`,
+        ts: 1_700_000_002_000,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Run check",
+      });
+      session.ingest({
+        id: `ev-file-${fileEmail}`,
+        ts: 1_700_000_003_000,
+        kind: "file_change",
+        filePath: "src/app.ts",
+        changeType: "modify",
+      });
+      session.ingest({
+        id: `ev-chat-${chatEmail}`,
+        ts: 1_700_000_004_000,
+        kind: "message",
+        role: "assistant",
+        text: "Done",
+      });
+      session.ingest({
+        id: `ev-sub-${subEmail}`,
+        ts: 1_700_000_005_000,
+        kind: "subagent_event",
+        parentEventId: `ev-tool-${parentEmail}`,
+        childId: "child-worker-1",
+        title: "Worker",
+        status: "done",
+      });
+
+      if (retrospective) {
+        session.setDisclosure({ redactPii: true });
+      }
+
+      const events = session.getRecentEventsForGuest(guest.guestId, { afterSeq: 0, limit: 20 });
+      const status = session.getStatusForGuest(guest.guestId);
+      const serialized = JSON.stringify({ events, status });
+      for (const email of allEmails) {
+        expect(serialized).not.toContain(email);
+      }
+
+      expect(events).toHaveLength(5);
+      const ids = events.map((e) => e.id);
+      expect(new Set(ids).size).toBe(5);
+      for (const id of ids) {
+        expect(id).toContain("[REDACTED:EMAIL]");
+        expect(id).toMatch(/-id[0-9a-f]{8}$/);
+      }
+
+      const toolEv = events.find((e) => e.kind === "activity")!;
+      const subEv = events.find((e) => e.kind === "subagent_summary")!;
+      expect(subEv.kind).toBe("subagent_summary");
+      if (subEv.kind === "subagent_summary") {
+        expect(subEv.payload.parentEventId).toBe(toolEv.id);
+      }
+      expect(status.subagents).toHaveLength(1);
+      expect(status.subagents[0]!.parentEventId).toBe(toolEv.id);
+    };
+
+    runScenario(false);
+    runScenario(true);
+  });
+
+  test("Finding 2: distinct email speaker.id values keep distinct HMAC-suffixed redacted IDs in live projection and redactProjectedEvent", () => {
+    const emailA = "alice.speaker@example.test";
+    const emailB = "bob.speaker@example.test";
+
+    const runScenario = (retrospective: boolean) => {
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { level: "activity_plus_chat", redactPii: !retrospective },
+      });
+      const guest = session.knock({ guestName: "Viewer" });
+
+      session.ingest({
+        id: "msg-a-1",
+        ts: 1_700_000_001_000,
+        kind: "message",
+        role: "user",
+        speaker: { name: "Alice", kind: "human", id: emailA },
+        text: "Hello from A",
+      });
+      session.ingest({
+        id: "msg-b-1",
+        ts: 1_700_000_002_000,
+        kind: "message",
+        role: "user",
+        speaker: { name: "Bob", kind: "human", id: emailB },
+        text: "Hello from B",
+      });
+      session.ingest({
+        id: "msg-a-2",
+        ts: 1_700_000_003_000,
+        kind: "message",
+        role: "user",
+        speaker: { name: "Alice", kind: "human", id: emailA },
+        text: "Second from A",
+      });
+
+      if (retrospective) {
+        session.setDisclosure({ redactPii: true });
+      }
+
+      const events = session.getRecentEventsForGuest(guest.guestId, { afterSeq: 0, limit: 10 });
+      const rawJson = JSON.stringify(events);
+      expect(rawJson).not.toContain(emailA);
+      expect(rawJson).not.toContain(emailB);
+
+      const speakerIds = events.map((ev) =>
+        ev.kind === "chat" ? ev.payload.speaker.id : undefined,
+      );
+      expect(speakerIds[0]).toMatch(/^\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
+      expect(speakerIds[1]).toMatch(/^\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
+      expect(speakerIds[0]).not.toBe(speakerIds[1]);
+      expect(speakerIds[2]).toBe(speakerIds[0]);
+    };
+
+    runScenario(false);
+    runScenario(true);
+  });
+
+  test("Finding 3: attachment mimeType strips parameters, validates RFC 6838, scrubs secrets/env/PII, and falls back to application/octet-stream (live and retrospective)", () => {
+    const paramEmail = "mime.param@example.test";
+    const envLiteral = "SYNTH_ENV_MIME_SECRET_987654";
+    const valid127Subtype = "a".repeat(127);
+    const invalid128Subtype = "a".repeat(128);
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      envLiterals: [envLiteral],
+      disclosure: {
+        level: "activity_plus_chat",
+        attachmentPolicy: "summary_only",
+        redactPii: true,
+      },
+    });
+    const guest = session.knock({ guestName: "Viewer" });
+
+    session.ingest({
+      id: "att-mime-msg",
+      ts: 1_700_000_001_000,
+      kind: "message",
+      role: "user",
+      text: "Attachments with tricky MIME types",
+      attachments: [
+        {
+          id: "a1",
+          name: "notes.txt",
+          mimeType: `text/plain; name=${paramEmail}; charset=utf-8`,
+          kind: "file",
+          summary: "Note",
+          dataBase64: Buffer.from("hello").toString("base64"),
+        },
+        {
+          id: "a2",
+          name: "bad-syntax.bin",
+          mimeType: `application/vnd.${paramEmail}`,
+          kind: "file",
+          dataBase64: Buffer.from("bin").toString("base64"),
+        },
+        {
+          id: "a3",
+          name: "long-ok.bin",
+          mimeType: `Application/${valid127Subtype}`,
+          kind: "file",
+          dataBase64: Buffer.from("ok").toString("base64"),
+        },
+        {
+          id: "a4",
+          name: "too-long.bin",
+          mimeType: `application/${invalid128Subtype}`,
+          kind: "file",
+          dataBase64: Buffer.from("nope").toString("base64"),
+        },
+        {
+          id: "a5",
+          name: "env-in-mime.bin",
+          mimeType: `application/x-${envLiteral}`,
+          kind: "file",
+          dataBase64: Buffer.from("secret").toString("base64"),
+        },
+      ],
+    });
+
+    const events = session.getRecentEventsForGuest(guest.guestId, { afterSeq: 0, limit: 10 });
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(paramEmail);
+    expect(serialized).not.toContain(envLiteral);
+
+    const chatEv = events[0]!;
+    expect(chatEv.kind).toBe("chat");
+    if (chatEv.kind === "chat") {
+      const mimes = (chatEv.payload.attachments ?? []).map((a) => a.mimeType);
+      expect(mimes).toEqual([
+        "text/plain",
+        "application/octet-stream",
+        `application/${valid127Subtype}`,
+        "application/octet-stream",
+        "application/octet-stream",
+      ]);
+      // Confirm summary_only policy kept shared: false
+      expect((chatEv.payload.attachments ?? []).every((a) => a.shared === false)).toBe(true);
+    }
+
+    // Also verify redactProjectedEvent sanitizes pre-existing projected events with PII/params in mimeType
+    const pipeline = new RedactionPipeline({ envLiterals: [envLiteral] });
+    const legacyProjected: ProjectedStreamEvent = {
+      seq: 1,
+      id: "legacy-att",
+      ts: 1_700_000_001_000,
+      kind: "chat",
+      payload: {
+        role: "user",
+        speaker: { name: "User", kind: "human" },
+        text: "Legacy",
+        attachments: [
+          {
+            id: "att-legacy-1",
+            name: "doc.txt",
+            mimeType: `text/plain; name=${paramEmail}`,
+            kind: "file",
+            shared: false,
+          },
+          {
+            id: "att-legacy-2",
+            name: "phone.bin",
+            mimeType: "application/x-090-1234-5678",
+            kind: "file",
+            shared: false,
+          },
+        ],
+      },
+      redactions: { count: 0, categories: [] },
+    };
+    const scrubbed = pipeline.redactProjectedEvent(legacyProjected, {
+      level: "activity_plus_chat",
+      includeRawStdout: false,
+      includeRawFileContent: false,
+      includeSubagentLogs: false,
+      redactPii: true,
+      attachmentPolicy: "summary_only",
+    });
+    expect(JSON.stringify(scrubbed)).not.toContain(paramEmail);
+    expect(JSON.stringify(scrubbed)).not.toContain("090-1234-5678");
+    if (scrubbed.kind === "chat") {
+      expect(scrubbed.payload.attachments?.map((a) => a.mimeType)).toEqual([
+        "text/plain",
+        "application/octet-stream",
+      ]);
+    }
+  });
+
+  test("Finding 4: startup status@N followed by backlog@N+1 + opening SSE@N+1 reconciles BOTH status and backlog at N+1 instead of keeping stale title/goal", async () => {
+    const piiEmail = "startup.race@example.test";
+    const session = new SharedStreamSession({
+      title: `Session for ${piiEmail}`,
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+    session.ingest({
+      id: "g-init",
+      ts: 1_700_000_001_000,
+      kind: "goal_update",
+      goal: `Goal for ${piiEmail}`,
+    });
+    session.ingest({
+      id: "m-init",
+      ts: 1_700_000_002_000,
+      kind: "message",
+      role: "assistant",
+      text: `Msg for ${piiEmail}`,
+    });
+
+    let guestId = "";
+    let statusCalls = 0;
+    let releaseFirstBacklog: (() => void) | null = null;
+    const firstBacklogGate = new Promise<void>((resolve) => {
+      releaseFirstBacklog = resolve;
+    });
+    let firstBacklogHeld = false;
+
+    const { getEl, eventSources, doc } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "Viewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "tok-startup-race",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        statusCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        if (!firstBacklogHeld) {
+          firstBacklogHeld = true;
+          await firstBacklogGate;
+        }
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, { afterSeq, limit, direction: "forward" });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    // Wait for status@0 to resolve while initial backlog is still paused
+    await new Promise((r) => setTimeout(r, 20));
+    expect(statusCalls).toBe(1);
+    expect(getEl("g-session-eyebrow").textContent).toContain(piiEmail);
+    expect(getEl("g-goal").innerHTML).toContain(piiEmail);
+
+    // Host toggles redactPii: true -> server advances to revision 1
+    session.setDisclosure({ redactPii: true });
+    expect(session.getDisclosureRevision()).toBe(1);
+
+    // Release initial backlog (which returns revision 1) and send opening SSE at revision 1
+    releaseFirstBacklog!();
+    await new Promise((r) => setTimeout(r, 20));
+    eventSources[0]!.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Both status and backlog MUST have been reconciled at revision 1 — no stale revision-0 PII left!
+    expect(statusCalls).toBeGreaterThanOrEqual(2);
+    expect(getEl("g-session-eyebrow").textContent).toContain("[REDACTED:EMAIL]");
+    expect(getEl("g-session-eyebrow").textContent).not.toContain(piiEmail);
+    expect(getEl("g-goal").innerHTML).toContain("REDACTED:EMAIL");
+    expect(getEl("g-goal").innerHTML).not.toContain(piiEmail);
+    expect(doc.getTitle()).not.toContain(piiEmail);
+    expect(doc.getMeta("og:title")).not.toContain(piiEmail);
+    expect(doc.getMeta("og:description")).not.toContain(piiEmail);
+  });
+
+  test("Finding 5: stale opening SSE disclosure frame closes EventSource immediately, drops replay rows, and schedules reconnect", async () => {
+    const piiEmail = "stale.sse@example.test";
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: true },
+    });
+    // Advance disclosureRevision to 2
+    session.setDisclosure({ redactPii: false });
+    session.setDisclosure({ redactPii: true });
+    expect(session.getDisclosureRevision()).toBe(2);
+
+    session.ingest({
+      id: "rev2-safe-msg",
+      ts: 1_700_000_001_000,
+      kind: "message",
+      role: "assistant",
+      text: `Safe message for ${piiEmail}`,
+    });
+
+    let guestId = "";
+    const { api, getEl, eventSources, timers } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "Viewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "tok-stale-sse",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, { afterSeq, limit, direction: "forward" });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(eventSources).toHaveLength(1);
+    const es1 = eventSources[0]!;
+    expect(es1.closed).toBe(false);
+
+    // Before opening disclosure frame, stream_event must be dropped (sseConnectionRevision === null)
+    es1.emit("stream_event", {
+      id: "pre-handshake-leak",
+      seq: 99,
+      ts: 1_700_000_002_000,
+      kind: "chat",
+      payload: { role: "assistant", speaker: { name: "Bot", kind: "agent" }, text: `Leak ${piiEmail}` },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(api.getReceived().some((e) => e.id === "pre-handshake-leak")).toBe(false);
+
+    // Emit stale opening disclosure frame (rev 1 < observed rev 2)
+    es1.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Stale EventSource must be closed immediately!
+    expect(es1.closed).toBe(true);
+
+    // Even if the stale connection emits replay rows afterward, they must be dropped
+    es1.emit("stream_event", {
+      id: "stale-replay-leak",
+      seq: 100,
+      ts: 1_700_000_003_000,
+      kind: "chat",
+      payload: { role: "assistant", speaker: { name: "Bot", kind: "agent" }, text: `Old replay ${piiEmail}` },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(api.getReceived().some((e) => e.id === "stale-replay-leak")).toBe(false);
+    expect(getEl("g-feed").innerHTML).not.toContain(piiEmail);
+
+    // A reconnect timer must have been scheduled and open a fresh EventSource
+    expect(timers.runMatchingTimeout((ms) => ms === 250)).toBe(true);
+    expect(eventSources).toHaveLength(2);
+    const es2 = eventSources[1]!;
+    expect(es2.closed).toBe(false);
+
+    es2.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 2,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    es2.emit("stream_event", {
+      id: "fresh-rev2-live",
+      seq: 2,
+      ts: 1_700_000_004_000,
+      kind: "chat",
+      payload: { role: "assistant", speaker: { name: "Bot", kind: "agent" }, text: "Fresh rev2 row" },
+      redactions: { count: 0, categories: [] },
+    });
+    expect(api.getReceived().some((e) => e.id === "fresh-rev2-live")).toBe(true);
+    expect(getEl("g-feed").innerHTML).toContain("Fresh rev2 row");
+  });
+
+  test("Finding 6: og:title, og:description, and document.title are cleared on fail-closed resync and updated with redacted title/goal on reconciliation", async () => {
+    const piiEmail = "og.meta@example.test";
+    const session = new SharedStreamSession({
+      title: `Work on ${piiEmail}`,
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+    session.ingest({
+      id: "og-goal-1",
+      ts: 1_700_000_001_000,
+      kind: "goal_update",
+      goal: `Deliver report to ${piiEmail}`,
+    });
+
+    let guestId = "";
+    let failResyncWith503 = false;
+
+    const { eventSources, timers, doc } = createGuestUiHarness(
+      async (url) => {
+        if (url === "/api/info") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+          };
+        }
+        if (url === "/api/knock") {
+          const guest = session.knock({ guestName: "Viewer" });
+          guestId = guest.guestId;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              guestId: guest.guestId,
+              guestToken: "tok-og-meta",
+              state: guest.state,
+            }),
+          };
+        }
+        if (url === "/api/stream/status") {
+          if (failResyncWith503) {
+            return { ok: false, status: 503, json: async () => ({ error: "unavailable" }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => session.getStatusForGuest(guestId),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          if (failResyncWith503) {
+            return { ok: false, status: 503, json: async () => ({ error: "unavailable" }) };
+          }
+          const parsed = new URL(url, "https://guest.example.test");
+          const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+          const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+          const events = session.getRecentEventsForGuest(guestId, { afterSeq, limit, direction: "forward" });
+          const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events,
+              nextCursor,
+              disclosureLevel: session.getStream().disclosure.level,
+              disclosureRevision: session.getDisclosureRevision(),
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+      {
+        ogTitle: `peekfeed — Work on ${piiEmail}`,
+        ogDescription: `Deliver report to ${piiEmail}`,
+        documentTitle: `peekfeed — Work on ${piiEmail}`,
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Pre-redaction metadata initially contains the email
+    expect(doc.getMeta("og:title")).toContain(piiEmail);
+    expect(doc.getMeta("og:description")).toContain(piiEmail);
+    expect(doc.getTitle()).toContain(piiEmail);
+
+    // Enable redactPii: true while backend briefly fails with 503
+    session.setDisclosure({ redactPii: true });
+    failResyncWith503 = true;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Fail-closed clearing must scrub og:title, og:description, and document.title IMMEDIATELY
+    expect(doc.getMeta("og:title")).not.toContain(piiEmail);
+    expect(doc.getMeta("og:description")).not.toContain(piiEmail);
+    expect(doc.getTitle()).not.toContain(piiEmail);
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(doc.getMeta("og:title")).not.toContain(piiEmail);
+    expect(doc.getMeta("og:description")).not.toContain(piiEmail);
+    expect(doc.getTitle()).not.toContain(piiEmail);
+
+    // Allow retry to succeed -> metadata updates to redacted title & goal
+    failResyncWith503 = false;
+    expect(timers.runMatchingTimeout((ms) => ms === 300)).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(doc.getTitle()).toBe("peekfeed — Work on [REDACTED:EMAIL]");
+    expect(doc.getMeta("og:title")).toBe("peekfeed — Work on [REDACTED:EMAIL]");
+    expect(doc.getMeta("og:description")).toBe("Deliver report to [REDACTED:EMAIL]");
+  });
+
+  test("Finding 7: toggling redactPii OFF updates subagent ID mapping so expandSubagent(rawId) yields single status entry and logsHidden: false", () => {
+    const rawChildId = "worker-alice@example.test";
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false, redactPii: true },
+    });
+    const guest = session.knock({ guestName: "Viewer" });
+
+    // 1. PII ON -> ingest child
+    const first = session.ingest({
+      id: "sub-toggle-1",
+      ts: 1_700_000_001_000,
+      kind: "subagent_event",
+      parentEventId: "root-ev",
+      childId: rawChildId,
+      title: "Worker",
+      status: "running",
+      rawToolLog: "SYNTHETIC_LOG_1",
+      rawTranscript: "SYNTHETIC_TX_1",
+    });
+    expect(first.status).toBe("emitted");
+    if (first.status === "emitted" && first.event.kind === "subagent_summary") {
+      expect(first.event.payload.childId).toMatch(/^\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
+      expect(first.event.payload.logsHidden).toBe(true);
+    }
+
+    // 2. Toggle PII OFF -> expandSubagent(rawChildId) -> ingest new child event
+    session.setDisclosure({ redactPii: false });
+    const expandedIds = session.expandSubagent(rawChildId);
+    expect(expandedIds).toEqual([rawChildId]);
+
+    const second = session.ingest({
+      id: "sub-toggle-2",
+      ts: 1_700_000_002_000,
+      kind: "subagent_event",
+      parentEventId: "root-ev",
+      childId: rawChildId,
+      title: "Worker",
+      status: "done",
+      rawToolLog: "SYNTHETIC_LOG_2",
+      rawTranscript: "SYNTHETIC_TX_2",
+    });
+    expect(second.status).toBe("emitted");
+    if (second.status === "emitted" && second.event.kind === "subagent_summary") {
+      expect(second.event.payload.childId).toBe(rawChildId);
+      expect(second.event.payload.logsHidden).toBe(false);
+      expect(second.event.payload.toolLog).toBe("SYNTHETIC_LOG_2");
+      expect(second.event.payload.transcript).toBe("SYNTHETIC_TX_2");
+    }
+
+    // 3. Status tree has a SINGLE entry (no duplicate under old redacted alias!)
+    const statusOff = session.getStatusForGuest(guest.guestId);
+    expect(statusOff.subagents).toHaveLength(1);
+    expect(statusOff.subagents[0]!.childId).toBe(rawChildId);
+    expect(statusOff.subagents[0]!.status).toBe("done");
+
+    // 4. Toggling PII back ON keeps single redacted entry and preserves expansion
+    session.setDisclosure({ redactPii: true });
+    const statusBackOn = session.getStatusForGuest(guest.guestId);
+    expect(statusBackOn.subagents).toHaveLength(1);
+    expect(statusBackOn.subagents[0]!.childId).toMatch(/^\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
+    const third = session.ingest({
+      id: "sub-toggle-3",
+      ts: 1_700_000_003_000,
+      kind: "subagent_event",
+      parentEventId: "root-ev",
+      childId: rawChildId,
+      title: "Worker",
+      status: "done",
+      rawToolLog: "SYNTHETIC_LOG_3",
+    });
+    expect(third.status).toBe("emitted");
+    if (third.status === "emitted" && third.event.kind === "subagent_summary") {
+      expect(third.event.payload.logsHidden).toBe(false);
+      expect(third.event.payload.toolLog).toBe("SYNTHETIC_LOG_3");
+    }
+  });
+
+  test("Finding 8: pagehide followed by bfcache pageshow ({ persisted: true }) fail-closed clears, resyncs disclosure, and restarts SSE + timers", async () => {
+    const piiEmail = "bfcache.restore@example.test";
+    const session = new SharedStreamSession({
+      title: `Session ${piiEmail}`,
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+    session.ingest({
+      id: "bf-goal",
+      ts: 1_700_000_001_000,
+      kind: "goal_update",
+      goal: `Goal ${piiEmail}`,
+    });
+    session.ingest({
+      id: "bf-msg",
+      ts: 1_700_000_002_000,
+      kind: "message",
+      role: "assistant",
+      text: `Hello ${piiEmail}`,
+    });
+
+    let guestId = "";
+    const { api, getEl, eventSources, timers, doc } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "Viewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "tok-bfcache",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, { afterSeq, limit, direction: "forward" });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(eventSources).toHaveLength(1);
+    const es1 = eventSources[0]!;
+    es1.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    expect(timers.getPendingIntervalCount()).toBe(2);
+    expect(getEl("g-feed").innerHTML).toContain(piiEmail);
+
+    // 1. Dispatch pagehide -> closes SSE and clears intervals
+    timers.triggerWindowEvent("pagehide");
+    expect(es1.closed).toBe(true);
+    expect(timers.getPendingIntervalCount()).toBe(0);
+
+    // 2. While hidden in bfcache, host enables PII redaction
+    session.setDisclosure({ redactPii: true });
+
+    // 3. Dispatch pageshow with { persisted: true }
+    timers.triggerWindowEvent("pageshow", { persisted: true });
+
+    // Immediately fail-closed cleared before resync completes
+    expect(getEl("g-goal").textContent).toBe("Refreshing view…");
+    expect(getEl("g-feed").innerHTML).not.toContain(piiEmail);
+    expect(doc.getMeta("og:title")).not.toContain(piiEmail);
+    expect(doc.getMeta("og:description")).not.toContain(piiEmail);
+
+    // SSE and timers restarted immediately
+    expect(eventSources).toHaveLength(2);
+    expect(eventSources[1]!.closed).toBe(false);
+    expect(timers.getPendingIntervalCount()).toBe(2);
+
+    // Wait for resyncAfterDisclosureChange to finish
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getEl("g-session-eyebrow").textContent).toBe("Session [REDACTED:EMAIL]");
+    expect(getEl("g-goal").innerHTML).toContain("REDACTED:EMAIL");
+    expect(getEl("g-goal").innerHTML).not.toContain(piiEmail);
+    expect(getEl("g-feed").innerHTML).toContain("REDACTED:EMAIL");
+    expect(getEl("g-feed").innerHTML).not.toContain(piiEmail);
+    expect(api.getReceived().some((e) => e.id === "bf-msg")).toBe(true);
+  });
+
+  test("Finding 9: PeekfeedSidecarServer.close() called immediately after start() settles start() promptly instead of hanging", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+    });
+    const server = new PeekfeedSidecarServer({ session, port: 0 });
+
+    const startPromise = server.start();
+    const settled = startPromise
+      .then(
+        (val) => ({ status: "resolved" as const, val }),
+        (err) => ({ status: "rejected" as const, err }),
+      );
+
+    await server.close();
+
+    const outcome = await Promise.race([
+      settled,
+      new Promise<{ status: "timeout" }>((resolve) =>
+        setTimeout(() => resolve({ status: "timeout" }), 1000),
+      ),
+    ]);
+
+    expect(outcome.status).toBe("rejected");
+    if (outcome.status === "rejected") {
+      expect(String(outcome.err)).toMatch(/closed while starting/i);
+    }
+
+    // Server remains reusable after close-during-start
+    const started = await server.start();
+    try {
+      expect(started.port).toBeGreaterThan(0);
+      const res = await fetch(`${started.localUrl}/api/info`);
+      expect(res.status).toBe(200);
+    } finally {
+      await server.close();
     }
   });
 });

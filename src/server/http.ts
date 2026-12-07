@@ -546,6 +546,7 @@ export class PeekfeedSidecarServer {
   private publicBaseUrl?: string;
   private server?: Server;
   private starting?: Promise<{ port: number; localUrl: string; hostUiUrl: string }>;
+  private cancelStarting?: (err: Error) => void;
   private boundPort = 0;
   private readonly tokenToGuestId = new Map<string, string>();
   private readonly guestIdToToken = new Map<string, string>();
@@ -603,17 +604,42 @@ export class PeekfeedSidecarServer {
     });
     this.server = server;
 
+    let cancelStart: ((err: Error) => void) | undefined;
     const startPromise = new Promise<{ port: number; localUrl: string; hostUiUrl: string }>(
       (resolve, reject) => {
-        const onError = (err: Error) => {
+        let settled = false;
+        const cleanupStartListeners = () => {
+          server.off("error", onError);
           server.off("listening", onListening);
+          if (this.cancelStarting === cancelStart) {
+            this.cancelStarting = undefined;
+          }
+        };
+        const settleReject = (err: Error) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanupStartListeners();
           reject(err);
         };
+        const settleResolve = (value: { port: number; localUrl: string; hostUiUrl: string }) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanupStartListeners();
+          resolve(value);
+        };
+        const onError = (err: Error) => {
+          settleReject(err);
+        };
         const onListening = () => {
-          server.off("error", onError);
           if (this.server !== server) {
-            server.close();
-            reject(new Error("Server closed while starting"));
+            try {
+              server.close();
+            } catch {}
+            settleReject(new Error("Server closed while starting"));
             return;
           }
           const addr = server.address();
@@ -640,9 +666,15 @@ export class PeekfeedSidecarServer {
             }
           });
           this.reconcileGuestTokens();
-          resolve({ port: this.boundPort, localUrl: this.localUrl, hostUiUrl: this.hostUiUrl });
+          settleResolve({ port: this.boundPort, localUrl: this.localUrl, hostUiUrl: this.hostUiUrl });
+        };
+        cancelStart = (err: Error) => {
+          // Swallow any late bind error after cancelling start() so it never becomes uncaught.
+          server.on("error", () => {});
+          settleReject(err);
         };
 
+        this.cancelStarting = cancelStart;
         server.once("error", onError);
         server.once("listening", onListening);
         server.listen(this.requestedPort, this.host);
@@ -689,20 +721,27 @@ export class PeekfeedSidecarServer {
   }
 
   async close(): Promise<void> {
+    const cancelStarting = this.cancelStarting;
+    this.cancelStarting = undefined;
     this.starting = undefined;
     this.unsubscribeDisclosure?.();
     this.unsubscribeDisclosure = undefined;
     this.unsubscribeGuestEvicted?.();
     this.unsubscribeGuestEvicted = undefined;
     this.closeAllSseClients();
-    if (!this.server) {
-      return;
-    }
     const srv = this.server;
     this.server = undefined;
     this.boundPort = 0;
+    cancelStarting?.(new Error("Server closed while starting"));
+    if (!srv) {
+      return;
+    }
     await new Promise<void>((resolve) => {
-      srv.close(() => resolve());
+      try {
+        srv.close(() => resolve());
+      } catch {
+        resolve();
+      }
     });
   }
 

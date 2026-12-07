@@ -106,6 +106,42 @@ export class SubagentTracker {
     return idMap;
   }
 
+  remapChildIds(remapId: (id: string) => string): void {
+    const rebuilt = new Map<string, MutableSubagentNode>();
+    for (const node of this.nodes.values()) {
+      const nextChildId = remapId(node.childId);
+      const nextParentChildId =
+        node.parentChildId !== undefined ? remapId(node.parentChildId) : undefined;
+      const existing = rebuilt.get(nextChildId);
+      if (!existing) {
+        rebuilt.set(nextChildId, {
+          ...node,
+          childId: nextChildId,
+          parentChildId: nextParentChildId,
+          touchedFiles: new Set(node.touchedFiles),
+        });
+      } else {
+        existing.startedAt = Math.min(existing.startedAt, node.startedAt);
+        for (const filePath of node.touchedFiles) {
+          existing.touchedFiles.add(filePath);
+        }
+        if (node.updatedAt >= existing.updatedAt) {
+          existing.title = node.title || existing.title;
+          existing.status = node.status;
+          existing.updatedAt = node.updatedAt;
+          existing.parentChildId = nextParentChildId;
+          if (node.finalSummary !== undefined) {
+            existing.finalSummary = node.finalSummary;
+          }
+        }
+      }
+    }
+    this.nodes.clear();
+    for (const [k, v] of rebuilt) {
+      this.nodes.set(k, v);
+    }
+  }
+
   getTrack(childId: string): SubagentTrack | undefined {
     const node = this.nodes.get(childId);
     if (!node) {

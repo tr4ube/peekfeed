@@ -2916,6 +2916,7 @@ ${SHARED_VIEWER_JS}
     let lastDisclosureSignature = null;
     let observedDisclosureRevision = null;
     let reconciledDisclosureRevision = null;
+    let reconciledStatusRevision = null;
     let disclosureResyncRequired = false;
     let disclosureResyncPending = false;
     let disclosureResyncInFlight = false;
@@ -2924,10 +2925,12 @@ ${SHARED_VIEWER_JS}
     let activeResyncLiveBuffer = null;
     let activeResyncEpoch = -1;
     let disclosureResyncRetryTimer = null;
+    let sseReconnectTimer = null;
     const MAX_DISCLOSURE_RESYNC_RETRIES = 5;
     let initialBacklogSettled = false;
     let liveStarted = false;
     let maxSeenSeq = 0;
+    let lastStatusTitle = null;
     let lastStatusGoal = null;
     let lastStatusGoalSeq = null;
     let sseOpenedAt = 0;
@@ -2996,8 +2999,16 @@ ${SHARED_VIEWER_JS}
       }
     }
 
+    function clearSseReconnectTimer() {
+      if (sseReconnectTimer !== null) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = null;
+      }
+    }
+
     function stopLiveBackgroundTasks() {
       clearDisclosureResyncRetry();
+      clearSseReconnectTimer();
       if (fallbackPollTimer !== null) {
         clearInterval(fallbackPollTimer);
         fallbackPollTimer = null;
@@ -3018,6 +3029,18 @@ ${SHARED_VIEWER_JS}
 
     window.addEventListener("pagehide", stopLiveBackgroundTasks);
     window.addEventListener("beforeunload", stopLiveBackgroundTasks);
+    window.addEventListener("pageshow", (event) => {
+      const isPersisted = Boolean(event && event.persisted);
+      if (!liveStarted || streamState !== "active" || !guestToken) return;
+      if (!isPersisted && activeEventSource) return;
+      const nextEpoch = ++syncEpoch;
+      pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+      hasReceivedSseDisclosure = false;
+      startTtlTimer();
+      startFallbackPollTimer();
+      connectSse();
+      void resyncAfterDisclosureChange(nextEpoch, 0);
+    });
 
     function setHeaderState(state) {
       streamState = state || "stopped";
@@ -3382,6 +3405,13 @@ ${SHARED_VIEWER_JS}
       ) {
         return true;
       }
+      if (
+        observedDisclosureRevision !== null &&
+        reconciledStatusRevision !== null &&
+        reconciledStatusRevision < observedDisclosureRevision
+      ) {
+        return true;
+      }
       return false;
     }
 
@@ -3439,6 +3469,22 @@ ${SHARED_VIEWER_JS}
       return lastStatusGoal;
     }
 
+    function setMetaContent(propertyName, value) {
+      if (typeof document.querySelector !== "function") return;
+      const el = document.querySelector('meta[property="' + propertyName + '"]');
+      if (el && typeof el.setAttribute === "function") {
+        el.setAttribute("content", value);
+      }
+    }
+
+    function updateDocumentMetadata(titleText, descriptionText) {
+      const safeTitle = titleText ? ("peekfeed — " + titleText) : "peekfeed — Shared Session";
+      const safeDesc = descriptionText || "Read-only live agent session";
+      document.title = safeTitle;
+      setMetaContent("og:title", safeTitle);
+      setMetaContent("og:description", safeDesc);
+    }
+
     function renderDisplayedGoal(opts) {
       if (disclosureResyncPending) return;
       const resolvedGoal = resolveDisplayedGoal(opts);
@@ -3447,6 +3493,7 @@ ${SHARED_VIEWER_JS}
       const goalEl = document.getElementById("g-goal");
       goalEl.textContent = "";
       goalEl.innerHTML = resolvedGoal ? hl(resolvedGoal) : "セッションを待機中...";
+      updateDocumentMetadata(lastStatusTitle, resolvedGoal);
     }
 
     function pruneClientStateForDisclosure(level, opts) {
@@ -3454,6 +3501,8 @@ ${SHARED_VIEWER_JS}
       if (failClosedRevocable) {
         disclosureResyncPending = true;
         disclosureResyncRequired = true;
+        reconciledStatusRevision = null;
+        lastStatusTitle = null;
         lastStatusGoal = null;
         lastStatusGoalSeq = null;
         activeFilesList = [];
@@ -3466,6 +3515,7 @@ ${SHARED_VIEWER_JS}
         eyebrowEl.innerHTML = "";
         eyebrowEl.textContent = "Refreshing view…";
         eyebrowEl.title = "";
+        updateDocumentMetadata(null, "Read-only live agent session");
         received.length = 0;
         byEventId.clear();
         seenNoIdSeqs.clear();
@@ -3543,6 +3593,9 @@ ${SHARED_VIEWER_JS}
             }
             if (observedDisclosureRevision === null || pageRev > observedDisclosureRevision) {
               observedDisclosureRevision = pageRev;
+            }
+            if (!authoritative && reconciledStatusRevision !== null && pageRev !== reconciledStatusRevision) {
+              return { aborted: true, totalAdded, revisionChanged: true };
             }
             if (baselineRev === null) {
               baselineRev = pageRev;
@@ -3652,8 +3705,20 @@ ${SHARED_VIEWER_JS}
           }
           return;
         }
-        if (typeof result.baselineRev === "number") {
-          reconciledDisclosureRevision = result.baselineRev;
+        const backlogRev = typeof result.baselineRev === "number" ? result.baselineRev : null;
+        if (
+          backlogRev !== null &&
+          reconciledStatusRevision !== null &&
+          backlogRev !== reconciledStatusRevision
+        ) {
+          disclosureResyncRequired = true;
+          const nextEpoch = ++syncEpoch;
+          pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+          void resyncAfterDisclosureChange(nextEpoch, 0);
+          return;
+        }
+        if (backlogRev !== null) {
+          reconciledDisclosureRevision = backlogRev;
         } else if (observedDisclosureRevision !== null && reconciledDisclosureRevision === null) {
           reconciledDisclosureRevision = observedDisclosureRevision;
         }
@@ -3772,7 +3837,9 @@ ${SHARED_VIEWER_JS}
 
       if (!fromResync && nextDisclosureRev !== null && observedDisclosureRevision !== null && nextDisclosureRev < observedDisclosureRevision) {
         applyLifetimeSnapshot(st);
-        ensureDisclosureResyncIfNeeded();
+        if (!ensureDisclosureResyncIfNeeded() && reconciledStatusRevision === null) {
+          scheduleRefreshStatus(200);
+        }
         return;
       }
 
@@ -3815,8 +3882,12 @@ ${SHARED_VIEWER_JS}
         return;
       }
 
+      if (nextDisclosureRev !== null) {
+        reconciledStatusRevision = nextDisclosureRev;
+      }
       const pubKind = st.publisher && st.publisher.kind ? st.publisher.kind : "agent";
       const barTitle = st.title ? st.title : (pubKind + " session");
+      lastStatusTitle = typeof st.title === "string" && st.title ? st.title : null;
       const eyebrowEl = document.getElementById("g-session-eyebrow");
       eyebrowEl.innerHTML = "";
       eyebrowEl.textContent = barTitle;
@@ -4178,17 +4249,54 @@ ${SHARED_VIEWER_JS}
       setTimeout(pollApproval, 1000);
     }
 
-    function openLiveStream() {
-      const startEpoch = syncEpoch;
-      sseOpenedAt = Date.now();
-      void refreshStatus();
-      void loadInitialBacklog(startEpoch);
+    function scheduleSseReconnect(delayMs) {
+      clearSseReconnectTimer();
+      if (streamState !== "active" || !guestToken) return;
+      const wait = typeof delayMs === "number" && delayMs >= 0 ? delayMs : 250;
+      sseReconnectTimer = setTimeout(() => {
+        sseReconnectTimer = null;
+        if (streamState !== "active" || !guestToken || activeEventSource) return;
+        connectSse();
+      }, wait);
+    }
 
+    function startFallbackPollTimer() {
+      if (fallbackPollTimer !== null) return;
+      fallbackPollTimer = setInterval(() => {
+        void pollIncrementalEvents({ waitMs: 20000 });
+      }, 1000);
+    }
+
+    function startTtlTimer() {
+      if (ttlTimer !== null) return;
+      ttlTimer = setInterval(() => {
+        updateTtlDisplay();
+        if (
+          streamState === "active" &&
+          (
+            (expiresAtMs !== null && Date.now() >= expiresAtMs) ||
+            (needsDisclosureReconciliation() && !disclosureResyncInFlight && disclosureResyncRetryTimer === null)
+          )
+        ) {
+          void refreshStatus();
+        }
+      }, 15000);
+    }
+
+    function connectSse() {
+      clearSseReconnectTimer();
+      if (activeEventSource) {
+        try { activeEventSource.close(); } catch {}
+        activeEventSource = null;
+      }
+      if (streamState !== "active" || !guestToken) return;
+      sseOpenedAt = Date.now();
       const es = new EventSource("/api/stream/sse?token=" + encodeURIComponent(guestToken));
       activeEventSource = es;
-      setTimeout(() => { initialBacklogSettled = true; }, 1200);
+      let sseConnectionRevision = null;
 
       es.addEventListener("error", () => {
+        if (activeEventSource !== es) return;
         sseErrored = true;
       });
 
@@ -4205,18 +4313,28 @@ ${SHARED_VIEWER_JS}
         if (activeEventSource !== es) return;
         let data;
         try { data = JSON.parse(msg.data); } catch { return; }
-        lastSseMessageAt = Date.now();
-        sseErrored = false;
         const incomingRev = typeof data.disclosureRevision === "number" ? data.disclosureRevision : null;
         if (incomingRev !== null && observedDisclosureRevision !== null && incomingRev < observedDisclosureRevision) {
+          try { es.close(); } catch {}
+          if (activeEventSource === es) {
+            activeEventSource = null;
+          }
+          sseErrored = true;
           ensureDisclosureResyncIfNeeded();
+          scheduleSseReconnect(250);
           return;
+        }
+        lastSseMessageAt = Date.now();
+        sseErrored = false;
+        if (incomingRev !== null) {
+          sseConnectionRevision = incomingRev;
         }
         const levelChanged = Boolean(data.level && data.level !== disclosureLevel);
         const isReconnect = hasReceivedSseDisclosure;
         const revMismatch = Boolean(
           incomingRev !== null && (
             (reconciledDisclosureRevision !== null && incomingRev !== reconciledDisclosureRevision) ||
+            (reconciledStatusRevision !== null && incomingRev !== reconciledStatusRevision) ||
             (observedDisclosureRevision !== null && incomingRev !== observedDisclosureRevision)
           )
         );
@@ -4225,11 +4343,24 @@ ${SHARED_VIEWER_JS}
           reconciledDisclosureRevision === null &&
           received.length > 0
         );
+        const sameRevisionResyncInFlight = Boolean(
+          disclosureResyncInFlight &&
+          !levelChanged &&
+          incomingRev !== null &&
+          observedDisclosureRevision !== null &&
+          incomingRev === observedDisclosureRevision
+        );
         hasReceivedSseDisclosure = true;
 
         if (incomingRev !== null) {
           observedDisclosureRevision =
             observedDisclosureRevision === null ? incomingRev : Math.max(observedDisclosureRevision, incomingRev);
+        }
+
+        if (sameRevisionResyncInFlight) {
+          applyAllowedViews(data.allowedGuestViews, data.level);
+          if (data.level) lastDisclosureLevel = data.level;
+          return;
         }
 
         if (!levelChanged && !isReconnect && !revMismatch && !hasUnreconciledCachedData && !needsDisclosureReconciliation()) {
@@ -4246,6 +4377,12 @@ ${SHARED_VIEWER_JS}
 
       es.addEventListener("stream_event", (msg) => {
         if (activeEventSource !== es) return;
+        if (
+          sseConnectionRevision === null ||
+          (observedDisclosureRevision !== null && sseConnectionRevision < observedDisclosureRevision)
+        ) {
+          return;
+        }
         let ev;
         try { ev = JSON.parse(msg.data); } catch { return; }
         lastSseMessageAt = Date.now();
@@ -4283,22 +4420,27 @@ ${SHARED_VIEWER_JS}
       });
 
       es.addEventListener("revoked", () => {
+        if (activeEventSource !== es) return;
         setHeaderState("stopped");
         document.getElementById("g-wait").textContent = "切断されました";
       });
 
       es.addEventListener("closed", (msg) => {
+        if (activeEventSource !== es) return;
         let reason = "";
         try { reason = JSON.parse(msg.data).reason || ""; } catch {}
         setHeaderState(reason.indexOf("expired") !== -1 ? "expired" : "stopped");
         document.getElementById("g-wait").textContent = "共有が終了しました";
       });
+    }
 
-      if (fallbackPollTimer === null) {
-        fallbackPollTimer = setInterval(() => {
-          void pollIncrementalEvents({ waitMs: 20000 });
-        }, 1000);
-      }
+    function openLiveStream() {
+      const startEpoch = syncEpoch;
+      void refreshStatus();
+      void loadInitialBacklog(startEpoch);
+      connectSse();
+      setTimeout(() => { initialBacklogSettled = true; }, 1200);
+      startFallbackPollTimer();
     }
 
     document.addEventListener("visibilitychange", () => {
@@ -4316,18 +4458,7 @@ ${SHARED_VIEWER_JS}
       document.getElementById("btn-copy-agent").classList.remove("hidden");
       document.getElementById("btn-open-agent").classList.remove("hidden");
       updateAgentSheet();
-      ttlTimer = setInterval(() => {
-        updateTtlDisplay();
-        if (
-          streamState === "active" &&
-          (
-            (expiresAtMs !== null && Date.now() >= expiresAtMs) ||
-            (needsDisclosureReconciliation() && !disclosureResyncInFlight && disclosureResyncRetryTimer === null)
-          )
-        ) {
-          void refreshStatus();
-        }
-      }, 15000);
+      startTtlTimer();
       openLiveStream();
     }
 

@@ -588,6 +588,13 @@ describe("Web UI Viewer (Guest & Host)", () => {
     expect(api.isSseStale(nowMs + 3000)).toBe(false);
     expect(api.isSseStale(nowMs + 4500)).toBe(true);
 
+    // Server always sends opening disclosure frame with revision before stream_event rows
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
     // Emit running message m1 (seq 2), then m2 (seq 3)
     es.emit("stream_event", {
       id: "m1",
