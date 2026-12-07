@@ -3095,18 +3095,48 @@ ${SHARED_VIEWER_JS}
       updateTtlDisplay();
     }
 
+    function buildGuestShareEndpointUrl(endpointPath, extraParams) {
+      const cleanEndpoint = endpointPath.startsWith("/") ? endpointPath : "/" + endpointPath;
+      const rawBase = document.body.dataset.shareUrl || location.origin;
+      try {
+        const parsed = new URL(rawBase, location.origin);
+        const basePath = parsed.pathname.replace(/\\/+$/, "");
+        parsed.pathname = basePath + cleanEndpoint;
+        parsed.hash = "";
+        if (extraParams) {
+          for (const [k, v] of Object.entries(extraParams)) {
+            if (v !== undefined && v !== null) {
+              parsed.searchParams.set(k, String(v));
+            }
+          }
+        }
+        return parsed.toString();
+      } catch {
+        const fallback = baseUrl + cleanEndpoint;
+        if (!extraParams) return fallback;
+        const qs = new URLSearchParams();
+        for (const [k, v] of Object.entries(extraParams)) {
+          if (v !== undefined && v !== null) {
+            qs.set(k, String(v));
+          }
+        }
+        const encoded = qs.toString();
+        return encoded ? fallback + "?" + encoded : fallback;
+      }
+    }
+
     function buildGuestAgentCopyText() {
       if (streamState !== "active") return "";
       if (admissionMode === "auto") {
-        return "この共有セッションを読んで今の作業状況を教えて: " + baseUrl + "/context.md";
+        return "この共有セッションを読んで今の作業状況を教えて: " + buildGuestShareEndpointUrl("/context.md");
       }
       return "bun run src/cli.ts mcp " + baseUrl;
     }
 
     function updateAgentSheet() {
       const ctxUrl = admissionMode === "auto"
-        ? baseUrl + "/context.md"
-        : baseUrl + "/context.md?token=" + encodeURIComponent(guestToken || "");
+        ? buildGuestShareEndpointUrl("/context.md")
+        : buildGuestShareEndpointUrl("/context.md", { token: guestToken || "" });
       document.getElementById("agent-prompt-text").textContent =
         "この共有セッションを読んで今の作業状況を教えて: " + ctxUrl;
       document.getElementById("qr-url").textContent = baseUrl;
@@ -3115,7 +3145,7 @@ ${SHARED_VIEWER_JS}
       const cmds = {
         claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
         codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
-        cursor: "POST " + baseUrl + "/mcp\\nAuthorization: Bearer " + (guestToken || "<token>"),
+        cursor: "POST " + buildGuestShareEndpointUrl("/mcp") + "\\nAuthorization: Bearer " + (guestToken || "<token>"),
         cli: "bun run src/cli.ts watch " + baseUrl + " --json"
       };
       document.getElementById("mcp-cmd-text").textContent = cmds[activeTab];

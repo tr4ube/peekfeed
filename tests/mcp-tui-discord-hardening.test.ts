@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { fetchWatchEvents, knockAndWaitForApproval } from "../src/cli.ts";
+import {
+  fetchWatchEvents,
+  formatWatchEventLine,
+  knockAndWaitForApproval,
+  stringifySafeJsonLine,
+} from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
   PeekfeedPublisherMcpServer,
@@ -14,10 +19,12 @@ import {
 } from "../src/mcp/publisher-server.ts";
 import {
   buildEndpointUrl,
+  createTokenScrubber,
   handleMcpJsonRpcRequest,
   MAX_MCP_TOOL_OUTPUT_BYTES,
   MAX_REMOTE_ERROR_BYTES,
   MAX_REMOTE_RESPONSE_BYTES,
+  parseProjectedStreamEvent,
   readBoundedResponseText,
   RemoteHttpStreamClient,
   ResponseTooLargeError,
@@ -25,6 +32,7 @@ import {
   serveMcpOverStdio,
   type ReadOnlyStreamClient,
 } from "../src/mcp/server.ts";
+import { DEFAULT_HOST_FILE } from "../src/server/host-meta.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 import { HostTerminalTui } from "../src/tui/host-tui.ts";
 import {
@@ -32,6 +40,7 @@ import {
   formatDiscordShareMessage,
   renderOpenGraphMetaTags,
 } from "../src/web/discord.ts";
+import { renderGuestUiHtml } from "../src/web/ui.ts";
 
 async function startTempServer(
   handler: Parameters<typeof createServer>[0],
@@ -2348,7 +2357,9 @@ describe("formatDiscordShareMessage hardening", () => {
     const tmpBase = mkdtempSync(resolve(tmpdir(), "peekfeed-discord-query-"));
     const queryTunnelUrl = "https://tunnel.example.test/share?route=eu1";
     const expectedContextUrl = "https://tunnel.example.test/share/context.md?route=eu1";
+    const expectedVerifyUrl = "https://tunnel.example.test/share/api/info?route=eu1";
     let capturedStreamId = "";
+    const verifiedUrls: string[] = [];
     const launcher = new PeekfeedLauncherServer({
       workspaceDir: tmpBase,
       renderHtml: () => "",
@@ -2367,11 +2378,16 @@ describe("formatDiscordShareMessage hardening", () => {
           close: async () => {},
         };
       },
-      publicInfoFetcher: async () =>
-        new Response(JSON.stringify({ streamId: capturedStreamId }), {
+      publicInfoFetcher: async (url) => {
+        const requested = String(url);
+        verifiedUrls.push(requested);
+        expect(requested).toBe(expectedVerifyUrl);
+        expect(requested).not.toContain("?route=eu1/api/info");
+        return new Response(JSON.stringify({ streamId: capturedStreamId }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
-        }),
+        });
+      },
     });
 
     try {
@@ -2411,6 +2427,7 @@ describe("formatDiscordShareMessage hardening", () => {
         }),
       });
       expect(startRes.status).toBe(200);
+      expect(verifiedUrls).toEqual([expectedVerifyUrl]);
       const startShare = (await startRes.json()) as {
         shareId: string;
         shareUrl: string;
@@ -2439,6 +2456,549 @@ describe("formatDiscordShareMessage hardening", () => {
     } finally {
       await launcher.close();
       rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects invalid Discord hostname before stopping previous share, writing host metadata, or mutating active share", async () => {
+    const tmpBase = mkdtempSync(resolve(tmpdir(), "peekfeed-discord-atomic-"));
+    let nextPublicUrl = "https://bad_host.example/share";
+    let lastStreamId = "";
+    const closedUrls: string[] = [];
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: tmpBase,
+      renderHtml: () => "",
+      disableControlFile: true,
+      consentConfigDir: join(tmpBase, "consent"),
+      verifyRetryDelayMs: 0,
+      discoverOptions: {
+        workspaceDir: tmpBase,
+        includeDefaultAgentDirs: false,
+      },
+      tunnelFactory: async ({ streamId }) => {
+        const assignedUrl = nextPublicUrl;
+        lastStreamId = streamId;
+        return {
+          mode: "local_tunnel",
+          publicUrl: assignedUrl,
+          close: async () => {
+            closedUrls.push(assignedUrl);
+          },
+        };
+      },
+      publicInfoFetcher: async () =>
+        new Response(JSON.stringify({ streamId: lastStreamId }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+
+    try {
+      const started = await launcher.start();
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bootstrapRes.status).toBe(200);
+      const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+      const getHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Sec-Fetch-Site": "same-origin",
+      };
+      const postHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      };
+
+      const hostMetaPath = join(tmpBase, DEFAULT_HOST_FILE);
+
+      // 1. Cold start with invalid Discord hostname fails cleanly with no dangling active share or host.json.
+      const coldBadRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "22222222-2222-4222-8222-222222222221",
+          target: { kind: "demo" },
+          admissionMode: "auto",
+          online: true,
+        }),
+      });
+      expect(coldBadRes.status).toBe(502);
+      const coldBadBody = (await coldBadRes.json()) as { error?: string; code?: string };
+      expect(coldBadBody.code).toBe("invalid_public_url");
+      expect(coldBadBody.error).toMatch(/hostname/i);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(closedUrls).toEqual(["https://bad_host.example/share"]);
+
+      const afterColdState = (await (
+        await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+      ).json()) as { active: boolean; share?: unknown };
+      expect(afterColdState.active).toBe(false);
+      expect(afterColdState.share).toBeUndefined();
+
+      // 2. Start a valid online share A.
+      nextPublicUrl = "https://good.example.test/share?route=eu1";
+      const goodRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "22222222-2222-4222-8222-222222222222",
+          target: { kind: "demo" },
+          admissionMode: "auto",
+          online: true,
+        }),
+      });
+      expect(goodRes.status).toBe(200);
+      const shareA = (await goodRes.json()) as { shareId: string; shareUrl: string };
+      expect(shareA.shareUrl).toBe("https://good.example.test/share?route=eu1");
+      const hostMetaBefore = readFileSync(hostMetaPath, "utf8");
+
+      // 3. Attempt replacement with reachable invalid-hostname tunnel B.
+      nextPublicUrl = "https://bad_host.example/share";
+      const replaceBadRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "22222222-2222-4222-8222-222222222223",
+          target: { kind: "demo" },
+          admissionMode: "auto",
+          online: true,
+        }),
+      });
+      expect(replaceBadRes.status).toBe(502);
+      const replaceBadBody = (await replaceBadRes.json()) as { code?: string };
+      expect(replaceBadBody.code).toBe("invalid_public_url");
+
+      // Share A must remain active, untouched, and host.json must remain intact.
+      expect(readFileSync(hostMetaPath, "utf8")).toBe(hostMetaBefore);
+      expect(closedUrls).toEqual([
+        "https://bad_host.example/share",
+        "https://bad_host.example/share",
+      ]);
+
+      const launcherState = (await (
+        await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+      ).json()) as { active: boolean; share?: { shareId: string; shareUrl: string } };
+      expect(launcherState.active).toBe(true);
+      expect(launcherState.share?.shareId).toBe(shareA.shareId);
+      expect(launcherState.share?.shareUrl).toBe("https://good.example.test/share?route=eu1");
+
+      const shareAStateRes = await fetch(
+        `${started.localUrl}/api/host/shares/${shareA.shareId}/state`,
+        { headers: getHeaders },
+      );
+      expect(shareAStateRes.status).toBe(200);
+      const shareAState = (await shareAStateRes.json()) as { status: { state: string } };
+      expect(shareAState.status.state).toBe("active");
+    } finally {
+      await launcher.close();
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("watch scrubbing, seq bounds, guest context URLs, and publisher status hardening", () => {
+  test("fetchWatchEvents and watch/watch --json scrub echoed guest tokens and strip unknown fields", async () => {
+    const guestToken = "DUMMY_WATCH_ECHO_TOKEN_9988";
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "POST" && parsed.pathname === "/api/knock") {
+        res.end(JSON.stringify({ guestId: "g-watch-1", guestToken, state: "approved" }));
+        return;
+      }
+      if (req.method === "GET" && parsed.pathname === "/api/stream/events") {
+        res.end(
+          JSON.stringify({
+            events: [
+              {
+                seq: 1,
+                id: `evt-${guestToken}`,
+                ts: 1_700_000_000_001,
+                kind: "goal_update",
+                extraTopLevel: `leak-${guestToken}`,
+                payload: {
+                  goal: `Sync with token ${guestToken}`,
+                  unknownPayloadField: `raw-${guestToken}`,
+                },
+              },
+              {
+                seq: 2,
+                id: "evt-2",
+                ts: 1_700_000_000_002,
+                kind: "chat",
+                unvalidated: { nested: true },
+                payload: {
+                  role: "assistant",
+                  speaker: { name: `Bot ${guestToken}`, kind: "agent", secretTag: "drop-me" },
+                  text: `Echoed ${guestToken}`,
+                  extraChatField: "drop-me",
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const events = await fetchWatchEvents(baseUrl, guestToken, { afterSeq: 0, limit: 10 });
+      expect(events).toHaveLength(2);
+      expect(events[0]).toEqual({
+        seq: 1,
+        id: "evt-[REDACTED:TOKEN]",
+        ts: 1_700_000_000_001,
+        kind: "goal_update",
+        redactions: { count: 0, categories: [] },
+        payload: { goal: "Sync with token [REDACTED:TOKEN]" },
+      });
+      expect(events[1]).toEqual({
+        seq: 2,
+        id: "evt-2",
+        ts: 1_700_000_000_002,
+        kind: "chat",
+        redactions: { count: 0, categories: [] },
+        payload: {
+          role: "assistant",
+          speaker: { name: "Bot [REDACTED:TOKEN]", kind: "agent" },
+          text: "Echoed [REDACTED:TOKEN]",
+        },
+      });
+
+      const textLine = formatWatchEventLine(events[0]);
+      const jsonLine = stringifySafeJsonLine(events[0]);
+      expect(textLine).toContain("[REDACTED:TOKEN]");
+      expect(textLine).not.toContain(guestToken);
+      expect(textLine).not.toContain("unknownPayloadField");
+      expect(jsonLine).toContain("[REDACTED:TOKEN]");
+      expect(jsonLine).not.toContain(guestToken);
+      expect(jsonLine).not.toContain("extraTopLevel");
+      expect(jsonLine).not.toContain("unknownPayloadField");
+
+      // End-to-end CLI `watch` and `watch --json` verification.
+      const readFirstLine = async (args: string[]): Promise<string> => {
+        const proc = Bun.spawn(["bun", "run", "src/cli.ts", ...args], {
+          cwd: resolve(import.meta.dir, ".."),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const reader = proc.stdout.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        try {
+          const deadline = Date.now() + 8_000;
+          while (Date.now() < deadline) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const nl = buffer.indexOf("\n");
+            if (nl !== -1) {
+              return buffer.slice(0, nl);
+            }
+          }
+          return buffer;
+        } finally {
+          reader.releaseLock();
+          proc.kill();
+          await proc.exited;
+        }
+      };
+
+      const cliTextLine = await readFirstLine(["watch", baseUrl]);
+      expect(cliTextLine).toContain("[REDACTED:TOKEN]");
+      expect(cliTextLine).not.toContain(guestToken);
+      expect(cliTextLine).not.toContain("unknownPayloadField");
+
+      const cliJsonLine = await readFirstLine(["watch", baseUrl, "--json"]);
+      expect(cliJsonLine).toContain("[REDACTED:TOKEN]");
+      expect(cliJsonLine).not.toContain(guestToken);
+      const parsedCliJson = JSON.parse(cliJsonLine) as Record<string, unknown>;
+      expect(parsedCliJson).not.toHaveProperty("extraTopLevel");
+      expect((parsedCliJson.payload as Record<string, unknown>)).not.toHaveProperty(
+        "unknownPayloadField",
+      );
+    } finally {
+      await close();
+    }
+  });
+
+  test("rejects negative, fractional, and unsafe-integer seq values in event parsing, MCP, and watch", async () => {
+    const invalidSeqs: unknown[] = [-1, -42, -0.5, 0.25, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN, Number.POSITIVE_INFINITY];
+    for (const badSeq of invalidSeqs) {
+      expect(() =>
+        parseProjectedStreamEvent(
+          { seq: badSeq, id: "e-bad", ts: 1_700_000_000_000, kind: "goal_update", payload: { goal: "x" } },
+          createTokenScrubber("tok"),
+        ),
+      ).toThrow(/Invalid JSON response/i);
+    }
+
+    // Valid non-negative safe integers continue to parse.
+    expect(
+      parseProjectedStreamEvent({
+        seq: 0,
+        id: "e-0",
+        ts: 1_700_000_000_000,
+        kind: "goal_update",
+        payload: { goal: "ok" },
+      }).seq,
+    ).toBe(0);
+
+    // Remote HTTP client and watch reject negative and fractional seq responses.
+    let servedSeq: number = -5;
+    const { baseUrl, close } = await startTempServer((_req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          events: [
+            { seq: servedSeq, id: "e-bad", ts: 1_700_000_000_000, kind: "goal_update", payload: { goal: "loop" } },
+          ],
+        }),
+      );
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, "DUMMY_SEQ_TOKEN");
+      for (const bad of [-5, 1.5]) {
+        servedSeq = bad;
+        await expect(client.getRecentEvents({ afterSeq: 0, limit: 10 })).rejects.toThrow(
+          /Invalid JSON response/i,
+        );
+        await expect(
+          fetchWatchEvents(baseUrl, "DUMMY_SEQ_TOKEN", { afterSeq: 0, limit: 10 }),
+        ).rejects.toThrow(/Invalid JSON response/i);
+        const rpcResp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: `seq-${bad}`,
+            method: "tools/call",
+            params: { name: "peek_recent_events", arguments: { afterSeq: 2, limit: 10 } },
+          },
+          client,
+        );
+        const rpcResult = rpcResp?.result as { isError?: boolean; content?: Array<{ text: string }> };
+        expect(rpcResult?.isError).toBe(true);
+        expect(rpcResult?.content?.[0]?.text).toMatch(/Invalid JSON response/i);
+      }
+
+      // Even a custom client returning a non-integer/negative seq cannot pollute nextCursor.
+      const faultyClient: ReadOnlyStreamClient = {
+        getStatus: () => VALID_STATUS_SNAPSHOT,
+        getRecentEvents: () => [
+          {
+            seq: 2.5,
+            id: "e-frac",
+            ts: 1_700_000_000_000,
+            kind: "goal_update",
+            redactions: { count: 0, categories: [] },
+            payload: { goal: "frac" },
+          },
+        ],
+        getDiffSummary: () => [],
+        searchEvents: () => [],
+      };
+      const customResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "seq-custom",
+          method: "tools/call",
+          params: { name: "peek_recent_events", arguments: { afterSeq: 7, limit: 10 } },
+        },
+        faultyClient,
+      );
+      const customResult = customResp?.result as {
+        isError?: boolean;
+        structuredContent?: { nextCursor?: number };
+      };
+      expect(customResult?.isError).toBe(false);
+      expect(customResult?.structuredContent?.nextCursor).toBe(7);
+    } finally {
+      await close();
+    }
+  });
+
+  test("guest page builds query-routed /context.md and /mcp URLs safely in auto and manual modes", () => {
+    const shareUrl = "https://tunnel.example.test/share?route=eu1";
+    const guestHtml = renderGuestUiHtml({ shareUrl });
+    const scriptMatches = Array.from(guestHtml.matchAll(/<script>([\s\S]*?)<\/script>/g));
+    expect(scriptMatches.length).toBeGreaterThan(0);
+    const scriptBody = scriptMatches[0]![1]!;
+
+    const fnStart = scriptBody.indexOf("function buildGuestShareEndpointUrl(");
+    const fnEnd = scriptBody.indexOf('document.getElementById("btn-copy-agent")', fnStart);
+    expect(fnStart).toBeGreaterThan(0);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+
+    const extracted = scriptBody.slice(fnStart, fnEnd);
+    const elements: Record<string, { textContent: string }> = {
+      "agent-prompt-text": { textContent: "" },
+      "qr-url": { textContent: "" },
+      "mcp-cmd-text": { textContent: "" },
+    };
+    const fakeDocument = {
+      body: { dataset: { shareUrl } },
+      getElementById: (id: string) => elements[id] ?? { textContent: "" },
+      querySelectorAll: () => [],
+    };
+    const fakeLocation = { origin: "https://tunnel.example.test" };
+
+    const harness = new Function(
+      "document",
+      "location",
+      `
+      const baseUrl = (document.body.dataset.shareUrl || location.origin).replace(/\\/+$/, "");
+      let streamState = "active";
+      let admissionMode = "auto";
+      let guestToken = null;
+      let activeTab = "cursor";
+      ${extracted}
+      return {
+        setState(next) {
+          if ("admissionMode" in next) admissionMode = next.admissionMode;
+          if ("guestToken" in next) guestToken = next.guestToken;
+          if ("activeTab" in next) activeTab = next.activeTab;
+          if ("streamState" in next) streamState = next.streamState;
+        },
+        buildGuestShareEndpointUrl,
+        buildGuestAgentCopyText,
+        updateAgentSheet,
+      };
+      `,
+    )(fakeDocument, fakeLocation) as {
+      setState: (next: Record<string, unknown>) => void;
+      buildGuestShareEndpointUrl: (path: string, params?: Record<string, string>) => string;
+      buildGuestAgentCopyText: () => string;
+      updateAgentSheet: () => void;
+    };
+
+    // Auto mode: query parameter preserved after /context.md.
+    harness.setState({ admissionMode: "auto", guestToken: null, activeTab: "cursor" });
+    const autoCopy = harness.buildGuestAgentCopyText();
+    expect(autoCopy).toContain("https://tunnel.example.test/share/context.md?route=eu1");
+    expect(autoCopy).not.toContain("?route=eu1/context.md");
+
+    harness.updateAgentSheet();
+    expect(elements["agent-prompt-text"]!.textContent).toContain(
+      "https://tunnel.example.test/share/context.md?route=eu1",
+    );
+    expect(elements["agent-prompt-text"]!.textContent).not.toContain("?route=eu1/context.md");
+    expect(elements["mcp-cmd-text"]!.textContent).toContain(
+      "POST https://tunnel.example.test/share/mcp?route=eu1\n",
+    );
+    expect(elements["mcp-cmd-text"]!.textContent).not.toContain("?route=eu1/mcp");
+
+    // Manual mode: existing route=eu1 preserved AND token appended as &token=... via URLSearchParams.
+    harness.setState({ admissionMode: "manual", guestToken: "dummy_tok+1/2=3", activeTab: "cursor" });
+    harness.updateAgentSheet();
+    expect(elements["agent-prompt-text"]!.textContent).toContain(
+      "https://tunnel.example.test/share/context.md?route=eu1&token=dummy_tok%2B1%2F2%3D3",
+    );
+    expect(elements["agent-prompt-text"]!.textContent).not.toContain("?route=eu1/context.md");
+    expect(elements["agent-prompt-text"]!.textContent).not.toContain("?token=");
+  });
+
+  test("publisher MCP strictly validates status fields and rejects deeply nested or non-string currentGoal safely", async () => {
+    const hostToken = "DUMMY_PUB_STATUS_HOST_TOKEN";
+    let payloadBody = "";
+    const { baseUrl, close } = await startTempServer((_req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(payloadBody);
+    });
+
+    try {
+      const server = new PeekfeedPublisherMcpServer({
+        localUrl: baseUrl,
+        hostToken,
+        env: {},
+      });
+
+      const callStatus = async (id: string) => {
+        const resp = await server.handle({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: "peek_publish_status", arguments: {} },
+        });
+        return resp?.result as {
+          isError?: boolean;
+          content?: Array<{ text: string }>;
+          structuredContent?: Record<string, unknown>;
+        };
+      };
+
+      // 1. Deeply nested object in currentGoal (small wire body, would expand quadratically under pretty-printing).
+      const depth = 1_200;
+      const nestedGoal = `${'{"a":'.repeat(depth)}1${"}".repeat(depth)}`;
+      payloadBody = `{"shareUrl":"https://live.example.test","status":{"state":"active","currentGoal":${nestedGoal},"viewerCount":1,"remainingMs":60000}}`;
+      const nestedRes = await callStatus("pub-nested");
+      expect(nestedRes.isError).toBe(true);
+      expect(nestedRes.content?.[0]?.text).toMatch(/Invalid status response/i);
+
+      // 2. Non-string scalar/array currentGoal and invalid enum/numeric fields are rejected.
+      const invalidPayloads = [
+        JSON.stringify({ status: { state: "active", currentGoal: 12345 } }),
+        JSON.stringify({ status: { state: "active", currentGoal: ["goal"] } }),
+        JSON.stringify({ status: { state: "active", disclosure: { level: "unrestricted" } } }),
+        JSON.stringify({ status: { state: "active", admissionMode: "open_sesame" } }),
+        JSON.stringify({ status: { state: "active", viewerCount: -3 } }),
+        JSON.stringify({ status: { state: "active", remainingMs: "soon" } }),
+        JSON.stringify({ status: { state: "bogus_state" } }),
+      ];
+      for (const [idx, bad] of invalidPayloads.entries()) {
+        payloadBody = bad;
+        const badRes = await callStatus(`pub-bad-${idx}`);
+        expect(badRes.isError).toBe(true);
+        expect(badRes.content?.[0]?.text).toMatch(/Invalid status response/i);
+      }
+
+      // 3. Valid null and string currentGoal succeed with compact JSON (not pretty-printed) and hostToken scrubbing.
+      payloadBody = JSON.stringify({
+        shareUrl: "https://live.example.test",
+        status: {
+          state: "active",
+          title: "Pub Status",
+          disclosure: { level: "activity_plus_chat" },
+          admissionMode: "auto",
+          currentGoal: null,
+          viewerCount: 2,
+          remainingMs: 30_000,
+        },
+      });
+      const nullGoalRes = await callStatus("pub-null-goal");
+      expect(nullGoalRes.isError).toBe(false);
+      expect(nullGoalRes.structuredContent?.currentGoal).toBeNull();
+      expect(nullGoalRes.content?.[0]?.text).not.toContain("\n  ");
+      expect(JSON.parse(nullGoalRes.content?.[0]?.text ?? "{}")).toMatchObject({
+        active: true,
+        currentGoal: null,
+        viewerCount: 2,
+      });
+
+      payloadBody = JSON.stringify({
+        shareUrl: "https://live.example.test",
+        status: {
+          state: "active",
+          currentGoal: `Goal echoing ${hostToken}`,
+          viewerCount: 0,
+          remainingMs: 10_000,
+        },
+      });
+      const strGoalRes = await callStatus("pub-str-goal");
+      expect(strGoalRes.isError).toBe(false);
+      expect(strGoalRes.structuredContent?.currentGoal).toBe("Goal echoing [REDACTED]");
+      expect(strGoalRes.content?.[0]?.text).not.toContain(hostToken);
+      expect(strGoalRes.content?.[0]?.text).not.toContain("\n  ");
+    } finally {
+      await close();
     }
   });
 });

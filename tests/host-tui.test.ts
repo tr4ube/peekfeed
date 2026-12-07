@@ -416,8 +416,9 @@ describe("CLI watch event formatting and sanitization", () => {
     expect(ansiOnlySeqLine).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
   });
 
-  test("peekfeed watch strips ANSI escapes from malicious string ev.seq and does not corrupt cursor", async () => {
+  test("peekfeed watch strips ANSI escapes, scrubs echoed guest tokens, strips unknown fields, and rejects malicious string ev.seq", async () => {
     const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const guestToken = "tok-synthetic";
     const seenAfterSeqs: string[] = [];
     let pollCount = 0;
 
@@ -425,7 +426,7 @@ describe("CLI watch event formatting and sanitization", () => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       res.setHeader("Content-Type", "application/json");
       if (req.method === "POST" && url.pathname === "/api/knock") {
-        res.end(JSON.stringify({ guestId: "g-1", guestToken: "tok-synthetic", state: "approved" }));
+        res.end(JSON.stringify({ guestId: "g-1", guestToken, state: "approved" }));
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/stream/events") {
@@ -437,15 +438,16 @@ describe("CLI watch event formatting and sanitization", () => {
               events: [
                 {
                   seq: 2,
+                  id: "evt-2",
                   ts: 1_700_000_000_000,
                   kind: "chat",
-                  payload: { text: "first" },
-                },
-                {
-                  seq: "\x1b]0;EvilWatchTitle\x07\x1b[31m99\x1b[0m",
-                  ts: "invalid-ts",
-                  kind: "chat\x9b31m",
-                  payload: { text: "\x9d0;EvilPayload\x9chello\x9b2J" },
+                  extraTopLevel: "drop-me",
+                  payload: {
+                    role: "assistant",
+                    speaker: { name: "Bot\x9d0;EvilWatchTitle\x9c\x9b31m", kind: "agent" },
+                    text: `\x9d0;EvilPayload\x9chello ${guestToken}\x9b2J`,
+                    unknownField: "drop-me",
+                  },
                 },
               ],
             }),
@@ -458,9 +460,10 @@ describe("CLI watch event formatting and sanitization", () => {
               events: [
                 {
                   seq: 5,
+                  id: "evt-5",
                   ts: 1_700_000_001_000,
-                  kind: "chat",
-                  payload: { text: "safe" },
+                  kind: "goal_update",
+                  payload: { goal: `safe ${guestToken}`, extraGoalField: "drop-me" },
                 },
               ],
             }),
@@ -515,7 +518,7 @@ describe("CLI watch event formatting and sanitization", () => {
       });
 
       const deadline = Date.now() + 8_000;
-      while (!stdoutText.includes('#5 (chat) {"text":"safe"}') && Date.now() < deadline) {
+      while (!stdoutText.includes('#5 (goal_update) {"goal":"safe [REDACTED:TOKEN]"}') && Date.now() < deadline) {
         await Bun.sleep(50);
       }
 
@@ -523,12 +526,14 @@ describe("CLI watch event formatting and sanitization", () => {
       await Promise.allSettled([proc.exited, stdoutPump, stderrPump]);
 
       expect(seenAfterSeqs.slice(0, 2)).toEqual(["0", "2"]);
-      expect(stdoutText).toContain('[22:13:20] #2 (chat) {"text":"first"}');
-      expect(stdoutText).toContain('[--:--:--] #? (chat) {"text":"hello"}');
-      expect(stdoutText).not.toContain("#99");
-      expect(stdoutText).toContain('[22:13:21] #5 (chat) {"text":"safe"}');
+      expect(stdoutText).toContain('[22:13:20] #2 (chat) {"role":"assistant","speaker":{"name":"Bot","kind":"agent"},"text":"hello [REDACTED:TOKEN]"}');
+      expect(stdoutText).toContain('[22:13:21] #5 (goal_update) {"goal":"safe [REDACTED:TOKEN]"}');
+      expect(stdoutText).not.toContain(guestToken);
       expect(stdoutText).not.toContain("EvilWatchTitle");
       expect(stdoutText).not.toContain("EvilPayload");
+      expect(stdoutText).not.toContain("unknownField");
+      expect(stdoutText).not.toContain("extraTopLevel");
+      expect(stdoutText).not.toContain("extraGoalField");
       expect(stdoutText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
       expect(stderrText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
     } finally {
@@ -538,6 +543,53 @@ describe("CLI watch event formatting and sanitization", () => {
         // already exited
       }
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+
+    // Malicious string ev.seq is rejected strictly by peekfeed watch instead of corrupting cursor or printing escapes.
+    const badServer: Server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "POST" && url.pathname === "/api/knock") {
+        res.end(JSON.stringify({ guestId: "g-bad", guestToken, state: "approved" }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/stream/events") {
+        res.end(
+          JSON.stringify({
+            events: [
+              {
+                seq: "\x1b]0;EvilWatchTitle\x07\x1b[31m99\x1b[0m",
+                ts: 1_700_000_000_000,
+                kind: "goal_update",
+                payload: { goal: "nope" },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((resolveListen) => badServer.listen(0, "127.0.0.1", resolveListen));
+    const badAddr = badServer.address();
+    const badPort = typeof badAddr === "object" && badAddr ? badAddr.port : 0;
+    try {
+      const badProc = Bun.spawn(["bun", "run", cliPath, "watch", `http://127.0.0.1:${badPort}`], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [badOut, badErr, exitCode] = await Promise.all([
+        new Response(badProc.stdout).text(),
+        new Response(badProc.stderr).text(),
+        badProc.exited,
+      ]);
+      expect(exitCode).not.toBe(0);
+      expect(badOut).toBe("");
+      expect(badErr).toMatch(/Invalid JSON response/i);
+      expect(badErr).not.toContain("EvilWatchTitle");
+    } finally {
+      await new Promise<void>((resolveClose) => badServer.close(() => resolveClose()));
     }
   });
 
@@ -555,25 +607,46 @@ describe("CLI watch event formatting and sanitization", () => {
     expect(stringifySafeJsonLine(undefined)).toBe("null");
   });
 
-  test("peekfeed watch --json escapes C1 controls on stdout and stays valid JSON", async () => {
+  test("peekfeed watch --json escapes C1 controls on stdout, redacts echoed tokens, strips unknown fields, and stays valid JSON", async () => {
     const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-    const original = {
+    const guestToken = "tok-synthetic";
+    const wireEvent = {
       seq: 1,
+      id: "evt-c1",
       ts: 1_700_000_000_000,
-      kind: "chat\x9b31m",
-      payload: { text: "\x9d0;pwn\x9c\x7fdone" },
+      kind: "chat",
+      redactions: { count: 0, categories: [] },
+      unvalidatedExtra: `secret-${guestToken}`,
+      payload: {
+        role: "assistant",
+        speaker: { name: "bot\x9b31m", kind: "agent" },
+        text: `\x9d0;pwn\x9c\x7fdone ${guestToken}`,
+        extraPayloadField: "must-strip",
+      },
+    };
+    const expected = {
+      seq: 1,
+      id: "evt-c1",
+      ts: 1_700_000_000_000,
+      kind: "chat",
+      redactions: { count: 0, categories: [] },
+      payload: {
+        role: "assistant",
+        speaker: { name: "bot\x9b31m", kind: "agent" },
+        text: "\x9d0;pwn\x9c\x7fdone [REDACTED:TOKEN]",
+      },
     };
     let pollCount = 0;
     const server: Server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       res.setHeader("Content-Type", "application/json");
       if (req.method === "POST" && url.pathname === "/api/knock") {
-        res.end(JSON.stringify({ guestId: "g-1", guestToken: "tok-synthetic", state: "approved" }));
+        res.end(JSON.stringify({ guestId: "g-1", guestToken, state: "approved" }));
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/stream/events") {
         pollCount += 1;
-        res.end(JSON.stringify({ events: pollCount === 1 ? [original] : [] }));
+        res.end(JSON.stringify({ events: pollCount === 1 ? [wireEvent] : [] }));
         return;
       }
       res.statusCode = 404;
@@ -614,10 +687,13 @@ describe("CLI watch event formatting and sanitization", () => {
       const stdoutText = raw.toString("utf8");
       expect(stdoutText).not.toMatch(/[\x7f-\x9f]/);
       expect(stdoutText).toContain("\\u009b31m");
-      expect(stdoutText).toContain("\\u009d0;pwn\\u009c\\u007fdone");
+      expect(stdoutText).toContain("\\u009d0;pwn\\u009c\\u007fdone [REDACTED:TOKEN]");
+      expect(stdoutText).not.toContain(guestToken);
+      expect(stdoutText).not.toContain("unvalidatedExtra");
+      expect(stdoutText).not.toContain("extraPayloadField");
       const lines = stdoutText.split("\n").filter((l) => l.startsWith("{"));
       expect(lines.length).toBeGreaterThanOrEqual(1);
-      expect(JSON.parse(lines[0] as string)).toEqual(original);
+      expect(JSON.parse(lines[0] as string)).toEqual(expected);
     } finally {
       try {
         proc.kill("SIGKILL");

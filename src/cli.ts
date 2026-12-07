@@ -18,6 +18,7 @@ import {
   DEFAULT_TTL_MS,
   type AdmissionMode,
   type DisclosureLevel,
+  type ProjectedStreamEvent,
   type RawAgentEvent,
   type StreamFreshness,
 } from "./core/model.ts";
@@ -28,8 +29,10 @@ import {
 } from "./mcp/publisher-server.ts";
 import {
   buildEndpointUrl,
+  createTokenScrubber,
   MAX_REMOTE_ERROR_BYTES,
   MAX_REMOTE_RESPONSE_BYTES,
+  parseProjectedStreamEvent,
   readBoundedResponseText,
   RemoteHttpStreamClient,
   ResponseTooLargeError,
@@ -1030,7 +1033,7 @@ export async function fetchWatchEvents(
   baseUrl: string,
   guestToken: string,
   options: { afterSeq: number; limit: number; timeoutMs?: number },
-): Promise<unknown[]> {
+): Promise<ProjectedStreamEvent[]> {
   const afterSeq =
     typeof options.afterSeq === "number" && Number.isFinite(options.afterSeq)
       ? Math.max(0, Math.floor(options.afterSeq))
@@ -1112,7 +1115,10 @@ export async function fetchWatchEvents(
   ) {
     throw new Error("Invalid JSON response from peekfeed host");
   }
-  return (body as { events: unknown[] }).events.slice(0, limit);
+  const scrubValue = createTokenScrubber(guestToken);
+  return (body as { events: unknown[] }).events
+    .slice(0, limit)
+    .map((ev) => parseProjectedStreamEvent(ev, scrubValue));
 }
 
 async function runWatch(

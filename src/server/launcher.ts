@@ -29,6 +29,7 @@ import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
 import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
 import { SharedStreamSession } from "../core/stream.ts";
+import { buildEndpointUrl } from "../mcp/server.ts";
 import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { CloudflareTunnelAdapter, resolveCloudflaredBinary } from "../transport/cloudflare.ts";
@@ -1024,7 +1025,12 @@ export class PeekfeedLauncherServer {
 
   private async verifyPublicInfo(publicUrl: string, expectedStreamId: string): Promise<boolean> {
     const fetcher = this.options.publicInfoFetcher ?? fetch;
-    const targetUrl = `${publicUrl.replace(/\/+$/, "")}/api/info`;
+    let targetUrl: string;
+    try {
+      targetUrl = buildEndpointUrl(publicUrl, "/api/info");
+    } catch {
+      return false;
+    }
     for (let attempt = 0; attempt < VERIFY_PUBLIC_ATTEMPTS; attempt += 1) {
       try {
         const res = await fetcher(targetUrl, {
@@ -1348,6 +1354,19 @@ export class PeekfeedLauncherServer {
           throw new HttpError(409, "consent_revoked", "consent_revoked");
         }
 
+        // Validate public URL / Discord share formatting and materialize summary BEFORE
+        // publishing host metadata, stopping previous share A, or mutating this.active.
+        let summary: ActiveShareSummary;
+        try {
+          summary = summarizeShare(
+            { ...prepared, hostMetaPath: DEFAULT_HOST_FILE },
+            this.localUrl,
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Invalid public share URL";
+          throw new HttpError(502, message, "invalid_public_url");
+        }
+
         // H7: Complete fallible metadata publication BEFORE stopping active share A.
         const ingestUrl = `${this.localUrl}/api/host/ingest`;
         prepared.removeHostMetadata = publishHostMetadata(
@@ -1369,7 +1388,6 @@ export class PeekfeedLauncherServer {
           previous.sidecar.stopAndTerminate("share_replaced");
         }
         this.active = prepared;
-        const summary = summarizeShare(prepared, this.localUrl);
 
         if (previous) {
           void disposeShare(previous, {

@@ -367,9 +367,13 @@ const REDACTION_CATEGORIES: ReadonlySet<RedactionCategory> = new Set([
   "blocked_path",
 ]);
 
-type StringScrubber = (value: string) => string;
+export type StringScrubber = (value: string) => string;
 
 const IDENTITY_SCRUBBER: StringScrubber = (value) => value;
+
+export function createTokenScrubber(token: string): StringScrubber {
+  return token ? (value: string) => value.split(token).join("[REDACTED:TOKEN]") : IDENTITY_SCRUBBER;
+}
 
 function invalidRemoteResponse(): never {
   throw new Error(INVALID_REMOTE_RESPONSE_MSG);
@@ -401,6 +405,13 @@ function expectFiniteNumber(value: unknown): number {
 
 function expectNonNegativeFiniteNumber(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) invalidRemoteResponse();
+  return value;
+}
+
+function expectNonNegativeSafeInteger(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    invalidRemoteResponse();
+  }
   return value;
 }
 
@@ -551,7 +562,7 @@ function parseStreamStatusSnapshot(
     pendingKnockCount: expectFiniteNumber(raw.pendingKnockCount),
     activeFiles: expectStringArray(raw.activeFiles, scrub).slice(0, MAX_ACTIVE_FILES),
     subagents: parseSubagentTrackList(raw.subagents, scrub),
-    latestSeq: expectFiniteNumber(raw.latestSeq),
+    latestSeq: expectNonNegativeSafeInteger(raw.latestSeq),
   };
   const title = expectOptionalString(raw.title, scrub);
   if (title !== undefined) status.title = title;
@@ -588,7 +599,7 @@ function parseProjectedAttachment(
   return attachment;
 }
 
-function parseProjectedStreamEvent(
+export function parseProjectedStreamEvent(
   raw: unknown,
   scrub: StringScrubber = IDENTITY_SCRUBBER,
 ): ProjectedStreamEvent {
@@ -596,7 +607,7 @@ function parseProjectedStreamEvent(
     invalidRemoteResponse();
   }
 
-  const seq = expectFiniteNumber(raw.seq);
+  const seq = expectNonNegativeSafeInteger(raw.seq);
   const ts = expectFiniteNumber(raw.ts);
   const id = raw.id !== undefined ? expectNonEmptyString(raw.id, scrub) : `evt_${seq}`;
   const redactions: RedactionReport =
@@ -772,9 +783,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
   ) {
     this.baseUrl = normalizeRemoteBaseUrl(baseUrl);
     this.guestToken = guestToken;
-    this.scrubValue = guestToken
-      ? (value: string) => value.split(guestToken).join("[REDACTED:TOKEN]")
-      : IDENTITY_SCRUBBER;
+    this.scrubValue = createTokenScrubber(guestToken);
     const rawTimeout = options?.timeoutMs;
     this.timeoutMs =
       typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
@@ -1099,7 +1108,9 @@ export async function handleMcpJsonRpcRequest(
           ).slice(0, limit);
           const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : undefined;
           const nextCursor =
-            typeof lastSeq === "number" && Number.isFinite(lastSeq) ? lastSeq : (afterSeq ?? 0);
+            typeof lastSeq === "number" && Number.isSafeInteger(lastSeq) && lastSeq >= 0
+              ? lastSeq
+              : (afterSeq ?? 0);
           data = { events, nextCursor };
           break;
         }
