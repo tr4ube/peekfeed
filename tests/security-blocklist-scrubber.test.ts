@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
 import { scrubPii, scrubSecretsAndPii } from "../src/security/scrubber.ts";
 
@@ -77,6 +80,80 @@ describe("Security regression: blocklist bare denied directories", () => {
 
     for (const candidate of allowedPaths) {
       expect(blocklist.isBlockedPath(candidate)).toBe(false);
+    }
+  });
+
+  test("resolves symlink command operands and assignment values against working directories while allowing non-existent safe operands", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const rootDir = mkdtempSync(join(tmpdir(), "peekfeed-blocklist-cmd-symlink-"));
+    try {
+      const wsDir = join(rootDir, "ws");
+      const subDir = join(wsDir, "sub");
+      const kubeDir = join(wsDir, ".kube");
+      const spacedDir = join(subDir, "my configs");
+      mkdirSync(subDir, { recursive: true });
+      mkdirSync(kubeDir, { recursive: true });
+      mkdirSync(spacedDir, { recursive: true });
+      writeFileSync(join(kubeDir, "config"), "apiVersion: v1\n", "utf8");
+      writeFileSync(join(subDir, "safe.txt"), "ok\n", "utf8");
+      symlinkSync(join(kubeDir, "config"), join(subDir, "ordinary-link"));
+      symlinkSync(join(kubeDir, "config"), join(spacedDir, "spaced link"));
+      symlinkSync(join(subDir, "safe.txt"), join(subDir, "safe-link"));
+
+      const bl = new PathSourceBlocklist();
+
+      // Relative symlink operand, assignment RHS, absolute symlink, and quoted space path -> all blocked.
+      for (const command of [
+        "cat ordinary-link",
+        "KUBECONFIG=ordinary-link kubectl get pods",
+        "--kubeconfig=ordinary-link",
+        `cat ${join(subDir, "ordinary-link")}`,
+        'cat "my configs/spaced link"',
+      ]) {
+        expect(bl.containsBlockedPathReference(command, { baseDirs: [subDir] })).toBe(true);
+        expect(
+          bl.checkEvent(
+            {
+              id: "cmd-sym-block",
+              ts: 1,
+              kind: "tool_call",
+              toolName: "shell",
+              summary: "shell",
+              command,
+              context: { repoPath: subDir },
+            },
+            { workspaceRoot: wsDir },
+          ),
+        ).toEqual({ blocked: true, reason: "blocked_path" });
+      }
+
+      // Safe regular file, safe symlink, and non-existent safe operands remain allowed.
+      for (const command of [
+        "cat safe.txt",
+        "cat safe-link",
+        "cat does-not-exist.txt",
+        "CONFIG=does-not-exist.txt app --run",
+      ]) {
+        expect(bl.containsBlockedPathReference(command, { baseDirs: [subDir] })).toBe(false);
+        expect(
+          bl.checkEvent(
+            {
+              id: "cmd-sym-allow",
+              ts: 2,
+              kind: "tool_call",
+              toolName: "shell",
+              summary: "shell",
+              command,
+              context: { repoPath: subDir },
+            },
+            { workspaceRoot: wsDir },
+          ),
+        ).toEqual({ blocked: false });
+      }
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
     }
   });
 });

@@ -11018,10 +11018,11 @@ describe("Web UI Hardening regressions", () => {
     const guest = session.knock({ guestName: "EmptyFieldGuest" });
     const now = Date.now();
 
-    // Project real events across kinds with empty strings wherever projection/blocklist allows them,
-    // while confirming empty structured path entries fail closed with blocked_path.
-    session.ingest({ id: "r18_g_empty", ts: now, kind: "goal_update", goal: "" });
-    session.ingest({
+    // Project real events with empty strings wherever fail-closed projection allows them,
+    // and verify blank path fields (attachment.name '', filePath '', touchedFiles ['']) fail closed.
+    const goalIngest = session.ingest({ id: "r18_g_empty", ts: now, kind: "goal_update", goal: "" });
+    expect(goalIngest.status).toBe("emitted");
+    const chatIngest = session.ingest({
       id: "r18_chat_empty_speaker",
       ts: now + 1,
       kind: "message",
@@ -11038,35 +11039,35 @@ describe("Web UI Hardening regressions", () => {
         },
       ],
     });
-    session.ingest({
+    expect(chatIngest.status).toBe("emitted");
+    const actIngest = session.ingest({
       id: "r18_act_empty",
       ts: now + 2,
       kind: "tool_call",
       toolName: "",
       summary: "",
     });
-    expect(
-      session.ingest({
-        id: "r18_fc_empty",
-        ts: now + 3,
-        kind: "file_change",
-        filePath: "",
-        changeType: "modify",
-      }),
-    ).toEqual({ status: "dropped", reason: "blocked_path" });
-    expect(
-      session.ingest({
-        id: "r18_sub_empty_path",
-        ts: now + 4,
-        kind: "subagent_event",
-        parentEventId: "",
-        childId: "",
-        title: "",
-        status: "done",
-        touchedFiles: [""],
-      }),
-    ).toEqual({ status: "dropped", reason: "blocked_path" });
-    session.ingest({
+    expect(actIngest.status).toBe("emitted");
+    const fcBlankIngest = session.ingest({
+      id: "r18_fc_empty",
+      ts: now + 3,
+      kind: "file_change",
+      filePath: "",
+      changeType: "modify",
+    });
+    expect(fcBlankIngest.status).toBe("dropped");
+    const subBlankPathIngest = session.ingest({
+      id: "r18_sub_blank_path",
+      ts: now + 4,
+      kind: "subagent_event",
+      parentEventId: "",
+      childId: "",
+      title: "",
+      status: "done",
+      touchedFiles: [""],
+    });
+    expect(subBlankPathIngest.status).toBe("dropped");
+    const subIngest = session.ingest({
       id: "r18_sub_empty",
       ts: now + 4,
       kind: "subagent_event",
@@ -11076,7 +11077,8 @@ describe("Web UI Hardening regressions", () => {
       status: "done",
       touchedFiles: [],
     });
-    session.ingest({
+    expect(subIngest.status).toBe("emitted");
+    const chatPage2Ingest = session.ingest({
       id: "r18_chat_page2",
       ts: now + 5,
       kind: "message",
@@ -11084,41 +11086,58 @@ describe("Web UI Hardening regressions", () => {
       speaker: { kind: "agent", name: "Helper" },
       text: "Second page after empty fields",
     });
+    expect(chatPage2Ingest.status).toBe("emitted");
 
-    const projectedPage1Events = session.getRecentEventsForGuest(guest.guestId, {
+    const projectedPage1 = session.getRecentEventsForGuest(guest.guestId, {
       afterSeq: 0,
       limit: 4,
       direction: "forward",
     });
-    const projectedPage2Events = session.getRecentEventsForGuest(guest.guestId, {
+    const projectedPage2 = session.getRecentEventsForGuest(guest.guestId, {
       afterSeq: 4,
       limit: 10,
       direction: "forward",
     });
 
-    expect(projectedPage1Events.map((e) => e.kind)).toEqual([
+    expect(projectedPage1.map((e) => e.kind)).toEqual([
       "goal_update",
       "chat",
       "activity",
       "subagent_summary",
     ]);
-    expect((projectedPage1Events[1]!.payload as { speaker: { name: string }; attachments?: Array<{ name: string; mimeType: string }> }).speaker.name).toBe("");
-    expect((projectedPage1Events[1]!.payload as { attachments?: Array<{ name: string; mimeType: string }> }).attachments?.[0]?.name).toBe("");
-    expect((projectedPage1Events[2]!.payload as { toolName: string }).toolName).toBe("");
-    expect((projectedPage1Events[3]!.payload as { parentEventId: string; childId: string; title: string }).parentEventId).toBe("");
-    expect((projectedPage1Events[3]!.payload as { childId: string }).childId).toBe("");
-    expect((projectedPage1Events[3]!.payload as { title: string }).title).toBe("");
-    expect(projectedPage2Events.map((e) => e.kind)).toEqual(["chat"]);
+    expect((projectedPage1[1]!.payload as { speaker: { name: string }; attachments?: Array<{ name: string; mimeType: string }> }).speaker.name).toBe("");
+    // Blank attachment.name is dropped fail-closed by RedactionPipeline
+    expect((projectedPage1[1]!.payload as { attachments?: Array<{ name: string; mimeType: string }> }).attachments).toBeUndefined();
+    expect((projectedPage1[2]!.payload as { toolName: string }).toolName).toBe("");
+    expect((projectedPage1[3]!.payload as { parentEventId: string; childId: string; title: string }).parentEventId).toBe("");
+    expect((projectedPage1[3]!.payload as { childId: string }).childId).toBe("");
+    expect((projectedPage1[3]!.payload as { title: string }).title).toBe("");
+    expect(projectedPage2.map((e) => e.kind)).toEqual(["chat"]);
 
-    // Include a wire file_change event with empty filePath to verify guest wire validation,
-    // polling, and resync also tolerate empty-string file_change payloads if ever delivered on the wire.
+    // Construct the full 5-kind wire page: keep the real projected events and also verify
+    // guest wire validation/polling handles wire-level empty attachment.name and filePath "".
     const page1Events = [
-      projectedPage1Events[0]!,
-      projectedPage1Events[1]!,
-      projectedPage1Events[2]!,
+      projectedPage1[0]!,
       {
+        ...projectedPage1[1]!,
+        payload: {
+          ...(projectedPage1[1]!.payload as Record<string, unknown>),
+          attachments: [
+            {
+              id: "wire_att_empty",
+              name: "",
+              mimeType: "application/octet-stream",
+              kind: "file" as const,
+              summary: "",
+              shared: false,
+            },
+          ],
+        },
+      },
+      projectedPage1[2]!,
+      {
+        id: "r18_fc_empty_wire",
         seq: 4,
-        id: "r18_fc_empty",
         ts: now + 3,
         kind: "file_change" as const,
         payload: {
@@ -11129,13 +11148,13 @@ describe("Web UI Hardening regressions", () => {
         redactions: { count: 0, categories: [] },
       },
       {
-        ...projectedPage1Events[3]!,
+        ...projectedPage1[3]!,
         seq: 5,
       },
     ];
     const page2Events = [
       {
-        ...projectedPage2Events[0]!,
+        ...projectedPage2[0]!,
         seq: 6,
       },
     ];

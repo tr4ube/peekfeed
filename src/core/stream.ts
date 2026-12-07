@@ -497,6 +497,12 @@ export class SharedStreamSession {
     return this.stream.id;
   }
 
+  checkEventBlocklist(
+    rawEvent: RawAgentEvent,
+  ): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
+    return this.pipeline.checkBlocklist(rawEvent);
+  }
+
   getStream(): SharedStream {
     this.syncLifecycle();
     return {
@@ -652,6 +658,11 @@ export class SharedStreamSession {
   getAttachmentForHost(attachmentId: string): StoredAttachment | undefined {
     this.syncLifecycle();
     return this.storedAttachments.get(attachmentId)?.stored;
+  }
+
+  listStoredAttachmentIdsForHost(): string[] {
+    this.syncLifecycle();
+    return Array.from(this.storedAttachments.keys());
   }
 
   setAdmissionMode(mode: AdmissionMode): AdmissionMode {
@@ -1524,6 +1535,7 @@ export class SharedStreamSession {
             entry.projected = att;
             entry.stored.name = att.name;
             entry.stored.mimeType = att.mimeType;
+            entry.stored.kind = att.kind;
           }
         }
       }
@@ -1612,6 +1624,11 @@ export class SharedStreamSession {
   }
 
   private storeAttachment(projected: ProjectedAttachment, bytes: Buffer): void {
+    if (this.pipeline.isBlockedAttachmentPath(projected.name)) {
+      projected.shared = false;
+      delete projected.url;
+      return;
+    }
     const { id, name, mimeType, kind } = projected;
     this.revokedAttachmentIds.delete(id);
     this.storedAttachments.set(id, { projected, stored: { id, name, mimeType, kind, bytes } });

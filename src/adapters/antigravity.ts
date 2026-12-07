@@ -1,3 +1,4 @@
+import { resolveParseLineTimestampConfig, type ParseLineOptions } from "./timestamp.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -44,11 +45,6 @@ import {
   type PinnedFsOps,
 } from "./jsonl-tailer.ts";
 import { statMtimeMs } from "./stat-id.ts";
-import {
-  parseRecordTimestamp,
-  stampParsedTimestamp,
-  type ParseLineOptions,
-} from "./timestamp.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface AntigravityFsOps extends PinnedFsOps {
@@ -68,6 +64,8 @@ export interface AntigravityAdapterOptions {
   /** Pinned inode ID of `brainDir` captured at discovery/selection time. */
   pinnedBrainDirIno?: FsIdentityValue;
   pollIntervalMs?: number;
+  /** Optional post-open lstat hook for testing watch() handoff validation failures. */
+  watchPostOpenLstatSync?: (path: string) => BigIntStats;
   maxHistoryBytes?: number;
   maxHistoryLines?: number;
   maxHistoryEvents?: number;
@@ -167,6 +165,32 @@ function unwrapArgString(value: unknown): string | undefined {
 
 function nonEmptyString(value: unknown): string | undefined {
   return unwrapArgString(value);
+}
+
+/** Maximum valid ECMAScript Date time value in milliseconds (±8.64e15). */
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+
+function parseTimestamp(
+  value: unknown,
+  hasTimestamp: boolean,
+  fallback: number,
+  preserveOmittedTimestamp = false,
+): { ts: number; timestampOmitted?: true } {
+  if (!hasTimestamp || value === undefined) {
+    return preserveOmittedTimestamp ? { ts: Number.NaN, timestampOmitted: true } : { ts: fallback };
+  }
+  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_VALID_DATE_MS) {
+    return { ts: value };
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_VALID_DATE_MS) {
+      return { ts: parsed };
+    }
+  }
+  // Explicitly supplied malformed/unparseable/out-of-range timestamp: fail closed as NaN
+  // instead of substituting parse/arrival time (which would bypass from_now cutoffs).
+  return { ts: Number.NaN };
 }
 
 function childIdForTask(taskId: string): string {
@@ -461,7 +485,11 @@ export class AntigravitySessionParser {
     return [];
   }
 
-  parseLine(rawLine: string, fallbackOrOptions?: number | ParseLineOptions): RawAgentEvent[] {
+  parseLine(
+    rawLine: string,
+    fallbackOrOptions?: number | ParseLineOptions,
+    options: { preserveOmittedTimestamp?: boolean } = {},
+  ): RawAgentEvent[] {
     this._lastRecordOverflowed = false;
     let record: Record<string, unknown> | undefined;
     try {
@@ -474,8 +502,22 @@ export class AntigravitySessionParser {
     const baseId = Number.isSafeInteger(record.step_index)
       ? `agy-${record.step_index}`
       : `${this.unindexedPrefix}-${++this.unindexedSequence}`;
-    const parsedTs = parseRecordTimestamp(record.created_at, fallbackOrOptions);
-    const ts = parsedTs.ts;
+    const { fallbackTs, policy } = resolveParseLineTimestampConfig(fallbackOrOptions);
+    const hasTimestamp = Object.prototype.hasOwnProperty.call(record, "created_at");
+    const { ts, timestampOmitted } = parseTimestamp(
+      record.created_at,
+      hasTimestamp,
+      fallbackTs,
+      options.preserveOmittedTimestamp === true || policy === "history",
+    );
+    const finish = (list: RawAgentEvent[]): RawAgentEvent[] => {
+      if (timestampOmitted) {
+        for (const ev of list) {
+          ev.tsOmitted = true;
+        }
+      }
+      return list;
+    };
     if (record.type === "USER_INPUT") {
       const cleaned = typeof record.content === "string" ? sanitizeAntigravityUserContent(record.content) : "";
       if (!cleaned) return [];
@@ -492,12 +534,9 @@ export class AntigravitySessionParser {
           status: status === "completed" ? "done" : status === "failed" ? "failed" : "running",
           summary: scrubText(cleaned.slice(delegation[0].length)).slice(0, 280),
         };
-        return stampParsedTimestamp([event], parsedTs);
+        return finish([event]);
       }
-      return stampParsedTimestamp(
-        [{ id: `${baseId}-user`, ts, kind: "message", role: "user", text: cleaned }],
-        parsedTs,
-      );
+      return finish([{ id: `${baseId}-user`, ts, kind: "message", role: "user", text: cleaned }]);
     }
 
     const events: RawAgentEvent[] = [];
@@ -565,7 +604,7 @@ export class AntigravitySessionParser {
         if (merged) event.context = merged;
       }
     }
-    return stampParsedTimestamp(events, parsedTs);
+    return finish(events);
   }
 }
 
@@ -677,6 +716,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   private readonly pinnedBrainDirDev?: bigint;
   private readonly pinnedBrainDirIno?: bigint;
   private readonly pollIntervalMs: number;
+  private readonly watchPostOpenLstatFn?: (path: string) => BigIntStats;
   private readonly maxHistoryBytes: number;
   private readonly maxHistoryLines: number;
   private readonly maxHistoryEvents: number;
@@ -732,6 +772,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     this.pinnedBrainDirDev = pinnedBrainDirDev;
     this.pinnedBrainDirIno = pinnedBrainDirIno;
     this.pollIntervalMs = options.pollIntervalMs ?? 200;
+    this.watchPostOpenLstatFn = options.watchPostOpenLstatSync;
     this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
     this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
     this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
@@ -863,7 +904,6 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     assertPinnedIdentity(stat, session);
     const parser = new AntigravitySessionParser();
     const events: RawAgentEvent[] = [];
-
     const consumeLine = (trimmed: string) => {
       if (canonicalWorkspaceRoot !== undefined) {
         const rawEvidence = extractAntigravityRawLinePathEvidence(trimmed);
@@ -896,7 +936,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
         );
       }
-      events.push(...recordEvents);
+      for (const ev of recordEvents) {
+        events.push(ev);
+      }
     };
 
     if (this.fsOps) {
@@ -1051,20 +1093,21 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
     this.assertBrainRootUnchanged(brainRoot, "before history read");
     const preObservedSize = Math.max(firstSize, statSizeNumber(stat));
-    const { handoffOffset, prefixSha256, fullFileSha256, fileSize, dev, ino } = streamPinnedJsonlPrefixForHandoff(
-      path,
-      {
-        pinnedDev: session.pinnedDev ?? stat.dev,
-        pinnedIno: session.pinnedIno ?? stat.ino,
-        maxFileBytes: this.maxHistoryBytes,
-        maxLines: this.maxHistoryLines,
-      },
-      consumeLine,
-    );
+    const { handoffOffset, prefixSha256, fullFileSha256, fileSize, minObservedSize, dev, ino } =
+      streamPinnedJsonlPrefixForHandoff(
+        path,
+        {
+          pinnedDev: session.pinnedDev ?? stat.dev,
+          pinnedIno: session.pinnedIno ?? stat.ino,
+          maxFileBytes: this.maxHistoryBytes,
+          maxLines: this.maxHistoryLines,
+        },
+        consumeLine,
+      );
     if (fileSize < preObservedSize) {
       throw new SourceLostError("Antigravity transcript shrunk during history read");
     }
-    const highObservedSize = Math.max(preObservedSize, fileSize);
+    const highObservedSize = Math.max(preObservedSize, fileSize, minObservedSize);
     this.assertBrainRootUnchanged(brainRoot, "during history read");
     let post: { path: string; stat: BigIntStats; firstSize: number };
     try {
@@ -1276,6 +1319,25 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       throw new SourceLostError("Antigravity transcript identity changed before checkpoint resumption");
     }
 
+    if (this.watchPostOpenLstatFn !== undefined) {
+      try {
+        const currentStat = this.watchPostOpenLstatFn(path);
+        if (!sameFile(currentStat, stat)) {
+          throw new SourceLostError("Antigravity transcript changed before live tailing");
+        }
+      } catch (err) {
+        tailer.stop();
+        if (err instanceof SourceLostError) {
+          throw err;
+        }
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+          throw new SourceLostError("Antigravity transcript disappeared before live tailing");
+        }
+        throw err;
+      }
+    }
+
     try {
       this.beforeTailerDrain?.();
     } catch (err) {
@@ -1436,6 +1498,12 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       });
     };
 
+    // Consume BEFORE delivering synchronous startup events so re-entrant watch() inside onEvent
+    // cannot replay the handoff; saveRetryCheckpoint restores the exact remaining checkpoint on throw.
+    if (candidate && this.historyHandoffs.get(session) === candidate) {
+      this.historyHandoffs.delete(session);
+    }
+
     for (let i = 0; i < initialEvents.length; i += 1) {
       if (stopped) {
         try {
@@ -1468,9 +1536,6 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     }
 
     starting = false;
-    if (candidate && this.historyHandoffs.get(session) === candidate) {
-      this.historyHandoffs.delete(session);
-    }
     if (needsHistoryPinUpdate) {
       this.historyPins.set(session, {
         path,

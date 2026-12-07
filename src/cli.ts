@@ -17,6 +17,7 @@ import {
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
 import {
+  discoverSessions,
   discoverSessionsWithMeta,
   pickBestWorkspaceSession,
   type DiscoveredAgentKind,
@@ -37,7 +38,7 @@ import {
   type FsIdentityValue,
 } from "./adapters/fs-identity.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
-import { SourceLostError } from "./adapters/jsonl-tailer.ts";
+import { normalizeFileIdentityId, SourceLostError, type FileIdentityId } from "./adapters/jsonl-tailer.ts";
 import { parseExactStatId, type FileStatId } from "./adapters/stat-id.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
@@ -671,6 +672,53 @@ export async function knockAndWaitForApproval(
   }
 }
 
+export interface PinnedFileIdentity {
+  pinnedDev: bigint;
+  pinnedIno: bigint;
+}
+
+export function createTranscriptAdapter(
+  agent: string,
+  sessionPath: string,
+  pinnedIdentity?: { pinnedDev?: FileIdentityId; pinnedIno?: FileIdentityId },
+  options?: { sinceTs?: number },
+): { adapter: PublisherAdapter; descriptor: SessionDescriptor } {
+  let adapter: PublisherAdapter;
+  let descriptor: SessionDescriptor;
+  if (agent === "claude") {
+    adapter = new ClaudeCodeAdapter();
+    descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
+  } else if (agent === "codex") {
+    adapter = new CodexCliAdapter({ sinceTs: options?.sinceTs });
+    descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
+  } else if (agent === "antigravity") {
+    adapter = new AntigravityTranscriptAdapter();
+    descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath);
+  } else {
+    adapter = new GenericJsonlAdapter({ filePath: sessionPath });
+    descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
+  }
+  if (pinnedIdentity?.pinnedDev !== undefined || pinnedIdentity?.pinnedIno !== undefined) {
+    const pinnedDev =
+      pinnedIdentity.pinnedDev !== undefined
+        ? normalizeFileIdentityId(pinnedIdentity.pinnedDev)
+        : null;
+    const pinnedIno =
+      pinnedIdentity.pinnedIno !== undefined
+        ? normalizeFileIdentityId(pinnedIdentity.pinnedIno)
+        : null;
+    if (pinnedDev === null || pinnedIno === null) {
+      throw new Error("Pinned transcript identity must include valid device and inode IDs");
+    }
+    descriptor = {
+      ...descriptor,
+      pinnedDev,
+      pinnedIno,
+    };
+  }
+  return { adapter, descriptor };
+}
+
 const DEFAULT_TUNNEL_TEARDOWN_RETRY_ATTEMPTS = 2;
 const DEFAULT_TUNNEL_TEARDOWN_RETRY_DELAY_MS = 50;
 
@@ -1285,6 +1333,7 @@ export interface TranscriptShareTarget {
   antigravityPinnedBrainDirDev?: FileStatId;
   antigravityPinnedBrainDirIno?: FileStatId;
   pollIntervalMs?: number;
+  sinceTs?: number;
 }
 
 export function verifyPinnedWorkspaceIdentity(
@@ -1401,7 +1450,7 @@ export async function attachTranscriptShareSource(
     adapter = new ClaudeCodeAdapter({ pollIntervalMs: target.pollIntervalMs });
     baseDescriptor = ClaudeCodeAdapter.descriptorForFile(target.sessionPath, target.title);
   } else if (target.agent === "codex") {
-    adapter = new CodexCliAdapter({ pollIntervalMs: target.pollIntervalMs });
+    adapter = new CodexCliAdapter({ pollIntervalMs: target.pollIntervalMs, sinceTs: target.sinceTs });
     baseDescriptor = CodexCliAdapter.descriptorForFile(target.sessionPath, target.title);
   } else if (target.agent === "antigravity") {
     adapter = new AntigravityTranscriptAdapter({
@@ -1571,7 +1620,11 @@ export interface RunShareHooks extends RunShareRuntimeOptions {
     shareUrl: string;
     cleanup: () => Promise<void>;
   }) => Promise<void> | void;
+  waitForBindNonce?: typeof waitForBindNonce;
+  discoverSessions?: typeof discoverSessions;
 }
+
+export type ShareCommandDeps = RunShareHooks;
 
 export async function runShare(
   flags: Record<string, string | boolean>,
@@ -1662,6 +1715,8 @@ export async function runShare(
       "T3 ACP runtime polling (--agent t3 --source poll) requires --experimental-t3-runtime. Prefer --workspace-live, --bind, or --agent t3 --source ingest.",
     );
   }
+
+  const waitForBindNonceFn = hooks?.waitForBindNonce ?? waitForBindNonce;
 
   // Capture ONE canonical workspace path + 64-bit (dev, ino) pin BEFORE any discovery,
   // .env redaction literal loading, server startup, or tunnel startup so a workspace symlink
@@ -1764,7 +1819,7 @@ export async function runShare(
     console.error(`[peekfeed] Zero-patch Nonce Bind active (timeout ${Math.ceil(bindTimeoutMs / 1000)}s).`);
     console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
     await hooks?.onBindNonceGenerated?.(nonce);
-    const bound = await waitForBindNonce(nonce, {
+    const bound = await waitForBindNonceFn(nonce, {
       ...bindDiscoverOptions,
       ...hooks?.bindOptions,
       baseline,
@@ -1799,18 +1854,41 @@ export async function runShare(
 
   // Zero-arg workspace auto-detection when no explicit session/thread/demo/workspace-live is given.
   if (!isDemo && !workspaceLiveOnly && !sessionPath && !threadId && !t3Push && agent !== "t3") {
-    const best = await resolveAutoDetectedShareSession({
-      workspaceDir,
-      explicitAgent,
-      homeDir: hooks?.discoverOptions?.homeDir,
-      antigravityBrainDir,
-      antigravityBrainDirPin: initialAntigravityRootPin,
-      claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
-      codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
-      genericDirs: hooks?.discoverOptions?.genericDirs,
-      includeDefaultAgentDirs:
-        hooks?.discoverOptions?.includeDefaultAgentDirs ?? flags["no-default-dirs"] !== true,
-    });
+    let best: DiscoveredSession | undefined;
+    if (hooks?.discoverSessions) {
+      const discovered = await hooks.discoverSessions({
+        workspaceDir,
+        homeDir: hooks?.discoverOptions?.homeDir,
+        antigravityBrainDir,
+        antigravityBrainDirPin: initialAntigravityRootPin,
+        claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
+        codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
+        genericDirs: hooks?.discoverOptions?.genericDirs,
+        includeDefaultAgentDirs:
+          hooks?.discoverOptions?.includeDefaultAgentDirs ?? flags["no-default-dirs"] !== true,
+      });
+      best = pickBestWorkspaceSession(
+        explicitAgent ? discovered.filter((d) => d.agent === explicitAgent) : discovered,
+      );
+      if (!best && !explicitAgent) {
+        throw new Error(
+          `No active session found for workspace "${sanitizeTerminalText(basename(workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
+        );
+      }
+    } else {
+      best = await resolveAutoDetectedShareSession({
+        workspaceDir,
+        explicitAgent,
+        homeDir: hooks?.discoverOptions?.homeDir,
+        antigravityBrainDir,
+        antigravityBrainDirPin: initialAntigravityRootPin,
+        claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
+        codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
+        genericDirs: hooks?.discoverOptions?.genericDirs,
+        includeDefaultAgentDirs:
+          hooks?.discoverOptions?.includeDefaultAgentDirs ?? flags["no-default-dirs"] !== true,
+      });
+    }
     if (best) {
       selectedSession = best;
       agent = best.agent;
@@ -2382,6 +2460,7 @@ export async function runShare(
           antigravityPinnedBrainDirDev: antigravityAuthorizedRootDev,
           antigravityPinnedBrainDirIno: antigravityAuthorizedRootIno,
           pollIntervalMs: Number.isFinite(pollMs) && pollMs! > 0 ? pollMs : undefined,
+          sinceTs: shareAll ? undefined : now,
         },
         {
           shareAll,

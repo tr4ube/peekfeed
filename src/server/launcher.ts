@@ -12,7 +12,7 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { basename, dirname, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AntigravitySessionParser,
@@ -33,10 +33,7 @@ import {
   ClaudeSessionParser,
   extractClaudeRawLineWorkspacePaths,
 } from "../adapters/claude.ts";
-import {
-  CodexSessionParser,
-  extractCodexRawLinePathEvidence,
-} from "../adapters/codex.ts";
+import { CodexSessionParser } from "../adapters/codex.ts";
 import { DirectoryConsentStore } from "../adapters/consents.ts";
 import {
   analyzeDiscoveredSessions,
@@ -70,16 +67,32 @@ import { parseGenericEventLine } from "../adapters/generic.ts";
 import {
   DEFAULT_MAX_PREFIX_VERIFY_BYTES,
   JsonlFileTailer,
-  parseJsonlBufferForHandoff,
+  JsonlLineTooLongError,
   SourceLostError,
+  fileIdentityEqual,
+  isUnlinkedStat,
+  streamCompleteJsonlLinesFromFd,
+  streamCompleteJsonlLinesFromFdAsync,
+  type FileIdentityId,
   type ObservedByteFingerprint,
+  type StreamJsonlOptions,
+  type StreamJsonlResult,
 } from "../adapters/jsonl-tailer.ts";
 import { parseExactStatSize, sameStatId, type FileStatId } from "../adapters/stat-id.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
-import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
-import { SharedStreamSession } from "../core/stream.ts";
+import type {
+  AdmissionMode,
+  DisclosureLevel,
+  RawAgentEvent,
+  RawSubagentEvent,
+  RawToolCallEvent,
+  StreamFreshness,
+} from "../core/model.ts";
+import { joinPreservingSegments } from "../core/scope.ts";
+import { isValidTimestampMs, SharedStreamSession } from "../core/stream.ts";
 import { buildEndpointUrl, readBoundedResponseText } from "../mcp/server.ts";
+import { PathSourceBlocklist } from "../security/blocklist.ts";
 import { EnvLiteralMasker, loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { CloudflareTunnelAdapter, resolveCloudflaredBinary } from "../transport/cloudflare.ts";
@@ -121,6 +134,10 @@ const PIN_TTL_MS = 10 * 60_000;
 const MAX_PIN_GENERATIONS = 3;
 const PREVIEW_TTL_MS = 5 * 60_000;
 const MAX_PREVIEW_BYTES = 8 * 1024 * 1024;
+const MAX_PRIME_BYTES = 128 * 1024 * 1024;
+const MAX_PRIME_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_PRE_CUTOFF_TRACKER_IDS = 16_384;
+const MAX_PARSER_PENDING_ENTRIES = 4_096;
 const BIND_TTL_MS = 60_000;
 const COMPLETED_START_TTL_MS = 5 * 60_000;
 const MAX_COMPLETED_STARTS = 32;
@@ -175,12 +192,21 @@ export interface LauncherServerOptions {
   now?: () => number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
-  /** Optional override for max tail bytes parsed in full when priming Codex `from_now` context (default 32 MiB; earlier prefix is stream-scanned for cwd & tool provenance). */
   maxCodexPrimeBytes?: number;
-  /** Optional override for max single-line byte length during Codex priming (default 16 MiB). */
   maxCodexPrimeLineBytes?: number;
-  /** Optional override for Codex priming chunk size in bytes (default 64 KiB). */
   codexPrimeChunkBytes?: number;
+  /** Optional override for max from_now priming byte cap (default 128 MiB). */
+  maxPrimeBytes?: number;
+  /** Optional override for max from_now priming single-line byte cap (default 16 MiB). */
+  maxPrimeLineBytes?: number;
+  /** Optional override for max bounded pre-cutoff tracker ID/alias entries (default 16384). */
+  maxPreCutoffTrackerIds?: number;
+  /** Optional override for max bounded parser pending tool/subagent entries (default 4096). */
+  maxParserPendingEntries?: number;
+  /** Optional custom fd chunk reader for from_now priming (defaults to `fs.readSync`). */
+  primeReadChunk?: StreamJsonlOptions["readChunk"];
+  /** Optional custom fd chunk reader for shareAll preview-verified reads (defaults to `fs.readSync`). */
+  previewReadChunk?: StreamJsonlOptions["readChunk"];
   /** @internal Optional host metadata publication options (e.g., synthetic Darwin ACL test hooks). */
   hostMetaOptions?: PublishHostMetadataOptions;
   /** Optional test hook invoked immediately before creating the live transcript tailer. */
@@ -229,7 +255,7 @@ export interface ActiveShareSummary {
   pendingKnocks: PendingKnockSummary[];
   redactionCount: number;
   paused: boolean;
-  pauseReason: "workspace_drift" | "source_lost" | null;
+  pauseReason: "workspace_drift" | "source_lost" | "line_too_long" | null;
 }
 
 export type LaunchTarget =
@@ -276,7 +302,8 @@ interface StoredPreview {
   /** Highest verified byte length observed for this transcript during preview. */
   observedByteLength: number;
   maxEventCount: number;
-  /** Hex SHA-256 of the exact raw bytes [0..maxByteOffset] that were previewed. */
+  verifiedPrefixBytes: number;
+  /** Hex SHA-256 of the exact verified prefix including any partial record. */
   contentSha256: string;
 }
 
@@ -310,13 +337,15 @@ interface RunningShare {
   stopAdapter?: () => void | Promise<void>;
   removeHostMetadata?: () => Promise<void> | void;
   hostMetaPath?: string;
+  preCutoffTracker?: PreCutoffPendingTracker;
+  getParserStats?: () => RecordParserStats;
   hostMetaRemoved?: boolean;
   adapterStopped?: boolean;
   transportClosed?: boolean;
   sidecarTerminated?: boolean;
   sidecarClosed?: boolean;
   paused: boolean;
-  pauseReason: "workspace_drift" | "source_lost" | null;
+  pauseReason: "workspace_drift" | "source_lost" | "line_too_long" | null;
 }
 
 interface PendingShareDisposal {
@@ -396,6 +425,14 @@ function extractBearer(req: IncomingMessage): string | undefined {
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(value));
+}
+
+function safeDecodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, "Invalid URL encoding");
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -531,24 +568,1126 @@ function parseStartBody(body: Record<string, unknown>): StartRequest {
   };
 }
 
-export interface RecordParserHandle {
-  parseLine(line: string): RawAgentEvent[];
-  setTimestampPolicy(policy: "history" | "live"): void;
-  markContextUnknown?(): void;
+function pickNonEmptyString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return undefined;
 }
 
-interface LauncherRecordParser extends RecordParserHandle {
-  checkRecordContainment: (
+function isRawRecordTimestampExcluded(rawLine: string, sinceTs: number): boolean {
+  let record: Record<string, unknown> | undefined;
+  try {
+    record = asRecord(JSON.parse(rawLine));
+  } catch {
+    return false;
+  }
+  if (!record || !Object.prototype.hasOwnProperty.call(record, "timestamp") || record.timestamp === undefined) {
+    return false;
+  }
+  let ts: number;
+  if (typeof record.timestamp === "number" && Number.isFinite(record.timestamp)) {
+    ts = record.timestamp;
+  } else if (typeof record.timestamp === "string") {
+    const parsed = Date.parse(record.timestamp);
+    if (!Number.isFinite(parsed)) return true;
+    ts = parsed;
+  } else {
+    return true;
+  }
+  return !isValidTimestampMs(ts) || ts < sinceTs;
+}
+
+function parseClaudeBlockSuffix(id: string, marker: string): number | undefined {
+  const idx = id.lastIndexOf(marker);
+  if (idx === -1) return undefined;
+  const start = idx + marker.length;
+  if (start >= id.length) return undefined;
+  let value = 0;
+  for (let i = start; i < id.length; i += 1) {
+    const code = id.charCodeAt(i);
+    if (code < 48 || code > 57) return undefined;
+    value = value * 10 + (code - 48);
+    if (!Number.isSafeInteger(value)) return undefined;
+  }
+  return value;
+}
+
+function indexClaudeResultBlocks(events: readonly RawAgentEvent[]): {
+  subdoneBlocks: Set<number>;
+  toolResBlocks: Set<number>;
+} {
+  const subdoneBlocks = new Set<number>();
+  const toolResBlocks = new Set<number>();
+  for (const ev of events) {
+    if (ev.kind === "subagent_event") {
+      const blockIdx = parseClaudeBlockSuffix(ev.id, ":subdone:");
+      if (blockIdx !== undefined) subdoneBlocks.add(blockIdx);
+    } else if (ev.kind === "tool_call") {
+      const blockIdx = parseClaudeBlockSuffix(ev.id, ":res:");
+      if (blockIdx !== undefined) toolResBlocks.add(blockIdx);
+    }
+  }
+  return { subdoneBlocks, toolResBlocks };
+}
+
+const SAFE_PRE_CUTOFF_CLAUDE_TOOL_NAMES = new Set([
+  "Bash",
+  "Read",
+  "Write",
+  "Edit",
+  "MultiEdit",
+  "NotebookEdit",
+  "Glob",
+  "Grep",
+  "LS",
+  "WebFetch",
+  "WebSearch",
+  "TodoWrite",
+  "TodoRead",
+  "AskUserQuestion",
+  "EnterPlanMode",
+  "ExitPlanMode",
+  "BashOutput",
+  "KillShell",
+  "bash",
+  "read",
+  "write",
+  "edit",
+]);
+
+const SAFE_PRE_CUTOFF_CODEX_TOOL_NAMES = new Set([
+  "shell",
+  "shell_command",
+  "exec_command",
+  "write_stdin",
+  "local_shell",
+  "read_file",
+  "write_file",
+  "apply_patch",
+  "list_dir",
+  "grep_files",
+  "search_files",
+  "view_image",
+  "update_plan",
+]);
+
+const LIVE_RESERVED_PRE_CUTOFF_RE = /^(?:live:)*pre-cutoff-/;
+
+/**
+ * Bijectively escapes live publisher-supplied identifiers that match the reserved
+ * `pre-cutoff-` namespace (or already-escaped `live:...pre-cutoff-`), guaranteeing strict
+ * disjointness from generated `pre-cutoff-child-<N>` / `pre-cutoff-parent-<N>` aliases
+ * without colliding any two distinct live identifiers.
+ */
+function escapeLiveReservedId(id: string): string {
+  return LIVE_RESERVED_PRE_CUTOFF_RE.test(id) ? `live:${id}` : id;
+}
+
+export interface PreCutoffTrackerOptions {
+  maxPreCutoffClaudeRecordIds?: number;
+  maxPreCutoffPendingIds?: number;
+  maxPreCutoffAliasEntries?: number;
+  maxLiveSubagentIds?: number;
+  workspaceRoot?: string;
+  blocklist?: PathSourceBlocklist;
+  checkBlocklist?: (event: RawAgentEvent) => { blocked: boolean; reason?: "blocked_path" | "blocked_source" };
+  isCodexCallHistorical?: (callId: string) => boolean;
+}
+
+export interface PreCutoffTrackerStats {
+  preCutoffClaudeRecordIdsSize: number;
+  preCutoffClaudeRecordIdsOverflowed: boolean;
+  pendingToolIdsSize: number;
+  pendingToolIdsOverflowed: boolean;
+  pendingSubagentIdsSize: number;
+  pendingSubagentIdsOverflowed: boolean;
+  liveSubagentIdsSize: number;
+  parentAliasSize: number;
+  childAliasSize: number;
+}
+
+export interface RecordParserStats {
+  pendingToolsSize: number;
+  pendingSubagentsSize: number;
+  startedCallsSize?: number;
+}
+
+function normalizeBoundedCap(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(0, Math.floor(value));
+}
+
+/**
+ * Tracks tool calls and subagents that were started BEFORE a `from_now` cutoff so that when they
+ * complete live after sharing starts:
+ * 1. Drift containment runs first on the raw parser output (preserving all pre-cutoff paths), and
+ * 2. Historical pre-cutoff command arguments, summaries, file paths, custom tool names, subagent
+ *    titles, and historical parent identifiers are stripped or replaced with opaque share-local
+ *    IDs before guest ingestion (while preserving path/command blocklist enforcement).
+ *
+ * All ID sets and alias maps are strictly bounded with deterministic FIFO/LRU eviction and latch
+ * fail-closed overflow flags so delayed pre-cutoff records cannot exhaust memory or bypass cutoff
+ * sanitization by evicting earlier pre-cutoff IDs.
+ */
+export class PreCutoffPendingTracker {
+  private readonly agent: DiscoveredAgentKind;
+  private readonly maxPreCutoffClaudeRecordIds: number;
+  private readonly maxPreCutoffPendingIds: number;
+  private readonly maxPreCutoffAliasEntries: number;
+  private readonly maxLiveSubagentIds: number;
+  private readonly pendingToolIds = new Set<string>();
+  private readonly completedCodexToolIds = new Set<string>();
+  private readonly pendingSubagentIds = new Set<string>();
+  private readonly liveSubagentIds = new Set<string>();
+  private readonly preCutoffClaudeRecordIds = new Set<string>();
+  private readonly preCutoffParentIdAliases = new Map<string, string>();
+  private readonly preCutoffChildIdAliases = new Map<string, string>();
+  private preCutoffClaudeRecordIdsOverflowed = false;
+  private pendingToolIdsOverflowed = false;
+  private completedCodexToolIdsOverflowed = false;
+  private pendingSubagentIdsOverflowed = false;
+  private nextPreCutoffParentSeq = 0;
+  private nextPreCutoffChildSeq = 0;
+  private hasMalformedPreCutoffClaudeId = false;
+  private readonly workspaceRoot?: string;
+  private readonly blocklist: PathSourceBlocklist;
+  private readonly checkBlocklistFn?: (
+    event: RawAgentEvent,
+  ) => { blocked: boolean; reason?: "blocked_path" | "blocked_source" };
+  private readonly isCodexCallHistoricalFn?: (callId: string) => boolean;
+
+  constructor(agent: DiscoveredAgentKind, options: PreCutoffTrackerOptions = {}) {
+    this.agent = agent;
+    this.workspaceRoot = options.workspaceRoot;
+    this.blocklist = options.blocklist ?? new PathSourceBlocklist();
+    this.checkBlocklistFn = options.checkBlocklist;
+    this.isCodexCallHistoricalFn = options.isCodexCallHistorical;
+    this.maxPreCutoffClaudeRecordIds = normalizeBoundedCap(
+      options.maxPreCutoffClaudeRecordIds,
+      MAX_PRE_CUTOFF_TRACKER_IDS,
+    );
+    this.maxPreCutoffPendingIds = normalizeBoundedCap(
+      options.maxPreCutoffPendingIds,
+      MAX_PRE_CUTOFF_TRACKER_IDS,
+    );
+    this.maxPreCutoffAliasEntries = normalizeBoundedCap(
+      options.maxPreCutoffAliasEntries,
+      MAX_PRE_CUTOFF_TRACKER_IDS,
+    );
+    this.maxLiveSubagentIds = normalizeBoundedCap(
+      options.maxLiveSubagentIds ?? options.maxPreCutoffPendingIds,
+      MAX_PRE_CUTOFF_TRACKER_IDS,
+    );
+  }
+
+  getStats(): PreCutoffTrackerStats {
+    return {
+      preCutoffClaudeRecordIdsSize: this.preCutoffClaudeRecordIds.size,
+      preCutoffClaudeRecordIdsOverflowed: this.preCutoffClaudeRecordIdsOverflowed,
+      pendingToolIdsSize: this.pendingToolIds.size,
+      pendingToolIdsOverflowed: this.pendingToolIdsOverflowed,
+      pendingSubagentIdsSize: this.pendingSubagentIds.size,
+      pendingSubagentIdsOverflowed: this.pendingSubagentIdsOverflowed,
+      liveSubagentIdsSize: this.liveSubagentIds.size,
+      parentAliasSize: this.preCutoffParentIdAliases.size,
+      childAliasSize: this.preCutoffChildIdAliases.size,
+    };
+  }
+
+  private recordPreCutoffClaudeId(id: string): void {
+    if (this.preCutoffClaudeRecordIds.has(id)) {
+      this.preCutoffClaudeRecordIds.delete(id);
+      this.preCutoffClaudeRecordIds.add(id);
+      return;
+    }
+    if (this.maxPreCutoffClaudeRecordIds === 0) {
+      this.preCutoffClaudeRecordIdsOverflowed = true;
+      return;
+    }
+    if (this.preCutoffClaudeRecordIds.size >= this.maxPreCutoffClaudeRecordIds) {
+      const oldest = this.preCutoffClaudeRecordIds.values().next().value;
+      if (oldest !== undefined) {
+        this.preCutoffClaudeRecordIds.delete(oldest);
+      }
+      this.preCutoffClaudeRecordIdsOverflowed = true;
+    }
+    this.preCutoffClaudeRecordIds.add(id);
+  }
+
+  private recordPendingToolId(id: string): void {
+    if (this.pendingToolIds.has(id)) {
+      this.pendingToolIds.delete(id);
+      this.pendingToolIds.add(id);
+      return;
+    }
+    if (this.maxPreCutoffPendingIds === 0) {
+      this.pendingToolIdsOverflowed = true;
+      return;
+    }
+    if (this.pendingToolIds.size >= this.maxPreCutoffPendingIds) {
+      const oldest = this.pendingToolIds.values().next().value;
+      if (oldest !== undefined) {
+        this.pendingToolIds.delete(oldest);
+      }
+      this.pendingToolIdsOverflowed = true;
+    }
+    this.pendingToolIds.add(id);
+  }
+
+  private recordCompletedCodexToolId(id: string): void {
+    if (this.completedCodexToolIds.has(id)) {
+      this.completedCodexToolIds.delete(id);
+      this.completedCodexToolIds.add(id);
+      return;
+    }
+    if (this.maxPreCutoffPendingIds === 0) {
+      this.completedCodexToolIdsOverflowed = true;
+      return;
+    }
+    if (this.completedCodexToolIds.size >= this.maxPreCutoffPendingIds) {
+      const oldest = this.completedCodexToolIds.values().next().value;
+      if (oldest !== undefined) {
+        this.completedCodexToolIds.delete(oldest);
+      }
+      this.completedCodexToolIdsOverflowed = true;
+    }
+    this.completedCodexToolIds.add(id);
+  }
+
+  private recordLiveSubagentId(id: string): void {
+    if (this.liveSubagentIds.has(id)) {
+      this.liveSubagentIds.delete(id);
+      this.liveSubagentIds.add(id);
+      return;
+    }
+    if (this.maxLiveSubagentIds === 0) {
+      return;
+    }
+    if (this.liveSubagentIds.size >= this.maxLiveSubagentIds) {
+      const oldest = this.liveSubagentIds.values().next().value;
+      if (oldest !== undefined) {
+        this.liveSubagentIds.delete(oldest);
+      }
+    }
+    this.liveSubagentIds.add(id);
+  }
+
+  private recordPendingSubagentId(id: string): void {
+    // If a delayed pre-cutoff subagent start overwrote a same-ID live parser entry, retire the
+    // live claim so subsequent completion fails closed as pre-cutoff.
+    this.liveSubagentIds.delete(id);
+    if (this.pendingSubagentIds.has(id)) {
+      this.pendingSubagentIds.delete(id);
+      this.pendingSubagentIds.add(id);
+      return;
+    }
+    if (this.maxPreCutoffPendingIds === 0) {
+      this.pendingSubagentIdsOverflowed = true;
+      return;
+    }
+    if (this.pendingSubagentIds.size >= this.maxPreCutoffPendingIds) {
+      const oldest = this.pendingSubagentIds.values().next().value;
+      if (oldest !== undefined) {
+        this.pendingSubagentIds.delete(oldest);
+      }
+      this.pendingSubagentIdsOverflowed = true;
+    }
+    this.pendingSubagentIds.add(id);
+  }
+
+  observePreCutoffRecord(
     rawLine: string,
-    recordEvents: readonly RawAgentEvent[],
-    driftGuard: WorkspaceDriftGuard,
-    driftOptions?: DriftGuardOptions,
-  ) => DriftCheckResult;
-  checkActiveContext: (
-    canonicalWorkspaceRoot: string,
-    driftOptions?: DriftGuardOptions,
-  ) => DriftCheckResult;
-  markPreShareCutoff?: () => void;
+    events: readonly RawAgentEvent[],
+    options?: { effectiveCallId?: string },
+  ): void {
+    if (this.agent !== "codex" && this.agent !== "claude") return;
+
+    // Observe the actual RawAgentEvent objects emitted by the Codex parser so parser-generated
+    // fallback subagent IDs (e.g. `codex-<seq>`) are tracked identically to the parser's map.
+    // Claude subagent IDs are validated strictly from raw `tool_use.id` strings below.
+    if (this.agent === "codex") {
+      for (const ev of events) {
+        if (ev.kind === "subagent_event") {
+          if (ev.status === "running") {
+            if (!ev.id.endsWith(":sidechain")) {
+              this.recordPendingSubagentId(ev.childId);
+            }
+          } else if (ev.status === "done" || ev.status === "failed") {
+            this.pendingSubagentIds.delete(ev.childId);
+            this.liveSubagentIds.delete(ev.childId);
+          }
+        }
+      }
+    }
+
+    let record: Record<string, unknown> | undefined;
+    try {
+      record = asRecord(JSON.parse(rawLine));
+    } catch {
+      return;
+    }
+    if (!record) return;
+
+    if (this.agent === "codex") {
+      const payload = asRecord(record.payload);
+      if (!payload) return;
+      const payloadType = typeof payload.type === "string" ? payload.type : "";
+      const fallbackCallId =
+        options?.effectiveCallId ??
+        events
+          .find((ev): ev is RawToolCallEvent => ev.kind === "tool_call" && ev.id.endsWith(":call"))
+          ?.id.slice(0, -":call".length);
+
+      if (record.type === "response_item") {
+        if (payloadType === "function_call" || payloadType === "custom_tool_call") {
+          const name =
+            typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "tool";
+          if (name !== "spawn_agent" && name !== "subagent" && name !== "apply_patch") {
+            const callId =
+              options?.effectiveCallId ??
+              (typeof payload.call_id === "string" ? payload.call_id : fallbackCallId);
+            if (callId !== undefined) {
+              if (this.completedCodexToolIds.has(callId)) {
+                this.recordCompletedCodexToolId(callId);
+              } else {
+                this.recordPendingToolId(callId);
+              }
+            }
+          }
+        } else if (payloadType === "local_shell_call") {
+          const callId =
+            options?.effectiveCallId ??
+            pickNonEmptyString(payload.call_id, payload.id) ??
+            fallbackCallId;
+          if (callId !== undefined) {
+            if (this.completedCodexToolIds.has(callId)) {
+              this.recordCompletedCodexToolId(callId);
+            } else {
+              this.recordPendingToolId(callId);
+            }
+          }
+        } else if (payloadType === "function_call_output" || payloadType === "custom_tool_call_output") {
+          const callId =
+            options?.effectiveCallId ??
+            (typeof payload.call_id === "string" ? payload.call_id : "");
+          if (events.some((ev) => ev.kind === "tool_call")) {
+            this.pendingToolIds.delete(callId);
+            this.recordCompletedCodexToolId(callId);
+          }
+        }
+      } else if (record.type === "event_msg") {
+        if (payloadType === "exec_command_begin") {
+          const callId =
+            options?.effectiveCallId ??
+            (typeof payload.call_id === "string" ? payload.call_id : fallbackCallId);
+          if (callId !== undefined) {
+            if (this.completedCodexToolIds.has(callId)) {
+              this.recordCompletedCodexToolId(callId);
+            } else {
+              this.recordPendingToolId(callId);
+            }
+          }
+        } else if (payloadType === "exec_command_end") {
+          const callId =
+            options?.effectiveCallId ??
+            (typeof payload.call_id === "string" ? payload.call_id : undefined);
+          if (callId !== undefined && events.some((ev) => ev.kind === "tool_call")) {
+            this.pendingToolIds.delete(callId);
+            this.recordCompletedCodexToolId(callId);
+          }
+        }
+      }
+      return;
+    }
+
+    // Claude
+    if (typeof record.uuid === "string" && record.uuid.length > 0) {
+      this.recordPreCutoffClaudeId(record.uuid);
+    }
+    if (typeof record.parentUuid === "string" && record.parentUuid.length > 0) {
+      this.recordPreCutoffClaudeId(record.parentUuid);
+    }
+    if (typeof record.agentId === "string" && record.agentId.length > 0) {
+      this.recordPreCutoffClaudeId(record.agentId);
+    }
+    for (const ev of events) {
+      if (ev.kind === "subagent_event") {
+        if (typeof ev.parentEventId === "string" && ev.parentEventId.length > 0) {
+          this.recordPreCutoffClaudeId(ev.parentEventId);
+        }
+        if (typeof ev.childId === "string" && ev.childId.length > 0) {
+          this.recordPreCutoffClaudeId(ev.childId);
+        }
+        if (typeof ev.parentChildId === "string" && ev.parentChildId.length > 0) {
+          this.recordPreCutoffClaudeId(ev.parentChildId);
+        }
+      }
+    }
+    if (record.isSidechain) return;
+    const message = asRecord(record.message);
+    if (!Array.isArray(message?.content)) return;
+
+    if (record.type === "assistant") {
+      for (const block of message.content) {
+        const rec = asRecord(block);
+        if (rec?.type === "tool_use") {
+          const toolUseId = pickNonEmptyString(rec.id);
+          if (toolUseId !== undefined) {
+            this.recordPreCutoffClaudeId(toolUseId);
+          }
+        }
+      }
+      for (const ev of events) {
+        if (ev.kind === "tool_call") {
+          const blockIdx = parseClaudeBlockSuffix(ev.id, ":tool:");
+          if (blockIdx === undefined) continue;
+          const rec = asRecord(message.content[blockIdx - 1]);
+          const toolUseId = pickNonEmptyString(rec?.id);
+          if (toolUseId !== undefined) {
+            this.recordPendingToolId(toolUseId);
+          } else {
+            this.hasMalformedPreCutoffClaudeId = true;
+          }
+        } else if (ev.kind === "subagent_event" && ev.status === "running" && !ev.id.endsWith(":sidechain")) {
+          const blockIdx = parseClaudeBlockSuffix(ev.id, ":substart:");
+          if (blockIdx === undefined) continue;
+          const rec = asRecord(message.content[blockIdx - 1]);
+          const toolUseId = pickNonEmptyString(rec?.id);
+          if (toolUseId !== undefined) {
+            this.recordPendingSubagentId(toolUseId);
+          } else {
+            this.hasMalformedPreCutoffClaudeId = true;
+          }
+        }
+      }
+    } else if (record.type === "user") {
+      const { subdoneBlocks, toolResBlocks } = indexClaudeResultBlocks(events);
+      let blockIdx = 0;
+      for (const block of message.content) {
+        blockIdx += 1;
+        const rec = asRecord(block);
+        if (rec?.type === "tool_result") {
+          const toolUseId = pickNonEmptyString(rec.tool_use_id);
+          if (toolUseId !== undefined) {
+            this.recordPreCutoffClaudeId(toolUseId);
+            // Retire only the tracker entry matching the completion kind the parser actually emitted.
+            if (subdoneBlocks.has(blockIdx)) {
+              this.pendingSubagentIds.delete(toolUseId);
+              this.liveSubagentIds.delete(toolUseId);
+            } else if (toolResBlocks.has(blockIdx)) {
+              this.pendingToolIds.delete(toolUseId);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private sanitizePreCutoffToolName(toolName: string): string {
+    if (this.agent === "claude" && SAFE_PRE_CUTOFF_CLAUDE_TOOL_NAMES.has(toolName)) {
+      return toolName;
+    }
+    if (this.agent === "codex" && SAFE_PRE_CUTOFF_CODEX_TOOL_NAMES.has(toolName)) {
+      return toolName;
+    }
+    return "tool";
+  }
+
+  private sanitizePreCutoffToolEvent(
+    ev: RawToolCallEvent,
+    kind: "completed" | "error" | "call",
+  ): RawToolCallEvent | null {
+    // Enforce the session's full path/command blocklist on the original pre-cutoff event
+    // (including its workspace root, repo/working directory, and extraPaths) before stripping display fields.
+    const blockCheck = this.checkBlocklistFn
+      ? this.checkBlocklistFn(ev)
+      : this.blocklist.checkEvent(ev, { workspaceRoot: this.workspaceRoot });
+    if (blockCheck.blocked) {
+      return null;
+    }
+    // Keep internal path evidence, including the working directory for a withheld filePath.
+    const nextContext = ev.context
+      ? {
+          ...ev.context,
+          ...(Array.isArray(ev.context.extraPaths) ? { extraPaths: [...ev.context.extraPaths] } : {}),
+        }
+      : {};
+    delete nextContext.extraCommands;
+    if (ev.filePath !== undefined) {
+      const base = nextContext.fileTargetBase;
+      if (base !== undefined) {
+        const path = base === null || isAbsolute(ev.filePath)
+          ? ev.filePath
+          : joinPreservingSegments(base, ev.filePath);
+        nextContext.workspacePathTargets = [...new Set([...(nextContext.workspacePathTargets ?? []), path])];
+      } else {
+        const extraPaths = nextContext.extraPaths ?? [];
+        if (!extraPaths.includes(ev.filePath)) {
+          extraPaths.push(ev.filePath);
+        }
+        nextContext.extraPaths = extraPaths;
+      }
+    }
+    const safeToolName = this.sanitizePreCutoffToolName(ev.toolName);
+    const { command: _omitCommand, filePath: _omitFilePath, ...rest } = ev;
+    return {
+      ...rest,
+      toolName: safeToolName,
+      summary: kind === "call" ? `${safeToolName} call` : `${safeToolName} (${kind})`,
+      context: nextContext,
+    };
+  }
+
+  private isHistoricalClaudeId(rawId: unknown): rawId is string {
+    if (typeof rawId !== "string" || rawId.length === 0) {
+      return false;
+    }
+    if (this.preCutoffClaudeRecordIds.has(rawId) || this.pendingSubagentIds.has(rawId)) {
+      return true;
+    }
+    if (this.liveSubagentIds.has(rawId)) {
+      return false;
+    }
+    return this.preCutoffClaudeRecordIdsOverflowed || this.pendingSubagentIdsOverflowed;
+  }
+
+  private anonymizePreCutoffParentId(rawId: string): string {
+    const existing = this.preCutoffParentIdAliases.get(rawId);
+    if (existing !== undefined) {
+      this.preCutoffParentIdAliases.delete(rawId);
+      this.preCutoffParentIdAliases.set(rawId, existing);
+      return existing;
+    }
+    this.nextPreCutoffParentSeq += 1;
+    const alias = `pre-cutoff-parent-${this.nextPreCutoffParentSeq}`;
+    if (this.maxPreCutoffAliasEntries > 0) {
+      if (this.preCutoffParentIdAliases.size >= this.maxPreCutoffAliasEntries) {
+        const oldest = this.preCutoffParentIdAliases.keys().next().value;
+        if (oldest !== undefined) {
+          this.preCutoffParentIdAliases.delete(oldest);
+        }
+      }
+      this.preCutoffParentIdAliases.set(rawId, alias);
+    }
+    return alias;
+  }
+
+  private anonymizePreCutoffChildId(rawId: string): string {
+    const existing = this.preCutoffChildIdAliases.get(rawId);
+    if (existing !== undefined) {
+      this.preCutoffChildIdAliases.delete(rawId);
+      this.preCutoffChildIdAliases.set(rawId, existing);
+      return existing;
+    }
+    this.nextPreCutoffChildSeq += 1;
+    const alias = `pre-cutoff-child-${this.nextPreCutoffChildSeq}`;
+    if (this.maxPreCutoffAliasEntries > 0) {
+      if (this.preCutoffChildIdAliases.size >= this.maxPreCutoffAliasEntries) {
+        const oldest = this.preCutoffChildIdAliases.keys().next().value;
+        if (oldest !== undefined) {
+          this.preCutoffChildIdAliases.delete(oldest);
+        }
+      }
+      this.preCutoffChildIdAliases.set(rawId, alias);
+    }
+    return alias;
+  }
+
+  private sanitizePreCutoffSubagentEvent(ev: RawSubagentEvent): RawSubagentEvent {
+    const nextContext = ev.context
+      ? {
+          ...ev.context,
+          ...(Array.isArray(ev.context.extraPaths) ? { extraPaths: [...ev.context.extraPaths] } : {}),
+        }
+      : undefined;
+    return {
+      ...ev,
+      id: escapeLiveReservedId(ev.id),
+      parentEventId: this.anonymizePreCutoffParentId(ev.parentEventId),
+      childId: this.anonymizePreCutoffChildId(ev.childId),
+      ...(ev.parentChildId !== undefined
+        ? { parentChildId: this.anonymizePreCutoffChildId(ev.parentChildId) }
+        : {}),
+      title: "Subagent",
+      ...(nextContext ? { context: nextContext } : {}),
+    };
+  }
+
+  private escapeLiveSubagentEvent(ev: RawSubagentEvent): RawSubagentEvent {
+    const nextId = escapeLiveReservedId(ev.id);
+    const nextParentEventId = escapeLiveReservedId(ev.parentEventId);
+    const nextChildId = escapeLiveReservedId(ev.childId);
+    const nextParentChildId =
+      ev.parentChildId !== undefined ? escapeLiveReservedId(ev.parentChildId) : undefined;
+    let nextTitle = ev.title;
+    if (nextChildId !== ev.childId) {
+      if (nextTitle === `Subagent ${ev.childId}`) {
+        nextTitle = `Subagent ${nextChildId}`;
+      } else if (nextTitle === ev.childId) {
+        nextTitle = nextChildId;
+      }
+    }
+    if (
+      nextId === ev.id &&
+      nextParentEventId === ev.parentEventId &&
+      nextChildId === ev.childId &&
+      nextParentChildId === ev.parentChildId &&
+      nextTitle === ev.title
+    ) {
+      return ev;
+    }
+    const nextContext = ev.context
+      ? {
+          ...ev.context,
+          ...(Array.isArray(ev.context.extraPaths) ? { extraPaths: [...ev.context.extraPaths] } : {}),
+        }
+      : undefined;
+    return {
+      ...ev,
+      id: nextId,
+      parentEventId: nextParentEventId,
+      childId: nextChildId,
+      title: nextTitle,
+      ...(nextParentChildId !== undefined ? { parentChildId: nextParentChildId } : {}),
+      ...(nextContext ? { context: nextContext } : {}),
+    };
+  }
+
+  escapeLiveSubagentEvents(events: readonly RawAgentEvent[]): RawAgentEvent[] {
+    let changed = false;
+    const out = events.map((ev) => {
+      if (ev.kind !== "subagent_event") return ev;
+      const escaped = this.escapeLiveSubagentEvent(ev);
+      if (escaped !== ev) {
+        changed = true;
+      }
+      return escaped;
+    });
+    return changed ? out : [...events];
+  }
+
+  sanitizeLiveEvents(
+    rawLine: string,
+    events: readonly RawAgentEvent[],
+    options?: { effectiveCallId?: string },
+  ): RawAgentEvent[] {
+    if (events.length === 0) {
+      return [];
+    }
+    const hasSubagentEvent = events.some((ev) => ev.kind === "subagent_event");
+    const checkCodexParserHistorical =
+      this.agent === "codex" &&
+      this.isCodexCallHistoricalFn !== undefined &&
+      events.some((ev) => ev.kind === "tool_call");
+    if (
+      !hasSubagentEvent &&
+      !checkCodexParserHistorical &&
+      this.pendingToolIds.size === 0 &&
+      this.completedCodexToolIds.size === 0 &&
+      this.pendingSubagentIds.size === 0 &&
+      this.preCutoffClaudeRecordIds.size === 0 &&
+      !this.preCutoffClaudeRecordIdsOverflowed &&
+      !this.pendingToolIdsOverflowed &&
+      !this.completedCodexToolIdsOverflowed &&
+      !this.pendingSubagentIdsOverflowed &&
+      !this.hasMalformedPreCutoffClaudeId
+    ) {
+      return this.escapeLiveSubagentEvents(events);
+    }
+    let record: Record<string, unknown> | undefined;
+    try {
+      record = asRecord(JSON.parse(rawLine));
+    } catch {
+      return this.escapeLiveSubagentEvents(events);
+    }
+    if (!record) return this.escapeLiveSubagentEvents(events);
+
+    if (this.agent === "codex") {
+      const payload = asRecord(record.payload);
+      if (!payload) return this.escapeLiveSubagentEvents(events);
+      const payloadType = typeof payload.type === "string" ? payload.type : "";
+
+      if (
+        record.type === "response_item" &&
+        (payloadType === "function_call_output" || payloadType === "custom_tool_call_output")
+      ) {
+        const callId =
+          options?.effectiveCallId ??
+          (typeof payload.call_id === "string" ? payload.call_id : "");
+        // Retire only the tracker entry matching the completion event kind the parser actually
+        // emitted: a live subagent reusing a pre-cutoff tool's call_id completes as a
+        // subagent_event while leaving the historical tool pending in the parser.
+        if (events.some((ev) => ev.kind === "subagent_event")) {
+          if (this.pendingSubagentIds.has(callId)) {
+            this.pendingSubagentIds.delete(callId);
+            this.liveSubagentIds.delete(callId);
+            return events.map((ev) =>
+              ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
+            );
+          }
+          if (this.liveSubagentIds.has(callId)) {
+            this.liveSubagentIds.delete(callId);
+            return this.escapeLiveSubagentEvents(events);
+          }
+          if (this.pendingSubagentIdsOverflowed) {
+            return events.map((ev) =>
+              ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
+            );
+          }
+          return this.escapeLiveSubagentEvents(events);
+        }
+        if (
+          events.some((ev) => ev.kind === "tool_call") &&
+          (this.pendingToolIds.has(callId) ||
+            this.pendingToolIdsOverflowed ||
+            this.isCodexCallHistoricalFn?.(callId) === true)
+        ) {
+          this.pendingToolIds.delete(callId);
+          this.recordCompletedCodexToolId(callId);
+          const out: RawAgentEvent[] = [];
+          for (const ev of events) {
+            if (ev.kind === "tool_call") {
+              const clean = this.sanitizePreCutoffToolEvent(ev, "completed");
+              if (clean) out.push(clean);
+            } else if (ev.kind === "subagent_event") {
+              out.push(this.escapeLiveSubagentEvent(ev));
+            } else {
+              out.push(ev);
+            }
+          }
+          return out;
+        }
+        return this.escapeLiveSubagentEvents(events);
+      }
+
+      if (record.type === "event_msg" && payloadType === "exec_command_end") {
+        const callId =
+          options?.effectiveCallId ??
+          (typeof payload.call_id === "string" ? payload.call_id : undefined);
+        if (
+          callId !== undefined &&
+          events.some((ev) => ev.kind === "tool_call") &&
+          (this.pendingToolIds.has(callId) ||
+            this.pendingToolIdsOverflowed ||
+            this.isCodexCallHistoricalFn?.(callId) === true)
+        ) {
+          this.pendingToolIds.delete(callId);
+          this.recordCompletedCodexToolId(callId);
+          const out: RawAgentEvent[] = [];
+          for (const ev of events) {
+            if (ev.kind === "tool_call") {
+              const clean = this.sanitizePreCutoffToolEvent(ev, "completed");
+              if (clean) out.push(clean);
+            } else if (ev.kind === "subagent_event") {
+              out.push(this.escapeLiveSubagentEvent(ev));
+            } else {
+              out.push(ev);
+            }
+          }
+          return out;
+        }
+        return this.escapeLiveSubagentEvents(events);
+      }
+
+      // When a live Codex subagent start reuses a pre-cutoff subagent's call_id,
+      // CodexSessionParser overwrites its pendingSubagents entry; clear ONLY
+      // pendingSubagentIds so the live completion preserves its title while any
+      // same-ID pre-cutoff tool in pendingToolIds stays protected.
+      // Live Codex tool starts merge mirrored starts into the existing pendingCalls
+      // entry instead of overwriting it, so pendingToolIds must remain intact below.
+      if (
+        record.type === "response_item" &&
+        (payloadType === "function_call" || payloadType === "custom_tool_call")
+      ) {
+        let sawSubagentStart = false;
+        for (const ev of events) {
+          if (ev.kind === "subagent_event" && ev.status === "running" && ev.id.endsWith(":substart")) {
+            this.pendingSubagentIds.delete(ev.childId);
+            this.recordLiveSubagentId(ev.childId);
+            sawSubagentStart = true;
+          }
+        }
+        if (sawSubagentStart) {
+          return this.escapeLiveSubagentEvents(events);
+        }
+      }
+
+      // Mirrored start for an already-pending or completed pre-cutoff call_id must not republish
+      // pre-cutoff command text or custom tool names.
+      const fallbackCallId =
+        options?.effectiveCallId ??
+        events
+          .find((ev): ev is RawToolCallEvent => ev.kind === "tool_call" && ev.id.endsWith(":call"))
+          ?.id.slice(0, -":call".length);
+      let mirroredCallId: string | undefined;
+      if (
+        record.type === "response_item" &&
+        (payloadType === "function_call" || payloadType === "custom_tool_call")
+      ) {
+        mirroredCallId =
+          options?.effectiveCallId ??
+          (typeof payload.call_id === "string" ? payload.call_id : fallbackCallId);
+      } else if (record.type === "response_item" && payloadType === "local_shell_call") {
+        mirroredCallId =
+          options?.effectiveCallId ??
+          pickNonEmptyString(payload.call_id, payload.id) ??
+          fallbackCallId;
+      } else if (record.type === "event_msg" && payloadType === "exec_command_begin") {
+        mirroredCallId =
+          options?.effectiveCallId ??
+          (typeof payload.call_id === "string" ? payload.call_id : fallbackCallId);
+      }
+      const isParserHistorical =
+        mirroredCallId !== undefined && this.isCodexCallHistoricalFn?.(mirroredCallId) === true;
+      const isTrackedCompletedHistorical =
+        mirroredCallId !== undefined && this.completedCodexToolIds.has(mirroredCallId);
+      if (isTrackedCompletedHistorical) {
+        this.recordCompletedCodexToolId(mirroredCallId!);
+      }
+      const failClosedCompletedOverflow =
+        this.completedCodexToolIdsOverflowed && this.isCodexCallHistoricalFn === undefined;
+      if (
+        mirroredCallId !== undefined &&
+        (this.pendingToolIds.has(mirroredCallId) ||
+          isTrackedCompletedHistorical ||
+          isParserHistorical ||
+          this.pendingToolIdsOverflowed ||
+          failClosedCompletedOverflow)
+      ) {
+        const out: RawAgentEvent[] = [];
+        for (const ev of events) {
+          if (ev.kind === "tool_call") {
+            const clean = this.sanitizePreCutoffToolEvent(ev, "call");
+            if (clean) out.push(clean);
+          } else if (ev.kind === "subagent_event") {
+            out.push(this.escapeLiveSubagentEvent(ev));
+          } else {
+            out.push(ev);
+          }
+        }
+        return out;
+      }
+
+      return this.escapeLiveSubagentEvents(events);
+    }
+
+    if (this.agent === "claude" && record.isSidechain) {
+      const rawParentUuid =
+        typeof record.parentUuid === "string" && record.parentUuid.length > 0
+          ? record.parentUuid
+          : undefined;
+      const childDerivedFromParent = record.agentId == null;
+      let changedAny = false;
+      const sanitized = events.map((ev) => {
+        if (ev.kind !== "subagent_event") return ev;
+
+        const rawParentEventId = ev.parentEventId;
+        const parentIsHistorical = this.isHistoricalClaudeId(rawParentEventId);
+        const nextParentEventId = parentIsHistorical
+          ? this.anonymizePreCutoffParentId(rawParentEventId)
+          : escapeLiveReservedId(rawParentEventId);
+
+        const rawChildId = ev.childId;
+        const childIsHistorical = this.isHistoricalClaudeId(rawChildId);
+        const nextChildId = childIsHistorical
+          ? childDerivedFromParent &&
+            rawParentUuid !== undefined &&
+            rawChildId === rawParentUuid &&
+            parentIsHistorical
+            ? nextParentEventId
+            : this.anonymizePreCutoffChildId(rawChildId)
+          : escapeLiveReservedId(rawChildId);
+
+        const rawParentChildId = ev.parentChildId;
+        const nextParentChildId =
+          rawParentChildId === undefined
+            ? undefined
+            : this.isHistoricalClaudeId(rawParentChildId)
+              ? this.anonymizePreCutoffChildId(rawParentChildId)
+              : escapeLiveReservedId(rawParentChildId);
+
+        let nextTitle = ev.title;
+        if (nextChildId !== rawChildId) {
+          if (nextTitle === `Subagent ${rawChildId}`) {
+            nextTitle = `Subagent ${nextChildId}`;
+          } else if (nextTitle === rawChildId) {
+            nextTitle = nextChildId;
+          }
+        }
+        if (nextParentEventId !== rawParentEventId) {
+          if (nextTitle === `Subagent ${rawParentEventId}`) {
+            nextTitle = `Subagent ${nextParentEventId}`;
+          } else if (nextTitle === rawParentEventId) {
+            nextTitle = nextParentEventId;
+          }
+        }
+
+        let nextId = ev.id;
+        if (nextId.endsWith(":sidechain")) {
+          const baseId = nextId.slice(0, -":sidechain".length);
+          if (this.isHistoricalClaudeId(baseId)) {
+            const safeBaseId =
+              baseId === rawChildId && childIsHistorical
+                ? nextChildId
+                : baseId === rawParentEventId && parentIsHistorical
+                  ? nextParentEventId
+                  : this.anonymizePreCutoffParentId(baseId);
+            nextId = `${safeBaseId}:sidechain`;
+          } else {
+            nextId = `${escapeLiveReservedId(baseId)}:sidechain`;
+          }
+        } else {
+          if (nextChildId !== rawChildId && typeof rawChildId === "string" && rawChildId.length > 0) {
+            if (nextId === rawChildId) {
+              nextId = nextChildId;
+            } else if (nextId.startsWith(`${rawChildId}:`)) {
+              nextId = `${nextChildId}${nextId.slice(rawChildId.length)}`;
+            }
+          }
+          if (
+            nextId === ev.id &&
+            nextParentEventId !== rawParentEventId &&
+            typeof rawParentEventId === "string" &&
+            rawParentEventId.length > 0
+          ) {
+            if (nextId === rawParentEventId) {
+              nextId = nextParentEventId;
+            } else if (nextId.startsWith(`${rawParentEventId}:`)) {
+              nextId = `${nextParentEventId}${nextId.slice(rawParentEventId.length)}`;
+            }
+          }
+          if (nextId === ev.id) {
+            nextId = escapeLiveReservedId(nextId);
+          }
+        }
+
+        if (
+          nextId === ev.id &&
+          nextParentEventId === rawParentEventId &&
+          nextChildId === rawChildId &&
+          nextParentChildId === rawParentChildId &&
+          nextTitle === ev.title
+        ) {
+          return ev;
+        }
+
+        changedAny = true;
+        const nextContext = ev.context
+          ? {
+              ...ev.context,
+              ...(Array.isArray(ev.context.extraPaths) ? { extraPaths: [...ev.context.extraPaths] } : {}),
+            }
+          : undefined;
+        return {
+          ...ev,
+          id: nextId,
+          parentEventId: nextParentEventId,
+          childId: nextChildId,
+          title: nextTitle,
+          ...(nextParentChildId !== undefined ? { parentChildId: nextParentChildId } : {}),
+          ...(nextContext ? { context: nextContext } : {}),
+        };
+      });
+      return changedAny ? sanitized : [...events];
+    }
+
+    if (this.agent === "claude" && !record.isSidechain) {
+      const message = asRecord(record.message);
+      if (!Array.isArray(message?.content)) return this.escapeLiveSubagentEvents(events);
+
+      if (record.type === "assistant") {
+        // When a live Claude start reuses an ID of the same kind, ClaudeSessionParser overwrites
+        // that kind's pending entry; clear ONLY the matching tracker set so the live completion
+        // keeps its legitimate metadata while any cross-kind pre-cutoff entry stays protected.
+        for (const ev of events) {
+          if (ev.kind === "tool_call") {
+            const blockIdx = parseClaudeBlockSuffix(ev.id, ":tool:");
+            if (blockIdx === undefined) continue;
+            const rec = asRecord(message.content[blockIdx - 1]);
+            const toolUseId = pickNonEmptyString(rec?.id);
+            if (toolUseId !== undefined) {
+              this.pendingToolIds.delete(toolUseId);
+            }
+          } else if (ev.kind === "subagent_event" && ev.status === "running" && !ev.id.endsWith(":sidechain")) {
+            const blockIdx = parseClaudeBlockSuffix(ev.id, ":substart:");
+            if (blockIdx === undefined) continue;
+            const rec = asRecord(message.content[blockIdx - 1]);
+            const toolUseId = pickNonEmptyString(rec?.id);
+            if (toolUseId !== undefined) {
+              this.pendingSubagentIds.delete(toolUseId);
+              this.recordLiveSubagentId(toolUseId);
+            }
+          }
+        }
+        return this.escapeLiveSubagentEvents(events);
+      }
+
+      if (record.type === "user") {
+        const { subdoneBlocks, toolResBlocks } = indexClaudeResultBlocks(events);
+        const toolBlocks = new Map<number, "completed" | "error">();
+        const subagentBlocks = new Set<number>();
+        let blockIdx = 0;
+        for (const block of message.content) {
+          blockIdx += 1;
+          const rec = asRecord(block);
+          if (rec?.type === "tool_result") {
+            const toolUseId = pickNonEmptyString(rec.tool_use_id);
+            if (toolUseId === undefined) {
+              // Defense in depth: never expose unvalidated command/path/title metadata for
+              // malformed non-string or empty tool_use_id completions.
+              subagentBlocks.add(blockIdx);
+              toolBlocks.set(blockIdx, rec.is_error ? "error" : "completed");
+            } else if (subdoneBlocks.has(blockIdx)) {
+              if (this.pendingSubagentIds.has(toolUseId)) {
+                this.pendingSubagentIds.delete(toolUseId);
+                this.liveSubagentIds.delete(toolUseId);
+                subagentBlocks.add(blockIdx);
+              } else if (this.liveSubagentIds.has(toolUseId)) {
+                this.liveSubagentIds.delete(toolUseId);
+              } else if (this.pendingSubagentIdsOverflowed) {
+                subagentBlocks.add(blockIdx);
+              }
+            } else if (toolResBlocks.has(blockIdx)) {
+              if (this.pendingToolIds.has(toolUseId) || this.pendingToolIdsOverflowed) {
+                this.pendingToolIds.delete(toolUseId);
+                toolBlocks.set(blockIdx, rec.is_error ? "error" : "completed");
+              }
+            }
+          }
+        }
+        if (toolBlocks.size === 0 && subagentBlocks.size === 0) {
+          return this.escapeLiveSubagentEvents(events);
+        }
+        const out: RawAgentEvent[] = [];
+        for (const ev of events) {
+          if (ev.kind === "tool_call") {
+            const resIdx = parseClaudeBlockSuffix(ev.id, ":res:");
+            const matchedStatus = resIdx !== undefined ? toolBlocks.get(resIdx) : undefined;
+            if (matchedStatus) {
+              const clean = this.sanitizePreCutoffToolEvent(ev, matchedStatus);
+              if (clean) out.push(clean);
+              continue;
+            }
+          } else if (ev.kind === "subagent_event") {
+            const subIdx = parseClaudeBlockSuffix(ev.id, ":subdone:");
+            if (subIdx !== undefined && subagentBlocks.has(subIdx)) {
+              out.push(this.sanitizePreCutoffSubagentEvent(ev));
+              continue;
+            }
+            out.push(this.escapeLiveSubagentEvent(ev));
+            continue;
+          }
+          out.push(ev);
+        }
+        return out;
+      }
+    }
+
+    return this.escapeLiveSubagentEvents(events);
+  }
 }
 
 const MAX_CODEX_PRIME_LINE_BYTES = 16 * 1024 * 1024;
@@ -619,13 +1758,38 @@ function yieldToEventLoop(): Promise<void> {
   });
 }
 
+export interface RecordParserHandle {
+  setTimestampPolicy?: (policy: "history" | "live") => void;
+  markContextUnknown?: () => void;
+  parseLine: (line: string, options?: { suppressedByCutoff?: boolean }) => RawAgentEvent[];
+  checkRecordContainment: (
+    rawLine: string,
+    recordEvents: readonly RawAgentEvent[],
+    driftGuard: WorkspaceDriftGuard,
+    driftOptions?: DriftGuardOptions,
+  ) => DriftCheckResult;
+  checkActiveContext: (
+    canonicalWorkspaceRoot: string,
+    driftOptions?: DriftGuardOptions,
+  ) => DriftCheckResult;
+  getStats: () => RecordParserStats;
+  getLastTouchedCallId?: () => string | undefined;
+  markCallHistorical?: (callId: string) => void;
+  isCallHistorical?: (callId: string) => boolean;
+  markPreShareCutoff?: () => void;
+}
+
 function createRecordParser(
   agent: DiscoveredAgentKind,
-  options?: { history?: boolean; requireKnownCwd?: boolean },
-): LauncherRecordParser {
-  let history = options?.history === true;
+  options: { maxPendingEntries?: number; sinceTs?: number; history?: boolean; requireKnownCwd?: boolean } = {},
+): RecordParserHandle {
+  const maxPendingEntries = options.maxPendingEntries;
+  let history = options.history === true;
   if (agent === "claude") {
-    const parser = new ClaudeSessionParser();
+    const parser = new ClaudeSessionParser({
+      maxPendingTools: maxPendingEntries,
+      maxPendingSubagents: maxPendingEntries,
+    });
     return {
       parseLine: (line: string) =>
         history ? parser.parseLine(line, { timestampPolicy: "history" }) : parser.parseLine(line),
@@ -645,21 +1809,23 @@ function createRecordParser(
         return driftGuard.verifyBatch(recordEvents);
       },
       checkActiveContext: () => ({ allowed: true }),
+      getStats: () => parser.getStats(),
     };
   }
   if (agent === "codex") {
     const parser = new CodexSessionParser({
+      maxPendingCalls: maxPendingEntries,
+      maxPendingSubagents: maxPendingEntries,
+      maxTrackedCallIds: maxPendingEntries,
+      sinceTs: options.sinceTs,
       timestampPolicy: history ? "history" : "live",
-      requireKnownCwd: options?.requireKnownCwd === true,
+      requireKnownCwd: options.requireKnownCwd,
     });
     return {
-      parseLine: (line: string) => parser.parseLine(line),
-      setTimestampPolicy: (policy) => {
-        parser.setTimestampPolicy(policy);
-      },
-      markContextUnknown: () => {
-        parser.markContextUnknown();
-      },
+      parseLine: (line: string, parseOptions?: { suppressedByCutoff?: boolean }) =>
+        parser.parseLine(line, parseOptions),
+      setTimestampPolicy: (policy) => parser.setTimestampPolicy(policy),
+      markContextUnknown: () => parser.markContextUnknown(),
       checkRecordContainment: (rawLine, recordEvents, driftGuard, driftOptions) => {
         const ctxCheck = verifyContextWorkspaceContainment(
           parser.currentContext,
@@ -667,10 +1833,7 @@ function createRecordParser(
           driftOptions,
         );
         if (!ctxCheck.allowed) return ctxCheck;
-        const rawEvidence = extractCodexRawLinePathEvidence(
-          rawLine,
-          parser.activeSessionDirs,
-        );
+        const rawEvidence = parser.extractLastLinePathEvidence(rawLine);
         if (rawEvidence.overflowed) {
           return {
             allowed: false,
@@ -689,11 +1852,18 @@ function createRecordParser(
         return driftGuard.verifyBatch(recordEvents);
       },
       checkActiveContext: (canonicalWorkspaceRoot, driftOptions) =>
-        verifyContextWorkspaceContainment(
-          parser.currentContext,
-          canonicalWorkspaceRoot,
-          driftOptions,
-        ),
+        verifyContextWorkspaceContainment(parser.currentContext, canonicalWorkspaceRoot, driftOptions),
+      getStats: () => {
+        const stats = parser.getStats();
+        return {
+          pendingToolsSize: stats.pendingCallsSize,
+          pendingSubagentsSize: stats.pendingSubagentsSize,
+          startedCallsSize: stats.startedCallsSize,
+        };
+      },
+      getLastTouchedCallId: () => parser.getLastTouchedCallId(),
+      markCallHistorical: (callId: string) => parser.markCallHistorical(callId),
+      isCallHistorical: (callId: string) => parser.isCallHistorical(callId),
       markPreShareCutoff: () => parser.markPreShareCutoff(),
     };
   }
@@ -732,6 +1902,7 @@ function createRecordParser(
         return driftGuard.verifyBatch(recordEvents);
       },
       checkActiveContext: () => ({ allowed: true }),
+      getStats: () => ({ pendingToolsSize: 0, pendingSubagentsSize: 0 }),
     };
   }
   let seq = 0;
@@ -749,6 +1920,7 @@ function createRecordParser(
     checkRecordContainment: (_rawLine, recordEvents, driftGuard) =>
       driftGuard.verifyBatch(recordEvents),
     checkActiveContext: () => ({ allowed: true }),
+    getStats: () => ({ pendingToolsSize: 0, pendingSubagentsSize: 0 }),
   };
 }
 
@@ -1021,8 +2193,15 @@ function configuredWorkspaceMatchesPin(
 export function readBoundedFromOpenFd(
   fd: number,
   maxBytes: number,
-  options?: { exactBytes?: boolean },
+  optionsOrReadChunk?:
+    | { exactBytes?: boolean; readChunk?: StreamJsonlOptions["readChunk"] }
+    | StreamJsonlOptions["readChunk"],
 ): { buffer: Buffer; bytesRead: number; sha256: string } {
+  const options =
+    typeof optionsOrReadChunk === "function"
+      ? { readChunk: optionsOrReadChunk }
+      : optionsOrReadChunk;
+  const readChunkFn = options?.readChunk ?? readSync;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
     throw new SourceLostError("Source file read length is invalid");
   }
@@ -1047,7 +2226,7 @@ export function readBoundedFromOpenFd(
     const buf = Buffer.allocUnsafe(toRead);
     let n: number;
     try {
-      n = readSync(fd, buf, 0, toRead, total);
+      n = readChunkFn(fd, buf, 0, toRead, total);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
         continue;
@@ -1078,6 +2257,86 @@ export function readBoundedFromOpenFd(
     buffer: all,
     bytesRead: total,
     sha256: createHash("sha256").update(all).digest("hex"),
+  };
+}
+
+/**
+ * Extracts complete `0x0a`-delimited JSONL lines from a bounded raw buffer and tracks the exact
+ * byte offset (`consumedOffset`) immediately after the last consumed record.
+ * Any trailing non-newline-terminated bytes are consumed ONLY when they decode strictly as UTF-8
+ * and parse as a complete JSON object; incomplete trailing records remain unconsumed so live
+ * tailing starting at `consumedOffset` reassembles, parses, and containment-checks them once.
+ */
+function extractCompleteJsonlLinesFromBuffer(buffer: Buffer): {
+  lines: string[];
+  consumedOffset: number;
+  hasTrailingIncomplete: boolean;
+} {
+  const lines: string[] = [];
+  let cursor = 0;
+  let consumedOffset = 0;
+  let nlIdx = buffer.indexOf(0x0a, cursor);
+  while (nlIdx !== -1) {
+    let lineEnd = nlIdx;
+    if (lineEnd > cursor && buffer[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    const trimmed = buffer.subarray(cursor, lineEnd).toString("utf8").trim();
+    consumedOffset = nlIdx + 1;
+    if (trimmed) {
+      lines.push(trimmed);
+    }
+    cursor = nlIdx + 1;
+    nlIdx = buffer.indexOf(0x0a, cursor);
+  }
+
+  let hasTrailingIncomplete = false;
+  if (cursor < buffer.length) {
+    let lineEnd = buffer.length;
+    if (lineEnd > cursor && buffer[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    let validFinalLine: string | undefined;
+    try {
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(cursor, lineEnd));
+      const trimmed = decoded.trim();
+      if (trimmed) {
+        const parsed = JSON.parse(trimmed);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          validFinalLine = trimmed;
+        }
+      }
+    } catch {
+      validFinalLine = undefined;
+    }
+    if (validFinalLine !== undefined) {
+      consumedOffset = buffer.length;
+      lines.push(validFinalLine);
+    } else {
+      hasTrailingIncomplete = true;
+    }
+  }
+
+  return { lines, consumedOffset, hasTrailingIncomplete };
+}
+
+function buildLauncherHostStatus(share: RunningShare) {
+  const baseStatus = share.sidecar.session.getHostPreviewStatus();
+  return {
+    ...baseStatus,
+    state: share.paused ? ("paused" as const) : baseStatus.state,
+    paused: share.paused,
+    pauseReason: share.pauseReason,
+  };
+}
+
+function buildLauncherCompactHostStatus(share: RunningShare) {
+  const baseStatus = share.sidecar.session.getCompactHostStatus();
+  return {
+    ...baseStatus,
+    state: share.paused ? ("paused" as const) : baseStatus.state,
+    paused: share.paused,
+    pauseReason: share.pauseReason,
   };
 }
 
@@ -1412,9 +2671,10 @@ export class PeekfeedLauncherServer {
   private readonly bindTtlMs: number;
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
-  private readonly maxCodexPrimeBytes: number;
-  private readonly maxCodexPrimeLineBytes?: number;
-  private readonly codexPrimeChunkBytes?: number;
+  private readonly maxPrimeBytes: number;
+  private readonly maxPrimeLineBytes: number;
+  private readonly maxPreCutoffTrackerIds: number;
+  private readonly maxParserPendingEntries: number;
   private readonly now: () => number;
 
   private server?: Server;
@@ -1509,9 +2769,16 @@ export class PeekfeedLauncherServer {
     this.bindTtlMs = options.bindTtlMs ?? BIND_TTL_MS;
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
-    this.maxCodexPrimeBytes = options.maxCodexPrimeBytes ?? DEFAULT_MAX_CODEX_PRIME_SCAN_BYTES;
-    this.maxCodexPrimeLineBytes = options.maxCodexPrimeLineBytes;
-    this.codexPrimeChunkBytes = options.codexPrimeChunkBytes;
+    this.maxPrimeBytes = options.maxPrimeBytes ?? MAX_PRIME_BYTES;
+    this.maxPrimeLineBytes = options.maxPrimeLineBytes ?? MAX_PRIME_LINE_BYTES;
+    this.maxPreCutoffTrackerIds = normalizeBoundedCap(
+      options.maxPreCutoffTrackerIds,
+      MAX_PRE_CUTOFF_TRACKER_IDS,
+    );
+    this.maxParserPendingEntries = normalizeBoundedCap(
+      options.maxParserPendingEntries,
+      MAX_PARSER_PENDING_ENTRIES,
+    );
     this.now = options.now ?? Date.now;
     this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
@@ -1522,6 +2789,16 @@ export class PeekfeedLauncherServer {
 
   get launcherUrl(): string {
     return `${this.localUrl}/#bootstrap=${encodeURIComponent(this.initialBootstrapToken)}`;
+  }
+
+  getActiveParserStateStats():
+    | { parser?: RecordParserStats; tracker?: PreCutoffTrackerStats }
+    | undefined {
+    if (!this.active) return undefined;
+    return {
+      ...(this.active.getParserStats ? { parser: this.active.getParserStats() } : {}),
+      ...(this.active.preCutoffTracker ? { tracker: this.active.preCutoffTracker.getStats() } : {}),
+    };
   }
 
   private mintBootstrapToken(): { token: string; expiresAt: number } {
@@ -2498,7 +3775,7 @@ export class PeekfeedLauncherServer {
     try {
       const st = fstatSync(fd, { bigint: true });
       const fileSize = parseExactStatSize(st.size);
-      if (!st.isFile() || st.nlink === 0n || fileSize === undefined) {
+      if (!st.isFile() || isUnlinkedStat(st) || fileSize === undefined) {
         throw new HttpError(409, "stale_selection", "source_invalid");
       }
       if (session.dev !== undefined && !sameStatId(session.dev, st.dev)) {
@@ -2647,7 +3924,7 @@ export class PeekfeedLauncherServer {
         constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
       );
       const st = fstatSync(fd, { bigint: true });
-      if (!st.isFile() || st.nlink === 0n) {
+      if (!st.isFile() || isUnlinkedStat(st)) {
         return false;
       }
       if (session.dev !== undefined && !sameStatId(session.dev, st.dev)) {
@@ -2657,10 +3934,10 @@ export class PeekfeedLauncherServer {
         return false;
       }
       const pathStat = lstatSync(session.sourceLocation, { bigint: true });
-      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0n) {
+      if (pathStat.isSymbolicLink() || !pathStat.isFile() || isUnlinkedStat(pathStat)) {
         return false;
       }
-      if (pathStat.dev !== st.dev || pathStat.ino !== st.ino) {
+      if (!fileIdentityEqual(pathStat.dev, st.dev) || !fileIdentityEqual(pathStat.ino, st.ino)) {
         return false;
       }
       if (realpathSync.native(session.sourceLocation) !== session.sourceLocation) {
@@ -2828,11 +4105,9 @@ export class PeekfeedLauncherServer {
     return firstError;
   }
 
-  private async flushPendingDisposals(excludeShareId?: string, failedShareIds?: ReadonlySet<string>): Promise<Error | undefined> {
-    const entries = Array.from(this.pendingDisposals.values()).filter(
-      (entry) =>
-        entry.shareId !== excludeShareId && !(failedShareIds && failedShareIds.has(entry.shareId)),
-    );
+  private async flushPendingDisposals(
+    entries = Array.from(this.pendingDisposals.values()),
+  ): Promise<Error | undefined> {
     let firstError: Error | undefined;
     for (const entry of entries) {
       if (!this.pendingDisposals.has(entry.shareId)) {
@@ -2882,9 +4157,11 @@ export class PeekfeedLauncherServer {
     const pendingHostMetaError = await this.flushPendingHostMetadataCleanups(
       previouslyPendingHostMeta,
     );
+    const failedShareIds = typeof options === "object" ? options.failedShareIds : undefined;
     const pendingDisposalError = await this.flushPendingDisposals(
-      share?.shareId,
-      typeof options === "object" ? options.failedShareIds : undefined,
+      Array.from(this.pendingDisposals.values()).filter(
+        (entry) => entry.shareId !== share?.shareId && !failedShareIds?.has(entry.shareId),
+      ),
     );
     const finalError =
       teardownError ?? pendingTransportError ?? pendingHostMetaError ?? pendingDisposalError;
@@ -3303,10 +4580,21 @@ export class PeekfeedLauncherServer {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
         let observedByteLength = verifiedInfo.size;
+        let initialPendingBytes: Buffer | undefined;
+        let expectedPrefixSha256: string | undefined;
+        let expectedPrefixBytes: number | undefined;
         let observedFingerprint: ObservedByteFingerprint | undefined;
-        let fromNowCutoffOffset: number | undefined;
-        let handoffParser: LauncherRecordParser | undefined;
-        let handoffPrefixSha256: string | undefined;
+        let crossingCutoffOffset: number | undefined;
+        const cutoffSinceTs = shareAll ? undefined : now;
+        const recordParserHandle = createRecordParser(discovered.agent, {
+          maxPendingEntries: this.maxParserPendingEntries,
+          sinceTs: cutoffSinceTs,
+          history: true,
+          requireKnownCwd: discovered.agent === "codex",
+        });
+        const recordParser = recordParserHandle.parseLine;
+        prepared.getParserStats = recordParserHandle.getStats;
+        let preCutoffTracker: PreCutoffPendingTracker | undefined;
         try {
           if (shareAll && boundPreview) {
             const minPreviewObservedSize = Math.max(
@@ -3317,14 +4605,24 @@ export class PeekfeedLauncherServer {
               throw new HttpError(409, "stale_selection", "source_shrunk");
             }
             observedByteLength = Math.max(observedByteLength, minPreviewObservedSize);
-            const { buffer, bytesRead, sha256 } = readBoundedFromOpenFd(
-              openFd,
-              boundPreview.maxByteOffset,
-              { exactBytes: true },
-            );
+            let buffer: Buffer;
+            let bytesRead: number;
+            let sha256: string;
+            try {
+              ({ buffer, bytesRead, sha256 } = readBoundedFromOpenFd(
+                openFd,
+                boundPreview.verifiedPrefixBytes,
+                { exactBytes: true, readChunk: this.options.previewReadChunk },
+              ));
+            } catch (err) {
+              if (err instanceof SourceLostError) {
+                throw new HttpError(409, "stale_selection", "source_shrunk");
+              }
+              throw err;
+            }
             // Bind to previewed CONTENT, not just offset/inode: same-length in-place rewrites must fail
             // BEFORE any event is ingested.
-            if (bytesRead !== boundPreview.maxByteOffset || !sha256HexEqual(sha256, boundPreview.contentSha256)) {
+            if (bytesRead !== boundPreview.verifiedPrefixBytes || !sha256HexEqual(sha256, boundPreview.contentSha256)) {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
             const postReadStat = fstatSync(openFd, { bigint: true });
@@ -3355,6 +4653,18 @@ export class PeekfeedLauncherServer {
               }
               observedByteLength = Math.max(observedByteLength, diskSize);
             }
+            const { lines: historyLines, consumedOffset } = extractCompleteJsonlLinesFromBuffer(buffer);
+            // Seed the tailer with the exact already-verified trailing partial bytes and advance
+            // initialOffset to the verified read boundary while cryptographically verifying the
+            // ENTIRE previewed byte range `[0, buffer.length)` (both complete records and the
+            // seeded trailing partial record) on live reopen so any in-place rewrite fails closed
+            // instead of stitching an old prefix to a rewritten suffix.
+            initialOffset = bytesRead;
+            if (consumedOffset < buffer.length) {
+              initialPendingBytes = Buffer.from(buffer.subarray(consumedOffset));
+            }
+            expectedPrefixBytes = buffer.length;
+            expectedPrefixSha256 = sha256;
             if (bytesRead > 0) {
               observedFingerprint = {
                 offset: 0,
@@ -3362,30 +4672,23 @@ export class PeekfeedLauncherServer {
                 sha256,
               };
             }
-            const recordParser = createRecordParser(discovered.agent, {
-              history: true,
-              requireKnownCwd: discovered.agent === "codex",
-            });
-            handoffParser = recordParser;
             let ingested = 0;
-            // Preserve the exact complete-line handoff offset so a trailing partial record
-            // (e.g. a mid-line Codex turn_context) is re-read whole by the live tailer once completed.
-            initialOffset = parseJsonlBufferForHandoff(buffer, (trimmed) => {
-              if (share.paused) return;
-              const recordEvents = recordParser.parseLine(trimmed);
+            for (const trimmed of historyLines) {
+              if (prepared.paused) break;
+              const recordEvents = recordParser(trimmed);
               // Record-level drift guard BEFORE emitting any event from this record (H3).
-              const batchCheck = recordParser.checkRecordContainment(
+              const batchCheck = recordParserHandle.checkRecordContainment(
                 trimmed,
                 recordEvents,
                 driftGuard,
                 driftOptions,
               );
               if (!batchCheck.allowed) {
-                share.paused = true;
-                share.pauseReason = "workspace_drift";
-                return;
+                prepared.paused = true;
+                prepared.pauseReason = "workspace_drift";
+                break;
               }
-              if (recordEvents.length === 0) return;
+              if (recordEvents.length === 0) continue;
               for (const ev of recordEvents) {
                 if (ingested >= boundPreview.maxEventCount) break;
                 session.ingest(ev);
@@ -3393,69 +4696,134 @@ export class PeekfeedLauncherServer {
               }
               // Continue scanning all remaining records in the bounded history buffer
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
-            });
-            handoffPrefixSha256 =
-              initialOffset === buffer.length
-                ? sha256
-                : createHash("sha256").update(buffer.subarray(0, initialOffset)).digest("hex");
-            if (!share.paused) {
-              const ctxCheck = recordParser.checkActiveContext(pinnedWorkspaceRoot, driftOptions);
+            }
+            if (!prepared.paused) {
+              const ctxCheck = recordParserHandle.checkActiveContext(redactionWorkspace, driftOptions);
               if (!ctxCheck.allowed) {
                 share.paused = true;
                 share.pauseReason = "workspace_drift";
               }
             }
-          } else if (discovered.agent === "codex" && initialOffset > 0) {
-            if (initialOffset > DEFAULT_MAX_PREFIX_VERIFY_BYTES) {
+          } else {
+            if (
+              discovered.agent === "codex" &&
+              verifiedInfo.size > Math.min(this.maxPrimeBytes, DEFAULT_MAX_PREFIX_VERIFY_BYTES)
+            ) {
               throw new HttpError(
                 413,
                 `Codex transcript exceeds maximum verifiable size (${DEFAULT_MAX_PREFIX_VERIFY_BYTES} bytes); start a new Codex session to share`,
                 "transcript_too_large",
               );
             }
-            fromNowCutoffOffset = initialOffset;
-            const recordParser = createRecordParser(discovered.agent, {
-              history: true,
-              requireKnownCwd: true,
+            if (verifiedInfo.size > this.maxPrimeBytes) {
+              throw new HttpError(
+                413,
+                "Transcript exceeds live priming size limit",
+                "transcript_too_large",
+              );
+            }
+            // Always initialize preCutoffTracker in `from_now` mode (even when verifiedInfo.size === 0)
+            // so delayed/buffered records with `ts < sinceTs` written after snapshot startup are
+            // tracked and cannot disclose pre-cutoff tool/subagent metadata on later completions.
+            preCutoffTracker = new PreCutoffPendingTracker(discovered.agent, {
+              maxPreCutoffClaudeRecordIds: this.maxPreCutoffTrackerIds,
+              maxPreCutoffPendingIds: this.maxPreCutoffTrackerIds,
+              maxPreCutoffAliasEntries: this.maxPreCutoffTrackerIds,
+              workspaceRoot: redactionWorkspace,
+              checkBlocklist: (ev) => session.checkEventBlocklist(ev),
+              isCodexCallHistorical: recordParserHandle.isCallHistorical,
             });
-            // Prime Codex session/turn cwd and pending call state asynchronously from historical
-            // records up to initialOffset before starting live tailing so `from_now` cannot miss
-            // prior out-of-scope `turn_context` transitions without blocking concurrent HTTP work.
-            let streamed: { handoffOffset: number; prefixSha256?: string };
-            try {
-              streamed = await primeCodexParserFromOpenFdWithDigest(openFd, initialOffset, recordParser, {
-                signal,
-                maxScanBytes: this.maxCodexPrimeBytes,
-                maxLineBytes: this.maxCodexPrimeLineBytes,
-                chunkSize: this.codexPrimeChunkBytes,
-              });
-            } catch (err) {
-              if (err instanceof CodexPrimeAbortedError) {
-                if (this.closing) {
-                  throw new HttpError(503, "Launcher is closing");
+            prepared.preCutoffTracker = preCutoffTracker;
+            const shouldPrimePrefix =
+              verifiedInfo.size > 0 &&
+              (discovered.agent === "codex" || verifiedInfo.size <= DEFAULT_MAX_PREFIX_VERIFY_BYTES);
+            if (shouldPrimePrefix) {
+              // Stream complete records through the verified snapshot cutoff to prime parser state
+              // (session_meta, turn_context, pending calls/subagents, seq counters) without buffering
+              // the full file in memory. Reject cleanly before commit if priming exceeds size limits
+              // or fails to reach the verified cutoff so any existing healthy share stays live.
+              const useCodexScan = discovered.agent === "codex" && !this.options.primeReadChunk && (
+                this.options.maxCodexPrimeBytes !== undefined ||
+                this.options.maxCodexPrimeLineBytes !== undefined ||
+                this.options.codexPrimeChunkBytes !== undefined
+              );
+              if (useCodexScan) {
+                const primed = await primeCodexParserFromOpenFdWithDigest(openFd, verifiedInfo.size, {
+                  ...recordParserHandle,
+                  parseLine: (line) => {
+                    const events = recordParser(line, { suppressedByCutoff: true });
+                    const effectiveCallId = recordParserHandle.getLastTouchedCallId?.();
+                    if (effectiveCallId !== undefined) recordParserHandle.markCallHistorical?.(effectiveCallId);
+                    preCutoffTracker.observePreCutoffRecord(line, events, { effectiveCallId });
+                    return events;
+                  },
+                }, {
+                  signal,
+                  maxScanBytes: this.options.maxCodexPrimeBytes,
+                  maxLineBytes: this.options.maxCodexPrimeLineBytes,
+                  chunkSize: this.options.codexPrimeChunkBytes,
+                }).catch((err) => {
+                  assertStartNotCancelled();
+                  if (err instanceof SourceLostError) throw mapStartupSourceLost(err);
+                  throw err;
+                });
+                initialOffset = primed.handoffOffset;
+                expectedPrefixSha256 = primed.prefixSha256;
+                expectedPrefixBytes = primed.prefixSha256 === undefined ? undefined : primed.handoffOffset;
+                if (initialOffset < verifiedInfo.size) crossingCutoffOffset = verifiedInfo.size;
+              } else {
+                let primed: StreamJsonlResult;
+                try {
+                  const onPrimeLine = (trimmed: string) => {
+                    const primedEvents = recordParser(trimmed, { suppressedByCutoff: true });
+                    const effectiveCallId = recordParserHandle.getLastTouchedCallId?.();
+                    if (effectiveCallId !== undefined) {
+                      recordParserHandle.markCallHistorical?.(effectiveCallId);
+                    }
+                    preCutoffTracker!.observePreCutoffRecord(trimmed, primedEvents, {
+                      effectiveCallId,
+                    });
+                  };
+                  const primeOpts: StreamJsonlOptions = {
+                    maxBytes: verifiedInfo.size,
+                    chunkSize: 64 * 1024,
+                    maxLineBytes: this.maxPrimeLineBytes,
+                    parseCompleteFinalLine: false,
+                    readChunk: this.options.primeReadChunk,
+                  };
+                  primed = this.options.primeReadChunk
+                    ? streamCompleteJsonlLinesFromFd(openFd, onPrimeLine, primeOpts)
+                    : await streamCompleteJsonlLinesFromFdAsync(openFd, onPrimeLine, primeOpts);
+                } catch (err) {
+                  if (err instanceof HttpError) {
+                    throw err;
+                  }
+                  if (err instanceof JsonlLineTooLongError) {
+                    throw new HttpError(
+                      413,
+                      "Transcript line exceeds live priming size limit",
+                      "transcript_too_large",
+                    );
+                  }
+                  throw new HttpError(409, "stale_selection", "source_unreadable");
                 }
-                if (inFlightMeta.cancelledByRevoke) {
-                  throw new HttpError(409, "consent_revoked", "consent_revoked");
+                if (primed.eofEarly) {
+                  throw new HttpError(409, "stale_selection", "source_shrunk");
                 }
-                throw new HttpError(409, "start_cancelled", "start_cancelled");
+                initialOffset = primed.consumedOffset;
+                observedByteLength = Math.max(observedByteLength, verifiedInfo.size, primed.bytesRead);
+                expectedPrefixSha256 = primed.consumedSha256;
+                expectedPrefixBytes = primed.consumedOffset;
+                if (primed.consumedOffset < verifiedInfo.size) {
+                  crossingCutoffOffset = verifiedInfo.size;
+                }
               }
-              throw err;
+              const ctxCheck = recordParserHandle.checkActiveContext(redactionWorkspace, driftOptions);
+              if (!ctxCheck.allowed) {
+                prepared.paused = true;
+                prepared.pauseReason = "workspace_drift";
+              }
             }
-            recordParser.markPreShareCutoff?.();
-            initialOffset = streamed.handoffOffset;
-            handoffPrefixSha256 = streamed.prefixSha256;
-            const ctxCheck = recordParser.checkActiveContext(pinnedWorkspaceRoot, driftOptions);
-            if (!ctxCheck.allowed) {
-              share.paused = true;
-              share.pauseReason = "workspace_drift";
-            } else {
-              handoffParser = recordParser;
-            }
-          } else if (discovered.agent === "codex") {
-            handoffParser = createRecordParser(discovered.agent, {
-              history: true,
-              requireKnownCwd: true,
-            });
           }
         } finally {
           // Single-owner fd release: clears openFd immediately so outer catch can never double-close (H5).
@@ -3463,6 +4831,9 @@ export class PeekfeedLauncherServer {
         }
 
         if (!share.paused) {
+          if (discovered.agent !== "codex" || cutoffSinceTs === undefined) {
+            recordParserHandle.setTimestampPolicy?.("live");
+          }
           if (discovered.agent === "antigravity") {
             const diskSize = this.verifyAntigravitySourceOnDisk(
               discovered,
@@ -3488,13 +4859,6 @@ export class PeekfeedLauncherServer {
             }
             return new HttpError(409, "stale_selection", "source_lost");
           };
-          const liveParser =
-            handoffParser ??
-            createRecordParser(discovered.agent, {
-              history: false,
-              requireKnownCwd: discovered.agent === "codex",
-            });
-          liveParser.setTimestampPolicy("live");
           let tailer: JsonlFileTailer;
           try {
             tailer = new JsonlFileTailer(discovered.sourceLocation, {
@@ -3503,17 +4867,33 @@ export class PeekfeedLauncherServer {
               pinnedDev: verifiedInfo.dev,
               pinnedIno: verifiedInfo.ino,
               startOffset: initialOffset,
-              expectedPrefixSha256: handoffPrefixSha256,
-              continuityMode: handoffPrefixSha256 !== undefined ? "full" : "anchor",
+              minObservedSize: observedByteLength,
               observedByteLength,
+              expectedPrefixSha256,
+              expectedPrefixBytes,
+              initialPendingBytes,
               observedFingerprint,
+              maxLineBytes: this.maxPrimeLineBytes,
+              continuityMode: expectedPrefixSha256 !== undefined ? "full" : "anchor",
             });
           } catch (err) {
+            if (err instanceof JsonlLineTooLongError) {
+              throw new HttpError(
+                413,
+                "Transcript line exceeds live priming size limit",
+                "transcript_too_large",
+              );
+            }
             if (err instanceof SourceLostError) {
               throw mapStartupSourceLost(err);
             }
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+              throw new HttpError(409, "stale_selection", "source_lost");
+            }
             throw err;
           }
+          activeTailer = tailer;
           let startingTailer = true;
           let startupTailerError: Error | undefined;
           const stopTailer = tailer.start(
@@ -3562,9 +4942,21 @@ export class PeekfeedLauncherServer {
                   return;
                 }
               }
-              const recordEvents = liveParser.parseLine(line);
+              const isCrossingCutoff =
+                crossingCutoffOffset !== undefined && meta.startOffset < crossingCutoffOffset;
+              const recordEvents = recordParser(
+                line,
+                isCrossingCutoff ? { suppressedByCutoff: true } : undefined,
+              );
+              const effectiveCallId = recordParserHandle.getLastTouchedCallId?.();
+              const observePreCutoff = (evs: readonly RawAgentEvent[]): void => {
+                if (effectiveCallId !== undefined) {
+                  recordParserHandle.markCallHistorical?.(effectiveCallId);
+                }
+                preCutoffTracker?.observePreCutoffRecord(line, evs, { effectiveCallId });
+              };
               // Validate ALL events and raw path evidence from the complete record BEFORE emitting its first event (H3).
-              const batchCheck = liveParser.checkRecordContainment(
+              const batchCheck = recordParserHandle.checkRecordContainment(
                 line,
                 recordEvents,
                 driftGuard,
@@ -3582,16 +4974,48 @@ export class PeekfeedLauncherServer {
                 tailer.stop();
                 return;
               }
-              if (fromNowCutoffOffset !== undefined && meta.startOffset < fromNowCutoffOffset) {
-                // Boundary-crossing record started before the from_now cutoff: retain its
-                // workspace/drift state, scrub any newly opened pre-share calls, and suppress
-                // outward emission.
-                liveParser.markPreShareCutoff?.();
+              if (isCrossingCutoff) {
+                // A record that began before the `from_now` snapshot completed live after startup.
+                // Keep parser state, drift containment, and pre-cutoff call tracking accurate,
+                // while suppressing publication of its pre-cutoff events to guests.
+                observePreCutoff(recordEvents);
                 return;
               }
-              if (recordEvents.length === 0) return;
-              for (const ev of recordEvents) {
-                if (share.paused) break;
+              if (recordEvents.length === 0) {
+                if (
+                  preCutoffTracker &&
+                  cutoffSinceTs !== undefined &&
+                  (discovered.agent === "claude" || discovered.agent === "codex") &&
+                  isRawRecordTimestampExcluded(line, cutoffSinceTs)
+                ) {
+                  observePreCutoff(recordEvents);
+                }
+                return;
+              }
+              let liveEvents: readonly RawAgentEvent[] = recordEvents;
+              if (preCutoffTracker && cutoffSinceTs !== undefined) {
+                const excludedEvents: RawAgentEvent[] = [];
+                const includedEvents: RawAgentEvent[] = [];
+                for (const ev of recordEvents) {
+                  if (!isValidTimestampMs(ev.ts) || ev.timestampOmitted === true || ev.ts < cutoffSinceTs) {
+                    excludedEvents.push(ev);
+                  } else {
+                    includedEvents.push(ev);
+                  }
+                }
+                if (excludedEvents.length > 0) {
+                  observePreCutoff(excludedEvents);
+                }
+                if (includedEvents.length === 0) {
+                  return;
+                }
+                liveEvents = includedEvents;
+              }
+              const eventsToIngest = preCutoffTracker
+                ? preCutoffTracker.sanitizeLiveEvents(line, liveEvents, { effectiveCallId })
+                : liveEvents;
+              for (const ev of eventsToIngest) {
+                if (prepared.paused) break;
                 session.ingest(ev);
               }
             },
@@ -3601,9 +5025,10 @@ export class PeekfeedLauncherServer {
                 tailer.stop();
                 return;
               }
-              if (share.paused) return;
-              share.paused = true;
-              share.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
+              if (prepared.paused) return;
+              prepared.paused = true;
+              prepared.pauseReason =
+                err instanceof JsonlLineTooLongError ? "line_too_long" : "source_lost";
               tailer.stop();
             },
           );
@@ -3613,13 +5038,29 @@ export class PeekfeedLauncherServer {
             if (liveConsentRevoked) {
               throw new HttpError(409, "consent_revoked", "consent_revoked");
             }
+            if (startupTailerError instanceof JsonlLineTooLongError) {
+              throw new HttpError(
+                413,
+                "Transcript line exceeds live priming size limit",
+                "transcript_too_large",
+              );
+            }
             if (startupTailerError instanceof SourceLostError) {
               throw mapStartupSourceLost(startupTailerError);
             }
             throw startupTailerError;
           }
-          activeTailer = tailer;
-          share.stopAdapter = stopTailer;
+          prepared.stopAdapter = stopTailer;
+          if (prepared.pauseReason === "source_lost") {
+            throw new HttpError(409, "stale_selection", "source_changed");
+          }
+          if (prepared.pauseReason === "line_too_long") {
+            throw new HttpError(
+              413,
+              "Transcript line exceeds live priming size limit",
+              "transcript_too_large",
+            );
+          }
         }
       } else if (target.kind === "workspace_live") {
         const verifiedWs = this.verifyPinnedLauncherWorkspace();
@@ -3750,11 +5191,18 @@ export class PeekfeedLauncherServer {
         }
       }
 
-      // Recheck the candidate after async metadata validation and immediately before rename.
+      // Check the candidate again after async metadata validation and before rename.
       const assertCanPublish = () => {
         assertStartNotCancelled();
-        if (target.kind === "workspace_live" && !driftGuard.verifyBatch([]).allowed) {
-          throw new HttpError(409, "workspace_drift", "workspace_drift");
+        if (share.pauseReason === "source_lost") {
+          throw new HttpError(409, "stale_selection", "source_lost");
+        }
+        if (share.pauseReason === "line_too_long") {
+          throw new HttpError(
+            413,
+            "Transcript line exceeds live priming size limit",
+            "transcript_too_large",
+          );
         }
         if (discovered?.agent === "antigravity") {
           const diskSize = verifiedInfo
@@ -3771,8 +5219,10 @@ export class PeekfeedLauncherServer {
             }
           }
         }
-
         if (target.kind === "workspace_live") {
+          if (!driftGuard.verifyBatch([]).allowed) {
+            throw new HttpError(409, "workspace_drift", "workspace_drift");
+          }
           this.verifyPinnedLauncherWorkspace();
         }
       };
@@ -4082,51 +5532,36 @@ export class PeekfeedLauncherServer {
       workspaceIdentity: { dev: opened.wsDev, ino: opened.wsIno },
     };
     const recordParser = createRecordParser(candidate.session.agent, {
+      maxPendingEntries: this.maxParserPendingEntries,
       history: true,
       requireKnownCwd: candidate.session.agent === "codex",
     });
+    const { lines: previewLines, consumedOffset: previewByteOffset } = extractCompleteJsonlLinesFromBuffer(buffer);
+    const rejectDrift = () => {
+      throw new HttpError(
+        422,
+        "Transcript contains paths outside the verified workspace; history opt-in rejected",
+        "workspace_drift",
+      );
+    };
     let safeEventCount = 0;
-    let previewByteOffset = bytesRead;
-    let previewSha256 = contentSha256;
     try {
-      // Truncate at the last complete JSONL record so an incomplete final write (e.g.,
-      // a mid-write Codex `turn_context`) is never skipped across the preview/live-tail boundary.
-      previewByteOffset = parseJsonlBufferForHandoff(buffer, (trimmed) => {
+      for (const trimmed of previewLines) {
         const recordEvents = recordParser.parseLine(trimmed);
-        const batchCheck = recordParser.checkRecordContainment(
+        const check = recordParser.checkRecordContainment(
           trimmed,
           recordEvents,
           previewDriftGuard,
           previewDriftOptions,
         );
-        if (!batchCheck.allowed) {
-          throw new HttpError(
-            422,
-            "Transcript contains paths outside the verified workspace; history opt-in rejected",
-            "workspace_drift",
-          );
-        }
-        if (recordEvents.length === 0) return;
+        if (!check.allowed) rejectDrift();
         for (const ev of recordEvents) {
           tempSession.ingest(ev);
           safeEventCount += 1;
         }
-      });
-      const finalCtxCheck = recordParser.checkActiveContext(
-        opened.canonicalWorkspaceRoot,
-        previewDriftOptions,
-      );
-      if (!finalCtxCheck.allowed) {
-        throw new HttpError(
-          422,
-          "Transcript contains paths outside the verified workspace; history opt-in rejected",
-          "workspace_drift",
-        );
       }
-      if (previewByteOffset !== buffer.length) {
-        previewSha256 = createHash("sha256")
-          .update(buffer.subarray(0, previewByteOffset))
-          .digest("hex");
+      if (!recordParser.checkActiveContext(opened.canonicalWorkspaceRoot, previewDriftOptions).allowed) {
+        rejectDrift();
       }
     } finally {
       previewDriftGuard.close();
@@ -4160,7 +5595,8 @@ export class PeekfeedLauncherServer {
       maxByteOffset: previewByteOffset,
       observedByteLength,
       maxEventCount: safeEventCount,
-      contentSha256: previewSha256,
+      verifiedPrefixBytes: buffer.length,
+      contentSha256,
     });
 
     return {
@@ -4264,7 +5700,10 @@ export class PeekfeedLauncherServer {
       void Promise.resolve().then(() => share.stopAdapter?.());
       throw new HttpError(409, "workspace_drift", "workspace_drift");
     }
-    return events.map((event) => share.sidecar.session.ingest(event));
+    const eventsToIngest = share.preCutoffTracker
+      ? share.preCutoffTracker.escapeLiveSubagentEvents(events)
+      : events;
+    return eventsToIngest.map((event) => share.sidecar.session.ingest(event));
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -4287,7 +5726,13 @@ export class PeekfeedLauncherServer {
         return;
       }
 
-      const url = new URL(req.url ?? "/", this.localUrl);
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", this.localUrl);
+      } catch {
+        sendJson(res, 400, { error: "Invalid request URL" });
+        return;
+      }
       // Query-string tokens are banned everywhere on L1.
       if (url.searchParams.has("token")) {
         sendJson(res, 403, { error: "Query-string tokens are forbidden" });
@@ -4387,7 +5832,9 @@ export class PeekfeedLauncherServer {
         }
         sendJson(res, 200, {
           shareUrl: active.sidecar.shareUrl,
-          status: active.sidecar.session.getCompactHostStatus(),
+          paused: active.paused,
+          pauseReason: active.pauseReason,
+          status: buildLauncherCompactHostStatus(active),
         });
         return;
       }
@@ -4494,49 +5941,77 @@ export class PeekfeedLauncherServer {
 
       // --- Share-scoped host controls (/api/host/shares/:shareId/*) ---
       if (pathname.startsWith("/api/host/shares/")) {
-        await this.runExclusive(() => this.stopInactiveShare());
-        const current = this.active;
         const retryStopMatch =
           method === "POST" ? pathname.match(/^\/api\/host\/shares\/([^/]+)\/stop$/) : null;
         if (retryStopMatch) {
-          let targetShareId: string;
-          try {
-            targetShareId = decodeURIComponent(retryStopMatch[1]!);
-          } catch {
-            sendJson(res, 400, { error: "Invalid shareId" });
+          const shareId = safeDecodeParam(retryStopMatch[1]!);
+          const retried = await this.runExclusive(async () => {
+            if (this.active?.shareId === shareId) return null;
+            const transports = Array.from(this.pendingTransportClosures).filter(
+              (entry) => entry.shareId === shareId,
+            );
+            const hostMetadata = Array.from(this.pendingHostMetadataCleanups).filter(
+              (entry) => entry.shareId === shareId,
+            );
+            const disposal = this.pendingDisposals.get(shareId);
+            if (transports.length === 0 && hostMetadata.length === 0 && !disposal) return null;
+
+            const transportError = await this.flushPendingTransportClosures(transports);
+            const hostMetadataError = await this.flushPendingHostMetadataCleanups(hostMetadata);
+            const disposalError = disposal ? await this.flushPendingDisposals([disposal]) : undefined;
+            const retryError = transportError ?? hostMetadataError ?? disposalError;
+            if (retryError) throw retryError;
+            if (disposal && transports.length === 0 && hostMetadata.length === 0) {
+              return { shareId, stream: disposal.share.sidecar.session.getStream() };
+            }
+            return { shareId, stopped: true, retried: true };
+          });
+          if (retried) {
+            sendJson(res, 200, retried);
             return;
           }
-          if (current?.shareId !== targetShareId) {
-            const matchingPending = Array.from(this.pendingTransportClosures).filter(
-              (entry) => entry.shareId === targetShareId,
-            );
-            const matchingPendingHostMeta = Array.from(this.pendingHostMetadataCleanups).filter(
-              (entry) => entry.shareId === targetShareId,
-            );
-            const matchingDisposal = this.pendingDisposals.get(targetShareId);
-            if (matchingPending.length > 0 || matchingPendingHostMeta.length > 0 || matchingDisposal) {
-              await this.runExclusive(async () => {
-                const retryTransportErr = await this.flushPendingTransportClosures(matchingPending);
-                const retryHostMetaErr = await this.flushPendingHostMetadataCleanups(
-                  matchingPendingHostMeta,
-                );
-                const retryDisposalErr = matchingDisposal
-                  ? await this.flushPendingDisposals()
-                  : undefined;
-                const retryErr = retryTransportErr ?? retryHostMetaErr ?? retryDisposalErr;
-                if (retryErr) {
-                  throw retryErr;
-                }
-              });
-              sendJson(res, 200, {
-                shareId: targetShareId,
-                stopped: true,
-                retried: true,
-              });
-              return;
-            }
-          }
         }
+        await this.runExclusive(() => this.stopInactiveShare());
+        const current = this.active;
+        const shareStateMatch = method === "GET" ? pathname.match(/^\/api\/host\/shares\/([^/]+)\/state$/) : null;
+        if (shareStateMatch) {
+          const shareId = safeDecodeParam(shareStateMatch[1]!);
+          if (!current || shareId !== current.shareId) {
+            sendJson(res, 409, { error: "share_mismatch" });
+            return;
+          }
+          const session = current.sidecar.session;
+          const baseStatus = session.getHostPreviewStatus();
+          const status = buildLauncherHostStatus(current);
+          const redactionCount = session
+            .getHostPreviewEvents()
+            .reduce((sum, event) => sum + (event.redactions?.count ?? 0), 0);
+          const shareUrl = current.sidecar.shareUrl;
+          const isOnline = Boolean(current.sidecar.hasPublicBaseUrl && shareUrl);
+          sendJson(res, 200, {
+            shareId,
+            status,
+            paused: current.paused,
+            pauseReason: current.pauseReason,
+            pendingKnocks: session.listPendingKnocks(),
+            guests: session.listAllGuests(),
+            redactionCount,
+            events: session.getHostPreviewEvents({ limit: 100 }),
+            diffs: session.getHostPreviewDiffSummary(),
+            shareUrl,
+            discordShareText: isOnline && shareUrl
+              ? formatDiscordShareMessage({
+                  shareUrl,
+                  contextUrl: deriveDefaultContextUrl(shareUrl),
+                  goal: baseStatus.currentGoal,
+                  admissionMode: baseStatus.admissionMode,
+                  state: baseStatus.state,
+                })
+              : null,
+          });
+          return;
+        }
+
         const handled = await handleHostControlRoute(req, res, {
           activeShareId: current?.shareId,
           session: current?.sidecar.session,
@@ -4586,6 +6061,7 @@ export class PeekfeedLauncherServer {
             new Set([
               ...Array.from(this.pendingTransportClosures, (entry) => entry.shareId),
               ...Array.from(this.pendingHostMetadataCleanups, (entry) => entry.shareId),
+              ...this.pendingDisposals.keys(),
             ]),
           );
           if (!this.active) {
@@ -4693,7 +6169,7 @@ export class PeekfeedLauncherServer {
       const consentDeleteMatch = pathname.match(/^\/api\/launcher\/consents\/([^/]+)$/);
       if (method === "DELETE" && consentDeleteMatch) {
         await readJsonBody(req);
-        const consentId = decodeURIComponent(consentDeleteMatch[1]!);
+        const consentId = safeDecodeParam(consentDeleteMatch[1]!);
         const result = await this.handleRevokeConsent(consentId);
         sendJson(res, 200, result);
         return;
@@ -4779,7 +6255,7 @@ export class PeekfeedLauncherServer {
 
       const bindGetMatch = pathname.match(/^\/api\/launcher\/bind\/([^/]+)$/);
       if (method === "GET" && bindGetMatch) {
-        const nonce = decodeURIComponent(bindGetMatch[1]!);
+        const nonce = safeDecodeParam(bindGetMatch[1]!);
         const now = this.now();
         const record = this.activeBinds.get(nonce);
         if (!record) {

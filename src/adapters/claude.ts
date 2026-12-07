@@ -1,3 +1,4 @@
+import { resolveParseLineTimestampConfig, type ParseLineOptions } from "./timestamp.ts";
 import { lstatSync, readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
@@ -27,14 +28,11 @@ import {
   readPinnedFile,
   SourceLostError,
   streamPinnedJsonlPrefixForHandoff,
+  type FileStatLike,
   type ObservedByteFingerprint,
   type PinnedFsOps,
+  type StreamJsonlOptions,
 } from "./jsonl-tailer.ts";
-import {
-  parseRecordTimestamp,
-  stampParsedTimestamp,
-  type ParseLineOptions,
-} from "./timestamp.ts";
 
 export interface ClaudeAdapterOptions {
   /**
@@ -45,6 +43,12 @@ export interface ClaudeAdapterOptions {
   projectsDir?: string;
   /** Poll interval for JSONL tailer fallback (ms). */
   pollIntervalMs?: number;
+  /** Optional custom fd chunk reader for `readHistory()` (defaults to `fs.readSync`). */
+  historyReadChunk?: StreamJsonlOptions["readChunk"];
+  /** Optional custom `lstatSync` hook for `readHistory()` (defaults to `fs.lstatSync(path, { bigint: true })`). */
+  historyLstatSync?: (path: string) => FileStatLike;
+  /** Optional custom `fstatSync` hook for `readHistory()` (defaults to `fs.fstatSync(fd, { bigint: true })`). */
+  historyFstatSync?: (fd: number) => FileStatLike;
   maxHistoryBytes?: number;
   maxHistoryLines?: number;
   maxHistoryEvents?: number;
@@ -66,8 +70,8 @@ interface ClaudeContentBlock {
 }
 
 interface ClaudeRawLine {
-  type?: string;
   role?: string;
+  type?: string;
   uuid?: string;
   parentUuid?: string | null;
   sessionId?: string;
@@ -78,7 +82,6 @@ interface ClaudeRawLine {
   isSidechain?: boolean;
   agentId?: string;
   summary?: string;
-  content?: string | ClaudeContentBlock[];
   message?: {
     role?: string;
     content?: string | ClaudeContentBlock[];
@@ -187,7 +190,163 @@ interface PendingSubagentCall {
   parentEventId: string;
   childId: string;
   title: string;
-  extraPaths?: string[];
+  cwd?: string;
+  extraPaths?: unknown[];
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function asNonEmptyPathString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function anchorPathToCwd(filePath: string | undefined, cwd: string | undefined): string | undefined {
+  if (filePath === undefined) {
+    return undefined;
+  }
+  if (isAbsolute(filePath) || !cwd) {
+    return filePath;
+  }
+  // Preserve intermediate symlinks and dot segments (`..`, `.`) so containment/drift checks canonicalize the real target.
+  return `${cwd}${cwd.endsWith(sep) || cwd.endsWith("/") ? "" : sep}${filePath}`;
+}
+
+function mergeStartContext(
+  base: EventContext,
+  startCwd: string | undefined,
+  anchoredPaths?: readonly unknown[],
+): EventContext {
+  let repoPath = base.repoPath;
+  const extraPaths: unknown[] = base.extraPaths ? [...base.extraPaths] : [];
+  const seenExtra = new Set<unknown>(extraPaths);
+  let changed = false;
+
+  if (startCwd !== undefined) {
+    if (repoPath === undefined) {
+      repoPath = startCwd;
+      changed = true;
+    } else {
+      const isInvalidStartCwd = typeof startCwd !== "string" || startCwd.length === 0;
+      if ((isInvalidStartCwd || repoPath !== startCwd) && !seenExtra.has(startCwd)) {
+        seenExtra.add(startCwd);
+        extraPaths.push(startCwd);
+        changed = true;
+      }
+    }
+  }
+
+  if (anchoredPaths) {
+    for (const path of anchoredPaths) {
+      if (path === undefined) {
+        continue;
+      }
+      // Preserve explicitly supplied malformed/empty path values (e.g. "", null, 0, false, objects)
+      // so downstream containment, scope, and blocklist checks fail closed. Only deduplicate
+      // against `repoPath` when `path` is absolute — a relative path matching a relative
+      // `repoPath` (e.g. `cwd: "pkg"`, `file_path: "pkg"`) denotes `pkg/pkg`, not `pkg`.
+      const isInvalid = typeof path !== "string" || path.length === 0;
+      const duplicatesRepoPath = !isInvalid && isAbsolute(path) && path === repoPath;
+      if (!duplicatesRepoPath && !seenExtra.has(path)) {
+        seenExtra.add(path);
+        extraPaths.push(path);
+        changed = true;
+      }
+    }
+  }
+
+  if (!changed) {
+    return base;
+  }
+  return {
+    ...base,
+    repoPath,
+    ...(extraPaths.length > 0 ? { extraPaths: extraPaths as string[] } : {}),
+  };
+}
+
+function mergeCompletionContext(
+  base: EventContext,
+  startCwd: string | undefined,
+  filePath: string | undefined,
+  anchoredPaths?: readonly unknown[],
+): { context: EventContext; filePath: string | undefined } {
+  const isRelativeStartCwd =
+    typeof startCwd === "string" && startCwd.length > 0 && !isAbsolute(startCwd);
+
+  // When the tool_use ran under a relative cwd (e.g. "pkg"), its relative paths were left
+  // un-prefixed so the start event's `repoPath: "pkg"` only anchors them once. If the later
+  // tool_result carries a DIFFERENT cwd (e.g. "other", "/ws/other", or malformed ""), keeping
+  // the completion's `repoPath` would resolve those start-relative paths under the wrong dir.
+  // Instead, anchor them once against `startCwd` (yielding workspace-relative "pkg/...") and
+  // clear `repoPath` so drift-guard resolves `startCwd`, the completion cwd, and every anchored
+  // path directly against the workspace root without double-prefixing.
+  if (isRelativeStartCwd && base.repoPath !== undefined && base.repoPath !== startCwd) {
+    const anchoredFilePath = filePath !== undefined ? anchorPathToCwd(filePath, startCwd) : undefined;
+    const extraPaths: unknown[] = base.extraPaths ? [...base.extraPaths] : [];
+    const seenExtra = new Set<unknown>(extraPaths);
+    const addExtra = (val: unknown) => {
+      if (val === undefined) return;
+      if (!seenExtra.has(val)) {
+        seenExtra.add(val);
+        extraPaths.push(val);
+      }
+    };
+    addExtra(base.repoPath);
+    addExtra(startCwd);
+    if (anchoredPaths) {
+      for (const path of anchoredPaths) {
+        addExtra(path);
+      }
+    }
+    const { repoPath: _omitRepoPath, ...restBase } = base;
+    return {
+      context: {
+        ...restBase,
+        ...(extraPaths.length > 0 ? { extraPaths: extraPaths as string[] } : {}),
+      },
+      filePath: anchoredFilePath,
+    };
+  }
+
+  // Similarly, if tool_use omitted cwd entirely and carried relative paths, a later tool_result
+  // cwd must not shift those workspace-relative paths into a subdirectory.
+  if (startCwd === undefined && base.repoPath !== undefined) {
+    const hasRelativePath =
+      (typeof filePath === "string" && filePath.length > 0 && !isAbsolute(filePath)) ||
+      (anchoredPaths?.some((p) => typeof p === "string" && p.length > 0 && !isAbsolute(p)) ?? false);
+    if (hasRelativePath) {
+      const extraPaths: unknown[] = base.extraPaths ? [...base.extraPaths] : [];
+      const seenExtra = new Set<unknown>(extraPaths);
+      const addExtra = (val: unknown) => {
+        if (val === undefined) return;
+        if (!seenExtra.has(val)) {
+          seenExtra.add(val);
+          extraPaths.push(val);
+        }
+      };
+      addExtra(base.repoPath);
+      if (anchoredPaths) {
+        for (const path of anchoredPaths) {
+          addExtra(path);
+        }
+      }
+      const { repoPath: _omitRepoPath, ...restBase } = base;
+      return {
+        context: {
+          ...restBase,
+          ...(extraPaths.length > 0 ? { extraPaths: extraPaths as string[] } : {}),
+        },
+        filePath,
+      };
+    }
+  }
+
+  return {
+    context: mergeStartContext(base, startCwd, anchoredPaths),
+    filePath,
+  };
 }
 
 const FILE_MODIFY_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "edit", "write"]);
@@ -296,7 +455,7 @@ export function stripSystemRemindersAcrossBlocks(texts: readonly string[]): stri
 
 /** First non-empty value among `keys` after `<system-reminder>` stripping. */
 function pickScrubbedString(obj: Record<string, unknown> | undefined, keys: string[]): string | undefined {
-  if (!obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     return undefined;
   }
   for (const key of keys) {
@@ -309,6 +468,32 @@ function pickScrubbedString(obj: Record<string, unknown> | undefined, keys: stri
     }
   }
   return undefined;
+}
+
+/** Maximum valid ECMAScript Date time value in milliseconds (±8.64e15). */
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+
+function parseTimestamp(
+  value: unknown,
+  hasTimestamp: boolean,
+  fallback: number,
+  preserveOmittedTimestamp = false,
+): { ts: number; timestampOmitted?: true } {
+  if (!hasTimestamp || value === undefined) {
+    return preserveOmittedTimestamp ? { ts: Number.NaN, timestampOmitted: true } : { ts: fallback };
+  }
+  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_VALID_DATE_MS) {
+    return { ts: value };
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_VALID_DATE_MS) {
+      return { ts: parsed };
+    }
+  }
+  // Explicitly supplied malformed/unparseable/out-of-range timestamp: fail closed as NaN
+  // instead of substituting parse/arrival time (which would bypass from_now cutoffs).
+  return { ts: Number.NaN };
 }
 
 function extractTextFromContent(
@@ -347,8 +532,11 @@ function extractToolResultText(
   );
 }
 
-function pickString(obj: Record<string, unknown> | undefined, keys: string[]): string | undefined {
-  if (!obj) {
+const CLAUDE_DIR_KEYS = ["cwd", "workdir", "working_directory"] as const;
+const CLAUDE_FILE_KEYS = ["file_path", "path", "notebook_path"] as const;
+
+function pickString(obj: Record<string, unknown> | undefined, keys: readonly string[]): string | undefined {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     return undefined;
   }
   for (const key of keys) {
@@ -360,8 +548,136 @@ function pickString(obj: Record<string, unknown> | undefined, keys: string[]): s
   return undefined;
 }
 
+function collectPathValues(
+  obj: Record<string, unknown> | undefined,
+  keys: readonly string[],
+): { valid: string[]; invalid: unknown[] } {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { valid: [], invalid: [] };
+  }
+  const valid: string[] = [];
+  const seenValid = new Set<string>();
+  const invalid: unknown[] = [];
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+      continue;
+    }
+    const val = obj[key];
+    if (val === undefined) {
+      continue;
+    }
+    // Preserve whitespace-only POSIX filenames and directories verbatim (e.g. " " or "  ").
+    // Explicitly supplied empty or non-string path values are retained in `invalid` so
+    // callers fail closed instead of treating the tool call as pathless.
+    if (typeof val === "string" && val.length > 0) {
+      if (!seenValid.has(val)) {
+        seenValid.add(val);
+        valid.push(val);
+      }
+    } else {
+      invalid.push(val);
+    }
+  }
+  return { valid, invalid };
+}
+
+function extractAnchoredInputPaths(
+  input: unknown,
+  recordCwd: string | undefined,
+): {
+  primaryFilePath?: string;
+  anchoredFiles: string[];
+  extraPaths: unknown[];
+  hasInvalidPath: boolean;
+} {
+  if (input !== undefined && (input === null || typeof input !== "object" || Array.isArray(input))) {
+    // A non-object tool input (e.g. null, array, primitive) cannot have verified path arguments.
+    const invalidSentinel: unknown = typeof input === "string" && input.length > 0 ? "" : input;
+    return {
+      primaryFilePath: undefined,
+      anchoredFiles: [],
+      extraPaths: [invalidSentinel],
+      hasInvalidPath: true,
+    };
+  }
+
+  const inputObj = input as Record<string, unknown> | undefined;
+  const dirValues = collectPathValues(inputObj, CLAUDE_DIR_KEYS);
+  const fileValues = collectPathValues(inputObj, CLAUDE_FILE_KEYS);
+
+  // Only anchor input paths against `recordCwd` when `recordCwd` is absolute. When `recordCwd`
+  // is relative (e.g. "pkg"), the emitted event already carries `context.repoPath = "pkg"`, so
+  // prefixing relative input paths here would cause `verifyEventWorkspaceContainment` to apply
+  // `pkg` a second time (`workspace/pkg/pkg/...`).
+  const absoluteRecordCwd = recordCwd !== undefined && isAbsolute(recordCwd) ? recordCwd : undefined;
+
+  const anchoredDirs: string[] = [];
+  const seenAnchoredDirs = new Set<string>();
+  const wsAnchoredDirs: string[] = [];
+  const seenWsAnchoredDirs = new Set<string>();
+  for (const rawDir of dirValues.valid) {
+    const anchoredDir = anchorPathToCwd(rawDir, absoluteRecordCwd);
+    if (anchoredDir !== undefined && !seenAnchoredDirs.has(anchoredDir)) {
+      seenAnchoredDirs.add(anchoredDir);
+      anchoredDirs.push(anchoredDir);
+    }
+    const wsDir = anchorPathToCwd(rawDir, recordCwd);
+    if (wsDir !== undefined && !seenWsAnchoredDirs.has(wsDir)) {
+      seenWsAnchoredDirs.add(wsDir);
+      wsAnchoredDirs.push(wsDir);
+    }
+  }
+
+  const primaryBaseDir = anchoredDirs[0] ?? absoluteRecordCwd;
+  const primaryWsBaseDir = wsAnchoredDirs[0] ?? recordCwd;
+  const anchoredFiles: string[] = [];
+  const seenAnchoredFiles = new Set<string>();
+  const allWsAnchoredFiles: string[] = [];
+  const seenAllWsAnchoredFiles = new Set<string>();
+  let primaryFilePath: string | undefined;
+
+  for (const rawFile of fileValues.valid) {
+    const primaryAnchored = anchorPathToCwd(rawFile, primaryBaseDir) ?? rawFile;
+    if (primaryFilePath === undefined) {
+      primaryFilePath = primaryAnchored;
+    }
+    if (!seenAnchoredFiles.has(primaryAnchored)) {
+      seenAnchoredFiles.add(primaryAnchored);
+      anchoredFiles.push(primaryAnchored);
+    }
+    const primaryWsAnchored = anchorPathToCwd(rawFile, primaryWsBaseDir) ?? rawFile;
+    if (!seenAllWsAnchoredFiles.has(primaryWsAnchored)) {
+      seenAllWsAnchoredFiles.add(primaryWsAnchored);
+      allWsAnchoredFiles.push(primaryWsAnchored);
+    }
+    if (!isAbsolute(rawFile)) {
+      for (const baseDir of wsAnchoredDirs) {
+        const altAnchored = anchorPathToCwd(rawFile, baseDir);
+        if (altAnchored !== undefined && !seenAllWsAnchoredFiles.has(altAnchored)) {
+          seenAllWsAnchoredFiles.add(altAnchored);
+          allWsAnchoredFiles.push(altAnchored);
+        }
+      }
+    }
+  }
+
+  const invalidValues = [...dirValues.invalid, ...fileValues.invalid];
+  const hasInvalidPath = invalidValues.length > 0;
+
+  const extraPaths: unknown[] = [];
+  const seenExtra = new Set<unknown>();
+  for (const p of [...wsAnchoredDirs, ...allWsAnchoredFiles, ...invalidValues]) {
+    if (!seenExtra.has(p)) {
+      seenExtra.add(p);
+      extraPaths.push(p);
+    }
+  }
+
+  return { primaryFilePath, anchoredFiles, extraPaths, hasInvalidPath };
+}
+
 function buildToolSummary(toolName: string, input: Record<string, unknown> | undefined): string {
-  const filePath = pickString(input, ["file_path", "path", "notebook_path"]);
+  const filePath = collectPathValues(input, CLAUDE_FILE_KEYS).valid[0];
   const command = pickString(input, ["command", "cmd"]);
   const pattern = pickString(input, ["pattern", "query"]);
   const description = pickScrubbedString(input, ["description"]);
@@ -382,12 +698,64 @@ function buildToolSummary(toolName: string, input: Record<string, unknown> | und
   return `${toolName} call`;
 }
 
+export const DEFAULT_MAX_PENDING_CLAUDE_ENTRIES = 4_096;
+
+export interface ClaudeSessionParserOptions {
+  /** Maximum number of unmatched pending tool_use entries retained (default 4096). */
+  maxPendingTools?: number;
+  /** Maximum number of unmatched pending Task/Agent subagent entries retained (default 4096). */
+  maxPendingSubagents?: number;
+}
+
+export interface ClaudeSessionParserStats {
+  pendingToolsSize: number;
+  pendingSubagentsSize: number;
+}
+
+function normalizePendingCap(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(0, Math.floor(value));
+}
+
+function setBoundedMapEntry<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  maxSize: number,
+  onEvict?: (evictedKey: string) => void,
+): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  if (maxSize <= 0) {
+    onEvict?.(key);
+    return;
+  }
+  while (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+    onEvict?.(oldest);
+  }
+  map.set(key, value);
+}
+
 /**
  * Stateful parser for Claude Code JSONL session records.
  * Converts Claude Code messages, tool calls, file edits, and Task/Agent subagents
  * into harness-independent `RawAgentEvent` objects.
+ *
+ * Pending tool and subagent maps are strictly bounded (LRU eviction) so long-lived sessions
+ * with unmatched pre-cutoff or abandoned tool starts cannot exhaust memory; completions for
+ * evicted entries fail closed by emitting no event (never exposing rawFileContent or bypassing
+ * containment).
  */
 export class ClaudeSessionParser {
+  private readonly maxPendingTools: number;
+  private readonly maxPendingSubagents: number;
+  private readonly maxAmbiguousToolUseIds: number;
   private readonly pendingSubagents = new Map<string, PendingSubagentCall>();
   private readonly pendingTools = new Map<
     string,
@@ -396,19 +764,38 @@ export class ClaudeSessionParser {
       filePath?: string;
       command?: string;
       summary: string;
-      extraPaths?: string[];
+      cwd?: string;
+      extraPaths?: unknown[];
+      hasInvalidPath?: boolean;
     }
   >();
+  private readonly pendingFileModifyIds = new Set<string>();
+  private readonly ambiguousToolUseIds = new Set<string>();
   private lineSeq = 0;
 
+  constructor(options: ClaudeSessionParserOptions = {}) {
+    this.maxPendingTools = normalizePendingCap(
+      options.maxPendingTools,
+      DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
+    );
+    this.maxPendingSubagents = normalizePendingCap(
+      options.maxPendingSubagents,
+      DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
+    );
+    this.maxAmbiguousToolUseIds = Math.max(
+      DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
+      this.maxPendingTools + this.maxPendingSubagents,
+    );
+  }
+
   clone(): ClaudeSessionParser {
-    const copy = new ClaudeSessionParser();
+    const copy = new ClaudeSessionParser({
+      maxPendingTools: this.maxPendingTools,
+      maxPendingSubagents: this.maxPendingSubagents,
+    });
     copy.lineSeq = this.lineSeq;
     for (const [key, value] of this.pendingSubagents) {
-      copy.pendingSubagents.set(key, {
-        ...value,
-        ...(value.extraPaths ? { extraPaths: [...value.extraPaths] } : {}),
-      });
+      copy.pendingSubagents.set(key, { ...value });
     }
     for (const [key, value] of this.pendingTools) {
       copy.pendingTools.set(key, {
@@ -416,10 +803,61 @@ export class ClaudeSessionParser {
         ...(value.extraPaths ? { extraPaths: [...value.extraPaths] } : {}),
       });
     }
+    for (const id of this.pendingFileModifyIds) {
+      copy.pendingFileModifyIds.add(id);
+    }
+    for (const id of this.ambiguousToolUseIds) {
+      copy.ambiguousToolUseIds.add(id);
+    }
     return copy;
   }
 
-  parseLine(rawLine: string, fallbackOrOptions?: number | ParseLineOptions): RawAgentEvent[] {
+  private markAmbiguousToolUseId(id: string): void {
+    this.pendingTools.delete(id);
+    this.pendingSubagents.delete(id);
+    this.pendingFileModifyIds.delete(id);
+    if (this.ambiguousToolUseIds.has(id)) {
+      this.ambiguousToolUseIds.delete(id);
+    }
+    while (this.ambiguousToolUseIds.size >= this.maxAmbiguousToolUseIds) {
+      const oldest = this.ambiguousToolUseIds.values().next().value;
+      if (oldest === undefined) break;
+      this.ambiguousToolUseIds.delete(oldest);
+    }
+    if (this.maxAmbiguousToolUseIds > 0) {
+      this.ambiguousToolUseIds.add(id);
+    }
+  }
+
+  private recordPendingFileModifyId(id: string): void {
+    if (this.pendingFileModifyIds.has(id)) {
+      this.pendingFileModifyIds.delete(id);
+    }
+    if (this.maxPendingTools <= 0) {
+      this.markAmbiguousToolUseId(id);
+      return;
+    }
+    while (this.pendingFileModifyIds.size >= this.maxPendingTools) {
+      const oldest = this.pendingFileModifyIds.values().next().value;
+      if (oldest === undefined) break;
+      this.pendingFileModifyIds.delete(oldest);
+      this.markAmbiguousToolUseId(oldest);
+    }
+    this.pendingFileModifyIds.add(id);
+  }
+
+  getStats(): ClaudeSessionParserStats {
+    return {
+      pendingToolsSize: this.pendingTools.size,
+      pendingSubagentsSize: this.pendingSubagents.size,
+    };
+  }
+
+  parseLine(
+    rawLine: string,
+    fallbackOrOptions?: number | ParseLineOptions,
+    options: { preserveOmittedTimestamp?: boolean } = {},
+  ): RawAgentEvent[] {
     let parsed: ClaudeRawLine;
     try {
       parsed = JSON.parse(rawLine) as ClaudeRawLine;
@@ -430,31 +868,42 @@ export class ClaudeSessionParser {
       return [];
     }
 
-    const parsedTs = parseRecordTimestamp(parsed.timestamp, fallbackOrOptions);
-    return stampParsedTimestamp(this.parseRecord(parsed, parsedTs.ts), parsedTs);
-  }
-
-  private parseRecord(parsed: ClaudeRawLine, ts: number): RawAgentEvent[] {
     this.lineSeq += 1;
-    const baseId = parsed.uuid ?? `claude-${this.lineSeq}`;
-    const { repoPath, extraPaths } = extractClaudeWorkspacePaths(
-      parsed as Record<string, unknown>,
+    const baseId = asNonEmptyString(parsed.uuid) ?? `claude-${this.lineSeq}`;
+    const { fallbackTs, policy } = resolveParseLineTimestampConfig(fallbackOrOptions);
+    const hasTimestamp = Object.prototype.hasOwnProperty.call(parsed, "timestamp");
+    const { ts, timestampOmitted } = parseTimestamp(
+      parsed.timestamp,
+      hasTimestamp,
+      fallbackTs,
+      options.preserveOmittedTimestamp === true || policy === "history",
     );
-    const makeContext = (additionalExtraPaths?: readonly string[]): EventContext => {
-      const mergedExtra: string[] = extraPaths ? [...extraPaths] : [];
-      if (additionalExtraPaths) {
-        for (const p of additionalExtraPaths) {
-          if (p !== repoPath && !mergedExtra.includes(p)) {
-            mergedExtra.push(p);
-          }
+    const finish = (list: RawAgentEvent[]): RawAgentEvent[] => {
+      if (timestampOmitted) {
+        for (const ev of list) {
+          ev.tsOmitted = true;
         }
       }
-      return {
-        repoPath,
-        branch: parsed.gitBranch,
-        ...(mergedExtra.length > 0 ? { extraPaths: mergedExtra } : {}),
-      };
+      return list;
     };
+    const rawCwd = Object.prototype.hasOwnProperty.call(parsed, "cwd") ? parsed.cwd : undefined;
+    const rawProjectPath = Object.prototype.hasOwnProperty.call(parsed, "projectPath")
+      ? (parsed as Record<string, unknown>).projectPath
+      : undefined;
+    const recordCwd = asNonEmptyPathString(rawCwd) ?? asNonEmptyPathString(rawProjectPath);
+    const baseRepoPath = (rawCwd !== undefined ? rawCwd : rawProjectPath) as string | undefined;
+    const baseExtraPaths: unknown[] =
+      rawCwd !== undefined && rawProjectPath !== undefined && rawProjectPath !== rawCwd
+        ? [rawProjectPath]
+        : [];
+    const context: EventContext = {
+      // Preserve any explicitly supplied `cwd`/`projectPath` (including malformed non-strings or `""`)
+      // so downstream workspace drift containment fails closed instead of treating it as absent.
+      repoPath: baseRepoPath,
+      branch: parsed.gitBranch,
+      ...(baseExtraPaths.length > 0 ? { extraPaths: baseExtraPaths as string[] } : {}),
+    };
+    const makeContext = (): EventContext => context;
 
     const events: RawAgentEvent[] = [];
 
@@ -492,7 +941,7 @@ export class ClaudeSessionParser {
           context: makeContext(),
         });
       }
-      return events;
+      return finish(events);
     }
 
     if (parsed.type === "summary") {
@@ -506,33 +955,31 @@ export class ClaudeSessionParser {
           context: makeContext(),
         });
       }
-      return events;
+      return finish(events);
     }
 
     // Sidechain records belong to a subagent track — collapse into subagent summary events
     if (parsed.isSidechain) {
       const childId = parsed.agentId ?? parsed.parentUuid ?? `sidechain-${this.lineSeq}`;
       const text = extractTextFromContent(parsed.message?.content);
-      const touchedFiles: string[] = [];
-      const sidechainExtraPaths: string[] = [];
+      const sidechainCwd = recordCwd;
+      const touchedFilesSet = new Set<string>();
+      const sidechainExtraPathsSet = new Set<unknown>();
       if (Array.isArray(parsed.message?.content)) {
         for (const block of parsed.message.content) {
           if (block?.type === "tool_use") {
-            for (const rawPath of collectToolInputPaths(block.input)) {
-              const resolved = resolveClaudeToolFilePath(rawPath, repoPath);
-              if (resolved.filePath && !touchedFiles.includes(resolved.filePath)) {
-                touchedFiles.push(resolved.filePath);
-              }
-              if (
-                resolved.composedRelativePath &&
-                !sidechainExtraPaths.includes(resolved.composedRelativePath)
-              ) {
-                sidechainExtraPaths.push(resolved.composedRelativePath);
-              }
+            const { anchoredFiles, extraPaths } = extractAnchoredInputPaths(block.input, sidechainCwd);
+            for (const f of anchoredFiles) {
+              touchedFilesSet.add(f);
+            }
+            for (const p of extraPaths) {
+              sidechainExtraPathsSet.add(p);
             }
           }
         }
       }
+      const touchedFiles = Array.from(touchedFilesSet);
+      const sidechainExtraPaths = Array.from(sidechainExtraPathsSet);
       events.push({
         id: `${baseId}:sidechain`,
         ts,
@@ -543,9 +990,24 @@ export class ClaudeSessionParser {
         status: "running",
         touchedFiles,
         rawTranscript: text || undefined,
-        context: makeContext(sidechainExtraPaths),
+        context: mergeStartContext(context, baseRepoPath, sidechainExtraPaths),
       });
-      return events;
+      return finish(events);
+    }
+
+    if (parsed.type === "system") {
+      const text = extractTextFromContent(parsed.message?.content);
+      if (text) {
+        events.push({
+          id: `${baseId}:sys`,
+          ts,
+          kind: "message",
+          role: "system",
+          text,
+          context: makeContext(),
+        });
+      }
+      return finish(events);
     }
 
     const content = parsed.message?.content;
@@ -563,7 +1025,7 @@ export class ClaudeSessionParser {
             context: makeContext(),
           });
         }
-        return events;
+        return finish(events);
       }
 
       if (Array.isArray(content)) {
@@ -587,13 +1049,42 @@ export class ClaudeSessionParser {
                 context: makeContext(),
               });
             }
-          } else if (block.type === "tool_result" && block.tool_use_id) {
+          } else if (block.type === "tool_result") {
+            const toolUseId = asNonEmptyString(block.tool_use_id);
+            if (!toolUseId) {
+              continue;
+            }
+            if (this.ambiguousToolUseIds.has(toolUseId)) {
+              this.pendingSubagents.delete(toolUseId);
+              this.pendingTools.delete(toolUseId);
+              this.pendingFileModifyIds.delete(toolUseId);
+              continue;
+            }
+            const sub = this.pendingSubagents.get(toolUseId);
+            const pendingTool = this.pendingTools.get(toolUseId);
+            const isPendingFileModify = this.pendingFileModifyIds.has(toolUseId);
+            // Defense in depth: if an ID is simultaneously pending across conflicting kinds,
+            // taint it and suppress its tool_result so raw tool output can never leak as a
+            // guest-visible subagent summary.
+            if ((sub && (pendingTool || isPendingFileModify)) || (pendingTool && isPendingFileModify)) {
+              this.markAmbiguousToolUseId(toolUseId);
+              continue;
+            }
+            if (isPendingFileModify) {
+              this.pendingFileModifyIds.delete(toolUseId);
+              continue;
+            }
             const resultText = extractToolResultText(block.content);
-            const sub = this.pendingSubagents.get(block.tool_use_id);
             if (sub) {
               const status: SubagentStatus = block.is_error ? "failed" : "done";
               const shortSummary =
                 resultText.length > 240 ? `${resultText.slice(0, 237)}...` : resultText;
+              const { context: subDoneContext } = mergeCompletionContext(
+                context,
+                sub.cwd,
+                undefined,
+                sub.extraPaths,
+              );
               events.push({
                 id: `${baseId}:subdone:${blockIdx}`,
                 ts,
@@ -604,33 +1095,41 @@ export class ClaudeSessionParser {
                 status,
                 summary: shortSummary || (block.is_error ? "Subagent failed" : "Subagent completed"),
                 rawTranscript: resultText || undefined,
-                context: makeContext(sub.extraPaths),
+                context: subDoneContext,
               });
-              this.pendingSubagents.delete(block.tool_use_id);
+              this.pendingSubagents.delete(toolUseId);
               continue;
             }
 
-            const pendingTool = this.pendingTools.get(block.tool_use_id);
             if (pendingTool) {
               const isReadTool = pendingTool.toolName === "Read" || pendingTool.toolName === "read";
+              const { context: toolResultContext, filePath: resolvedFilePath } = mergeCompletionContext(
+                context,
+                pendingTool.cwd,
+                pendingTool.filePath,
+                pendingTool.extraPaths,
+              );
               events.push({
                 id: `${baseId}:res:${blockIdx}`,
                 ts,
                 kind: "tool_call",
                 toolName: pendingTool.toolName,
                 summary: `${pendingTool.summary} (${block.is_error ? "error" : "completed"})`,
-                filePath: pendingTool.filePath,
+                filePath: resolvedFilePath,
                 command: pendingTool.command,
                 rawStdout: isReadTool ? undefined : resultText || undefined,
-                rawFileContent: isReadTool ? resultText || undefined : undefined,
-                context: makeContext(pendingTool.extraPaths),
+                rawFileContent:
+                  isReadTool && !pendingTool.hasInvalidPath && resolvedFilePath !== undefined
+                    ? resultText || undefined
+                    : undefined,
+                context: toolResultContext,
               });
-              this.pendingTools.delete(block.tool_use_id);
+              this.pendingTools.delete(toolUseId);
             }
           }
         }
       }
-      return events;
+      return finish(events);
     }
 
     if (parsed.type === "assistant") {
@@ -646,7 +1145,7 @@ export class ClaudeSessionParser {
             context: makeContext(),
           });
         }
-        return events;
+        return finish(events);
       }
 
       if (Array.isArray(content)) {
@@ -670,10 +1169,18 @@ export class ClaudeSessionParser {
                 context: makeContext(),
               });
             }
-          } else if (block.type === "tool_use" && block.name) {
+          } else if (block.type === "tool_use" && typeof block.name === "string" && block.name) {
             const toolName = block.name;
             const input = block.input;
-            const toolUseId = block.id ?? `${baseId}:tool:${blockIdx}`;
+            const validToolUseId = asNonEmptyString(block.id);
+            const childId = validToolUseId ?? `${baseId}:tool:${blockIdx}`;
+
+            const startCwd = recordCwd;
+            const {
+              primaryFilePath,
+              extraPaths: inputExtraPaths,
+              hasInvalidPath,
+            } = extractAnchoredInputPaths(input, startCwd);
 
             if (SUBAGENT_TOOLS.has(toolName)) {
               // Strip reminders BEFORE truncating so a cut can never leave a half-open reminder.
@@ -681,47 +1188,68 @@ export class ClaudeSessionParser {
                 pickScrubbedString(input, ["description", "role", "subagent_type", "prompt"]) ??
                 "Subagent task";
               const shortTitle = title.length > 80 ? `${title.slice(0, 77)}...` : title;
-              const subExtraPaths = collectToolInputPaths(input).map((p) =>
-                anchorRelativePath(p, repoPath),
-              );
-              this.pendingSubagents.set(toolUseId, {
-                parentEventId: baseId,
-                childId: toolUseId,
-                title: shortTitle,
-                ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
-              });
+              const subExtraPaths = inputExtraPaths;
+              if (validToolUseId !== undefined) {
+                if (
+                  this.ambiguousToolUseIds.has(validToolUseId) ||
+                  this.pendingTools.has(validToolUseId) ||
+                  this.pendingFileModifyIds.has(validToolUseId)
+                ) {
+                  // Cross-kind collision with an outstanding tool call (or already-ambiguous ID):
+                  // fail closed so a subsequent tool_result can never leak raw tool output as a
+                  // guest-visible subagent summary.
+                  this.markAmbiguousToolUseId(validToolUseId);
+                } else {
+                  setBoundedMapEntry(
+                    this.pendingSubagents,
+                    validToolUseId,
+                    {
+                      parentEventId: baseId,
+                      childId: validToolUseId,
+                      title: shortTitle,
+                      cwd: baseRepoPath,
+                      ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
+                    },
+                    this.maxPendingSubagents,
+                    (evictedId) => {
+                      // Evicting (or zero-cap dropping) a subagent taints the ID across both maps
+                      // so a late tool_result or colliding opposite-kind call fails closed.
+                      this.markAmbiguousToolUseId(evictedId);
+                    },
+                  );
+                }
+              }
               events.push({
                 id: `${baseId}:substart:${blockIdx}`,
                 ts,
                 kind: "subagent_event",
                 parentEventId: baseId,
-                childId: toolUseId,
+                childId,
                 title: shortTitle,
                 status: "running",
                 rawToolLog: pickScrubbedString(input, ["prompt"]),
-                context: makeContext(subExtraPaths),
+                context: mergeStartContext(context, baseRepoPath, subExtraPaths),
               });
               continue;
             }
 
-            const rawFilePath = pickString(input, ["file_path", "path", "notebook_path"]);
-            const resolvedPrimary = resolveClaudeToolFilePath(rawFilePath, repoPath);
-            const filePath = resolvedPrimary.filePath;
-            const toolExtraPaths: string[] = [];
-            if (resolvedPrimary.composedRelativePath) {
-              toolExtraPaths.push(resolvedPrimary.composedRelativePath);
-            }
-            for (const rawPath of collectToolInputPaths(input)) {
-              if (rawPath === rawFilePath) continue;
-              const anchored = anchorRelativePath(rawPath, repoPath);
-              if (anchored !== filePath && !toolExtraPaths.includes(anchored)) {
-                toolExtraPaths.push(anchored);
-              }
-            }
+            const filePath = primaryFilePath;
             const command = pickString(input, ["command", "cmd"]);
             const summary = buildToolSummary(toolName, input);
+            const toolExtraPaths = inputExtraPaths;
 
             if (FILE_MODIFY_TOOLS.has(toolName) && filePath) {
+              if (validToolUseId !== undefined) {
+                if (
+                  this.ambiguousToolUseIds.has(validToolUseId) ||
+                  this.pendingSubagents.has(validToolUseId) ||
+                  this.pendingTools.has(validToolUseId)
+                ) {
+                  this.markAmbiguousToolUseId(validToolUseId);
+                } else {
+                  this.recordPendingFileModifyId(validToolUseId);
+                }
+              }
               const newContent = pickString(input, ["content", "new_string"]);
               const changeType =
                 toolName === "Write" || toolName === "write" ? "create" : "modify";
@@ -732,17 +1260,42 @@ export class ClaudeSessionParser {
                 filePath,
                 changeType,
                 diffSummary: summary,
-                rawFileContent: newContent,
-                context: makeContext(toolExtraPaths),
+                rawFileContent: hasInvalidPath ? undefined : newContent,
+                context: mergeStartContext(context, baseRepoPath, toolExtraPaths),
               });
             } else {
-              this.pendingTools.set(toolUseId, {
-                toolName,
-                filePath,
-                command,
-                summary,
-                ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
-              });
+              if (validToolUseId !== undefined) {
+                if (
+                  this.ambiguousToolUseIds.has(validToolUseId) ||
+                  this.pendingSubagents.has(validToolUseId) ||
+                  this.pendingFileModifyIds.has(validToolUseId)
+                ) {
+                  // Cross-kind collision with an outstanding subagent (or file-modify tool /
+                  // already-ambiguous ID): fail closed so the tool_result can never misroute
+                  // into a subagent summary or leak raw file content.
+                  this.markAmbiguousToolUseId(validToolUseId);
+                } else {
+                  setBoundedMapEntry(
+                    this.pendingTools,
+                    validToolUseId,
+                    {
+                      toolName,
+                      filePath,
+                      command,
+                      summary,
+                      cwd: baseRepoPath,
+                      ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
+                      ...(hasInvalidPath ? { hasInvalidPath: true } : {}),
+                    },
+                    this.maxPendingTools,
+                    (evictedId) => {
+                      // Symmetric fail-closed guard: evicting (or zero-cap dropping) a pending tool
+                      // taints the ID across both maps so its result cannot misroute into a subagent.
+                      this.markAmbiguousToolUseId(evictedId);
+                    },
+                  );
+                }
+              }
               events.push({
                 id: `${baseId}:tool:${blockIdx}`,
                 ts,
@@ -751,7 +1304,7 @@ export class ClaudeSessionParser {
                 summary,
                 filePath,
                 command,
-                context: makeContext(toolExtraPaths),
+                context: mergeStartContext(context, baseRepoPath, toolExtraPaths),
               });
             }
           }
@@ -759,7 +1312,7 @@ export class ClaudeSessionParser {
       }
     }
 
-    return events;
+    return finish(events);
   }
 }
 
@@ -809,6 +1362,9 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   readonly kind = "claude" as const;
   private readonly projectsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
+  private readonly historyLstatFn?: (path: string) => FileStatLike;
+  private readonly historyFstatFn?: (fd: number) => FileStatLike;
   private readonly maxHistoryBytes: number;
   private readonly maxHistoryLines: number;
   private readonly maxHistoryEvents: number;
@@ -829,6 +1385,9 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   constructor(options: ClaudeAdapterOptions = {}) {
     this.projectsDir = options.projectsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.historyReadChunk = options.historyReadChunk;
+    this.historyLstatFn = options.historyLstatSync;
+    this.historyFstatFn = options.historyFstatSync;
     this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
     this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
     this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
@@ -897,7 +1456,6 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
         : undefined;
     const parser = new ClaudeSessionParser();
     const events: RawAgentEvent[] = [];
-
     const consumeLine = (trimmed: string) => {
       if (canonicalWorkspaceRoot !== undefined) {
         const rawPaths = extractClaudeRawLineWorkspacePaths(trimmed);
@@ -921,7 +1479,9 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
           `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
         );
       }
-      events.push(...recordEvents);
+      for (const ev of recordEvents) {
+        events.push(ev);
+      }
     };
 
     if (this.fsOps) {
@@ -1008,16 +1568,21 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       return events;
     }
 
-    const { handoffOffset, prefixSha256, fullFileSha256, fileSize, dev, ino } = streamPinnedJsonlPrefixForHandoff(
-      session.sourceLocation,
-      {
-        pinnedDev: session.pinnedDev,
-        pinnedIno: session.pinnedIno,
-        maxFileBytes: this.maxHistoryBytes,
-        maxLines: this.maxHistoryLines,
-      },
-      consumeLine,
-    );
+    const { handoffOffset, prefixSha256, fullFileSha256, fileSize, minObservedSize, dev, ino } =
+      streamPinnedJsonlPrefixForHandoff(
+        session.sourceLocation,
+        {
+          pinnedDev: session.pinnedDev,
+          pinnedIno: session.pinnedIno,
+          maxFileBytes: this.maxHistoryBytes,
+          maxLines: this.maxHistoryLines,
+          readChunk: this.historyReadChunk,
+          lstatSync: this.historyLstatFn,
+          fstatSync: this.historyFstatFn,
+        },
+        consumeLine,
+      );
+    const observedByteLength = Math.max(fileSize, minObservedSize);
     const observedFingerprint =
       fileSize > 0
         ? { offset: 0, length: fileSize, sha256: fullFileSha256 }
@@ -1026,13 +1591,13 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       path: session.sourceLocation,
       dev,
       ino,
-      observedByteLength: fileSize,
+      observedByteLength,
       observedFingerprint,
     });
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
-      observedByteLength: fileSize,
+      observedByteLength,
       prefixSha256,
       observedFingerprint,
       dev,
@@ -1290,6 +1855,12 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       });
     };
 
+    // Consume BEFORE delivering synchronous startup events so re-entrant watch() inside onEvent
+    // cannot replay the handoff; saveRetryCheckpoint restores the exact remaining checkpoint on throw.
+    if (pendingHandoff !== undefined && this.historyHandoffs.get(session) === pendingHandoff) {
+      this.historyHandoffs.delete(session);
+    }
+
     for (let i = 0; i < initialEvents.length; i += 1) {
       if (stopped) {
         try {
@@ -1322,11 +1893,6 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     }
 
     starting = false;
-    // Only consume the one-shot offset/parser handoff AFTER the pinned tailer has opened,
-    // validated the file identity, and delivered all buffered startup events.
-    if (pendingHandoff !== undefined && this.historyHandoffs.get(session) === pendingHandoff) {
-      this.historyHandoffs.delete(session);
-    }
     if (needsHistoryPinUpdate) {
       this.historyPins.set(session, {
         ...matchingHistoryPin,

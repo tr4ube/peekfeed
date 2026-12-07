@@ -10,7 +10,7 @@ import {
 } from "../src/security/env-masker.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 import { scrubSecretsAndPii } from "../src/security/scrubber.ts";
-import type { RawAgentEvent } from "../src/core/model.ts";
+import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent } from "../src/core/model.ts";
 
 describe("Stage 1: Path & Source Blocklist", () => {
   const blocklist = new PathSourceBlocklist({
@@ -459,10 +459,10 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     });
   });
 
-  test("sanitizes safe subagent touched file paths and drops subagent events touching internal artifacts", () => {
+  test("sanitizes clean subagent touched file paths and drops subagent events touching internal artifacts", () => {
     const pipeline = new RedactionPipeline({ workspaceRoot: "/home/alice/repo" });
-    const safeResult = pipeline.project({
-      id: "subagent",
+    const cleanResult = pipeline.project({
+      id: "subagent-clean",
       ts: 1,
       kind: "subagent_event",
       parentEventId: "tool",
@@ -476,7 +476,7 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
       ],
     }, 1);
 
-    expect(safeResult).toMatchObject({
+    expect(cleanResult).toMatchObject({
       status: "emitted",
       event: {
         kind: "subagent_summary",
@@ -486,19 +486,20 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     });
 
     const blockedResult = pipeline.project({
-      id: "subagent-internal-artifact",
+      id: "subagent-blocked",
       ts: 2,
       kind: "subagent_event",
       parentEventId: "tool",
-      childId: "child",
-      title: "Checked handoff notes",
+      childId: "child-2",
+      title: "Checked handoff artifact",
       status: "done",
       touchedFiles: [
         "/home/alice/repo/src/a.ts",
         "/home/alice/repo/handoffs/note.md",
       ],
-      summary: "Synthetic handoff summary that must not leak",
-    }, 2);
+      rawToolLog: "synthetic internal handoff content",
+    }, 2, { ...DEFAULT_DISCLOSURE_CONFIG, includeSubagentLogs: true });
+
     expect(blockedResult).toEqual({
       status: "dropped",
       reason: "blocked_path",

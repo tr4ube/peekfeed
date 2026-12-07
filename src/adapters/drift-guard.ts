@@ -1,3 +1,4 @@
+import type { PathSourceBlocklist } from "../security/blocklist.ts";
 import {
   closeSync,
   constants,
@@ -76,7 +77,7 @@ function resolveDriftFsOps(
 
 export type DriftCheckResult =
   | { allowed: true }
-  | { allowed: false; reason: "workspace_drift"; offendingPath: string };
+  | { allowed: false; reason: "workspace_drift" | "blocked_path"; offendingPath: string };
 
 export class WorkspaceDriftError extends Error {
   readonly code = "workspace_drift" as const;
@@ -98,6 +99,7 @@ export interface PosixWorkspaceIdentity {
 }
 
 export interface DriftGuardOptions extends ScopeRuntimeOptions {
+  blocklist?: PathSourceBlocklist;
   /**
    * Optional lexical workspace alias prefixes (e.g. `/tmp/project` when the canonical workspace
    * root is `/private/tmp/project`). On POSIX, an alias prefix is accepted ONLY after verifying
@@ -2052,6 +2054,19 @@ export function verifyPathsWorkspaceContainment(
   return { allowed: true };
 }
 
+function verifyWorkspacePathTargets(
+  paths: unknown,
+  resolvePath: (path: unknown) => string | null,
+): DriftCheckResult {
+  if (paths !== undefined) {
+    if (!Array.isArray(paths)) return driftResult(paths);
+    for (const path of paths) {
+      if (resolvePath(path) === null) return driftResult(path);
+    }
+  }
+  return { allowed: true };
+}
+
 export function verifyContextWorkspaceContainment(
   context: EventContext | undefined,
   canonicalWorkspaceRoot: string,
@@ -2071,6 +2086,8 @@ export function verifyContextWorkspaceContainment(
   const hasAnyPath =
     context.repoPath !== undefined ||
     context.sourcePath !== undefined ||
+    context.workspacePathTargets !== undefined ||
+    context.fileTargetBase != null ||
     (context.extraPaths !== undefined && context.extraPaths.length > 0);
   if (!hasAnyPath) {
     return { allowed: true };
@@ -2196,7 +2213,19 @@ export function verifyContextWorkspaceContainment(
       }
     }
   }
-  return { allowed: true };
+  const resolveWorkspacePath = (path: unknown) => resolveContainedPath(
+    path,
+    effectiveCanonicalWorkspaceRoot,
+    effectiveCanonicalWorkspaceRoot,
+    options,
+    verifiedPosixWorkspace,
+    verifiedWin32Workspace,
+  );
+  if (context.fileTargetBase != null && context.fileTargetBase !== context.repoPath &&
+      resolveWorkspacePath(context.fileTargetBase) === null) {
+    return driftResult(context.fileTargetBase);
+  }
+  return verifyWorkspacePathTargets(context.workspacePathTargets, resolveWorkspacePath);
 }
 
 export function verifyEventWorkspaceContainment(
@@ -2204,7 +2233,46 @@ export function verifyEventWorkspaceContainment(
   canonicalWorkspaceRoot: string,
   options?: DriftGuardOptions,
 ): DriftCheckResult {
-  return verifyEventWorkspaceContainmentInternal(event, canonicalWorkspaceRoot, options);
+  const check = verifyEventWorkspaceContainmentInternal(event, canonicalWorkspaceRoot, options);
+  if (!check.allowed || !options?.blocklist) return check;
+  const base = event.context?.repoPath
+    ? ((options.platform === "win32" ? win32 : posix).isAbsolute(event.context.repoPath)
+      ? event.context.repoPath
+      : joinPreservingSegments(canonicalWorkspaceRoot, event.context.repoPath, options.platform ?? process.platform))
+    : canonicalWorkspaceRoot;
+  const fileTargetBase = event.context?.fileTargetBase;
+  const fileBase = fileTargetBase === undefined ? base : fileTargetBase ?? canonicalWorkspaceRoot;
+  const paths: Array<[string | undefined, string, string?]> = [
+    [event.context?.repoPath, canonicalWorkspaceRoot],
+    [fileTargetBase === event.context?.repoPath ? undefined : fileTargetBase ?? undefined,
+      canonicalWorkspaceRoot, canonicalWorkspaceRoot],
+    [event.context?.sourcePath, base],
+    ...(event.context?.extraPaths ?? []).map((p): [string, string] => [p, base]),
+    ...(event.context?.workspacePathTargets ?? []).map(
+      (path): [string, string, string] => [path, canonicalWorkspaceRoot, canonicalWorkspaceRoot],
+    ),
+  ];
+  const targetWorkspace = fileTargetBase === undefined ? undefined : canonicalWorkspaceRoot;
+  if (event.kind === "file_change" || event.kind === "tool_call") {
+    paths.push([event.filePath, fileBase, targetWorkspace]);
+  }
+  if (event.kind === "subagent_event") {
+    for (const path of event.touchedFiles ?? []) paths.push([path, fileBase, targetWorkspace]);
+  }
+  if (event.kind === "message") {
+    for (const attachment of event.attachments ?? []) {
+      for (const field of ["sourcePath", "filePath", "path"] as const) {
+        const value = (attachment as unknown as Record<string, unknown>)[field];
+        if (typeof value === "string") paths.push([value, base]);
+      }
+    }
+  }
+  for (const [path, anchor, workspace] of paths) {
+    if (path !== undefined && options.blocklist.isBlockedPath(path, anchor, workspace)) {
+      return { allowed: false, reason: "blocked_path", offendingPath: path };
+    }
+  }
+  return check;
 }
 
 function verifyEventWorkspaceContainmentInternal(
@@ -2351,21 +2419,36 @@ function verifyEventWorkspaceContainmentInternal(
     }
   }
 
-  const paths: unknown[] = [];
+  const resolveWorkspacePath = (path: unknown) => resolveContainedPath(
+    path,
+    effectiveCanonicalWorkspaceRoot,
+    effectiveCanonicalWorkspaceRoot,
+    options,
+    verifiedPosixWorkspace,
+    verifiedWin32Workspace,
+  );
+  const workspaceTargetCheck = verifyWorkspacePathTargets(eventContext?.workspacePathTargets, resolveWorkspacePath);
+  if (!workspaceTargetCheck.allowed) return workspaceTargetCheck;
+
+  const fileTargetBase = eventContext?.fileTargetBase;
+  const fileBase = fileTargetBase === undefined || fileTargetBase === eventContext?.repoPath
+    ? relativeBase
+    : fileTargetBase === null ? effectiveCanonicalWorkspaceRoot : resolveWorkspacePath(fileTargetBase);
+  if (fileBase === null) return driftResult(fileTargetBase);
+
+  const paths: Array<[unknown, string]> = [];
   if (eventContext && eventContext.sourcePath !== undefined) {
-    paths.push(eventContext.sourcePath);
+    paths.push([eventContext.sourcePath, relativeBase]);
   }
-  if (event.kind === "file_change") {
-    paths.push(event.filePath);
-  } else if (event.kind === "tool_call" && event.filePath !== undefined) {
-    paths.push(event.filePath);
+  if (event.kind === "file_change" || (event.kind === "tool_call" && event.filePath !== undefined)) {
+    paths.push([event.filePath, fileBase]);
   }
   if (event.kind === "subagent_event" && event.touchedFiles !== undefined) {
     if (!Array.isArray(event.touchedFiles)) {
       return driftResult(event.touchedFiles);
     }
-    for (let i = 0; i < event.touchedFiles.length; i += 1) {
-      paths.push(event.touchedFiles[i]);
+    for (const path of event.touchedFiles) {
+      paths.push([path, fileBase]);
     }
   }
   if (event.kind === "message" && event.attachments !== undefined) {
@@ -2374,17 +2457,17 @@ function verifyEventWorkspaceContainmentInternal(
       if (att === null || typeof att !== "object" || Array.isArray(att)) {
         return driftResult(att);
       }
-      const sourcePath = (att as { sourcePath?: unknown }).sourcePath;
-      if (sourcePath !== undefined) {
-        paths.push(sourcePath);
+      for (const field of ["sourcePath", "filePath", "path"] as const) {
+        const path = (att as Record<string, unknown>)[field];
+        if (path !== undefined) paths.push([path, relativeBase]);
       }
     }
   }
-  for (const path of paths) {
+  for (const [path, base] of paths) {
     if (
       resolveContainedPath(
         path,
-        relativeBase,
+        base,
         effectiveCanonicalWorkspaceRoot,
         options,
         verifiedPosixWorkspace,

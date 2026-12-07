@@ -369,6 +369,8 @@ function isValidEventContext(value: unknown): boolean {
     isOptionalString(value.threadId) &&
     isOptionalString(value.sourcePath) &&
     isOptionalStringArray(value.extraPaths) &&
+    isOptionalStringArray(value.workspacePathTargets) &&
+    (value.fileTargetBase === null || isOptionalString(value.fileTargetBase)) &&
     isOptionalStringArray(value.extraCommands) &&
     (value.observedPathsOverflowed === undefined || value.observedPathsOverflowed === true)
   );

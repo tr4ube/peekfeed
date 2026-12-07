@@ -1324,7 +1324,9 @@ export function isPathWithin(
       if (!anchor || anchor.root !== "") {
         return false;
       }
-      const floor = computeContainmentFloor(anchor, [effectiveBase]);
+      const floor = isResolvedWithin(anchor, effectiveBase)
+        ? effectiveBase.segments.length
+        : anchor.segments.length;
       target = resolveRelativeAgainstAnchor(effectiveTargetPath, anchor, floor);
     }
   } else if (effectiveWorkspaceRoot !== undefined) {
@@ -1408,40 +1410,77 @@ export function isPathWithin(
   return true;
 }
 
+type ExplicitTargetsResult = { valid: true; targets: string[] } | { valid: false };
+
 /**
  * Paths the event explicitly publishes content for (tool target, changed file, files a
- * subagent touched). When any are present, EVERY one must be inside the scope.
- * Returns `null` when any defined target field has a malformed runtime type (fail closed).
+ * subagent touched). When any are present, EVERY one must be inside the scope; malformed
+ * path fields fail closed instead of falling back to session context paths.
  */
-function collectExplicitTargets(event: RawAgentEvent): string[] | null {
+function collectExplicitTargets(event: RawAgentEvent): ExplicitTargetsResult {
   if (event.kind === "tool_call") {
-    if (event.filePath === undefined) {
-      return [];
+    const rawFilePath: unknown = event.filePath;
+    if (rawFilePath === undefined) {
+      return { valid: true, targets: [] };
     }
-    return typeof event.filePath === "string" ? [event.filePath] : null;
+    if (typeof rawFilePath !== "string" || rawFilePath.length === 0) {
+      return { valid: false };
+    }
+    return { valid: true, targets: [rawFilePath] };
   }
   if (event.kind === "file_change") {
-    return typeof event.filePath === "string" ? [event.filePath] : null;
+    const rawFilePath: unknown = event.filePath;
+    if (typeof rawFilePath !== "string" || rawFilePath.length === 0) {
+      return { valid: false };
+    }
+    return { valid: true, targets: [rawFilePath] };
   }
   if (event.kind === "subagent_event") {
-    const touched = event.touchedFiles as unknown;
-    if (touched === undefined) {
-      return [];
+    const rawTouchedFiles: unknown = event.touchedFiles;
+    if (rawTouchedFiles === undefined) {
+      return { valid: true, targets: [] };
     }
-    if (!Array.isArray(touched)) {
-      return null;
+    if (!Array.isArray(rawTouchedFiles)) {
+      return { valid: false };
     }
-    const paths: string[] = [];
-    for (let i = 0; i < touched.length; i += 1) {
-      const entry = touched[i];
-      if (typeof entry !== "string") {
-        return null;
+    const targets: string[] = [];
+    for (let i = 0; i < rawTouchedFiles.length; i += 1) {
+      const entry: unknown = rawTouchedFiles[i];
+      if (typeof entry !== "string" || entry.length === 0) {
+        return { valid: false };
       }
-      paths.push(entry);
+      targets.push(entry);
     }
-    return paths;
+    return { valid: true, targets };
   }
-  return [];
+  if (event.kind === "message") {
+    const rawAttachments: unknown = event.attachments;
+    if (rawAttachments === undefined) {
+      return { valid: true, targets: [] };
+    }
+    if (!Array.isArray(rawAttachments)) {
+      return { valid: false };
+    }
+    const targets: string[] = [];
+    for (let i = 0; i < rawAttachments.length; i += 1) {
+      const entry: unknown = rawAttachments[i];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return { valid: false };
+      }
+      const rec = entry as Record<string, unknown>;
+      for (const field of ["sourcePath", "filePath", "path"] as const) {
+        if (Object.prototype.hasOwnProperty.call(rec, field) && rec[field] !== undefined) {
+          const val = rec[field];
+          if (typeof val !== "string" || val.length === 0) {
+            return { valid: false };
+          }
+          targets.push(val);
+        }
+      }
+    }
+    return { valid: true, targets };
+  }
+  return { valid: true, targets: [] };
 }
 
 interface ContextPathEntry {
@@ -1482,39 +1521,73 @@ function collectContextPaths(event: RawAgentEvent): ContextPathEntry[] | null {
   return entries;
 }
 
+const MAX_VALID_SCOPE_DATE_MS = 8_640_000_000_000_000;
+
+function isValidEventTimestamp(ts: unknown): ts is number {
+  return typeof ts === "number" && Number.isFinite(ts) && Math.abs(ts) <= MAX_VALID_SCOPE_DATE_MS;
+}
+
+function isValidCutoffBound(ts: unknown): ts is number {
+  return typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= MAX_VALID_SCOPE_DATE_MS;
+}
+
+function isValidLastNCount(count: unknown): count is number {
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+}
+
+function hasUnusableCutoffTimestamp(event: RawAgentEvent): boolean {
+  return event.tsOmitted === true || !isValidEventTimestamp(event.ts);
+}
+
 export function evaluateScope(
   event: RawAgentEvent,
   scope: StreamScope,
   options?: EvaluateScopeOptions,
 ): ScopeEvaluation {
-  if (scope.cutoff.mode === "from_now") {
+  const cutoff = scope?.cutoff;
+  if (!cutoff || typeof cutoff !== "object") {
+    return { allowed: false, reason: "before_cutoff" };
+  }
+
+  if (cutoff.mode === "from_now") {
     if (
-      !isValidDateTimestamp(event.ts) ||
-      !isValidDateTimestamp(scope.cutoff.sinceTs) ||
-      event.ts < scope.cutoff.sinceTs
+      !isValidCutoffBound(cutoff.sinceTs) ||
+      hasUnusableCutoffTimestamp(event) ||
+      event.ts < cutoff.sinceTs
     ) {
       return { allowed: false, reason: "before_cutoff" };
     }
-  }
-
-  if (scope.cutoff.mode === "time_window") {
+  } else if (cutoff.mode === "time_window") {
     if (
-      !isValidDateTimestamp(event.ts) ||
-      !isValidDateTimestamp(scope.cutoff.sinceTs) ||
-      event.ts < scope.cutoff.sinceTs
+      !isValidCutoffBound(cutoff.sinceTs) ||
+      hasUnusableCutoffTimestamp(event) ||
+      event.ts < cutoff.sinceTs
     ) {
       return { allowed: false, reason: "before_cutoff" };
     }
-    if (
-      scope.cutoff.untilTs !== undefined &&
-      (!isValidDateTimestamp(scope.cutoff.untilTs) || event.ts > scope.cutoff.untilTs)
-    ) {
-      return { allowed: false, reason: "after_cutoff" };
+    if (cutoff.untilTs !== undefined) {
+      if (!isValidCutoffBound(cutoff.untilTs) || event.ts > cutoff.untilTs) {
+        return { allowed: false, reason: "after_cutoff" };
+      }
     }
+  } else if (cutoff.mode === "last_n") {
+    if (!isValidLastNCount(cutoff.count)) {
+      return { allowed: false, reason: "before_cutoff" };
+    }
+  } else if (cutoff.mode === "since_event") {
+    if (typeof cutoff.eventId !== "string" || cutoff.eventId.length === 0) {
+      return { allowed: false, reason: "before_cutoff" };
+    }
+  } else if (cutoff.mode !== "all") {
+    return { allowed: false, reason: "before_cutoff" };
   }
 
-  // An incomplete observed-path list can never be verified, so it fails closed under ANY scope.
-  if (isRecord(event.context) && event.context.observedPathsOverflowed) {
+  // Malformed context or an incomplete observed-path list can never be verified, so fail closed.
+  const rawContext: unknown = event.context;
+  if (rawContext !== undefined && (rawContext === null || typeof rawContext !== "object" || Array.isArray(rawContext))) {
+    return { allowed: false, reason: "repo_mismatch" };
+  }
+  if (event.context?.observedPathsOverflowed) {
     return { allowed: false, reason: "repo_mismatch" };
   }
 
@@ -1550,8 +1623,8 @@ export function evaluateScope(
     // out-of-scope file, so ALL targets must be contained (relative ones are resolved against
     // the event's own repo root, failing closed without one). Session context paths are only
     // a fallback for events that name no file.
-    const explicitTargets = collectExplicitTargets(event);
-    if (explicitTargets === null) {
+    const explicitResult = collectExplicitTargets(event);
+    if (!explicitResult.valid) {
       return { allowed: false, reason: "repo_mismatch" };
     }
 
@@ -1570,30 +1643,36 @@ export function evaluateScope(
         }
       }
     }
-    if (event.kind === "message" && event.attachments !== undefined) {
-      for (let i = 0; i < event.attachments.length; i += 1) {
-        const att = event.attachments[i] as unknown;
-        if (!isRecord(att)) {
-          return { allowed: false, reason: "repo_mismatch" };
-        }
-        const sourcePath = att.sourcePath;
-        if (
-          sourcePath !== undefined &&
-          (typeof sourcePath !== "string" ||
-            !isPathWithin(sourcePath, repoFilter, eventRoot, workspaceRoot, options))
-        ) {
+    const within = (path: string, relativeTo?: string) =>
+      isPathWithin(path, repoFilter, relativeTo, workspaceRoot, options);
+    const targets = explicitResult.targets;
+    const workspaceTargets = event.context?.workspacePathTargets;
+    if (workspaceTargets !== undefined) {
+      if (!Array.isArray(workspaceTargets)) return { allowed: false, reason: "repo_mismatch" };
+      for (const path of workspaceTargets) {
+        if (typeof path !== "string" || !within(path)) {
           return { allowed: false, reason: "repo_mismatch" };
         }
       }
     }
-    const matched =
-      explicitTargets.length > 0
-        ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot, workspaceRoot, options))
-        : contextPaths.length > 0 &&
-          contextPaths.every(({ path, relativeTo }) =>
-            isPathWithin(path, repoFilter, relativeTo, workspaceRoot, options),
-          );
-    if (!matched) {
+    const fileTargetBase = event.context?.fileTargetBase;
+    if (fileTargetBase != null && (typeof fileTargetBase !== "string" || fileTargetBase.length === 0)) {
+      return { allowed: false, reason: "repo_mismatch" };
+    }
+    const targetBase = event.kind === "message" || fileTargetBase === undefined
+      ? eventRoot
+      : fileTargetBase ?? undefined;
+    if (!targets.every((path) => within(path, targetBase))) {
+      return { allowed: false, reason: "repo_mismatch" };
+    }
+    const requiresSessionContext = event.kind === "message" || targets.length === 0;
+    if (
+      (eventRoot !== undefined && !within(eventRoot)) ||
+      (requiresSessionContext && (
+        contextPaths.length === 0 ||
+        !contextPaths.every(({ path, relativeTo }) => within(path, relativeTo))
+      ))
+    ) {
       return { allowed: false, reason: "repo_mismatch" };
     }
   }
@@ -1669,10 +1748,17 @@ export function sliceEventsForScope(
   scope: StreamScope,
   options?: EvaluateScopeOptions,
 ): RawAgentEvent[] {
-  const cutoff = scope.cutoff;
+  const cutoff = scope?.cutoff;
+  if (!cutoff || typeof cutoff !== "object") {
+    return [];
+  }
+
   let candidates: RawAgentEvent[];
 
   if (cutoff.mode === "since_event") {
+    if (typeof cutoff.eventId !== "string" || cutoff.eventId.length === 0) {
+      return [];
+    }
     const startIdx = events.findIndex((e) => e.id === cutoff.eventId);
     candidates = startIdx === -1 ? [] : events.slice(startIdx);
   } else {
@@ -1684,11 +1770,10 @@ export function sliceEventsForScope(
   );
 
   if (cutoff.mode === "last_n") {
-    if (!Number.isFinite(cutoff.count) || cutoff.count <= 0) {
+    if (!isValidLastNCount(cutoff.count) || cutoff.count === 0) {
       return [];
     }
-    const count = Math.floor(cutoff.count);
-    return count <= 0 ? [] : filtered.slice(-count);
+    return filtered.slice(-cutoff.count);
   }
 
   return filtered;

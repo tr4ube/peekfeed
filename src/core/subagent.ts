@@ -1,5 +1,13 @@
 import type { ProjectedStreamEvent, SubagentStatus, SubagentTrack } from "./model.ts";
 
+const VALID_SUBAGENT_STATUSES = new Set<SubagentStatus>(["running", "done", "failed"]);
+
+function safeSubagentStatus(value: unknown): SubagentStatus {
+  return typeof value === "string" && VALID_SUBAGENT_STATUSES.has(value as SubagentStatus)
+    ? (value as SubagentStatus)
+    : "running";
+}
+
 export const MAX_SUBAGENT_TREE_DEPTH = 64;
 export const MAX_TREE_DEPTH = MAX_SUBAGENT_TREE_DEPTH;
 
@@ -52,7 +60,7 @@ export class SubagentTracker {
             ? (rawIdentifiers?.parentChildId ?? payload.parentChildId)
             : undefined,
         title: payload.title,
-        status: payload.status,
+        status: safeSubagentStatus(payload.status),
         touchedFiles: new Set(payload.touchedFiles),
         finalSummary: payload.summary,
         startedAt: ts,
@@ -64,7 +72,7 @@ export class SubagentTracker {
     }
 
     existing.title = payload.title || existing.title;
-    existing.status = payload.status;
+    existing.status = safeSubagentStatus(payload.status);
     if (Number.isFinite(ts)) {
       existing.updatedAt = Number.isFinite(existing.updatedAt) ? Math.max(existing.updatedAt, ts) : ts;
     }
@@ -170,7 +178,7 @@ export class SubagentTracker {
           rawParentEventId: node.rawParentEventId,
           rawParentChildId: node.rawParentChildId,
           title: nextTitle,
-          status: node.status,
+          status: safeSubagentStatus(node.status),
           touchedFiles: nextFiles,
           finalSummary: nextFinalSummary,
           startedAt: node.startedAt,
@@ -183,7 +191,7 @@ export class SubagentTracker {
         }
         if (node.updatedAt >= existing.updatedAt) {
           existing.title = nextTitle || existing.title;
-          existing.status = node.status;
+          existing.status = safeSubagentStatus(node.status);
           existing.updatedAt = node.updatedAt;
           existing.rawChildId = node.rawChildId;
           existing.parentChildId = nextParentChildId;

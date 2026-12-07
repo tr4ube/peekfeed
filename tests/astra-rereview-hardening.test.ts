@@ -45,6 +45,7 @@ import {
 } from "../src/adapters/jsonl-tailer.ts";
 import { attachTranscriptShareSource, runShare } from "../src/cli.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
 import { PeekfeedLauncherServer, readBoundedFromOpenFd } from "../src/server/launcher.ts";
 import { renderLauncherPickerHtml } from "../src/web/picker-ui.ts";
 
@@ -1178,9 +1179,16 @@ describe("Astra PR #32 follow-up hardening regressions (round 3)", () => {
         "utf8",
       );
       await waitFor(() => JSON.stringify(cmdEvents).includes("AFTER_SPLIT_CMD_OK"));
-      const serialized = JSON.stringify(cmdEvents);
+      const publicCmdEvents = cmdEvents.map((ev) => ({ ...ev, context: undefined }));
+      const serialized = JSON.stringify(publicCmdEvents);
       expect(serialized).toContain("AFTER_SPLIT_CMD_OK");
       expect(serialized).not.toContain("SPLIT_PRE_SHARE_CMD_SECRET");
+      const cmdPipeline = new RedactionPipeline({ workspaceRoot: wsA });
+      const projectedCmdEvents = cmdEvents
+        .map((ev, idx) => cmdPipeline.project(ev, idx + 1))
+        .filter((res) => res.status === "emitted");
+      expect(JSON.stringify(projectedCmdEvents)).not.toContain("SPLIT_PRE_SHARE_CMD_SECRET");
+      expect(JSON.stringify(projectedCmdEvents)).not.toContain("extraCommands");
     } finally {
       stopCmd();
     }
@@ -2843,13 +2851,20 @@ describe("Astra PR #32 follow-up hardening regressions (round 6): healthy multi-
         floodEvents.some((ev) => ev.kind === "message" && ev.text === "FLOOD_FLUSH_MARKER"),
       );
       expect(floodErrors).toEqual([]);
-      const serialized = JSON.stringify(floodEvents);
+      const publicFloodEvents = floodEvents.map((ev) => ({ ...ev, context: undefined }));
+      const serialized = JSON.stringify(publicFloodEvents);
       expect(serialized).not.toContain("EVICTED_CALL_OUTPUT");
       expect(serialized).not.toContain("EVICTED_SUB_OUTPUT");
       expect(serialized).not.toContain("SECRET_RECENT_CMD");
       expect(serialized).not.toContain("SECRET_RECENT_SUBAGENT");
       expect(serialized).toContain("RETAINED_CALL_OUTPUT");
       expect(serialized).toContain("RETAINED_SUB_OUTPUT");
+      const floodPipeline = new RedactionPipeline({ workspaceRoot: ws });
+      const projectedFloodEvents = floodEvents
+        .map((ev, idx) => floodPipeline.project(ev, idx + 1))
+        .filter((res) => res.status === "emitted");
+      expect(JSON.stringify(projectedFloodEvents)).not.toContain("SECRET_RECENT_CMD");
+      expect(JSON.stringify(projectedFloodEvents)).not.toContain("extraCommands");
     } finally {
       await stopFlood();
     }

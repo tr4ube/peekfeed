@@ -7,6 +7,9 @@ import {
   type ProjectedAttachment,
   type ProjectedStreamEvent,
   type RawAgentEvent,
+  type RawFileChangeEvent,
+  type SpeakerKind,
+  type SubagentStatus,
   type RedactionCategory,
   type RedactionReport,
 } from "../core/model.ts";
@@ -28,6 +31,60 @@ function isChangeType(value: unknown): value is "create" | "modify" | "delete" |
 
 function isSubagentStatus(value: unknown): value is "running" | "done" | "failed" {
   return value === "running" || value === "done" || value === "failed";
+}
+
+export function normalizeFileChangeType(value: unknown): RawFileChangeEvent["changeType"] {
+  return isChangeType(value) ? value : "modify";
+}
+
+export function normalizeSpeakerKind(value: unknown, fallback: SpeakerKind): SpeakerKind {
+  return isSpeakerKind(value) ? value : fallback;
+}
+
+export function normalizeAttachmentKind(value: unknown): ProjectedAttachment["kind"] {
+  return value === "image" ? "image" : "file";
+}
+
+export function normalizeSubagentStatus(value: unknown): SubagentStatus {
+  return isSubagentStatus(value) ? value : "running";
+}
+
+const VALID_ACTIVITY_SUPPRESSED_FIELDS = new Set<"rawStdout" | "rawFileContent">([
+  "rawStdout",
+  "rawFileContent",
+]);
+const VALID_FILE_CHANGE_SUPPRESSED_FIELDS = new Set<"rawFileContent">([
+  "rawFileContent",
+]);
+const VALID_REDACTION_CATEGORIES = new Set<RedactionCategory>([
+  "env_literal",
+  "api_key",
+  "bearer_token",
+  "jwt",
+  "connection_string",
+  "private_key",
+  "secret_field",
+  "high_entropy",
+  "pii_email",
+  "pii_phone",
+  "local_path",
+  "blocked_path",
+]);
+
+function normalizeSuppressedFields<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<T>,
+): T[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const normalized: T[] = [];
+  for (const entry of value) {
+    if (typeof entry === "string" && allowed.has(entry as T) && !normalized.includes(entry as T)) {
+      normalized.push(entry as T);
+    }
+  }
+  return normalized;
 }
 
 export interface RedactionPipelineOptions {
@@ -604,6 +661,14 @@ export class RedactionPipeline {
     return truncateSubagentSummary(safeSummary);
   }
 
+  checkBlocklist(event: RawAgentEvent): ReturnType<PathSourceBlocklist["checkEvent"]> {
+    return this.blocklist.checkEvent(event);
+  }
+
+  isBlockedAttachmentPath(path: string): boolean {
+    return path.length === 0 || this.blocklist.isBlockedPath(path);
+  }
+
   project(
     rawEvent: RawAgentEvent,
     seq: number,
@@ -775,14 +840,14 @@ export class RedactionPipeline {
                 continue;
               }
               const rawName = att.name;
-              const rawSourcePath = att.sourcePath;
+              const paths = [att.sourcePath, att.filePath, att.path];
               if (
                 typeof rawName !== "string" ||
-                this.blocklist.isBlockedPath(rawName, rawSourcePath === undefined ? eventBasePath : undefined) ||
-                (rawSourcePath !== undefined &&
-                  (typeof rawSourcePath !== "string" ||
-                    rawSourcePath.length === 0 ||
-                    this.blocklist.isBlockedPath(rawSourcePath, eventBasePath)))
+                rawName.trim() === "" ||
+                this.blocklist.isBlockedPath(rawName, eventBasePath) ||
+                paths.some((path) => path !== undefined &&
+                  (typeof path !== "string" || path.length === 0 || path.includes("\0") ||
+                    this.blocklist.isBlockedPath(path, eventBasePath)))
               ) {
                 acc.add("blocked_path");
                 continue;
@@ -839,6 +904,7 @@ export class RedactionPipeline {
 
       case "subagent_event": {
         const safeTouchedFiles: string[] = [];
+        const fileBase = this.blocklist.resolveFileTargetBasePath(rawEvent);
         const rawTouchedFiles = rawEvent.touchedFiles as unknown;
         if (rawTouchedFiles !== undefined) {
           if (!Array.isArray(rawTouchedFiles)) {
@@ -849,7 +915,7 @@ export class RedactionPipeline {
             if (
               typeof filePath !== "string" ||
               filePath.length === 0 ||
-              this.blocklist.isBlockedPath(filePath, eventBasePath)
+              this.blocklist.isBlockedPath(filePath, fileBase)
             ) {
               // Drop the entire subagent event when any touched file is blocked or invalid so
               // content-bearing fields (`summary`, `title`, `transcript`, `toolLog`) whose
@@ -939,7 +1005,24 @@ export class RedactionPipeline {
     options?: RedactProjectedEventOptions,
   ): ProjectedStreamEvent {
     const acc = new RedactionAccumulator();
-    acc.merge(event.redactions.count, event.redactions.categories);
+    const rawRedactions: unknown = event.redactions;
+    if (isRecord(rawRedactions)) {
+      const priorCount =
+        typeof rawRedactions.count === "number" &&
+        Number.isFinite(rawRedactions.count) &&
+        rawRedactions.count > 0
+          ? rawRedactions.count
+          : 0;
+      const priorCategories: RedactionCategory[] = [];
+      if (Array.isArray(rawRedactions.categories)) {
+        for (const cat of rawRedactions.categories) {
+          if (typeof cat === "string" && VALID_REDACTION_CATEGORIES.has(cat as RedactionCategory)) {
+            priorCategories.push(cat as RedactionCategory);
+          }
+        }
+      }
+      acc.merge(priorCount, priorCategories);
+    }
     const redactId = (id: string, kind: ProjectedIdentifierKind): string => {
       const canonicalRaw = options?.resolveRawIdentifier?.(id, kind);
       if (canonicalRaw !== undefined && canonicalRaw !== id) {
@@ -948,19 +1031,21 @@ export class RedactionPipeline {
       return this.redactIdentifierInternal(id, disclosure, acc, false);
     };
     const safeEventId = redactId(event.id, "event");
-    const clean = (value: string | undefined): string | undefined =>
-      value === undefined ? undefined : this.redactText(value, disclosure, acc);
-    const cleanStr = (value: string): string => this.redactText(value, disclosure, acc);
-    const cleanPath = (value: string): string =>
-      this.redactText(value, disclosure, acc, { standalonePath: true });
+    const clean = (value: unknown): string | undefined =>
+      typeof value === "string" ? this.redactText(value, disclosure, acc) : undefined;
+    const cleanStr = (value: unknown, fallback = ""): string =>
+      typeof value === "string" ? this.redactText(value, disclosure, acc) : fallback;
+
+    const cleanPath = (value: string): string => this.redactText(value, disclosure, acc, { standalonePath: true });
 
     switch (event.kind) {
       case "goal_update":
         return {
-          ...event,
+          seq: event.seq,
           id: safeEventId,
+          ts: event.ts,
+          kind: "goal_update",
           payload: {
-            ...event.payload,
             goal: cleanStr(event.payload.goal),
           },
           redactions: acc.toReport(),
@@ -968,56 +1053,98 @@ export class RedactionPipeline {
 
       case "activity":
         return {
-          ...event,
+          seq: event.seq,
           id: safeEventId,
+          ts: event.ts,
+          kind: "activity",
           payload: {
-            ...event.payload,
             toolName: cleanStr(event.payload.toolName),
             summary: cleanStr(event.payload.summary),
-            filePath: event.payload.filePath === undefined ? undefined : cleanPath(event.payload.filePath),
+            filePath: typeof event.payload.filePath === "string" ? cleanPath(event.payload.filePath) : undefined,
             command: clean(event.payload.command),
             diffSummary: clean(event.payload.diffSummary),
             diffPatch: clean(event.payload.diffPatch),
             rawStdout: clean(event.payload.rawStdout),
             rawFileContent: clean(event.payload.rawFileContent),
+            suppressedFields: normalizeSuppressedFields(
+              event.payload.suppressedFields,
+              VALID_ACTIVITY_SUPPRESSED_FIELDS,
+            ),
           },
           redactions: acc.toReport(),
         };
 
       case "file_change":
         return {
-          ...event,
+          seq: event.seq,
           id: safeEventId,
+          ts: event.ts,
+          kind: "file_change",
           payload: {
-            ...event.payload,
             filePath: cleanPath(event.payload.filePath),
+            changeType: normalizeFileChangeType(event.payload.changeType),
             diffSummary: clean(event.payload.diffSummary),
             diffPatch: clean(event.payload.diffPatch),
             rawFileContent: clean(event.payload.rawFileContent),
+            suppressedFields: normalizeSuppressedFields(
+              event.payload.suppressedFields,
+              VALID_FILE_CHANGE_SUPPRESSED_FIELDS,
+            ),
           },
           redactions: acc.toReport(),
         };
 
       case "chat": {
-        const attachments = event.payload.attachments?.map((att) => ({
-          ...att,
-          name: cleanPath(att.name),
-          mimeType: this.sanitizeMimeType(att.mimeType, disclosure, acc),
-          summary: clean(att.summary),
-        }));
-        return {
-          ...event,
-          id: safeEventId,
-          payload: {
-            ...event.payload,
-            speaker: {
-              ...event.payload.speaker,
-              name: cleanStr(event.payload.speaker.name),
+        const safeRole = event.payload.role === "user" ? "user" : "assistant";
+        const defaultSpeakerName = safeRole === "user" ? "user" : "assistant";
+        const defaultSpeakerKind: SpeakerKind = safeRole === "user" ? "human" : "agent";
+        const rawSpeaker: unknown = event.payload.speaker;
+        const speaker: EventSpeaker = isRecord(rawSpeaker)
+          ? {
+              name: cleanStr(rawSpeaker.name, defaultSpeakerName),
+              kind: normalizeSpeakerKind(rawSpeaker.kind, defaultSpeakerKind),
               id:
-                event.payload.speaker.id === undefined
-                  ? undefined
-                  : redactId(event.payload.speaker.id, "speaker"),
-            },
+                typeof rawSpeaker.id === "string"
+                  ? redactId(rawSpeaker.id, "speaker")
+                  : undefined,
+            }
+          : {
+              name: defaultSpeakerName,
+              kind: defaultSpeakerKind,
+            };
+
+        const rawAttachments: unknown = event.payload.attachments;
+        const attachments: ProjectedAttachment[] | undefined = Array.isArray(rawAttachments)
+          ? rawAttachments
+              .filter((att): att is Record<string, unknown> => isRecord(att))
+              .map((att) => {
+                const safeAttId = typeof att.id === "string" && att.id ? att.id : randomUUID();
+                const shared = att.shared === true;
+                const expectedUrl = `/api/stream/attachments/${safeAttId}`;
+                return {
+                  id: safeAttId,
+                  name: typeof att.name === "string" ? cleanPath(att.name) : "",
+                  mimeType: this.sanitizeMimeType(
+                    typeof att.mimeType === "string" ? att.mimeType : "",
+                    disclosure,
+                    acc,
+                  ),
+                  kind: normalizeAttachmentKind(att.kind),
+                  summary: clean(att.summary),
+                  shared,
+                  url: shared && att.url === expectedUrl ? expectedUrl : undefined,
+                };
+              })
+          : undefined;
+
+        return {
+          seq: event.seq,
+          id: safeEventId,
+          ts: event.ts,
+          kind: "chat",
+          payload: {
+            role: safeRole,
+            speaker,
             text: cleanStr(event.payload.text),
             attachments,
           },
@@ -1025,26 +1152,36 @@ export class RedactionPipeline {
         };
       }
 
-      case "subagent_summary":
+      case "subagent_summary": {
+        const rawTouched: unknown = event.payload.touchedFiles;
+        const touchedFiles = Array.isArray(rawTouched)
+          ? rawTouched
+              .filter((entry): entry is string => typeof entry === "string")
+              .map(cleanPath)
+          : [];
         return {
-          ...event,
+          seq: event.seq,
           id: safeEventId,
+          ts: event.ts,
+          kind: "subagent_summary",
           payload: {
-            ...event.payload,
             parentEventId: redactId(event.payload.parentEventId, "event"),
             parentChildId:
-              event.payload.parentChildId === undefined
-                ? undefined
-                : redactId(event.payload.parentChildId, "subagent"),
+              typeof event.payload.parentChildId === "string"
+                ? redactId(event.payload.parentChildId, "subagent")
+                : undefined,
             childId: redactId(event.payload.childId, "subagent"),
             title: cleanStr(event.payload.title),
-            touchedFiles: event.payload.touchedFiles.map(cleanPath),
+            status: normalizeSubagentStatus(event.payload.status),
+            touchedFiles,
             summary: clean(event.payload.summary),
+            logsHidden: Boolean(event.payload.logsHidden),
             transcript: clean(event.payload.transcript),
             toolLog: clean(event.payload.toolLog),
           },
           redactions: acc.toReport(),
         };
+      }
     }
   }
 }

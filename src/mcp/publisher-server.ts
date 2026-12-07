@@ -41,7 +41,7 @@ const MAX_PUBLISHER_RESPONSE_BYTES = MAX_REMOTE_RESPONSE_BYTES;
 const MAX_PUBLISHER_STDIO_FRAME_BYTES = MAX_MCP_TOOL_OUTPUT_BYTES * 3 + 64 * 1024;
 const REQUEST_TIMEOUT_MS = 5000;
 const TOP_LEVEL_OS_SYMLINKS = new Set(["/tmp", "/var", "/etc"]);
-const STREAM_LIFECYCLE_STATES = new Set<string>(["active", "expired", "stopped"]);
+const STREAM_LIFECYCLE_STATES = new Set<string>(["active", "paused", "expired", "stopped"]);
 const DISCLOSURE_LEVELS = new Set<string>(["activity_only", "chat_only", "activity_plus_chat"]);
 const ADMISSION_MODES = new Set<string>(["auto", "manual"]);
 

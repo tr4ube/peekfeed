@@ -1087,7 +1087,7 @@ describe("scope evaluation attachment sourcePath and non-finite cutoff hardening
         kind: "session",
         cutoff: { mode: "last_n", count: 2.9 },
       }).map((e) => e.id),
-    ).toEqual(["e2", "e3"]);
+    ).toEqual([]);
   });
 });
 
@@ -14370,10 +14370,10 @@ describe("scope repoPath/sourcePath mismatch and adapter historical timestamp ha
       expect(
         preview.map((e) => (e.kind === "activity" ? { summary: e.payload.summary, ts: e.ts } : e.kind)),
       ).toEqual([
-        { summary: "shell: ls -la", ts: validTs1 },
-        { summary: "shell: ls -la (completed)", ts: validTs2 },
-        { summary: "exec_command: pwd", ts: validTs3 },
-        { summary: "exec_command: pwd (completed)", ts: validTs4 },
+        { summary: "exec_command: ls -la", ts: validTs1 },
+        { summary: "exec_command: ls -la (completed)", ts: validTs2 },
+        { summary: "shell: pwd", ts: validTs3 },
+        { summary: "shell: pwd (completed)", ts: validTs4 },
         { summary: "shell: echo ok", ts: validTs4 },
         { summary: "shell: true", ts: validTs4 },
       ]);
@@ -14392,10 +14392,10 @@ describe("scope repoPath/sourcePath mismatch and adapter historical timestamp ha
     const allSummaries = allRecoverySession
       .getHostPreviewEvents()
       .map((e) => (e.kind === "activity" ? { summary: e.payload.summary, ts: e.ts } : e.kind));
-    expect(allSummaries).toContainEqual({ summary: "shell: ls -la", ts: validTs1 });
-    expect(allSummaries).toContainEqual({ summary: "shell: ls -la (completed)", ts: validTs2 });
-    expect(allSummaries).toContainEqual({ summary: "exec_command: pwd", ts: validTs3 });
-    expect(allSummaries).toContainEqual({ summary: "exec_command: pwd (completed)", ts: validTs4 });
+    expect(allSummaries).toContainEqual({ summary: "exec_command: ls -la", ts: validTs1 });
+    expect(allSummaries).toContainEqual({ summary: "exec_command: ls -la (completed)", ts: validTs2 });
+    expect(allSummaries).toContainEqual({ summary: "shell: pwd", ts: validTs3 });
+    expect(allSummaries).toContainEqual({ summary: "shell: pwd (completed)", ts: validTs4 });
     expect(allSummaries).toContainEqual({ summary: "shell: echo ok", ts: validTs4 });
     expect(allSummaries.filter((e) => typeof e === "object" && e.summary === "shell: true")).toEqual([
       { summary: "shell: true", ts: validTs4 },
@@ -14519,9 +14519,9 @@ describe("scope repoPath/sourcePath mismatch and adapter historical timestamp ha
       reason: "repo_mismatch",
     });
 
-    // sec-env-file completion carries the .env filePath from the malformed start and is blocked by PathSourceBlocklist.
+    // The completion retains the malformed start's path as internal blocklist evidence.
     const envCompletion = completions[1]!;
-    expect(envCompletion.kind === "tool_call" && envCompletion.filePath).toBe(join(workspaceDir, ".env"));
+    expect(envCompletion.context?.extraPaths).toContain(join(workspaceDir, ".env"));
     const blocklist = new PathSourceBlocklist();
     expect(blocklist.checkEvent(envCompletion)).toEqual({ blocked: true, reason: "blocked_path" });
 

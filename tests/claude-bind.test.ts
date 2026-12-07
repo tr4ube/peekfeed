@@ -1055,8 +1055,10 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     expect(found?.agent).toBe("antigravity");
     expect(found?.sourceLocation).toBe(targetPath);
     expect(found?.matchesWorkspace).toBe(true);
-    expect(found?.dev).toBeTypeOf("number");
-    expect(found?.ino).toBeTypeOf("number");
+    expect(found?.dev).toBeDefined();
+    expect(found?.ino).toBeDefined();
+    expect(typeof found!.dev === "number" || typeof found!.dev === "string").toBe(true);
+    expect(typeof found!.ino === "number" || typeof found!.ino === "string").toBe(true);
   });
 
   test("findSessionByBindNonce enforces the (dev, ino) pinned at discovery when the file is replaced", async () => {
@@ -1091,7 +1093,8 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     const control = await findSessionByBindNonce(nonce, options());
     expect(control?.sourceLocation).toBe(targetPath);
     const pinnedIno = control?.ino;
-    expect(pinnedIno).toBeTypeOf("number");
+    expect(pinnedIno).toBeDefined();
+    expect(typeof pinnedIno === "number" || typeof pinnedIno === "string").toBe(true);
 
     // Replace the file (new inode, same path and same matching content) after discovery pinned the old one.
     let hookCalls = 0;
@@ -1103,7 +1106,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
         expect(candidates[0]?.ino).toBe(pinnedIno);
         const replacementPath = `${targetPath}.replacement`;
         writeJsonl(replacementPath, 30_000, ...records);
-        expect(lstatSync(replacementPath).ino).not.toBe(pinnedIno);
+        expect(lstatSync(replacementPath, { bigint: true }).ino).not.toBe(pinnedIno);
         renameSync(replacementPath, targetPath);
       },
     });

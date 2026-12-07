@@ -31,7 +31,8 @@ import {
   type DiscoveredSession,
 } from "../src/adapters/discover.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
-import { parseCliArgs } from "../src/cli.ts";
+import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
+import { createTranscriptAdapter, parseCliArgs, runShare } from "../src/cli.ts";
 import { loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
 import {
   CodexPrimeAbortedError,
@@ -821,6 +822,180 @@ describe("launcher HTTP server", () => {
     const countsPayload = JSON.stringify(await countsRes.json());
     expect(countsPayload).toContain("workspace_activity");
     expect(countsPayload).not.toContain("secret-named-file.ts");
+  });
+
+  test("CLI carries verified bigint pinnedDev/pinnedIno from selection into readHistory() and watch() and fails closed on rotation", async () => {
+    const cliRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-cli-pin-")));
+    const workspaceDir = join(cliRoot, "repo");
+    const unitDir = join(cliRoot, "unit");
+    const bindClaudeDir = join(cliRoot, "claude-bind");
+    const autoAllClaudeDir = join(cliRoot, "claude-auto-all");
+    const autoWatchClaudeDir = join(cliRoot, "claude-auto-watch");
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
+    mkdirSync(unitDir, { recursive: true });
+    mkdirSync(bindClaudeDir, { recursive: true });
+    mkdirSync(autoAllClaudeDir, { recursive: true });
+    mkdirSync(autoWatchClaudeDir, { recursive: true });
+    const baseTs = Date.now();
+
+    try {
+      // Unit check: createTranscriptAdapter preserves exact 64-bit bigint IDs on descriptors across adapters.
+      const dummyPath = join(unitDir, "unit.jsonl");
+      writeJsonl(dummyPath, baseTs, {
+        type: "assistant",
+        uuid: "u-unit",
+        timestamp: "2026-12-06T02:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: [{ type: "text", text: "unit" }] },
+      });
+      const bigDev = 9007199254740995n;
+      const bigIno = 9007199254740993n;
+      for (const agentKind of ["claude", "codex", "antigravity", "generic"] as const) {
+        const { descriptor } = createTranscriptAdapter(agentKind, dummyPath, {
+          pinnedDev: bigDev,
+          pinnedIno: bigIno,
+        });
+        expect(descriptor.pinnedDev).toBe(bigDev);
+        expect(descriptor.pinnedIno).toBe(bigIno);
+      }
+
+      const rotateFile = (targetPath: string, replacementText: string) => {
+        const originalStat = statSync(targetPath, { bigint: true });
+        // Create replacement while targetPath is still linked so the filesystem allocates a distinct inode.
+        const replacementPath = `${targetPath}.replacement.${randomUUID()}`;
+        writeJsonl(replacementPath, Number(originalStat.mtimeMs), {
+          type: "assistant",
+          uuid: "u-rotated",
+          timestamp: "2026-12-06T02:05:00.000Z",
+          cwd: workspaceDir,
+          message: { role: "assistant", content: [{ type: "text", text: replacementText }] },
+        });
+        renameSync(replacementPath, targetPath);
+        expect(statSync(targetPath, { bigint: true }).ino).not.toBe(originalStat.ino);
+      };
+
+      // Case 1: --bind --all rotates between nonce bind selection and readHistory() -> rejects with SourceLostError.
+      const bindFile = join(bindClaudeDir, "bind-session.jsonl");
+      writeJsonl(bindFile, baseTs + 1_000, {
+        type: "assistant",
+        uuid: "u-bind",
+        timestamp: "2026-12-06T02:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: [{ type: "text", text: "Original bound history" }] },
+      });
+      const discoveredForBind = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: bindClaudeDir,
+        includeDefaultAgentDirs: false,
+      });
+      expect(discoveredForBind).toHaveLength(1);
+      const boundCandidate = discoveredForBind[0];
+      expect(boundCandidate?.sourceLocation).toBe(realpathSync(bindFile));
+      expect(boundCandidate?.dev).toBeDefined();
+      expect(boundCandidate?.ino).toBeDefined();
+      expect(typeof boundCandidate!.dev === "number" || typeof boundCandidate!.dev === "string").toBe(true);
+      expect(typeof boundCandidate!.ino === "number" || typeof boundCandidate!.ino === "string").toBe(true);
+
+      await expect(
+        runShare(
+          {
+            bind: true,
+            all: true,
+            workspace: workspaceDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+          },
+          {
+            waitForBindNonce: async () => {
+              rotateFile(bindFile, "REPLACEMENT_SENSITIVE_HISTORY");
+              return boundCandidate;
+            },
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      // Case 2: automatic discovery with --all rotates between selection and readHistory() -> rejects with SourceLostError.
+      const autoAllFile = join(autoAllClaudeDir, "auto-all-session.jsonl");
+      writeJsonl(autoAllFile, baseTs + 2_000, {
+        type: "assistant",
+        uuid: "u-auto-all",
+        timestamp: "2026-12-06T02:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: [{ type: "text", text: "Original auto-discovered history" }] },
+      });
+      const discoveredForAll = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: autoAllClaudeDir,
+        includeDefaultAgentDirs: false,
+      });
+      expect(discoveredForAll).toHaveLength(1);
+      const bestForAll = pickBestWorkspaceSession(discoveredForAll);
+      expect(bestForAll?.sourceLocation).toBe(realpathSync(autoAllFile));
+      expect(bestForAll?.dev).toBeDefined();
+      expect(bestForAll?.ino).toBeDefined();
+      expect(typeof bestForAll!.dev === "number" || typeof bestForAll!.dev === "string").toBe(true);
+      expect(typeof bestForAll!.ino === "number" || typeof bestForAll!.ino === "string").toBe(true);
+
+      await expect(
+        runShare(
+          {
+            all: true,
+            workspace: workspaceDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+          },
+          {
+            discoverSessions: async () => {
+              rotateFile(autoAllFile, "REPLACEMENT_AUTO_ALL_HISTORY");
+              return discoveredForAll;
+            },
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      // Case 3: automatic discovery without --all rotates between selection and watch() -> rejects with SourceLostError.
+      const autoWatchFile = join(autoWatchClaudeDir, "auto-watch-session.jsonl");
+      writeJsonl(autoWatchFile, baseTs + 3_000, {
+        type: "assistant",
+        uuid: "u-auto-watch",
+        timestamp: "2026-12-06T02:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: [{ type: "text", text: "Original auto-watch session" }] },
+      });
+      const discoveredForWatch = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: autoWatchClaudeDir,
+        includeDefaultAgentDirs: false,
+      });
+      expect(discoveredForWatch).toHaveLength(1);
+      const bestForWatch = pickBestWorkspaceSession(discoveredForWatch);
+      expect(bestForWatch?.sourceLocation).toBe(realpathSync(autoWatchFile));
+      expect(bestForWatch?.dev).toBeDefined();
+      expect(bestForWatch?.ino).toBeDefined();
+      expect(typeof bestForWatch!.dev === "number" || typeof bestForWatch!.dev === "string").toBe(true);
+      expect(typeof bestForWatch!.ino === "number" || typeof bestForWatch!.ino === "string").toBe(true);
+
+      await expect(
+        runShare(
+          {
+            workspace: workspaceDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+          },
+          {
+            discoverSessions: async () => {
+              rotateFile(autoWatchFile, "REPLACEMENT_WATCH_ONLY");
+              return discoveredForWatch;
+            },
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+    } finally {
+      rmSync(cliRoot, { recursive: true, force: true });
+    }
   });
 
   test("pauses live share with workspace_drift if approved workspace is moved and replaced by a symlink after share creation", async () => {

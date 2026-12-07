@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
+  readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -11,6 +12,7 @@ import {
 import { findSessionByBindNonce, isStructuredBindExecutionLine } from "../src/adapters/bind.ts";
 import { discoverSessions } from "../src/adapters/discover.ts";
 import { parseFsIdentity, toFsIdentityValue } from "../src/adapters/fs-identity.ts";
+import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
@@ -282,7 +284,21 @@ describe("AntigravitySessionParser", () => {
     }
     const [first] = parser.parseLine(jsonl({ type: "USER_INPUT", created_at: "invalid", content: "First" }), 25);
     const [second] = parser.parseLine(jsonl({ type: "USER_INPUT", content: "Second" }), 25);
-    expect(first?.ts).toBe(25);
+    const [third] = parser.parseLine(
+      jsonl({ type: "PLANNER_RESPONSE", created_at: "invalid", content: "Third" }),
+      25,
+    );
+    const [omittedHistory] = parser.parseLine(
+      jsonl({ type: "PLANNER_RESPONSE", content: "Undated history" }),
+      25,
+      { preserveOmittedTimestamp: true },
+    );
+    expect(Number.isNaN(first?.ts)).toBe(true);
+    expect(Number.isNaN(third?.ts)).toBe(true);
+    expect(second?.ts).toBe(25);
+    expect(second?.tsOmitted).toBeUndefined();
+    expect(omittedHistory?.ts).toBeNaN();
+    expect(omittedHistory?.tsOmitted).toBe(true);
     expect(first?.id).not.toBe(second?.id);
   });
 });
@@ -543,5 +559,205 @@ describe("AntigravityTranscriptAdapter", () => {
     expect(events[0]).toMatchObject({ kind: "tool_call", filePath: "docs/design/ui.md", summary: "Read docs/design/ui.md" });
     expect(events[1]).toMatchObject({ kind: "subagent_event", title: "Phone Input Auditor" });
     expect(events[2]).toMatchObject({ kind: "goal_update", goal: "Verify audio" });
+  });
+
+  test("readHistory to watch handoff delivers records appended in the gap and completing trailing partial records exactly once", async () => {
+    const fixture = createFixture();
+    const path = join(fixture, "handoff.jsonl");
+
+    const histIndexed = jsonl({
+      type: "USER_INPUT",
+      step_index: 1,
+      created_at: 1000,
+      content: "<USER_REQUEST>History indexed</USER_REQUEST>",
+    });
+    const histUnindexed = jsonl({
+      type: "PLANNER_RESPONSE",
+      created_at: 1001,
+      content: "History unindexed",
+    });
+    const partialPrefix =
+      '{"type":"PLANNER_RESPONSE","step_index":2,"created_at":1002,"content":"Partial_Prefix_';
+    const partialSuffix = 'Completed_In_Gap"}\n';
+    const gapComplete = jsonl({
+      type: "USER_INPUT",
+      step_index: 3,
+      created_at: 1003,
+      content: "<USER_REQUEST>Appended complete in gap</USER_REQUEST>",
+    });
+    const gapUnindexed = jsonl({
+      type: "PLANNER_RESPONSE",
+      created_at: 1004,
+      content: "Unindexed in gap",
+    });
+    const liveAfterWatch = jsonl({
+      type: "PLANNER_RESPONSE",
+      step_index: 4,
+      created_at: 1005,
+      content: "Live after watch",
+    });
+
+    writeFileSync(path, histIndexed + histUnindexed + partialPrefix, "utf8");
+
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: 10 });
+    const descriptor = AntigravityTranscriptAdapter.descriptorForFile(path);
+
+    const historyEvents = await adapter.readHistory(descriptor);
+    expect(historyEvents).toHaveLength(2);
+    expect(historyEvents[0]).toMatchObject({ id: "agy-1-user", kind: "message", text: "History indexed" });
+    expect(historyEvents[1]).toMatchObject({ kind: "message", text: "History unindexed" });
+
+    // Append BOTH the completing suffix for the trailing partial record AND complete new records
+    // during the gap between readHistory() and watch().
+    appendFileSync(path, partialSuffix + gapComplete + gapUnindexed, "utf8");
+
+    const watchedEvents: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const liveArrived = Promise.withResolvers<void>();
+    const stop = await adapter.watch(
+      descriptor,
+      (ev) => {
+        watchedEvents.push(ev);
+        if (ev.id === "agy-4-assistant") liveArrived.resolve();
+      },
+      (err) => {
+        errors.push(err);
+        liveArrived.reject(err);
+      },
+    );
+
+    try {
+      // Gap records (completed partial + complete records) are delivered immediately on handoff.
+      expect(watchedEvents.map((e) => (e.kind === "message" ? e.text : e.id))).toEqual([
+        "Partial_Prefix_Completed_In_Gap",
+        "Appended complete in gap",
+        "Unindexed in gap",
+      ]);
+
+      // Parser state (unindexedPrefix & sequence) carried continuously across readHistory -> watch.
+      const histUnindexedId = historyEvents[1]!.id;
+      const gapUnindexedId = watchedEvents[2]!.id;
+      expect(histUnindexedId).toMatch(/^agy-unindexed-[0-9a-f-]+-1-assistant$/);
+      expect(gapUnindexedId).toBe(histUnindexedId.replace(/-1-assistant$/, "-2-assistant"));
+
+      // Subsequent live appends also deliver exactly once.
+      appendFileSync(path, liveAfterWatch, "utf8");
+      await within(liveArrived.promise, 1000);
+      expect(errors).toEqual([]);
+
+      const allEvents = [...historyEvents, ...watchedEvents];
+      expect(allEvents.map((e) => (e.kind === "message" ? e.text : e.id))).toEqual([
+        "History indexed",
+        "History unindexed",
+        "Partial_Prefix_Completed_In_Gap",
+        "Appended complete in gap",
+        "Unindexed in gap",
+        "Live after watch",
+      ]);
+      // Zero duplicate IDs across the entire stream.
+      expect(new Set(allEvents.map((e) => e.id)).size).toBe(allEvents.length);
+    } finally {
+      stop();
+    }
+
+    // Fail-closed check: rewriting the trailing partial record in-place between readHistory()
+    // and watch() must throw SourceLostError instead of stitching old prefix + new suffix.
+    const tamperPath = join(fixture, "handoff-tampered.jsonl");
+    const tamperedPrefix =
+      '{"type":"PLANNER_RESPONSE","step_index":2,"created_at":1002,"content":"TAMPERED_PREFIX';
+    expect(Buffer.byteLength(tamperedPrefix, "utf8")).toBe(Buffer.byteLength(partialPrefix, "utf8"));
+    writeFileSync(tamperPath, histIndexed + partialPrefix, "utf8");
+
+    const tamperDesc = AntigravityTranscriptAdapter.descriptorForFile(tamperPath);
+    const tamperHist = await adapter.readHistory(tamperDesc);
+    expect(tamperHist).toHaveLength(1);
+
+    const rwFd = openSync(tamperPath, "r+");
+    try {
+      const buf = Buffer.from(tamperedPrefix, "utf8");
+      writeSync(rwFd, buf, 0, buf.length, Buffer.byteLength(histIndexed, "utf8"));
+    } finally {
+      closeSync(rwFd);
+    }
+    appendFileSync(tamperPath, partialSuffix, "utf8");
+
+    await expect(adapter.watch(tamperDesc, () => {})).rejects.toThrow(SourceLostError);
+  });
+
+  test("closes tailer fd on every post-open watch() validation failure and reports disappearance as SourceLostError", async () => {
+    const fixture = createFixture();
+    const listOpenFdsForPath = (targetPath: string): string[] => {
+      if (!existsSync("/proc/self/fd")) return [];
+      const matches: string[] = [];
+      for (const entry of readdirSync("/proc/self/fd")) {
+        try {
+          const target = readlinkSync(`/proc/self/fd/${entry}`);
+          if (target === targetPath || target === `${targetPath} (deleted)`) {
+            matches.push(`${entry}->${target}`);
+          }
+        } catch {
+          // Ignore transient fd entries that closed while enumerating /proc/self/fd.
+        }
+      }
+      return matches;
+    };
+
+    // Case 1: transcript disappears right before post-open lstatSync() -> SourceLostError and no leaked fd.
+    const disappearedPath = join(fixture, "disappeared.jsonl");
+    writeFileSync(
+      disappearedPath,
+      jsonl({ type: "PLANNER_RESPONSE", step_index: 1, created_at: 1000, content: "Initial line" }),
+      "utf8",
+    );
+    const disappearAdapter = new AntigravityTranscriptAdapter({
+      brainDir: fixture,
+      pollIntervalMs: 25,
+      watchPostOpenLstatSync: (p) => {
+        unlinkSync(p);
+        return lstatSync(p, { bigint: true });
+      },
+    });
+    const disappearDesc = AntigravityTranscriptAdapter.descriptorForFile(disappearedPath);
+    await disappearAdapter.readHistory(disappearDesc);
+    await expect(disappearAdapter.watch(disappearDesc, () => {})).rejects.toThrow(SourceLostError);
+    expect(listOpenFdsForPath(disappearedPath)).toEqual([]);
+
+    // Case 2: unexpected post-open lstat error (e.g. EACCES) also stops tailer and closes its fd.
+    const errorPath = join(fixture, "post-open-eacces.jsonl");
+    writeFileSync(
+      errorPath,
+      jsonl({ type: "PLANNER_RESPONSE", step_index: 1, created_at: 1000, content: "Initial line" }),
+      "utf8",
+    );
+    const errorAdapter = new AntigravityTranscriptAdapter({
+      brainDir: fixture,
+      pollIntervalMs: 25,
+      watchPostOpenLstatSync: () => {
+        const err = new Error("Synthetic permission denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      },
+    });
+    const errorDesc = AntigravityTranscriptAdapter.descriptorForFile(errorPath);
+    await errorAdapter.readHistory(errorDesc);
+    await expect(errorAdapter.watch(errorDesc, () => {})).rejects.toThrow("Synthetic permission denied");
+    expect(listOpenFdsForPath(errorPath)).toEqual([]);
+  });
+
+  test("readHistory handles a single line with >100,000 tool_calls without hitting JS argument-count limits", async () => {
+    const fixture = createFixture();
+    const transcriptPath = join(fixture, "large-tool-batch.jsonl");
+    const count = 100_000;
+    const toolCallsJson = Array.from({ length: count }, () => '{"name":"r"}').join(",");
+    writeFileSync(
+      transcriptPath,
+      `{"type":"PLANNER_RESPONSE","step_index":1,"created_at":1000,"tool_calls":[${toolCallsJson}]}\n`,
+      "utf8",
+    );
+
+    const adapter = new AntigravityTranscriptAdapter({ brainDir: fixture, maxHistoryEvents: 200_000 });
+    const desc = AntigravityTranscriptAdapter.descriptorForFile(transcriptPath);
+    const history = await adapter.readHistory(desc);
+    expect(history).toHaveLength(count);
   });
 });

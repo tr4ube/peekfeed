@@ -25,6 +25,19 @@ export interface BlocklistFsOps {
   win32HandleOps?: Win32HandleTraversalOps;
 }
 
+export interface BlocklistResolveOptions {
+  basePath?: string;
+  baseDirs?: readonly string[];
+  /** Extra anchors for workspace-relative patterns without resolving operands against them. */
+  canonicalBaseDirs?: readonly string[];
+  /** Compatibility option. The blocklist already fails closed on unverifiable symlinks. */
+  failClosedOnUnresolvableSymlink?: boolean;
+}
+
+export interface CheckEventOptions {
+  workspaceRoot?: string;
+}
+
 export interface BlocklistOptions {
   extraDenyPatterns?: string[];
   /**
@@ -249,6 +262,23 @@ function getBasename(normalizedPath: string): string {
   return idx === -1 ? normalizedPath : normalizedPath.slice(idx + 1);
 }
 
+function staysWithinWorktreeRoot(rest: string): boolean {
+  if (!rest) {
+    return true;
+  }
+  let depth = 0;
+  for (const part of rest.split("/")) {
+    if (part === "" || part === ".") {
+      continue;
+    }
+    depth += part === ".." ? -1 : 1;
+    if (depth < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function expandT3WorktreeCandidates(candidate: string): string[] {
   // User git checkouts created by T3 live under `.t3/worktrees/<project>/<branch>/...`.
   // Strip ONLY the first `.t3/worktrees/` segment while preserving any parent prefix (so denied
@@ -256,15 +286,27 @@ function expandT3WorktreeCandidates(candidate: string): string[] {
   // and requiring at least `<project>/<branch>` after it.
   // Also retain the worktree-relative `<project>/<branch>/...` form so anchored custom deny
   // patterns (e.g. `project/branch/private/**`) continue matching absolute worktree paths.
-  if (/(?:^|\/)\.\.(?:\/|$)/.test(candidate)) {
-    return [candidate];
-  }
-  const match = /^((?:.*?\/)?)\.t3\/worktrees\/([^/]+\/[^/]+(?:\/.*)?)$/is.exec(candidate);
+  // Refuse to strip whenever `..` appears before the worktree root or escapes past `<project>/<branch>`.
+  const match = /^((?:.*?\/)?)\.t3\/worktrees\/([^/]+)\/([^/]+)(\/.*)?$/is.exec(candidate);
   if (!match) {
     return [candidate];
   }
-  const ancestorPreserving = `${match[1]}${match[2]}`;
-  const worktreeRelative = match[2]!;
+  const prefix = match[1]!;
+  const project = match[2]!;
+  const branch = match[3]!;
+  const rest = match[4] ?? "";
+  if (
+    /(?:^|\/)\.\.(?:\/|$)/.test(prefix) ||
+    project === "." ||
+    project === ".." ||
+    branch === "." ||
+    branch === ".." ||
+    !staysWithinWorktreeRoot(rest)
+  ) {
+    return [candidate];
+  }
+  const worktreeRelative = `${project}/${branch}${rest}`;
+  const ancestorPreserving = `${prefix}${worktreeRelative}`;
   return ancestorPreserving === worktreeRelative
     ? [ancestorPreserving]
     : [ancestorPreserving, worktreeRelative];
@@ -1975,18 +2017,23 @@ export class PathSourceBlocklist {
    * Resolves the effective base path for relative path fields on `event` (combining
    * `event.context.repoPath` with the pipeline's `workspaceRoot` when applicable).
    */
-  resolveEventBasePath(event: RawAgentEvent): string | undefined {
+  resolveEventBasePath(event: RawAgentEvent, workspaceRoot = this.workspaceRoot): string | undefined {
     const rawContext = event.context as unknown;
     if (isRecord(rawContext) && typeof rawContext.repoPath === "string" && rawContext.repoPath.length > 0) {
       const repoPath = rawContext.repoPath;
-      if (!isAbsolutePathSpelling(repoPath) && this.workspaceRoot) {
-        return isLocalAbsoluteFsPath(this.workspaceRoot, this.platform)
-          ? joinPreservingSegmentsForPlatform(this.workspaceRoot, repoPath, this.platform)
-          : joinLexicalForBlocklist(this.workspaceRoot, repoPath);
+      if (!isAbsolutePathSpelling(repoPath) && workspaceRoot) {
+        return isLocalAbsoluteFsPath(workspaceRoot, this.platform)
+          ? joinPreservingSegmentsForPlatform(workspaceRoot, repoPath, this.platform)
+          : joinLexicalForBlocklist(workspaceRoot, repoPath);
       }
       return repoPath;
     }
-    return this.workspaceRoot;
+    return workspaceRoot;
+  }
+
+  resolveFileTargetBasePath(event: RawAgentEvent, workspaceRoot = this.workspaceRoot): string | undefined {
+    const base = event.context?.fileTargetBase;
+    return base === undefined ? this.resolveEventBasePath(event, workspaceRoot) : base ?? workspaceRoot;
   }
 
   /**
@@ -1997,14 +2044,26 @@ export class PathSourceBlocklist {
    * (c) canonical destination on disk via realpath/ancestor resolution (catching symlinks to denied
    *     targets and failing closed on unverifiable filesystem errors such as EACCES/ELOOP).
    */
-  isBlockedPath(filePath: string, basePath?: string): boolean {
-    return this.isBlockedPathInternal(filePath, basePath, false);
+  isBlockedPath(filePath: string, basePath?: string, workspaceRoot = this.workspaceRoot): boolean {
+    return this.isBlockedPathInternal(filePath, basePath, false, workspaceRoot);
+  }
+
+  isBlockedResolvedPath(path: string, options: BlocklistResolveOptions = {}): boolean {
+    const bases = new Set([options.basePath, ...(options.baseDirs ?? [])]);
+    for (const base of bases) {
+      if (this.isBlockedPathInternal(path, base, false, this.workspaceRoot, options.canonicalBaseDirs)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private isBlockedPathInternal(
     filePath: string,
     basePath: string | undefined,
     fromCommandToken: boolean,
+    workspaceRoot = this.workspaceRoot,
+    extraAnchors: readonly string[] = [],
   ): boolean {
     if (typeof filePath !== "string" || filePath.includes("\0")) {
       return true;
@@ -2037,10 +2096,10 @@ export class PathSourceBlocklist {
       }
       if (
         !isAbsolutePathSpelling(filePath) &&
-        typeof this.workspaceRoot === "string" &&
-        this.workspaceRoot.length > 0 &&
-        (isWin32DriveRelativePath(this.workspaceRoot) ||
-          isWin32DriveRelativePath(trimAsciiShellWhitespace(this.workspaceRoot, this.platform)))
+        typeof workspaceRoot === "string" &&
+        workspaceRoot.length > 0 &&
+        (isWin32DriveRelativePath(workspaceRoot) ||
+          isWin32DriveRelativePath(trimAsciiShellWhitespace(workspaceRoot, this.platform)))
       ) {
         return true;
       }
@@ -2054,29 +2113,29 @@ export class PathSourceBlocklist {
     }
 
     // (b) Anchored & lexically resolved path (preserve exact raw spelling; never trim away filenames).
-    // When `basePath` is omitted, fall back to `this.workspaceRoot` so direct calls to
+    // When `basePath` is omitted, fall back to `workspaceRoot` so direct calls to
     // `isBlockedPath(relPath)` / `containsBlockedPathReference(...)` still resolve relative symlinks.
     const pathApi = getPathApi(this.platform);
     const effectiveBasePath =
       typeof basePath === "string" && basePath.length > 0
-        ? !isAbsolutePathSpelling(basePath) && this.workspaceRoot
-          ? isLocalAbsoluteFsPath(this.workspaceRoot, this.platform)
-            ? joinPreservingSegmentsForPlatform(this.workspaceRoot, basePath, this.platform)
-            : joinLexicalForBlocklist(this.workspaceRoot, basePath)
+        ? !isAbsolutePathSpelling(basePath) && workspaceRoot
+          ? isLocalAbsoluteFsPath(workspaceRoot, this.platform)
+            ? joinPreservingSegmentsForPlatform(workspaceRoot, basePath, this.platform)
+            : joinLexicalForBlocklist(workspaceRoot, basePath)
           : basePath
-        : this.workspaceRoot;
+        : workspaceRoot;
     const hasBase = typeof effectiveBasePath === "string" && effectiveBasePath.length > 0;
     const localBasePath =
       typeof basePath === "string" && basePath.length > 0
         ? isLocalAbsoluteFsPath(basePath, this.platform)
           ? basePath
-          : this.workspaceRoot &&
-              isLocalAbsoluteFsPath(this.workspaceRoot, this.platform) &&
+          : workspaceRoot &&
+              isLocalAbsoluteFsPath(workspaceRoot, this.platform) &&
               (this.platform !== "win32" || !isAbsolutePathSpelling(basePath))
-            ? joinPreservingSegmentsForPlatform(this.workspaceRoot, basePath, this.platform)
+            ? joinPreservingSegmentsForPlatform(workspaceRoot, basePath, this.platform)
             : undefined
-        : this.workspaceRoot && isLocalAbsoluteFsPath(this.workspaceRoot, this.platform)
-          ? this.workspaceRoot
+        : workspaceRoot && isLocalAbsoluteFsPath(workspaceRoot, this.platform)
+          ? workspaceRoot
           : undefined;
     const isAbs = isAbsolutePathSpelling(filePath);
     let lexicalCandidate: string | null = null;
@@ -2118,8 +2177,9 @@ export class PathSourceBlocklist {
         lexicalAnchors.push(resolvedAnchor);
       }
     };
-    addLexicalAnchor(this.workspaceRoot);
+    addLexicalAnchor(workspaceRoot);
     addLexicalAnchor(effectiveBasePath);
+    for (const anchor of extraAnchors) addLexicalAnchor(anchor);
     if (lexicalAnchors.length > 0) {
       const lexicalTargets = lexicalCandidate ? [filePath, lexicalCandidate] : [filePath];
       for (const candidate of lexicalTargets) {
@@ -2184,14 +2244,19 @@ export class PathSourceBlocklist {
     }
 
     const anchorCandidates: string[] = [];
-    if (this.workspaceRoot && isLocalAbsoluteFsPath(this.workspaceRoot, this.platform)) {
-      anchorCandidates.push(normalizeLocalFsPath(this.workspaceRoot, this.platform));
+    if (workspaceRoot && isLocalAbsoluteFsPath(workspaceRoot, this.platform)) {
+      anchorCandidates.push(normalizeLocalFsPath(workspaceRoot, this.platform));
     }
     if (localBasePath) {
       const normalizedBase = normalizeLocalFsPath(localBasePath, this.platform);
       if (!anchorCandidates.includes(normalizedBase)) {
         anchorCandidates.push(normalizedBase);
       }
+    }
+    for (const anchor of extraAnchors) {
+      if (!isLocalAbsoluteFsPath(anchor, this.platform)) continue;
+      const normalized = normalizeLocalFsPath(anchor, this.platform);
+      if (!anchorCandidates.includes(normalized)) anchorCandidates.push(normalized);
     }
     let canonicalAnchors: string[] | null = null;
     const getCanonicalAnchors = (): { anchors: string[]; blockedByError: boolean } => {
@@ -2305,20 +2370,40 @@ export class PathSourceBlocklist {
    * Scans freeform command/tool strings for tokens referencing blocked paths or artifacts.
    * Fails closed on defined non-string commands.
    */
-  containsBlockedPathReference(text: string, basePath?: string): boolean {
+  containsBlockedPathReference(
+    text: string,
+    basePathOrOptions?: string | BlocklistResolveOptions,
+  ): boolean {
+    return this.scanBlockedPathReferences(text, basePathOrOptions, this.workspaceRoot);
+  }
+
+  private scanBlockedPathReferences(
+    text: string,
+    basePathOrOptions: string | BlocklistResolveOptions | undefined,
+    workspaceRoot: string | undefined,
+  ): boolean {
     if (typeof text !== "string") {
       return true;
     }
     if (!trimAsciiShellWhitespace(text, this.platform)) {
       return false;
     }
+    const options = typeof basePathOrOptions === "string"
+      ? { basePath: basePathOrOptions }
+      : basePathOrOptions;
+    const bases = new Set([options?.basePath, ...(options?.baseDirs ?? [])]);
     const checked = new Set<string>();
     const checkOne = (value: string): boolean => {
       if (!value || checked.has(value)) {
         return false;
       }
       checked.add(value);
-      return this.isBlockedPathInternal(value, basePath, true);
+      for (const base of bases) {
+        if (this.isBlockedPathInternal(value, base, true, workspaceRoot, options?.canonicalBaseDirs)) {
+          return true;
+        }
+      }
+      return false;
     };
     const checkWithKeyValue = (value: string): boolean => {
       if (!value) {
@@ -2414,14 +2499,18 @@ export class PathSourceBlocklist {
     return false;
   }
 
-  private isBlockedStructuredPath(value: unknown, basePath?: string): boolean {
+  private isBlockedStructuredPath(value: unknown, basePath: string | undefined, workspaceRoot: string | undefined): boolean {
     if (typeof value !== "string" || value.length === 0) {
       return true;
     }
-    return this.isBlockedPath(value, basePath);
+    return this.isBlockedPathInternal(value, basePath, false, workspaceRoot);
   }
 
-  checkEvent(event: RawAgentEvent): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
+  checkEvent(
+    event: RawAgentEvent,
+    options: CheckEventOptions = {},
+  ): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
+    const workspaceRoot = options.workspaceRoot ?? this.workspaceRoot;
     const rawContext = event.context as unknown;
     if (
       rawContext !== undefined &&
@@ -2435,15 +2524,15 @@ export class PathSourceBlocklist {
     if (
       event.context &&
       event.context.repoPath !== undefined &&
-      this.isBlockedStructuredPath(event.context.repoPath, this.workspaceRoot)
+      this.isBlockedStructuredPath(event.context.repoPath, workspaceRoot, workspaceRoot)
     ) {
       return { blocked: true, reason: "blocked_path" };
     }
-    const eventBasePath = this.resolveEventBasePath(event);
+    const eventBasePath = this.resolveEventBasePath(event, workspaceRoot);
     if (
       event.context &&
       event.context.sourcePath !== undefined &&
-      this.isBlockedStructuredPath(event.context.sourcePath, eventBasePath)
+      this.isBlockedStructuredPath(event.context.sourcePath, eventBasePath, workspaceRoot)
     ) {
       return { blocked: true, reason: "blocked_path" };
     }
@@ -2453,11 +2542,37 @@ export class PathSourceBlocklist {
         return { blocked: true, reason: "blocked_path" };
       }
       for (let i = 0; i < extraPaths.length; i += 1) {
-        if (this.isBlockedStructuredPath(extraPaths[i], eventBasePath)) {
+        if (this.isBlockedStructuredPath(extraPaths[i], eventBasePath, workspaceRoot)) {
           return { blocked: true, reason: "blocked_path" };
         }
       }
     }
+    const workspaceTargets = event.context?.workspacePathTargets;
+    if (workspaceTargets !== undefined) {
+      if (!Array.isArray(workspaceTargets)) return { blocked: true, reason: "blocked_path" };
+      for (const path of workspaceTargets) {
+        if (this.isBlockedStructuredPath(path, workspaceRoot, workspaceRoot)) {
+          return { blocked: true, reason: "blocked_path" };
+        }
+      }
+    }
+    const fileTargetBase = event.context?.fileTargetBase;
+    if (fileTargetBase != null && fileTargetBase !== event.context?.repoPath &&
+        this.isBlockedStructuredPath(fileTargetBase, workspaceRoot, workspaceRoot)) {
+      return { blocked: true, reason: "blocked_path" };
+    }
+    const fileBase = this.resolveFileTargetBasePath(event, workspaceRoot);
+    const commandBases = new Set<string>();
+    for (const extra of event.context?.extraPaths ?? []) {
+      commandBases.add(extra);
+      if (eventBasePath !== undefined && !isAbsolutePathSpelling(extra)) {
+        commandBases.add(joinLexicalForBlocklist(eventBasePath, extra));
+      }
+    }
+    const isCommandBlocked = (command: unknown): boolean =>
+      typeof command !== "string" ||
+      this.scanBlockedPathReferences(command, { basePath: eventBasePath, baseDirs: [...commandBases] }, workspaceRoot);
+
     if (event.context && event.context.extraCommands !== undefined) {
       const extraCommands = event.context.extraCommands as unknown;
       if (!Array.isArray(extraCommands)) {
@@ -2465,33 +2580,34 @@ export class PathSourceBlocklist {
       }
       for (let i = 0; i < extraCommands.length; i += 1) {
         const extraCmd = extraCommands[i];
-        if (typeof extraCmd !== "string" || this.containsBlockedPathReference(extraCmd, eventBasePath)) {
+        if (isCommandBlocked(extraCmd)) {
           return { blocked: true, reason: "blocked_path" };
         }
       }
     }
 
     if (event.kind === "message") {
-      if (event.role === "system" || event.role === "developer" || event.isMemory) {
+      const role = typeof event.role === "string" ? event.role.trim().toLowerCase() : "";
+      if (role === "system" || role === "developer" || event.isMemory) {
         return { blocked: true, reason: "blocked_source" };
       }
       return { blocked: false };
     }
 
     if (event.kind === "file_change") {
-      if (this.isBlockedStructuredPath(event.filePath, eventBasePath)) {
+      if (this.isBlockedStructuredPath(event.filePath, fileBase, workspaceRoot)) {
         return { blocked: true, reason: "blocked_path" };
       }
       return { blocked: false };
     }
 
     if (event.kind === "tool_call") {
-      if (event.filePath !== undefined && this.isBlockedStructuredPath(event.filePath, eventBasePath)) {
+      if (event.filePath !== undefined && this.isBlockedStructuredPath(event.filePath, fileBase, workspaceRoot)) {
         return { blocked: true, reason: "blocked_path" };
       }
       if (
         event.command !== undefined &&
-        (typeof event.command !== "string" || this.containsBlockedPathReference(event.command, eventBasePath))
+        isCommandBlocked(event.command)
       ) {
         return { blocked: true, reason: "blocked_path" };
       }
@@ -2505,7 +2621,7 @@ export class PathSourceBlocklist {
           return { blocked: true, reason: "blocked_path" };
         }
         for (let i = 0; i < touchedFiles.length; i += 1) {
-          if (this.isBlockedStructuredPath(touchedFiles[i], eventBasePath)) {
+          if (this.isBlockedStructuredPath(touchedFiles[i], fileBase, workspaceRoot)) {
             return { blocked: true, reason: "blocked_path" };
           }
         }

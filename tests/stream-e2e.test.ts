@@ -101,6 +101,19 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
         summary: "All consumer types match nextSeq cursor",
         rawTranscript: "PRIVATE SUBAGENT TRANSCRIPT",
       },
+      // Subagent touching blocked .env file -> must be dropped fail-closed
+      {
+        id: "sub-blocked",
+        ts: now + 45,
+        kind: "subagent_event",
+        parentEventId: "tool-1",
+        childId: "sub-env-blocked",
+        title: "Inspect env secrets",
+        status: "done",
+        touchedFiles: ["src/types/api.ts", ".env"],
+        summary: "Read .env values",
+        rawToolLog: "BLOCKED SUBAGENT RAW TOOL LOG",
+      },
       // Assistant message with JSON password field
       {
         id: "msg-1",
