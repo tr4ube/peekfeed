@@ -5,9 +5,18 @@ import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:[/?][^\s"<>`\x00-\x1f\x7f#]*)?/i;
 const URL_AUTHORITY_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s"<>`\x00-\x1f\x7f/?#]*@/gi;
+// Redact incomplete/unterminated URL authorities containing userinfo (e.g. "https://user:pass" paused before "@host")
+// while leaving normal host:port and IPv6 literals intact.
+const INCOMPLETE_URL_CREDENTIALS_RE =
+  /([a-z][a-z0-9+.-]*:\/\/)(?!\[REDACTED:CREDENTIALS\])(?!\[[0-9a-f:.]+\](?::\d+)?(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#@:]*:(?!\d+(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#]*/gi;
+const SECRET_KEY_ONLY_LINE_RE =
+  /(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)[ \t]*[:=][ \t]*$/i;
+const PRIVATE_KEY_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const PRIVATE_KEY_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
 const SINGLE_QUOTE_PREFIX_BOUNDARY_RE = /[=:(\[{,]$/;
 const MAX_PENDING_TOKEN_CHARS = 8_192;
 const MAX_DIAGNOSTIC_LOG_CHARS = 4_000;
+const MAX_PENDING_LOG_LINE_CHARS = 16_384;
 const WRAPPING_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["(", ")"],
   ["[", "]"],
@@ -21,33 +30,215 @@ function isHardDelimiterChar(ch: string): boolean {
   return /\s/.test(ch);
 }
 
-function sanitizeDiagnosticLogs(raw: string, truncated: boolean): string {
-  let sanitized = raw;
-  if (truncated) {
-    // Drop any leading partial token/line so a slice boundary cannot split a URL scheme or secret prefix.
-    const boundaryIdx = sanitized.search(/[\s\r\n]/);
-    sanitized = boundaryIdx === -1 ? "" : sanitized.slice(boundaryIdx);
-  }
-  sanitized = sanitized.replace(URL_AUTHORITY_CREDENTIALS_RE, "$1[REDACTED:CREDENTIALS]@");
-  return scrubSecretsAndPii(sanitized, {
+function sanitizeDiagnosticLine(line: string): string {
+  const withoutFullCreds = line.replace(URL_AUTHORITY_CREDENTIALS_RE, "$1[REDACTED:CREDENTIALS]@");
+  const withoutIncompleteCreds = withoutFullCreds.replace(
+    INCOMPLETE_URL_CREDENTIALS_RE,
+    "$1[REDACTED:CREDENTIALS]",
+  );
+  return scrubSecretsAndPii(withoutIncompleteCreds, {
     redactPii: true,
     redactHighEntropy: true,
     redactLocalPaths: true,
   }).text;
 }
 
+function createDiagnosticLogBuffer() {
+  const sanitizedLines: string[] = [];
+  let sanitizedChars = 0;
+  let pendingLine = "";
+  let discardLineUntilNewline = false;
+  let pendingCr = false;
+  let inPrivateKeyBlock = false;
+  let pendingSecretKeyLine: string | null = null;
+
+  const pushSanitizedLine = (cleanLine: string) => {
+    let entry = cleanLine;
+    if (entry.length > MAX_DIAGNOSTIC_LOG_CHARS) {
+      // Entry is already fully redacted; drop leading excess to stay within budget.
+      entry = entry.slice(-MAX_DIAGNOSTIC_LOG_CHARS);
+      sanitizedLines.length = 0;
+      sanitizedChars = 0;
+    }
+    sanitizedLines.push(entry);
+    sanitizedChars += entry.length + (sanitizedLines.length > 1 ? 1 : 0);
+    while (sanitizedChars > MAX_DIAGNOSTIC_LOG_CHARS && sanitizedLines.length > 1) {
+      const removed = sanitizedLines.shift()!;
+      sanitizedChars -= removed.length + 1;
+    }
+  };
+
+  const processLine = (rawLine: string, mutateState: boolean): string | null => {
+    let line = rawLine;
+    let privKey = inPrivateKeyBlock;
+    let prevSecretKey = pendingSecretKeyLine;
+
+    if (privKey) {
+      const endMatch = PRIVATE_KEY_END_RE.exec(line);
+      if (!endMatch) {
+        return null;
+      }
+      privKey = false;
+      line = line.slice(endMatch.index + endMatch[0].length);
+      if (!line) {
+        if (mutateState) {
+          inPrivateKeyBlock = false;
+          pendingSecretKeyLine = null;
+        }
+        return null;
+      }
+    }
+
+    const beginMatch = PRIVATE_KEY_BEGIN_RE.exec(line);
+    if (beginMatch) {
+      const afterBegin = line.slice(beginMatch.index + beginMatch[0].length);
+      if (!PRIVATE_KEY_END_RE.test(afterBegin)) {
+        const prefix = line.slice(0, beginMatch.index);
+        const sanitizedPrefix = prefix ? sanitizeDiagnosticLine(prefix) : "";
+        if (mutateState) {
+          inPrivateKeyBlock = true;
+          pendingSecretKeyLine = null;
+        }
+        return `${sanitizedPrefix}[REDACTED:PRIVATE_KEY]`;
+      }
+    }
+
+    let sanitized: string;
+    if (prevSecretKey !== null && /^[ \t]+\S/.test(line)) {
+      // Redact YAML-style multiline `password:\n  value` records intact before truncation.
+      const combined = sanitizeDiagnosticLine(`${prevSecretKey}\n${line}`);
+      const nlIdx = combined.indexOf("\n");
+      sanitized = nlIdx === -1 ? combined : combined.slice(nlIdx + 1);
+      prevSecretKey = null;
+    } else {
+      sanitized = sanitizeDiagnosticLine(line);
+      prevSecretKey = SECRET_KEY_ONLY_LINE_RE.test(line) ? line : null;
+    }
+
+    if (mutateState) {
+      inPrivateKeyBlock = privKey;
+      pendingSecretKeyLine = prevSecretKey;
+    }
+    return sanitized;
+  };
+
+  const commitPendingLine = () => {
+    if (discardLineUntilNewline) {
+      discardLineUntilNewline = false;
+      pendingLine = "";
+      pendingSecretKeyLine = null;
+      return;
+    }
+    const line = pendingLine;
+    pendingLine = "";
+    const sanitized = processLine(line, true);
+    if (sanitized !== null) {
+      pushSanitizedLine(sanitized);
+    }
+  };
+
+  return {
+    append(text: string) {
+      for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i]!;
+        if (pendingCr) {
+          pendingCr = false;
+          if (ch === "\n") {
+            continue;
+          }
+        }
+        if (ch === "\r" || ch === "\n") {
+          if (ch === "\r") {
+            pendingCr = true;
+          }
+          commitPendingLine();
+          continue;
+        }
+        if (discardLineUntilNewline) {
+          continue;
+        }
+        pendingLine += ch;
+        if (pendingLine.length > MAX_PENDING_LOG_LINE_CHARS) {
+          // Drop the entire oversized unredacted line rather than slicing into a secret key or URL.
+          discardLineUntilNewline = true;
+          pendingLine = "";
+        }
+      }
+    },
+    flushEnd() {
+      if (pendingLine.length > 0 || discardLineUntilNewline) {
+        commitPendingLine();
+      }
+    },
+    getSanitized(includeUnfinishedLine: boolean): string {
+      if (!includeUnfinishedLine || discardLineUntilNewline || pendingLine.length === 0) {
+        return sanitizedLines.join("\n");
+      }
+      const sanitizedTail = processLine(pendingLine, false);
+      if (sanitizedTail === null) {
+        return sanitizedLines.join("\n");
+      }
+      const combined = sanitizedLines.length > 0 ? [...sanitizedLines, sanitizedTail] : [sanitizedTail];
+      let total =
+        combined.reduce((sum, l) => sum + l.length, 0) + Math.max(0, combined.length - 1);
+      while (total > MAX_DIAGNOSTIC_LOG_CHARS && combined.length > 1) {
+        const removed = combined.shift()!;
+        total -= removed.length + 1;
+      }
+      if (combined.length === 1 && combined[0]!.length > MAX_DIAGNOSTIC_LOG_CHARS) {
+        return combined[0]!.slice(-MAX_DIAGNOSTIC_LOG_CHARS);
+      }
+      return combined.join("\n");
+    },
+  };
+}
+
+function isSingleQuoteBoundaryPrefix(beforeQuote: string): boolean {
+  return beforeQuote.length === 0 || SINGLE_QUOTE_PREFIX_BOUNDARY_RE.test(beforeQuote);
+}
+
 function stripMatchedWrappers(prefix: string, candidate: string): string {
-  let p = prefix;
   let c = candidate;
-  while (p.length > 0 && c.length > 0) {
-    const open = p[p.length - 1];
+  const openers: string[] = [];
+  for (let i = prefix.length - 1; i >= 0; i -= 1) {
+    const ch = prefix[i]!;
+    if (ch === "'") {
+      if (isSingleQuoteBoundaryPrefix(prefix.slice(0, i))) {
+        openers.unshift(ch);
+        continue;
+      }
+      break;
+    }
+    if (WRAPPING_PAIRS.some(([o]) => o === ch)) {
+      openers.unshift(ch);
+      continue;
+    }
+    break;
+  }
+  for (const open of openers) {
+    if (c.length === 0) break;
     const close = c[c.length - 1];
-    const matched = WRAPPING_PAIRS.some(([o, cl]) => o === open && cl === close);
+    const matched =
+      (open === "'" && close === "'") ||
+      WRAPPING_PAIRS.some(([o, cl]) => o === open && cl === close);
     if (!matched) break;
-    p = p.slice(0, -1);
     c = c.slice(0, -1);
   }
   return c;
+}
+
+function stripSurroundingDelimiters(prefix: string, candidate: string): string {
+  if (prefix.endsWith("'") && isSingleQuoteBoundaryPrefix(prefix.slice(0, -1))) {
+    const structuredFieldEnd = /'(?=[,;]+(?:[A-Za-z0-9_-]+=|'[A-Za-z0-9_-]+':))/.exec(candidate);
+    if (structuredFieldEnd) {
+      return candidate.slice(0, structuredFieldEnd.index);
+    }
+    const closingQuoteMatch = /^([\s\S]*)'[,;.)\]}]*$/.exec(candidate);
+    if (closingQuoteMatch) {
+      return closingQuoteMatch[1]!;
+    }
+  }
+  return stripMatchedWrappers(prefix, candidate);
 }
 
 function extractValidatedTunnelUrl(token: string, urlPattern: RegExp): string | undefined {
@@ -56,7 +247,7 @@ function extractValidatedTunnelUrl(token: string, urlPattern: RegExp): string | 
     return undefined;
   }
   const prefix = token.slice(0, schemeMatch.index);
-  const candidate = stripMatchedWrappers(prefix, token.slice(schemeMatch.index));
+  const candidate = stripSurroundingDelimiters(prefix, token.slice(schemeMatch.index));
 
   const schemeIdx = candidate.indexOf("://");
   if (schemeIdx === -1) {
@@ -203,14 +394,16 @@ export async function terminate(
   const leaderGoneAtStart = child.exitCode !== null || !!child.signalCode;
 
   try {
-    if (isWindows) {
+    if (isWindows && pid !== undefined) {
       // Always attempt the tree kill: the leader may have exited while descendants survive.
-      const res = pid !== undefined ? await taskkill(pid) : { code: null as number | null };
+      const res = await taskkill(pid);
       if (res.code !== 0) {
+        const taskkillDetail = res.error ? `error: ${res.error.message}` : `exit code ${res.code}`;
         // Re-read leader state: it may have exited while taskkill was running.
         const leaderGone = child.exitCode !== null || !!child.signalCode;
         if (!leaderGone) {
-          // Tree kill failed with a live leader: fall back to killing it and wait for exit.
+          // Tree kill failed with a live leader: fall back to killing the shell for best-effort
+          // cleanup, but reject because descendant termination could not be confirmed.
           try {
             child.kill();
           } catch {
@@ -218,16 +411,21 @@ export async function terminate(
           }
           await waitForExit(child, TERM_GRACE_MS);
           if (child.exitCode === null && !child.signalCode) {
-            throw new Error("Failed to terminate tunnel process: leader did not exit");
+            throw new Error(
+              `Failed to terminate tunnel process tree (taskkill ${taskkillDetail}); leader did not exit`,
+            );
           }
+          throw new Error(
+            `Failed to terminate tunnel process tree (taskkill ${taskkillDetail}); fallback only terminated shell leader`,
+          );
         } else if (res.code !== TASKKILL_NOT_FOUND) {
           // Leader already exited; "not found" (128) means the tree is gone, anything else is real.
           throw new Error(
-            `Failed to terminate tunnel process tree (taskkill ${res.error ? `error: ${res.error.message}` : `exit code ${res.code}`})`,
+            `Failed to terminate tunnel process tree (taskkill ${taskkillDetail})`,
           );
         }
       }
-    } else if (pid !== undefined) {
+    } else if (!isWindows && pid !== undefined) {
       // Spawned detached: pid is the owned pgid, so signal the whole group even if the
       // shell leader already exited (descendants may outlive it). The only skip is when the
       // group was observed fully gone at leader exit, which avoids signalling a recycled pgid.
@@ -319,10 +517,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
       const createStreamScanner = () => {
         const decoder = new StringDecoder("utf8");
-        let streamLogs = "";
-        let streamLogsTruncated = false;
+        const diagnosticLogs = createDiagnosticLogBuffer();
         let pending = "";
-        let activeQuote: "'" | null = null;
         let discardUntilDelimiter = false;
 
         const emitPendingToken = (): boolean => {
@@ -340,13 +536,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         const consumeText = (text: string, flushRemaining: boolean) => {
           if (settled) return;
           if (text) {
-            const combinedLogs = streamLogs + text;
-            if (combinedLogs.length > MAX_DIAGNOSTIC_LOG_CHARS) {
-              streamLogs = combinedLogs.slice(-MAX_DIAGNOSTIC_LOG_CHARS);
-              streamLogsTruncated = true;
-            } else {
-              streamLogs = combinedLogs;
-            }
+            diagnosticLogs.append(text);
           }
 
           for (let i = 0; i < text.length; i += 1) {
@@ -354,7 +544,6 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             const ch = text[i]!;
 
             if (isHardDelimiterChar(ch)) {
-              activeQuote = null;
               if (discardUntilDelimiter) {
                 discardUntilDelimiter = false;
                 pending = "";
@@ -362,30 +551,6 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
                 return;
               }
               continue;
-            }
-
-            if (ch === "'") {
-              if (activeQuote === "'") {
-                activeQuote = null;
-                if (discardUntilDelimiter) {
-                  discardUntilDelimiter = false;
-                  pending = "";
-                } else if (emitPendingToken()) {
-                  return;
-                }
-                continue;
-              }
-              if (discardUntilDelimiter) {
-                continue;
-              }
-              if (
-                pending.length === 0 ||
-                (!/https?:\/\//i.test(pending) && SINGLE_QUOTE_PREFIX_BOUNDARY_RE.test(pending))
-              ) {
-                pending = "";
-                activeQuote = "'";
-                continue;
-              }
             }
 
             if (discardUntilDelimiter) {
@@ -396,7 +561,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             if (pending.length > MAX_PENDING_TOKEN_CHARS) {
               const schemeMatch = /https?:\/\//i.exec(pending);
               if (schemeMatch) {
-                const keepFrom = schemeMatch.index > 0 ? schemeMatch.index - 1 : 0;
+                const keepFrom = Math.max(0, schemeMatch.index - 8);
                 const urlTail = pending.slice(keepFrom);
                 if (urlTail.length > MAX_PENDING_TOKEN_CHARS) {
                   discardUntilDelimiter = true;
@@ -405,14 +570,14 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
                   pending = urlTail;
                 }
               } else {
-                // Keep enough tail to preserve any partial scheme prefix like "https:/".
+                // Keep enough tail to preserve any partial scheme prefix and quote/wrapper prefix.
                 pending = pending.slice(-16);
               }
             }
           }
 
           if (flushRemaining && !settled) {
-            activeQuote = null;
+            diagnosticLogs.flushEnd();
             if (discardUntilDelimiter) {
               discardUntilDelimiter = false;
               pending = "";
@@ -431,14 +596,18 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             const remaining = decoder.end();
             consumeText(remaining, true);
           },
-          getSanitizedLogs: () => sanitizeDiagnosticLogs(streamLogs, streamLogsTruncated),
+          getSanitizedLogs: (includeUnfinishedLine: boolean) =>
+            diagnosticLogs.getSanitized(includeUnfinishedLine),
         };
       };
 
       const stdoutScanner = createStreamScanner();
       const stderrScanner = createStreamScanner();
-      const getDiagnosticOutput = () =>
-        [stdoutScanner.getSanitizedLogs(), stderrScanner.getSanitizedLogs()]
+      const getDiagnosticOutput = (includeUnfinishedLine: boolean) =>
+        [
+          stdoutScanner.getSanitizedLogs(includeUnfinishedLine),
+          stderrScanner.getSanitizedLogs(includeUnfinishedLine),
+        ]
           .filter((part) => part.length > 0)
           .join("\n");
 
@@ -467,7 +636,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       const timer = setTimeout(() => {
         finish(
           new Error(
-            `Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${getDiagnosticOutput()}`,
+            `Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${getDiagnosticOutput(false)}`,
           ),
         );
       }, timeoutMs);
@@ -480,7 +649,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       child.once("exit", (code) => {
         finish(
           new Error(
-            `Tunnel command exited early (code=${code ?? "null"}). Output:\n${getDiagnosticOutput()}`,
+            `Tunnel command exited early (code=${code ?? "null"}). Output:\n${getDiagnosticOutput(true)}`,
           ),
         );
       });

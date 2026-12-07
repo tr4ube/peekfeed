@@ -460,6 +460,130 @@ export async function knockAndWaitForApproval(
   }
 }
 
+export interface CleanupFailure {
+  resource: string;
+  error: Error;
+}
+
+export interface ShareCleanupTargets {
+  removeHostMetadata?: () => void | Promise<void>;
+  guestSidecar: {
+    stopAndTerminate: (reason: string) => unknown;
+    close: () => Promise<void> | void;
+  };
+  hostServer: {
+    stopAndTerminate: (reason: string) => unknown;
+    close: () => Promise<void> | void;
+  };
+  adapterStops: ReadonlyArray<() => Promise<void> | void>;
+  transportHandle?: { close: () => Promise<void> | void };
+}
+
+export interface ShareShutdownOptions {
+  clearExpiryWatcher?: () => void;
+  stopTui?: () => void;
+  cleanup: () => Promise<CleanupFailure[]>;
+  onError?: (message: string) => void;
+  exit?: (code: number) => void;
+}
+
+function toCleanupError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+export async function cleanupShareResources(
+  targets: ShareCleanupTargets,
+): Promise<CleanupFailure[]> {
+  const failures: CleanupFailure[] = [];
+
+  const runStep = async (resource: string, fn: (() => unknown) | undefined) => {
+    if (!fn) return;
+    try {
+      await fn();
+    } catch (err) {
+      failures.push({ resource, error: toCleanupError(err) });
+    }
+  };
+
+  await runStep("host metadata", targets.removeHostMetadata);
+  await runStep("guest sidecar stop", () =>
+    targets.guestSidecar.stopAndTerminate("stream_stopped"),
+  );
+  await runStep("host server stop", () =>
+    targets.hostServer.stopAndTerminate("stream_stopped"),
+  );
+
+  const adapterResults = await Promise.allSettled(
+    targets.adapterStops.map((stop) => Promise.resolve().then(() => stop())),
+  );
+  for (let i = 0; i < adapterResults.length; i += 1) {
+    const result = adapterResults[i]!;
+    if (result.status === "rejected") {
+      failures.push({ resource: `adapter[${i}]`, error: toCleanupError(result.reason) });
+    }
+  }
+
+  const closeTasks: Array<{ resource: string; run: () => Promise<void> | void }> = [
+    { resource: "tunnel transport", run: () => targets.transportHandle?.close() },
+    { resource: "guest sidecar close", run: () => targets.guestSidecar.close() },
+    { resource: "host server close", run: () => targets.hostServer.close() },
+  ];
+  const closeResults = await Promise.allSettled(
+    closeTasks.map((task) => Promise.resolve().then(() => task.run())),
+  );
+  for (let i = 0; i < closeResults.length; i += 1) {
+    const result = closeResults[i]!;
+    if (result.status === "rejected") {
+      failures.push({
+        resource: closeTasks[i]!.resource,
+        error: toCleanupError(result.reason),
+      });
+    }
+  }
+
+  return failures;
+}
+
+export function createShareShutdown(options: ShareShutdownOptions): () => Promise<void> {
+  const onError = options.onError ?? ((message: string) => console.error(message));
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  let shutdownPromise: Promise<void> | undefined;
+
+  return () => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      const failures: CleanupFailure[] = [];
+      try {
+        options.clearExpiryWatcher?.();
+      } catch (err) {
+        failures.push({ resource: "expiry watcher", error: toCleanupError(err) });
+      }
+      try {
+        options.stopTui?.();
+      } catch (err) {
+        failures.push({ resource: "tui", error: toCleanupError(err) });
+      }
+      try {
+        failures.push(...(await options.cleanup()));
+      } catch (err) {
+        failures.push({ resource: "cleanup", error: toCleanupError(err) });
+      }
+
+      if (failures.length > 0) {
+        for (const failure of failures) {
+          onError(
+            `[peekfeed] Shutdown cleanup failed (${failure.resource}): ${sanitizeTerminalText(failure.error.message)}`,
+          );
+        }
+        exit(1);
+        return;
+      }
+      exit(0);
+    })();
+    return shutdownPromise;
+  };
+}
+
 async function runShare(flags: Record<string, string | boolean>): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
@@ -685,17 +809,14 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const adapterStops: Array<() => Promise<void> | void> = [];
   let removeHostMetadata: (() => void) | undefined;
 
-  const cleanupResources = async () => {
-    removeHostMetadata?.();
-    guestSidecar.stopAndTerminate("stream_stopped");
-    hostServer.stopAndTerminate("stream_stopped");
-    await Promise.allSettled(adapterStops.map((stop) => Promise.resolve().then(() => stop())));
-    await Promise.allSettled([
-      Promise.resolve().then(() => transportHandle?.close()),
-      guestSidecar.close(),
-      hostServer.close(),
-    ]);
-  };
+  const cleanupResources = () =>
+    cleanupShareResources({
+      removeHostMetadata,
+      guestSidecar,
+      hostServer,
+      adapterStops,
+      transportHandle,
+    });
 
   let shareUrl: string;
   let contextUrl: string;
@@ -891,25 +1012,28 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       startedAt: now,
     });
   } catch (err) {
-    await cleanupResources();
+    const cleanupErrors = await cleanupResources();
+    for (const failure of cleanupErrors) {
+      console.error(
+        `[peekfeed] Cleanup failed (${failure.resource}): ${sanitizeTerminalText(failure.error.message)}`,
+      );
+    }
     throw err;
   }
 
   let stopTui: (() => void) | undefined;
   let expiryWatcher: ReturnType<typeof setInterval> | undefined;
-  let shuttingDown = false;
 
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    if (expiryWatcher) {
-      clearInterval(expiryWatcher);
-      expiryWatcher = undefined;
-    }
-    stopTui?.();
-    await cleanupResources();
-    process.exit(0);
-  };
+  const shutdown = createShareShutdown({
+    clearExpiryWatcher: () => {
+      if (expiryWatcher) {
+        clearInterval(expiryWatcher);
+        expiryWatcher = undefined;
+      }
+    },
+    stopTui: () => stopTui?.(),
+    cleanup: cleanupResources,
+  });
 
   expiryWatcher = setInterval(() => {
     if (session.getState() !== "active") {
@@ -1348,8 +1472,15 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
   }
 
   const shutdown = async () => {
-    await launcher.close();
-    process.exit(0);
+    try {
+      await launcher.close();
+      process.exit(0);
+    } catch (err) {
+      console.error(
+        `[peekfeed] Shutdown cleanup failed (launcher): ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`,
+      );
+      process.exit(1);
+    }
   };
   process.once("SIGINT", () => void shutdown());
   process.once("SIGTERM", () => void shutdown());

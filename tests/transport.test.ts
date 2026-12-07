@@ -4,7 +4,7 @@ import { PassThrough } from "node:stream";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChildProcess, spawn } from "node:child_process";
+import { spawn as nodeSpawn, type ChildProcess, type spawn } from "node:child_process";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { terminate } from "../src/transport/command.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
@@ -349,9 +349,68 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     expect(killed).toEqual([]);
   });
 
-  test("leader alive + taskkill failure falls back to child.kill()", async () => {
+  test("leader alive + taskkill failure falls back to child.kill() and still rejects because tree termination is unconfirmed", async () => {
     const { child, killed } = fakeChild(false);
-    await terminate(child, () => false, win(async () => ({ code: null, error: new Error("boom") })));
+    await expect(
+      terminate(child, () => false, win(async () => ({ code: null, error: new Error("boom") }))),
+    ).rejects.toThrow(/taskkill error: boom/i);
     expect(killed).toEqual(["kill"]);
+  });
+
+  test("leader alive + taskkill non-zero exit falls back to child.kill() and rejects even after leader exits", async () => {
+    const { child, killed } = fakeChild(false);
+    await expect(
+      terminate(child, () => false, win(async () => ({ code: 1 }))),
+    ).rejects.toThrow(/taskkill exit code 1/i);
+    expect(killed).toEqual(["kill"]);
+    expect(child.exitCode).toBe(1);
+  });
+
+  posixTest("Windows fallback kills shell while descendant survives: terminate() rejects instead of resolving", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "peekfeed-win-fallback-"));
+    const childPidFile = join(dir, "descendant.pid");
+    let descendantPid = 0;
+    const shellProc = nodeSpawn(
+      `sleep 30 & echo $! > '${childPidFile}'; wait`,
+      {
+        shell: true,
+        stdio: "ignore",
+      },
+    );
+    try {
+      expect(await waitFor(() => {
+        try {
+          descendantPid = readPid(childPidFile);
+          return Number.isFinite(descendantPid) && descendantPid > 0;
+        } catch {
+          return false;
+        }
+      }, 3000)).toBe(true);
+      expect(pidAlive(descendantPid)).toBe(true);
+
+      await expect(
+        terminate(shellProc, () => false, win(async () => ({ code: 1 }))),
+      ).rejects.toThrow(/Failed to terminate tunnel process tree.*taskkill exit code 1/i);
+
+      // The fallback killed the shell leader, while the descendant process survived.
+      expect(shellProc.exitCode !== null || shellProc.signalCode !== null).toBe(true);
+      expect(pidAlive(descendantPid)).toBe(true);
+    } finally {
+      if (shellProc.exitCode === null && !shellProc.signalCode) {
+        try {
+          shellProc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      if (descendantPid && pidAlive(descendantPid)) {
+        try {
+          process.kill(descendantPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import {
+  cleanupShareResources,
+  createShareShutdown,
   fetchWatchEvents,
   formatShareCliCommands,
   formatWatchEventLine,
@@ -4964,6 +4966,452 @@ describe("PR #28 Astra re-review regression tests", () => {
       await launcher.close();
       await redirectServer.close();
       rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("CommandTunnelAdapter withholds unfinished credential lines on timeout and redacts incomplete URL credentials on exit", async () => {
+    const createMockProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr };
+    };
+
+    // 1. Timeout occurs AFTER "https://dummy-user:synthetic-pass" and BEFORE "@host.example/path\n" arrives.
+    {
+      const { proc, stdout } = createMockProc();
+      let delayedTimer: ReturnType<typeof setTimeout> | undefined;
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write("INFO booting tunnel\nForwarding https://dummy-user:synthetic-pass");
+        }, 5);
+        delayedTimer = setTimeout(() => {
+          if (!stdout.destroyed) {
+            stdout.write("@host.example/path\n");
+          }
+        }, 250);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 60,
+        spawnImpl: spawnStub,
+      });
+      let err: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "s-timeout-between-cred-chunks" });
+      } catch (e) {
+        err = e as Error;
+      } finally {
+        if (delayedTimer) clearTimeout(delayedTimer);
+      }
+      expect(err).toBeDefined();
+      expect(err!.message).toMatch(/Timed out/i);
+      expect(err!.message).toContain("INFO booting tunnel");
+      expect(err!.message).not.toContain("synthetic-pass");
+      expect(err!.message).not.toContain("dummy-user");
+    }
+
+    // 2. Timeout occurs after numeric-looking password "https://dummy-user:844399" before "@host" arrives.
+    {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write("Forwarding https://dummy-user:844399");
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 50,
+        spawnImpl: spawnStub,
+      });
+      let err: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "s-timeout-numeric-pass" });
+      } catch (e) {
+        err = e as Error;
+      }
+      expect(err).toBeDefined();
+      expect(err!.message).toMatch(/Timed out/i);
+      expect(err!.message).not.toContain("dummy-user");
+      expect(err!.message).not.toContain("844399");
+    }
+
+    // 3. Early exit with incomplete URL userinfo (no "@host" and no trailing newline) must still redact.
+    {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write("Forwarding https://dummy-user:synthetic-pass");
+          stdout.end();
+          setTimeout(() => proc.emit("exit", 1, null), 10);
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 1_000,
+        spawnImpl: spawnStub,
+      });
+      let err: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "s-exit-incomplete-cred" });
+      } catch (e) {
+        err = e as Error;
+      }
+      expect(err).toBeDefined();
+      expect(err!.message).toMatch(/exited early/i);
+      expect(err!.message).toContain("[REDACTED:CREDENTIALS]");
+      expect(err!.message).not.toContain("synthetic-pass");
+      expect(err!.message).not.toContain("dummy-user");
+    }
+  });
+
+  test("CommandTunnelAdapter diagnostic truncation never leaks password values when 4000-char cutoff lands inside the key", async () => {
+    const createMockProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr };
+    };
+
+    // Total raw length = 101 + 25 + 3983 = 4109; raw slice(-4000) starts at offset 109 ("ord: synthetic-pass\n...").
+    const cases: Array<{ label: string; payload: string }> = [
+      {
+        label: "multiline cutoff inside password key",
+        payload: `${"a".repeat(100)}\npassword: synthetic-pass\n${"b".repeat(3982)}\n`,
+      },
+      {
+        label: "single-line cutoff inside password key",
+        payload: `${"a".repeat(100)} password: synthetic-pass ${"b".repeat(3982)}\n`,
+      },
+      {
+        label: "YAML indented multiline password pushed past 4000-char boundary",
+        payload: `${"a".repeat(100)}\npassword:\n  synthetic-pass\n${"b".repeat(3982)}\n`,
+      },
+      {
+        label: "oversized single line exceeding pending line cap",
+        payload: `${"a".repeat(17_000)} password: synthetic-pass ${"b".repeat(500)}\nINFO tail line\n`,
+      },
+    ];
+
+    for (const [idx, testCase] of cases.entries()) {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write(testCase.payload);
+          stdout.end();
+          setTimeout(() => proc.emit("exit", 1, null), 10);
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 1_000,
+        spawnImpl: spawnStub,
+      });
+
+      let err: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: `s-trunc-${idx}` });
+      } catch (e) {
+        err = e as Error;
+      }
+      expect(err, testCase.label).toBeDefined();
+      expect(err!.message, testCase.label).toMatch(/exited early/i);
+      expect(err!.message, testCase.label).not.toContain("synthetic-pass");
+    }
+  });
+
+  test("CommandTunnelAdapter preserves interior apostrophes inside single-quoted URLs including across chunk boundaries", async () => {
+    const createMockProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr };
+    };
+
+    const cases: Array<{
+      label: string;
+      chunks: string[];
+      endStream?: boolean;
+      expectedUrl: string;
+    }> = [
+      {
+        label: "single-quoted URL with interior apostrophe in one chunk",
+        chunks: ["Tunnel ready: 'https://host.example/team/o'brien?route=eu1'\n"],
+        expectedUrl: "https://host.example/team/o'brien?route=eu1",
+      },
+      {
+        label: "single-quoted URL split right BEFORE interior apostrophe and BEFORE closing quote",
+        chunks: [
+          "Tunnel ready: 'https://host.example/team/o",
+          "'brien",
+          "?route=eu1'",
+          "\n",
+        ],
+        expectedUrl: "https://host.example/team/o'brien?route=eu1",
+      },
+      {
+        label: "single-quoted URL split right AFTER interior apostrophe",
+        chunks: [
+          "Tunnel ready: 'https://host.example/team/o'",
+          "brien?route=eu1'\n",
+        ],
+        expectedUrl: "https://host.example/team/o'brien?route=eu1",
+      },
+      {
+        label: "key-assigned single-quoted URL with interior apostrophe and trailing comma + space",
+        chunks: ["url='https://host.example/team/o", "'brien?route=eu1', status='ok'\n"],
+        expectedUrl: "https://host.example/team/o'brien?route=eu1",
+      },
+      {
+        label: "key-assigned single-quoted URL with interior apostrophe and adjacent field without space",
+        chunks: ["url='https://host.example/team/o'brien?route=eu1',status='ok'\n"],
+        expectedUrl: "https://host.example/team/o'brien?route=eu1",
+      },
+      {
+        label: "parenthesized single-quoted URL with interior apostrophe",
+        chunks: ["('https://host.example/team/o'brien?route=eu1')\n"],
+        expectedUrl: "https://host.example/team/o'brien?route=eu1",
+      },
+      {
+        label: "multiple interior apostrophes in single-quoted URL terminated by EOF",
+        chunks: ["'https://host.example/team/o'brien", "/d'angelo?route=eu1'"],
+        endStream: true,
+        expectedUrl: "https://host.example/team/o'brien/d'angelo?route=eu1",
+      },
+    ];
+
+    for (const [idx, testCase] of cases.entries()) {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        testCase.chunks.forEach((chunk, chunkIdx) => {
+          setTimeout(() => {
+            stdout.write(chunk);
+            if (testCase.endStream && chunkIdx === testCase.chunks.length - 1) {
+              stdout.end();
+            }
+          }, 5 + chunkIdx * 10);
+        });
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: `s-quoted-apostrophe-${idx}` });
+      expect(handle.publicUrl, testCase.label).toBe(testCase.expectedUrl);
+      await handle.close();
+    }
+  });
+
+  test("CLI shutdown surfaces teardown failures and exits nonzero while still running every cleanup attempt", async () => {
+    // 1. Tunnel transport close() failure must not exit 0, and must still run all other cleanup steps.
+    {
+      const calls: string[] = [];
+      const errors: string[] = [];
+      const exitCodes: number[] = [];
+
+      const shutdown = createShareShutdown({
+        clearExpiryWatcher: () => calls.push("clearExpiryWatcher"),
+        stopTui: () => calls.push("stopTui"),
+        cleanup: () =>
+          cleanupShareResources({
+            removeHostMetadata: () => {
+              calls.push("removeHostMetadata");
+            },
+            guestSidecar: {
+              stopAndTerminate: (reason) => {
+                calls.push(`guestSidecar.stopAndTerminate:${reason}`);
+              },
+              close: async () => {
+                calls.push("guestSidecar.close");
+              },
+            },
+            hostServer: {
+              stopAndTerminate: (reason) => {
+                calls.push(`hostServer.stopAndTerminate:${reason}`);
+              },
+              close: async () => {
+                calls.push("hostServer.close");
+              },
+            },
+            adapterStops: [
+              async () => {
+                calls.push("adapter[0].stop");
+              },
+            ],
+            transportHandle: {
+              close: async () => {
+                calls.push("transportHandle.close");
+                throw new Error("Failed to terminate tunnel process tree\x1b[31m (taskkill exit code 1)\x1b[0m");
+              },
+            },
+          }),
+        onError: (msg) => errors.push(msg),
+        exit: (code) => exitCodes.push(code),
+      });
+
+      await shutdown();
+      expect(calls).toEqual([
+        "clearExpiryWatcher",
+        "stopTui",
+        "removeHostMetadata",
+        "guestSidecar.stopAndTerminate:stream_stopped",
+        "hostServer.stopAndTerminate:stream_stopped",
+        "adapter[0].stop",
+        "transportHandle.close",
+        "guestSidecar.close",
+        "hostServer.close",
+      ]);
+      expect(exitCodes).toEqual([1]);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain("tunnel transport");
+      expect(errors[0]).toContain("Failed to terminate tunnel process tree (taskkill exit code 1)");
+      expect(errors[0]).not.toContain("\x1b");
+    }
+
+    // 2. Multiple cleanup failures across sync/async steps still run all remaining steps and report every failure.
+    {
+      const calls: string[] = [];
+      const errors: string[] = [];
+      const exitCodes: number[] = [];
+
+      const shutdown = createShareShutdown({
+        cleanup: () =>
+          cleanupShareResources({
+            removeHostMetadata: () => {
+              calls.push("removeHostMetadata");
+              throw new Error("host.json unlink failed");
+            },
+            guestSidecar: {
+              stopAndTerminate: () => {
+                calls.push("guestSidecar.stop");
+              },
+              close: async () => {
+                calls.push("guestSidecar.close");
+                throw new Error("guest socket close failed");
+              },
+            },
+            hostServer: {
+              stopAndTerminate: () => {
+                calls.push("hostServer.stop");
+              },
+              close: async () => {
+                calls.push("hostServer.close");
+              },
+            },
+            adapterStops: [
+              async () => {
+                calls.push("adapter[0].stop");
+                throw new Error("watcher stop failed");
+              },
+              () => {
+                calls.push("adapter[1].stop");
+              },
+            ],
+            transportHandle: {
+              close: async () => {
+                calls.push("transportHandle.close");
+                throw new Error("tunnel teardown failed");
+              },
+            },
+          }),
+        onError: (msg) => errors.push(msg),
+        exit: (code) => exitCodes.push(code),
+      });
+
+      await shutdown();
+      expect(calls).toEqual([
+        "removeHostMetadata",
+        "guestSidecar.stop",
+        "hostServer.stop",
+        "adapter[0].stop",
+        "adapter[1].stop",
+        "transportHandle.close",
+        "guestSidecar.close",
+        "hostServer.close",
+      ]);
+      expect(exitCodes).toEqual([1]);
+      expect(errors).toHaveLength(4);
+      expect(errors.some((e) => e.includes("host.json unlink failed"))).toBe(true);
+      expect(errors.some((e) => e.includes("watcher stop failed"))).toBe(true);
+      expect(errors.some((e) => e.includes("tunnel teardown failed"))).toBe(true);
+      expect(errors.some((e) => e.includes("guest socket close failed"))).toBe(true);
+    }
+
+    // 3. Clean teardown exits 0 and concurrent shutdown invocations share one cleanup run.
+    {
+      let cleanupCalls = 0;
+      const errors: string[] = [];
+      const exitCodes: number[] = [];
+
+      const shutdown = createShareShutdown({
+        cleanup: async () => {
+          cleanupCalls += 1;
+          return cleanupShareResources({
+            guestSidecar: { stopAndTerminate: () => {}, close: async () => {} },
+            hostServer: { stopAndTerminate: () => {}, close: async () => {} },
+            adapterStops: [],
+            transportHandle: { close: async () => {} },
+          });
+        },
+        onError: (msg) => errors.push(msg),
+        exit: (code) => exitCodes.push(code),
+      });
+
+      await Promise.all([shutdown(), shutdown()]);
+      expect(cleanupCalls).toBe(1);
+      expect(errors).toEqual([]);
+      expect(exitCodes).toEqual([0]);
     }
   });
 });
