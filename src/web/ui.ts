@@ -3118,22 +3118,43 @@ ${SHARED_VIEWER_JS}
     }
 
     function appendSharePath(urlStr, suffixPath, extraQuery) {
-      const qIdx = suffixPath.indexOf("?");
-      const rawPath = qIdx === -1 ? suffixPath : suffixPath.slice(0, qIdx);
-      const inlineQuery = qIdx === -1 ? "" : suffixPath.slice(qIdx + 1);
+      const hashIdx = suffixPath.indexOf("#");
+      const suffixNoHash = hashIdx === -1 ? suffixPath : suffixPath.slice(0, hashIdx);
+      const qIdx = suffixNoHash.indexOf("?");
+      const rawPath = qIdx === -1 ? suffixNoHash : suffixNoHash.slice(0, qIdx);
+      const inlineQuery = qIdx === -1 ? "" : suffixNoHash.slice(qIdx + 1);
       const normalizedSuffix = rawPath.startsWith("/") ? rawPath : "/" + rawPath;
-      const mergedExtra = [inlineQuery, extraQuery || ""].filter(Boolean).join("&");
+      const rawExtra = String(extraQuery || "");
+      const extraHashIdx = rawExtra.indexOf("#");
+      const cleanExtra = (extraHashIdx === -1 ? rawExtra : rawExtra.slice(0, extraHashIdx)).replace(/^\\?/, "");
+      const mergedExtra = [inlineQuery, cleanExtra].filter(Boolean).join("&");
+      const decodeKey = (seg) => {
+        const eqIdx = seg.indexOf("=");
+        const rawKey = eqIdx === -1 ? seg : seg.slice(0, eqIdx);
+        const plusAsSpace = rawKey.replace(/\\+/g, " ");
+        try {
+          return decodeURIComponent(plusAsSpace);
+        } catch {
+          for (const [k] of new URLSearchParams(rawKey + "=")) {
+            return k;
+          }
+          return rawKey;
+        }
+      };
       try {
         const u = new URL(urlStr);
         u.pathname = u.pathname.replace(/\\/+$/, "") + normalizedSuffix;
         u.hash = "";
         if (mergedExtra) {
-          const extraParams = new URLSearchParams(mergedExtra);
-          for (const k of new Set(extraParams.keys())) {
-            u.searchParams.delete(k);
-          }
-          for (const [k, v] of extraParams.entries()) {
-            u.searchParams.append(k, v);
+          const extraSegments = mergedExtra.split("&").filter(Boolean);
+          if (extraSegments.length > 0) {
+            const extraKeys = new Set(extraSegments.map(decodeKey));
+            const rawBase = u.search.startsWith("?") ? u.search.slice(1) : "";
+            const keptBase = rawBase
+              ? rawBase.split("&").filter((seg) => seg.length > 0 && !extraKeys.has(decodeKey(seg)))
+              : [];
+            const combined = keptBase.concat(extraSegments).join("&");
+            u.search = combined ? "?" + combined : "";
           }
         }
         return u.toString();

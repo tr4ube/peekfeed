@@ -248,43 +248,67 @@ function isValidArrayElementPrefix(text: string, start: number): boolean {
   return prev !== ":" && prev !== "=";
 }
 
-function isTrailingArrayLineEnd(text: string, startPos: number): boolean {
+type ArrayTriviaResult =
+  | { kind: "eol"; inBlockComment: boolean }
+  | { kind: "token"; pos: number };
+
+function skipArrayTrivia(
+  text: string,
+  startPos: number,
+  inBlockComment: boolean,
+): ArrayTriviaResult {
   const len = text.length;
   let pos = startPos;
+  let insideBlock = inBlockComment;
+
   while (pos < len) {
+    if (insideBlock) {
+      const closeIdx = text.indexOf("*/", pos);
+      if (closeIdx === -1) {
+        return { kind: "eol", inBlockComment: true };
+      }
+      pos = closeIdx + 2;
+      insideBlock = false;
+      continue;
+    }
+
     while (pos < len && (text[pos] === " " || text[pos] === "\t")) {
       pos += 1;
     }
     if (pos >= len) {
-      return true;
+      return { kind: "eol", inBlockComment: false };
     }
+
     const ch = text[pos]!;
     if (ch === "#") {
-      return true;
+      return { kind: "eol", inBlockComment: false };
     }
     if (ch === "/" && pos + 1 < len) {
       const next = text[pos + 1]!;
       if (next === "/") {
-        return true;
+        return { kind: "eol", inBlockComment: false };
       }
       if (next === "*") {
         const closeIdx = text.indexOf("*/", pos + 2);
         if (closeIdx === -1) {
-          return true;
+          return { kind: "eol", inBlockComment: true };
         }
         pos = closeIdx + 2;
         continue;
       }
     }
-    return false;
+
+    return { kind: "token", pos };
   }
-  return true;
+
+  return { kind: "eol", inBlockComment: insideBlock };
 }
 
 interface ArrayFlagPairResult {
   replacement: string;
   nextIndex: number;
   pendingNextLineValue?: boolean;
+  inArrayBlockComment?: boolean;
 }
 
 function tryRedactQuotedArrayFlagPair(
@@ -309,16 +333,19 @@ function tryRedactQuotedArrayFlagPair(
     return null;
   }
   pos += 1;
-  while (pos < len && (text[pos] === " " || text[pos] === "\t")) {
-    pos += 1;
+  const trivia = skipArrayTrivia(text, pos, false);
+  if (trivia.kind === "eol") {
+    if (isValidArrayElementPrefix(text, start)) {
+      return {
+        replacement: text.slice(start, len),
+        nextIndex: len,
+        pendingNextLineValue: true,
+        inArrayBlockComment: trivia.inBlockComment,
+      };
+    }
+    return null;
   }
-  if (isValidArrayElementPrefix(text, start) && isTrailingArrayLineEnd(text, pos)) {
-    return {
-      replacement: text.slice(start, len),
-      nextIndex: len,
-      pendingNextLineValue: true,
-    };
-  }
+  pos = trivia.pos;
   if (pos >= len || (text[pos] !== '"' && text[pos] !== "'")) {
     return null;
   }
@@ -367,16 +394,19 @@ function tryRedactEscapedArrayFlagPair(
     return null;
   }
   pos += 1;
-  while (pos < len && (text[pos] === " " || text[pos] === "\t")) {
-    pos += 1;
+  const trivia = skipArrayTrivia(text, pos, false);
+  if (trivia.kind === "eol") {
+    if (isValidArrayElementPrefix(text, start)) {
+      return {
+        replacement: text.slice(start, len),
+        nextIndex: len,
+        pendingNextLineValue: true,
+        inArrayBlockComment: trivia.inBlockComment,
+      };
+    }
+    return null;
   }
-  if (isValidArrayElementPrefix(text, start) && isTrailingArrayLineEnd(text, pos)) {
-    return {
-      replacement: text.slice(start, len),
-      nextIndex: len,
-      pendingNextLineValue: true,
-    };
-  }
+  pos = trivia.pos;
   if (pos + 1 >= len || text[pos] !== "\\" || text[pos + 1] !== quoteChar) {
     return null;
   }
@@ -397,35 +427,32 @@ function tryRedactEscapedArrayFlagPair(
 
 function redactLeadingArrayElement(
   line: string,
-): { line: string; keepPending: boolean } {
+  inBlockComment: boolean,
+): { line: string; keepPending: boolean; inBlockComment: boolean } {
   const len = line.length;
-  let pos = 0;
-  while (pos < len && (line[pos] === " " || line[pos] === "\t")) {
-    pos += 1;
-  }
-  if (pos >= len) {
-    return { line, keepPending: true };
+  const trivia = skipArrayTrivia(line, 0, inBlockComment);
+  if (trivia.kind === "eol") {
+    return { line, keepPending: true, inBlockComment: trivia.inBlockComment };
   }
 
+  const pos = trivia.pos;
   const ch = line[pos]!;
-  if (isTrailingArrayLineEnd(line, pos)) {
-    return { line, keepPending: true };
-  }
 
   if (ch === "]" || ch === ")" || ch === "}") {
-    return { line, keepPending: false };
+    return { line, keepPending: false, inBlockComment: false };
   }
 
   if (ch === '"' || ch === "'") {
     const scanned = scanQuotedStringElement(line, pos, ch, null);
     const rawInner = line.slice(pos + 1, scanned.contentEnd);
     if (rawInner.length === 0 || isAlreadyRedactedToken(rawInner)) {
-      return { line, keepPending: false };
+      return { line, keepPending: false, inBlockComment: false };
     }
     const replacement = `${ch}[REDACTED:SECRET]${scanned.closed ? ch : ""}`;
     return {
       line: line.slice(0, pos) + replacement + line.slice(scanned.end),
       keepPending: false,
+      inBlockComment: false,
     };
   }
 
@@ -434,17 +461,18 @@ function redactLeadingArrayElement(
     const scanned = scanEscapedQuotedStringElement(line, pos, quoteChar, null);
     const rawInner = line.slice(pos + 2, scanned.contentEnd);
     if (rawInner.length === 0 || isAlreadyRedactedToken(rawInner)) {
-      return { line, keepPending: false };
+      return { line, keepPending: false, inBlockComment: false };
     }
     const escapedQuote = `\\${quoteChar}`;
     const replacement = `${escapedQuote}[REDACTED:SECRET]${scanned.closed ? escapedQuote : ""}`;
     return {
       line: line.slice(0, pos) + replacement + line.slice(scanned.end),
       keepPending: false,
+      inBlockComment: false,
     };
   }
 
-  return { line, keepPending: false };
+  return { line, keepPending: false, inBlockComment: false };
 }
 
 /**
@@ -595,10 +623,10 @@ function scanCliArgValue(
  */
 function redactCliSecretFlags(
   text: string,
-): { text: string; pendingArraySecretValue: boolean } {
+): { text: string; pendingArraySecretValue: boolean; inArrayBlockComment: boolean } {
   const len = text.length;
   if (len < 4 || text.indexOf("-") === -1) {
-    return { text, pendingArraySecretValue: false };
+    return { text, pendingArraySecretValue: false, inArrayBlockComment: false };
   }
 
   const lastEscapedDoubleQuote = text.lastIndexOf('\\"');
@@ -611,6 +639,7 @@ function redactCliSecretFlags(
   let lastOpeningEscapedQuoteIndex = -1;
   let lastOpeningEscapedQuoteChar: '"' | "'" | null = null;
   let pendingArraySecretValue = false;
+  let inArrayBlockComment = false;
   let i = 0;
 
   while (i < len) {
@@ -628,6 +657,7 @@ function redactCliSecretFlags(
           chunkStart = i;
           if (escapedPair.pendingNextLineValue) {
             pendingArraySecretValue = true;
+            inArrayBlockComment = Boolean(escapedPair.inArrayBlockComment);
           }
           continue;
         }
@@ -657,6 +687,7 @@ function redactCliSecretFlags(
           chunkStart = i;
           if (arrayPair.pendingNextLineValue) {
             pendingArraySecretValue = true;
+            inArrayBlockComment = Boolean(arrayPair.inArrayBlockComment);
           }
           continue;
         }
@@ -823,15 +854,15 @@ function redactCliSecretFlags(
   }
 
   if (chunkStart === 0) {
-    return { text, pendingArraySecretValue };
+    return { text, pendingArraySecretValue, inArrayBlockComment };
   }
-  return { text: out + text.slice(chunkStart), pendingArraySecretValue };
+  return { text: out + text.slice(chunkStart), pendingArraySecretValue, inArrayBlockComment };
 }
 
 function scrubDiagnosticLine(
   cleanLine: string,
   workspaceRoot?: string,
-): { text: string; pendingArraySecretValue: boolean } {
+): { text: string; pendingArraySecretValue: boolean; inArrayBlockComment: boolean } {
   // Redact arbitrary scheme://user:pass@host URIs (e.g. socks5://, ssh://) BEFORE
   // scrubSecretsAndPii so EMAIL_RE cannot eat `pass@host` and leave `user` visible.
   let text = cleanLine.replace(
@@ -857,6 +888,7 @@ function scrubDiagnosticLine(
   const cliRedacted = redactCliSecretFlags(text);
   text = cliRedacted.text;
   const pendingArraySecretValue = cliRedacted.pendingArraySecretValue;
+  const inArrayBlockComment = cliRedacted.inArrayBlockComment;
 
   text = scrubSecretsAndPii(text, {
     redactPii: true,
@@ -900,7 +932,7 @@ function scrubDiagnosticLine(
     return `${prefix}[REDACTED:SECRET]`;
   });
 
-  return { text, pendingArraySecretValue };
+  return { text, pendingArraySecretValue, inArrayBlockComment };
 }
 
 function boundRedactedLine(line: string, maxLineChars: number): string {
@@ -951,6 +983,7 @@ export class TunnelDiagnosticLog {
     let inPrivateKeyBlock = false;
     let pendingSecretContinuation = false;
     let pendingArraySecretValue = false;
+    let inArrayBlockComment = false;
 
     const suppressOversizedStream = () => {
       pendingLine = "";
@@ -958,6 +991,7 @@ export class TunnelDiagnosticLog {
       inPrivateKeyBlock = false;
       pendingSecretContinuation = false;
       pendingArraySecretValue = false;
+      inArrayBlockComment = false;
       this.appendRedactedLine(TRUNCATED_OVERSIZED_STREAM);
     };
 
@@ -996,6 +1030,7 @@ export class TunnelDiagnosticLog {
         if (remainingBegin) {
           inPrivateKeyBlock = true;
           pendingArraySecretValue = false;
+          inArrayBlockComment = false;
           if (pendingSecretContinuation) {
             this.appendRedactedLine("[REDACTED:PRIVATE_KEY]");
           } else {
@@ -1012,6 +1047,7 @@ export class TunnelDiagnosticLog {
 
       if (pendingSecretContinuation) {
         pendingArraySecretValue = false;
+        inArrayBlockComment = false;
         if (isBlank) {
           return;
         }
@@ -1020,8 +1056,9 @@ export class TunnelDiagnosticLog {
       }
 
       if (pendingArraySecretValue) {
-        const arrayStep = redactLeadingArrayElement(workingLine);
+        const arrayStep = redactLeadingArrayElement(workingLine, inArrayBlockComment);
         pendingArraySecretValue = arrayStep.keepPending;
+        inArrayBlockComment = arrayStep.inBlockComment;
         if (arrayStep.keepPending) {
           const scrubbedComment = scrubDiagnosticLine(workingLine, this.workspaceRoot).text.trimEnd();
           if (scrubbedComment.length > 0) {
@@ -1039,6 +1076,7 @@ export class TunnelDiagnosticLog {
       const scrubbedResult = scrubDiagnosticLine(workingLine, this.workspaceRoot);
       if (scrubbedResult.pendingArraySecretValue) {
         pendingArraySecretValue = true;
+        inArrayBlockComment = scrubbedResult.inArrayBlockComment;
       }
       const scrubbed = scrubbedResult.text.trimEnd();
       if (scrubbed.length === 0) {

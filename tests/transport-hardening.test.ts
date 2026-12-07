@@ -29,6 +29,7 @@ import {
   createTransportStartupTracker,
   knockAndWaitForApproval,
   runMcp,
+  runShare,
 } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { appendUrlPath, formatSafeUrlForLog, normalizeBaseUrl, quotePosixShellArg } from "../src/core/url.ts";
@@ -7872,6 +7873,82 @@ describe("Astra re-review regression tests (multi-line arg arrays, spaced quoted
       ].join("\n"),
     );
 
+    // 8. Multiline block comment after array flag with secret on the line after `*/`
+    collector.push(
+      [
+        "[",
+        '  "--password", /* multiline block comment',
+        "  auth comment body",
+        "  */",
+        '  "ml_bc_secret_after_close",',
+        '  "--region",',
+        '  "eu-west"',
+        "]",
+        "",
+      ].join("\n"),
+    );
+
+    // 9. Multiline block comment with secret on the SAME line right after `*/`, plus inline single-line block comment
+    collector.push(
+      [
+        "[",
+        '  "--password", /* multiline',
+        '  comment tail */ "ml_bc_secret_same_line",',
+        '  "--token", /* inline */ "ml_bc_inline_same_line"',
+        "]",
+        "",
+      ].join("\n"),
+    );
+
+    // 10. Multiple consecutive block comments (including blank lines inside), trailing `//` comment, and chained flag after `*/`
+    collector.push(
+      [
+        "[",
+        '  "--password", /* first block line 1',
+        "",
+        "  first block line 3 */ /* second block line 1",
+        "  second block line 2 */ // trailing line comment",
+        '  "ml_bc_multi_comment_pw", "--token", /* chained open',
+        '  chained close */ "ml_bc_chained_tok"',
+        "]",
+        "",
+      ].join("\n"),
+    );
+
+    // 11. Escaped-quote array across multiline block comment
+    collector.push(
+      [
+        "[",
+        '  \\"--password\\", /* escaped multiline',
+        '  block comment */ \\"ml_bc_esc_secret\\"',
+        "]",
+        "",
+      ].join("\n"),
+    );
+
+    // 12. Block comment closing before `]` clears pending state so subsequent strings stay visible
+    collector.push(
+      [
+        "[",
+        '  "--password", /* closes before bracket',
+        "  */ ]",
+        '"visible_after_bc_closing_bracket"',
+        "",
+      ].join("\n"),
+    );
+
+    // 13. Non-array JSON object field with multiline block comment does NOT redact next line
+    collector.push(
+      [
+        "{",
+        '  "flag": "--password", /* non-array comment',
+        "  end */",
+        '  "status": "visible_after_non_array_bc"',
+        "}",
+        "",
+      ].join("\n"),
+    );
+
     const formatted = log.format();
     for (const secret of [
       "dummy",
@@ -7881,6 +7958,12 @@ describe("Astra re-review regression tests (multi-line arg arrays, spaced quoted
       "ml_esc_secret_delta",
       "ml_chain_pw_1",
       "ml_chain_tok_2",
+      "ml_bc_secret_after_close",
+      "ml_bc_secret_same_line",
+      "ml_bc_inline_same_line",
+      "ml_bc_multi_comment_pw",
+      "ml_bc_chained_tok",
+      "ml_bc_esc_secret",
     ]) {
       expect(formatted).not.toContain(secret);
     }
@@ -7892,6 +7975,13 @@ describe("Astra re-review regression tests (multi-line arg arrays, spaced quoted
     expect(formatted).toContain('  "[REDACTED:SECRET]", "--token",\n  "[REDACTED:SECRET]"');
     expect(formatted).toContain('"visible_after_closing_bracket"');
     expect(formatted).toContain('"status": "visible_json_sibling"');
+    expect(formatted).toContain('  */\n  "[REDACTED:SECRET]",\n  "--region",\n  "eu-west"');
+    expect(formatted).toContain('  comment tail */ "[REDACTED:SECRET]",');
+    expect(formatted).toContain('  "--token", /* inline */ "[REDACTED:SECRET]"');
+    expect(formatted).toContain('  "[REDACTED:SECRET]", "--token", /* chained open\n  chained close */ "[REDACTED:SECRET]"');
+    expect(formatted).toContain('  block comment */ \\"[REDACTED:SECRET]\\"');
+    expect(formatted).toContain('"visible_after_bc_closing_bracket"');
+    expect(formatted).toContain('"status": "visible_after_non_array_bc"');
   });
 
   test("Finding 2: redacts complete value with internal spaces inside quoted and escaped-quote --flag=value tokens", () => {
@@ -8736,6 +8826,437 @@ describe("Astra PR #26 review hardening (TUI shutdown, verifyPublicInfo, MCP ban
       input.end();
       output.end();
       await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+});
+
+describe("Astra re-review regression tests (TUI startup cleanup/rollback and raw routing-query preservation)", () => {
+  const restoreProp = (target: object, key: string, desc: PropertyDescriptor | undefined) => {
+    if (desc) {
+      Object.defineProperty(target, key, desc);
+    } else {
+      delete (target as Record<string, unknown>)[key];
+    }
+  };
+
+  test("Finding 1a: HostTerminalTui.start rolls back partial terminal/listener state before rethrowing", () => {
+    const session = new SharedStreamSession({
+      id: "s-tui-start-rollback",
+      title: "TUI start rollback",
+      admissionMode: "manual",
+    });
+
+    const stdinIsTtyDesc = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    const stdoutIsTtyDesc = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    const stdinSetRawModeDesc = Object.getOwnPropertyDescriptor(process.stdin, "setRawMode");
+    const stdinResumeDesc = Object.getOwnPropertyDescriptor(process.stdin, "resume");
+    const stdinPauseDesc = Object.getOwnPropertyDescriptor(process.stdin, "pause");
+    const stdinSetEncodingDesc = Object.getOwnPropertyDescriptor(process.stdin, "setEncoding");
+    const originalWrite = process.stdout.write;
+
+    const rawModeCalls: boolean[] = [];
+    let pauseCalls = 0;
+    let failRollbackRawMode = false;
+    const beforeDataListeners = process.stdin.listenerCount("data");
+
+    try {
+      Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+      Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+      Object.defineProperty(process.stdin, "setRawMode", {
+        value: (mode: boolean) => {
+          rawModeCalls.push(mode);
+          if (!mode && failRollbackRawMode) {
+            throw new Error("secondary rollback tty error");
+          }
+          return process.stdin;
+        },
+        configurable: true,
+      });
+      Object.defineProperty(process.stdin, "resume", {
+        value: () => process.stdin,
+        configurable: true,
+      });
+      Object.defineProperty(process.stdin, "pause", {
+        value: () => {
+          pauseCalls += 1;
+          return process.stdin;
+        },
+        configurable: true,
+      });
+      Object.defineProperty(process.stdin, "setEncoding", {
+        value: () => process.stdin,
+        configurable: true,
+      });
+      process.stdout.write = (() => {
+        throw new Error("synthetic stdout EPIPE during initial render");
+      }) as typeof process.stdout.write;
+
+      const tuiA = new HostTerminalTui({
+        session,
+        shareUrl: "https://tui-rollback.example.test",
+        hostUiUrl: "http://127.0.0.1:41234",
+        onStop: () => {},
+        copyToClipboard: () => false,
+      });
+
+      expect(() => tuiA.start()).toThrow(/synthetic stdout EPIPE during initial render/);
+      expect(rawModeCalls).toEqual([true, false]);
+      expect(pauseCalls).toBe(1);
+      expect(process.stdin.listenerCount("data")).toBe(beforeDataListeners);
+
+      // Even if setRawMode(false) throws during rollback, pause() still runs and the original error propagates.
+      failRollbackRawMode = true;
+      const tuiB = new HostTerminalTui({
+        session,
+        shareUrl: "https://tui-rollback.example.test",
+        hostUiUrl: "http://127.0.0.1:41234",
+        onStop: () => {},
+        copyToClipboard: () => false,
+      });
+      expect(() => tuiB.start()).toThrow(/synthetic stdout EPIPE during initial render/);
+      expect(rawModeCalls).toEqual([true, false, true, false]);
+      expect(pauseCalls).toBe(2);
+      expect(process.stdin.listenerCount("data")).toBe(beforeDataListeners);
+    } finally {
+      process.stdout.write = originalWrite;
+      restoreProp(process.stdin, "isTTY", stdinIsTtyDesc);
+      restoreProp(process.stdout, "isTTY", stdoutIsTtyDesc);
+      restoreProp(process.stdin, "setRawMode", stdinSetRawModeDesc);
+      restoreProp(process.stdin, "resume", stdinResumeDesc);
+      restoreProp(process.stdin, "pause", stdinPauseDesc);
+      restoreProp(process.stdin, "setEncoding", stdinSetEncodingDesc);
+    }
+  });
+
+  test("Finding 1b: runShare cleans up detached tunnel, HTTP listeners, and host.json when HostTerminalTui.start throws", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "pf-tui-startup-fail-"));
+    const scriptPath = join(tempDir, "fake-tunnel.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        'import { writeFileSync } from "node:fs";',
+        "writeFileSync(process.argv[2], String(process.pid));",
+        'console.log("https://tui-startup-fail.example.test");',
+        "setInterval(() => {}, 1000);",
+        "",
+      ].join("\n"),
+    );
+
+    const isProcessAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException)?.code !== "ESRCH";
+      }
+    };
+
+    const runFailureCase = async (mode: "setRawMode" | "render") => {
+      const caseDir = join(tempDir, `case-${mode}`);
+      mkdirSync(caseDir, { recursive: true });
+      const pidFile = join(caseDir, "tunnel.pid");
+      const hostMetaPath = join(caseDir, ".peekfeed", "host.json");
+
+      const stdinIsTtyDesc = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+      const stdoutIsTtyDesc = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+      const stdinSetRawModeDesc = Object.getOwnPropertyDescriptor(process.stdin, "setRawMode");
+      const stdinResumeDesc = Object.getOwnPropertyDescriptor(process.stdin, "resume");
+      const stdinPauseDesc = Object.getOwnPropertyDescriptor(process.stdin, "pause");
+      const stdinSetEncodingDesc = Object.getOwnPropertyDescriptor(process.stdin, "setEncoding");
+      const originalWrite = process.stdout.write;
+
+      const beforeSigint = process.listenerCount("SIGINT");
+      const beforeSigterm = process.listenerCount("SIGTERM");
+      const beforeDataListeners = process.stdin.listenerCount("data");
+      const rawModeCalls: boolean[] = [];
+      let pauseCalls = 0;
+      let capturedPid = 0;
+      let capturedLocalUrl = "";
+      let hostMetaExistedBeforeThrow = false;
+      let tunnelAliveBeforeThrow = false;
+
+      const captureBeforeThrow = () => {
+        hostMetaExistedBeforeThrow = existsSync(hostMetaPath);
+        if (hostMetaExistedBeforeThrow) {
+          const parsed = JSON.parse(readFileSync(hostMetaPath, "utf8")) as { localUrl?: string };
+          capturedLocalUrl = parsed.localUrl ?? "";
+        }
+        if (existsSync(pidFile)) {
+          capturedPid = Number(readFileSync(pidFile, "utf8").trim());
+          tunnelAliveBeforeThrow = Number.isInteger(capturedPid) && capturedPid > 0 && isProcessAlive(capturedPid);
+        }
+      };
+
+      try {
+        Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+        Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+        Object.defineProperty(process.stdin, "setRawMode", {
+          value: (raw: boolean) => {
+            rawModeCalls.push(raw);
+            if (raw && mode === "setRawMode") {
+              captureBeforeThrow();
+              throw new Error("synthetic tty EIO on setRawMode(true)");
+            }
+            return process.stdin;
+          },
+          configurable: true,
+        });
+        Object.defineProperty(process.stdin, "resume", {
+          value: () => process.stdin,
+          configurable: true,
+        });
+        Object.defineProperty(process.stdin, "pause", {
+          value: () => {
+            pauseCalls += 1;
+            return process.stdin;
+          },
+          configurable: true,
+        });
+        Object.defineProperty(process.stdin, "setEncoding", {
+          value: () => process.stdin,
+          configurable: true,
+        });
+        if (mode === "render") {
+          process.stdout.write = (() => {
+            captureBeforeThrow();
+            throw new Error("synthetic stdout EIO on TUI render");
+          }) as typeof process.stdout.write;
+        }
+
+        const tunnelCmd = `${quotePosixShellArg(process.execPath)} ${quotePosixShellArg(scriptPath)} ${quotePosixShellArg(pidFile)} --port {port}`;
+
+        let caught: unknown;
+        try {
+          await runShare(
+            {
+              demo: true,
+              auto: true,
+              port: "0",
+              workspace: caseDir,
+              "tunnel-cmd": tunnelCmd,
+            },
+            { copyToClipboard: () => false },
+          );
+        } catch (err) {
+          caught = err;
+        }
+
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toContain(
+          mode === "setRawMode"
+            ? "synthetic tty EIO on setRawMode(true)"
+            : "synthetic stdout EIO on TUI render",
+        );
+
+        // Confirm resources were live right before TUI startup threw.
+        expect(hostMetaExistedBeforeThrow).toBe(true);
+        expect(capturedLocalUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+        expect(capturedPid).toBeGreaterThan(0);
+        expect(tunnelAliveBeforeThrow).toBe(true);
+
+        // Confirm handleStartupError cleaned up tunnel, host metadata, HTTP listeners, and signals.
+        expect(isProcessAlive(capturedPid)).toBe(false);
+        expect(existsSync(hostMetaPath)).toBe(false);
+        let listenerReachable = true;
+        try {
+          await fetch(`${capturedLocalUrl}/api/info`, { redirect: "error" });
+        } catch {
+          listenerReachable = false;
+        }
+        expect(listenerReachable).toBe(false);
+        expect(process.listenerCount("SIGINT")).toBe(beforeSigint);
+        expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm);
+        expect(process.stdin.listenerCount("data")).toBe(beforeDataListeners);
+
+        if (mode === "render") {
+          expect(rawModeCalls).toEqual([true, false]);
+          expect(pauseCalls).toBe(1);
+        } else {
+          expect(rawModeCalls).toEqual([true]);
+          expect(pauseCalls).toBe(0);
+        }
+      } finally {
+        process.stdout.write = originalWrite;
+        restoreProp(process.stdin, "isTTY", stdinIsTtyDesc);
+        restoreProp(process.stdout, "isTTY", stdoutIsTtyDesc);
+        restoreProp(process.stdin, "setRawMode", stdinSetRawModeDesc);
+        restoreProp(process.stdin, "resume", stdinResumeDesc);
+        restoreProp(process.stdin, "pause", stdinPauseDesc);
+        restoreProp(process.stdin, "setEncoding", stdinSetEncodingDesc);
+        if (capturedPid > 0 && isProcessAlive(capturedPid)) {
+          try {
+            process.kill(-capturedPid, "SIGKILL");
+          } catch {
+            try {
+              process.kill(capturedPid, "SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    };
+
+    try {
+      await runFailureCase("setRawMode");
+      await runFailureCase("render");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 3: appendUrlPath, browser appendSharePath, and paginated HTTP requests preserve exact raw routing-query bytes", async () => {
+    // 1. appendUrlPath preserves untouched raw query bytes verbatim while appending/replacing new params.
+    expect(
+      appendUrlPath(
+        "https://demo.example.test/prefix?route=a%20b&sig=x%2Fy",
+        "/api/stream/events?afterSeq=5&limit=50",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=5&limit=50");
+
+    expect(
+      appendUrlPath(
+        "https://demo.example.test/prefix?route=a%20b&afterSeq=0&sig=x%2Fy&flag&empty=#base-frag",
+        "/api/stream/events?afterSeq=42&limit=10#suffix-frag",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?route=a%20b&sig=x%2Fy&flag&empty=&afterSeq=42&limit=10");
+
+    // Colliding percent-encoded base key is replaced without re-encoding untouched routing params.
+    expect(
+      appendUrlPath(
+        "https://demo.example.test?route=a%20b&after%53eq=0&sig=x%2Fy",
+        "/api/stream/events?afterSeq=7",
+      ),
+    ).toBe("https://demo.example.test/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=7");
+
+    // Empty base query / bare `?` still works cleanly.
+    expect(
+      appendUrlPath("https://demo.example.test/prefix?", "/api/stream/events?afterSeq=1&limit=20"),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?afterSeq=1&limit=20");
+
+    // 2. Browser inline appendSharePath and buildGuestApiUrl preserve exact raw query bytes.
+    const html = renderGuestUiHtml({
+      shareUrl: "https://demo.example.test/prefix?route=a%20b&sig=x%2Fy",
+      pagePath: "/",
+    });
+    const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    const normMatch = scriptBody.match(/function normalizeBaseUrl\(urlStr\) \{[\s\S]*?\n    \}/);
+    const appendMatch = scriptBody.match(
+      /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
+    );
+    const resolveMatch = scriptBody.match(/function resolveGuestApiBaseUrl\(\) \{[\s\S]*?\n    \}/);
+    const buildMatch = scriptBody.match(
+      /function buildGuestApiUrl\(endpointPath, extraQuery\) \{[\s\S]*?\n    \}/,
+    );
+    expect(normMatch).not.toBeNull();
+    expect(appendMatch).not.toBeNull();
+    expect(resolveMatch).not.toBeNull();
+    expect(buildMatch).not.toBeNull();
+
+    const appendSharePath = new Function(`${appendMatch![0]}; return appendSharePath;`)() as (
+      urlStr: string,
+      suffixPath: string,
+      extraQuery?: string,
+    ) => string;
+
+    expect(
+      appendSharePath(
+        "https://demo.example.test/prefix?route=a%20b&sig=x%2Fy#frag",
+        "/api/stream/events",
+        "afterSeq=5&limit=50",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=5&limit=50");
+
+    expect(
+      appendSharePath(
+        "https://demo.example.test/prefix?route=a%20b&afterSeq=0&sig=x%2Fy",
+        "/api/stream/events?afterSeq=12#ignored",
+        "?limit=25",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=12&limit=25");
+
+    const locHref = "https://demo.example.test/prefix?route=a%20b&sig=x%2Fy";
+    const locParsed = new URL(locHref);
+    const buildGuestApiUrl = new Function(
+      "baseUrl",
+      "window",
+      "location",
+      "document",
+      `${normMatch![0]}\n${appendMatch![0]}\n${resolveMatch![0]}\n${buildMatch![0]}\nreturn buildGuestApiUrl;`,
+    )(
+      locHref,
+      { location: { href: locParsed.href, origin: locParsed.origin, pathname: locParsed.pathname, search: locParsed.search } },
+      { href: locParsed.href, origin: locParsed.origin, pathname: locParsed.pathname, search: locParsed.search },
+      { body: { dataset: { shareUrl: locHref, pagePath: "/" } } },
+    ) as (endpointPath: string, extraQuery?: string) => string;
+
+    expect(buildGuestApiUrl("/api/stream/events", "afterSeq=9&limit=30")).toBe(
+      "https://demo.example.test/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=9&limit=30",
+    );
+
+    // 3. End-to-end HTTP gateway enforcing exact raw routing-query bytes across knock + pagination + search.
+    const requiredRawQueryPrefix = "route=a%20b&sig=x%2Fy";
+    const receivedRequestTargets: string[] = [];
+    const gatewayServer = createServer((req, res) => {
+      const rawUrl = req.url ?? "";
+      receivedRequestTargets.push(rawUrl);
+      const qIdx = rawUrl.indexOf("?");
+      const rawQuery = qIdx === -1 ? "" : rawUrl.slice(qIdx + 1);
+      if (
+        rawQuery !== requiredRawQueryPrefix &&
+        !rawQuery.startsWith(`${requiredRawQueryPrefix}&`)
+      ) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: `Raw routing query mismatch: ${rawQuery}` }));
+        return;
+      }
+
+      const rawPath = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+      if (rawPath === "/prefix/api/knock") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            guestId: "g-raw-query",
+            guestToken: "tok-raw-query",
+            state: "approved",
+          }),
+        );
+        return;
+      }
+      if (rawPath === "/prefix/api/stream/events") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ events: [] }));
+        return;
+      }
+      if (rawPath === "/prefix/api/stream/search") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ events: [] }));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found" }));
+    });
+
+    await new Promise<void>((r) => gatewayServer.listen(0, "127.0.0.1", () => r()));
+    const addr = gatewayServer.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+
+    try {
+      const shareUrl = `http://127.0.0.1:${addr.port}/prefix?route=a%20b&sig=x%2Fy`;
+      const { guestToken } = await knockAndWaitForApproval(shareUrl, "Guest", "agent", () => {});
+      const client = new RemoteHttpStreamClient(shareUrl, guestToken);
+      await client.getRecentEvents({ afterSeq: 0, limit: 50 });
+      await client.getRecentEvents({ afterSeq: 5, limit: 25 });
+      await client.searchEvents("alpha beta");
+
+      expect(receivedRequestTargets).toEqual([
+        "/prefix/api/knock?route=a%20b&sig=x%2Fy",
+        "/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=0&limit=50",
+        "/prefix/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=5&limit=25",
+        "/prefix/api/stream/search?route=a%20b&sig=x%2Fy&q=alpha+beta",
+      ]);
+    } finally {
+      await new Promise<void>((r) => gatewayServer.close(() => r()));
     }
   });
 });

@@ -126,21 +126,59 @@ export class HostTerminalTui {
       return () => {};
     }
 
-    this.copyToClipboard(this.shareUrl);
-    this.statusNotice = "共有URLをコピーしました";
+    let rawModeEnabled = false;
+    let stdinResumed = false;
+    let keyListenerAttached = false;
+    let onKey: ((chunk: string) => void) | undefined;
 
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
-    process.stdin.setEncoding("utf8");
+    try {
+      process.stdin.setRawMode(true);
+      rawModeEnabled = true;
+      process.stdin.resume();
+      stdinResumed = true;
+      process.stdin.setEncoding("utf8");
 
-    const onKey = (chunk: string) => {
-      void this.handleKey(chunk);
-    };
-    process.stdin.on("data", onKey);
+      onKey = (chunk: string) => {
+        void this.handleKey(chunk);
+      };
+      process.stdin.on("data", onKey);
+      keyListenerAttached = true;
 
-    this.render();
-    this.timer = setInterval(() => this.render(), 1000);
+      this.copyToClipboard(this.shareUrl);
+      this.statusNotice = "共有URLをコピーしました";
 
+      this.render();
+      this.timer = setInterval(() => this.render(), 1000);
+    } catch (err) {
+      if (this.timer) {
+        clearInterval(this.timer);
+        this.timer = undefined;
+      }
+      if (keyListenerAttached && onKey) {
+        try {
+          process.stdin.off("data", onKey);
+        } catch {
+          // Best-effort rollback on startup failure.
+        }
+      }
+      if (rawModeEnabled && typeof process.stdin.setRawMode === "function") {
+        try {
+          process.stdin.setRawMode(false);
+        } catch {
+          // Best-effort rollback on startup failure.
+        }
+      }
+      if (stdinResumed && typeof process.stdin.pause === "function") {
+        try {
+          process.stdin.pause();
+        } catch {
+          // Best-effort rollback on startup failure.
+        }
+      }
+      throw err;
+    }
+
+    const activeOnKey = onKey;
     let stopped = false;
     return () => {
       if (stopped) {
@@ -151,7 +189,7 @@ export class HostTerminalTui {
         clearInterval(this.timer);
         this.timer = undefined;
       }
-      process.stdin.off("data", onKey);
+      process.stdin.off("data", activeOnKey);
       if (process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
         process.stdin.setRawMode(false);
       }

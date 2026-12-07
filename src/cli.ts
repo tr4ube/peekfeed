@@ -810,7 +810,14 @@ export async function knockAndWaitForApproval(
   }
 }
 
-async function runShare(flags: Record<string, string | boolean>): Promise<void> {
+export interface RunShareRuntimeOptions {
+  copyToClipboard?: (text: string) => boolean;
+}
+
+export async function runShare(
+  flags: Record<string, string | boolean>,
+  runtimeOptions: RunShareRuntimeOptions = {},
+): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
   const levelFlag = getStringFlag(flags, "level") ?? "all";
@@ -1268,6 +1275,129 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     );
     publishedHostMetaPath = hostMetadataCleanup.hostMetaPath;
     removeHostMetadata = hostMetadataCleanup;
+    throwIfStartupAborted();
+
+    const shareUrl = guestSidecar.shareUrl;
+
+    if (agent !== "t3" && !sessionPath && isDemo) {
+      const demoEvents: RawAgentEvent[] = [
+        {
+          id: "demo-1",
+          ts: now + 1,
+          kind: "goal_update",
+          goal: "共有ストリームの Read-only MCP サーバーと Claude Code アダプタを繋ぐ",
+        },
+        {
+          id: "demo-2",
+          ts: now + 2,
+          kind: "message",
+          role: "user",
+          text: "Claude Code のアダプタから始めて、どのエージェントからでも Read-only MCP で接続できるようにしてほしい。",
+        },
+        {
+          id: "demo-3",
+          ts: now + 3,
+          kind: "file_change",
+          filePath: "src/mcp/server.ts",
+          changeType: "modify",
+          diffSummary: "peek_status / peek_recent_events / peek_diff_summary / peek_search を追加",
+        },
+        {
+          id: "demo-4",
+          ts: now + 4,
+          kind: "subagent_event",
+          parentEventId: "demo-3",
+          childId: "sub-security-audit",
+          title: "Verify secret redaction",
+          status: "done",
+          touchedFiles: ["src/security/scrubber.ts", "tests/redaction.test.ts"],
+          summary: "Bearer・ダミー .env の漏れゼロを確認（生ログ折りたたみ）",
+          rawTranscript: "Internal subagent transcript hidden by default",
+        },
+        {
+          id: "demo-5",
+          ts: now + 5,
+          kind: "message",
+          role: "assistant",
+          text: "接続完了しました。Authorization: Bearer DemoSecretToken123456 は自動で伏せているので、Discord のリンクを開いた相手はそのまま自分のエージェントへ渡せます。",
+        },
+      ];
+      for (const ev of demoEvents) {
+        session.ingest(ev);
+      }
+    }
+
+    expiryWatcher = setInterval(() => {
+      if (session.getState() !== "active") {
+        shutdownController.triggerShutdown();
+      }
+    }, 5000);
+
+    const contextUrl = appendUrlPath(shareUrl, "/context.md");
+    const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
+    const discordShareText = formatDiscordShareMessage({
+      shareUrl,
+      contextUrl,
+      goal: session.getHostPreviewStatus().currentGoal,
+      admissionMode,
+      state: session.getState(),
+    });
+
+    if (jsonOutput) {
+      console.log(
+        JSON.stringify({
+          shareUrl,
+          localUrl: hostStarted.localUrl,
+          guestLocalUrl: guestStarted.localUrl,
+          tunnelActive: Boolean(transportTracker.getTransportHandle()),
+          contextUrl,
+          ...(includeHostToken
+            ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
+            : {}),
+          hostControlUrl: `${hostStarted.localUrl}/api/host`,
+          ingestUrl,
+          t3IngestUrl,
+          hostMetaPath:
+            workspaceFlag !== undefined || workspaceDir !== resolve(process.cwd())
+              ? publishedHostMetaPath
+              : DEFAULT_HOST_FILE,
+          admissionMode,
+          disclosureLevel: level,
+          freshness: session.getHostPreviewStatus().freshness,
+          expiresAt: session.getStream().expiresAt,
+          envLiteralsArmed: envLiterals.length,
+          discordShareText,
+          guestAgentPrompt,
+          mcpCommand: `bun run src/cli.ts mcp ${quotePosixShellArg(shareUrl)}`,
+          watchCommand: `bun run src/cli.ts watch ${quotePosixShellArg(shareUrl)} --json`,
+        }),
+      );
+    } else if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
+      const tui = new HostTerminalTui({
+        session,
+        shareUrl,
+        hostUiUrl: hostStarted.hostUiUrl,
+        onStop: shutdownController.triggerShutdown,
+        copyToClipboard: runtimeOptions.copyToClipboard,
+      });
+      stopTui = tui.start();
+    } else {
+      const safeShareUrl = sanitizeTerminalText(shareUrl);
+      const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
+      const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
+
+      console.log(`\npeekfeed sidecar running!`);
+      console.log(`  Guest Share URL : ${safeShareUrl}${transportTracker.getTransportHandle() ? " (online tunnel)" : " (local only)"}`);
+      console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
+      console.log(`  Admission       : ${admissionMode}`);
+      console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
+      console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
+      console.log(`  .env literals   : ${envLiterals.length} values armed`);
+      console.log(`\nPass to ANY agent (simplest):`);
+      console.log(`  ${safeGuestAgentPrompt}`);
+      console.log(`\nOr connect via Read-only MCP:`);
+      console.log(`  bun run src/cli.ts mcp ${quotePosixShellArg(safeShareUrl)}`);
+    }
   } catch (err) {
     const { rethrow } = await shutdownController.handleStartupError(err);
     if (rethrow) {
@@ -1280,131 +1410,6 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     await shutdownController.handlePostStartupAbort();
     return;
   }
-
-  const shareUrl = guestSidecar.shareUrl;
-
-  if (agent !== "t3" && !sessionPath && isDemo) {
-    const demoEvents: RawAgentEvent[] = [
-      {
-        id: "demo-1",
-        ts: now + 1,
-        kind: "goal_update",
-        goal: "共有ストリームの Read-only MCP サーバーと Claude Code アダプタを繋ぐ",
-      },
-      {
-        id: "demo-2",
-        ts: now + 2,
-        kind: "message",
-        role: "user",
-        text: "Claude Code のアダプタから始めて、どのエージェントからでも Read-only MCP で接続できるようにしてほしい。",
-      },
-      {
-        id: "demo-3",
-        ts: now + 3,
-        kind: "file_change",
-        filePath: "src/mcp/server.ts",
-        changeType: "modify",
-        diffSummary: "peek_status / peek_recent_events / peek_diff_summary / peek_search を追加",
-      },
-      {
-        id: "demo-4",
-        ts: now + 4,
-        kind: "subagent_event",
-        parentEventId: "demo-3",
-        childId: "sub-security-audit",
-        title: "Verify secret redaction",
-        status: "done",
-        touchedFiles: ["src/security/scrubber.ts", "tests/redaction.test.ts"],
-        summary: "Bearer・ダミー .env の漏れゼロを確認（生ログ折りたたみ）",
-        rawTranscript: "Internal subagent transcript hidden by default",
-      },
-      {
-        id: "demo-5",
-        ts: now + 5,
-        kind: "message",
-        role: "assistant",
-        text: "接続完了しました。Authorization: Bearer DemoSecretToken123456 は自動で伏せているので、Discord のリンクを開いた相手はそのまま自分のエージェントへ渡せます。",
-      },
-    ];
-    for (const ev of demoEvents) {
-      session.ingest(ev);
-    }
-  }
-
-  expiryWatcher = setInterval(() => {
-    if (session.getState() !== "active") {
-      shutdownController.triggerShutdown();
-    }
-  }, 5000);
-
-  const contextUrl = appendUrlPath(shareUrl, "/context.md");
-  const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
-  const discordShareText = formatDiscordShareMessage({
-    shareUrl,
-    contextUrl,
-    goal: session.getHostPreviewStatus().currentGoal,
-    admissionMode,
-    state: session.getState(),
-  });
-
-  if (jsonOutput) {
-    console.log(
-      JSON.stringify({
-        shareUrl,
-        localUrl: hostStarted.localUrl,
-        guestLocalUrl: guestStarted.localUrl,
-        tunnelActive: Boolean(transportTracker.getTransportHandle()),
-        contextUrl,
-        ...(includeHostToken
-          ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
-          : {}),
-        hostControlUrl: `${hostStarted.localUrl}/api/host`,
-        ingestUrl,
-        t3IngestUrl,
-        hostMetaPath:
-          workspaceFlag !== undefined || workspaceDir !== resolve(process.cwd())
-            ? publishedHostMetaPath
-            : DEFAULT_HOST_FILE,
-        admissionMode,
-        disclosureLevel: level,
-        freshness: session.getHostPreviewStatus().freshness,
-        expiresAt: session.getStream().expiresAt,
-        envLiteralsArmed: envLiterals.length,
-        discordShareText,
-        guestAgentPrompt,
-        mcpCommand: `bun run src/cli.ts mcp ${quotePosixShellArg(shareUrl)}`,
-        watchCommand: `bun run src/cli.ts watch ${quotePosixShellArg(shareUrl)} --json`,
-      }),
-    );
-    return;
-  }
-
-  if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
-    const tui = new HostTerminalTui({
-      session,
-      shareUrl,
-      hostUiUrl: hostStarted.hostUiUrl,
-      onStop: shutdownController.triggerShutdown,
-    });
-    stopTui = tui.start();
-    return;
-  }
-
-  const safeShareUrl = sanitizeTerminalText(shareUrl);
-  const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
-  const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
-
-  console.log(`\npeekfeed sidecar running!`);
-  console.log(`  Guest Share URL : ${safeShareUrl}${transportTracker.getTransportHandle() ? " (online tunnel)" : " (local only)"}`);
-  console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
-  console.log(`  Admission       : ${admissionMode}`);
-  console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
-  console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
-  console.log(`  .env literals   : ${envLiterals.length} values armed`);
-  console.log(`\nPass to ANY agent (simplest):`);
-  console.log(`  ${safeGuestAgentPrompt}`);
-  console.log(`\nOr connect via Read-only MCP:`);
-  console.log(`  bun run src/cli.ts mcp ${quotePosixShellArg(safeShareUrl)}`);
 }
 
 async function runHostNote(
