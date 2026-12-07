@@ -711,6 +711,115 @@ export class PathSourceBlocklist {
       }
     }
 
+    let cachedCommandBases:
+      | { lexicalBases: string[]; resolveBases: string[] }
+      | undefined;
+    const getCommandBases = (): { lexicalBases: string[]; resolveBases: string[] } => {
+      if (cachedCommandBases) {
+        return cachedCommandBases;
+      }
+      const lexicalBases: string[] = [];
+      const resolveBases: string[] = [];
+      const addLexicalBase = (candidate: string | undefined): void => {
+        if (isValidPathString(candidate) && !lexicalBases.includes(candidate)) {
+          lexicalBases.push(candidate);
+        }
+      };
+      const addResolveBase = (candidate: string | undefined): void => {
+        if (!isValidPathString(candidate) || !isAbsolute(candidate)) {
+          return;
+        }
+        if (!resolveBases.includes(candidate)) {
+          resolveBases.push(candidate);
+        }
+        addLexicalBase(candidate);
+        try {
+          const real = realpathSync.native(candidate);
+          if (!resolveBases.includes(real)) {
+            resolveBases.push(real);
+          }
+          addLexicalBase(real);
+        } catch {
+          // Ignore unresolvable cwd; lexical base path is still checked.
+        }
+      };
+
+      const validWorkspaceRoot = isValidPathString(options.workspaceRoot)
+        ? options.workspaceRoot
+        : undefined;
+      const primaryCommandBase =
+        eventRepoPath !== undefined
+          ? isAbsolute(eventRepoPath)
+            ? eventRepoPath
+            : validWorkspaceRoot && isAbsolute(validWorkspaceRoot)
+              ? `${validWorkspaceRoot}${validWorkspaceRoot.endsWith(sep) ? "" : sep}${eventRepoPath}`
+              : eventRepoPath
+          : validWorkspaceRoot;
+
+      addLexicalBase(eventRepoPath);
+      addLexicalBase(primaryCommandBase);
+      addResolveBase(primaryCommandBase);
+
+      if (Array.isArray(rawExtraPaths)) {
+        for (const extra of rawExtraPaths) {
+          if (!isValidPathString(extra)) continue;
+          addLexicalBase(extra);
+          if (isAbsolute(extra)) {
+            addResolveBase(extra);
+          } else if (primaryCommandBase && isAbsolute(primaryCommandBase)) {
+            addResolveBase(
+              `${primaryCommandBase}${primaryCommandBase.endsWith(sep) ? "" : sep}${extra}`,
+            );
+          } else if (validWorkspaceRoot && isAbsolute(validWorkspaceRoot)) {
+            addResolveBase(
+              `${validWorkspaceRoot}${validWorkspaceRoot.endsWith(sep) ? "" : sep}${extra}`,
+            );
+          }
+        }
+      }
+
+      cachedCommandBases = { lexicalBases, resolveBases };
+      return cachedCommandBases;
+    };
+
+    const isCommandBlocked = (rawCommand: unknown): boolean => {
+      if (typeof rawCommand !== "string") {
+        return true;
+      }
+      const { lexicalBases, resolveBases } = getCommandBases();
+      if (
+        this.containsBlockedPathReference(rawCommand, {
+          basePath: lexicalBases[0],
+          baseDirs: resolveBases,
+          canonicalBaseDirs: workspaceBaseDirs,
+        })
+      ) {
+        return true;
+      }
+      for (let i = 1; i < lexicalBases.length; i += 1) {
+        const lexicalBase = lexicalBases[i]!;
+        if (
+          !resolveBases.includes(lexicalBase) &&
+          this.containsBlockedPathReference(rawCommand, lexicalBase)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const rawExtraCommands: unknown = event.context?.extraCommands;
+    if (rawExtraCommands !== undefined) {
+      if (!Array.isArray(rawExtraCommands)) {
+        return { blocked: true, reason: "blocked_path" };
+      }
+      for (let i = 0; i < rawExtraCommands.length; i += 1) {
+        if (isCommandBlocked(rawExtraCommands[i])) {
+          return { blocked: true, reason: "blocked_path" };
+        }
+      }
+    }
+
     if (event.kind === "message") {
       const normalizedRole =
         typeof event.role === "string" ? event.role.trim().toLowerCase() : "";
@@ -742,88 +851,8 @@ export class PathSourceBlocklist {
         }
       }
       const rawCommand: unknown = event.command;
-      if (rawCommand !== undefined) {
-        if (typeof rawCommand !== "string") {
-          return { blocked: true, reason: "blocked_path" };
-        }
-        const commandLexicalBases: string[] = [];
-        const commandResolveBases: string[] = [];
-        const addLexicalBase = (candidate: string | undefined): void => {
-          if (isValidPathString(candidate) && !commandLexicalBases.includes(candidate)) {
-            commandLexicalBases.push(candidate);
-          }
-        };
-        const addResolveBase = (candidate: string | undefined): void => {
-          if (!isValidPathString(candidate) || !isAbsolute(candidate)) {
-            return;
-          }
-          if (!commandResolveBases.includes(candidate)) {
-            commandResolveBases.push(candidate);
-          }
-          addLexicalBase(candidate);
-          try {
-            const real = realpathSync.native(candidate);
-            if (!commandResolveBases.includes(real)) {
-              commandResolveBases.push(real);
-            }
-            addLexicalBase(real);
-          } catch {
-            // Ignore unresolvable cwd; lexical base path is still checked.
-          }
-        };
-
-        const validWorkspaceRoot = isValidPathString(options.workspaceRoot)
-          ? options.workspaceRoot
-          : undefined;
-        const primaryCommandBase =
-          eventRepoPath !== undefined
-            ? isAbsolute(eventRepoPath)
-              ? eventRepoPath
-              : validWorkspaceRoot && isAbsolute(validWorkspaceRoot)
-                ? `${validWorkspaceRoot}${validWorkspaceRoot.endsWith(sep) ? "" : sep}${eventRepoPath}`
-                : eventRepoPath
-            : validWorkspaceRoot;
-
-        addLexicalBase(eventRepoPath);
-        addLexicalBase(primaryCommandBase);
-        addResolveBase(primaryCommandBase);
-
-        if (Array.isArray(rawExtraPaths)) {
-          for (const extra of rawExtraPaths) {
-            if (!isValidPathString(extra)) continue;
-            addLexicalBase(extra);
-            if (isAbsolute(extra)) {
-              addResolveBase(extra);
-            } else if (primaryCommandBase && isAbsolute(primaryCommandBase)) {
-              addResolveBase(
-                `${primaryCommandBase}${primaryCommandBase.endsWith(sep) ? "" : sep}${extra}`,
-              );
-            } else if (validWorkspaceRoot && isAbsolute(validWorkspaceRoot)) {
-              addResolveBase(
-                `${validWorkspaceRoot}${validWorkspaceRoot.endsWith(sep) ? "" : sep}${extra}`,
-              );
-            }
-          }
-        }
-
-        if (
-          this.containsBlockedPathReference(rawCommand, {
-            basePath: commandLexicalBases[0],
-            baseDirs: commandResolveBases,
-            canonicalBaseDirs: workspaceBaseDirs,
-          })
-        ) {
-          return { blocked: true, reason: "blocked_path" };
-        }
-        for (let i = 1; i < commandLexicalBases.length; i += 1) {
-          const lexicalBase = commandLexicalBases[i]!;
-          if (
-            !commandResolveBases.includes(lexicalBase) &&
-            this.containsBlockedPathReference(rawCommand, lexicalBase)
-          ) {
-            return { blocked: true, reason: "blocked_path" };
-          }
-        }
+      if (rawCommand !== undefined && isCommandBlocked(rawCommand)) {
+        return { blocked: true, reason: "blocked_path" };
       }
       return { blocked: false };
     }

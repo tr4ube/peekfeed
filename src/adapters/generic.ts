@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { basename } from "node:path";
 import type { ChatRole, RawAgentEvent } from "../core/model.ts";
 import {
@@ -9,16 +9,22 @@ import {
 } from "../security/projection.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import {
+  canonicalizeWorkspaceRoot,
+  checkRecordBatchContainment,
+  WorkspaceDriftError,
+} from "./drift-guard.ts";
+import {
+  DEFAULT_MAX_HISTORY_BYTES,
+  DEFAULT_MAX_HISTORY_EVENTS,
+  DEFAULT_MAX_HISTORY_LINES,
+  HistoryLimitError,
   JsonlFileTailer,
   SourceLostError,
-  fileIdentityEqual,
-  isUnlinkedStat,
-  normalizeFileIdentityId,
-  statSizeToSafeNumber,
-  streamCompleteJsonlLinesFromFd,
+  streamPinnedJsonlPrefixForHandoff,
   type FileStatLike,
   type StreamJsonlOptions,
 } from "./jsonl-tailer.ts";
+import { sameStatId } from "./stat-id.ts";
 
 const VALID_KINDS = new Set([
   "goal_update",
@@ -166,15 +172,24 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
+  private readonly maxHistoryBytes: number;
+  private readonly maxHistoryLines: number;
+  private readonly maxHistoryEvents: number;
   private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
-  private readonly historyLstatFn: (path: string) => FileStatLike;
-  private readonly historyFstatFn: (fd: number) => FileStatLike;
-  private readonly historyStates = new WeakMap<SessionDescriptor, GenericHistoryState>();
+  private readonly historyLstatFn?: (path: string) => FileStatLike;
+  private readonly historyFstatFn?: (fd: number) => FileStatLike;
+  private readonly historyHandoffs = new WeakMap<
+    SessionDescriptor,
+    GenericHistoryState & { invalidated?: boolean }
+  >();
 
   constructor(
     options: {
       filePath?: string;
       pollIntervalMs?: number;
+      maxHistoryBytes?: number;
+      maxHistoryLines?: number;
+      maxHistoryEvents?: number;
       historyReadChunk?: StreamJsonlOptions["readChunk"];
       historyLstatSync?: (path: string) => FileStatLike;
       historyFstatSync?: (fd: number) => FileStatLike;
@@ -182,9 +197,12 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   ) {
     this.filePath = options.filePath;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+    this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
+    this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
     this.historyReadChunk = options.historyReadChunk;
-    this.historyLstatFn = options.historyLstatSync ?? ((path) => lstatSync(path, { bigint: true }));
-    this.historyFstatFn = options.historyFstatSync ?? ((fd) => fstatSync(fd, { bigint: true }));
+    this.historyLstatFn = options.historyLstatSync;
+    this.historyFstatFn = options.historyFstatSync;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -212,82 +230,55 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    this.historyStates.delete(session);
-    const pathStat = this.historyLstatFn(session.sourceLocation);
-    if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
-      throw new SourceLostError(`Session source is a symlink or non-file: ${session.sourceLocation}`);
-    }
-    const pathDev = normalizeFileIdentityId(pathStat.dev);
-    const pathIno = normalizeFileIdentityId(pathStat.ino);
-    if (pathDev === null || pathIno === null) {
-      throw new SourceLostError(`Session source identity is invalid or lossy: ${session.sourceLocation}`);
-    }
-    const pathSize = statSizeToSafeNumber(pathStat);
-    const fd = openSync(
-      session.sourceLocation,
-      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
-    );
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
     const events: RawAgentEvent[] = [];
     let seq = 0;
-    let dev: bigint;
-    let ino: bigint;
-    let consumedOffset = 0;
-    let consumedSha256 = "";
-    let minObservedSize = 0;
-    try {
-      const st = this.historyFstatFn(fd);
-      const stDev = normalizeFileIdentityId(st.dev);
-      const stIno = normalizeFileIdentityId(st.ino);
-      if (!st.isFile() || stDev === null || stIno === null || stDev !== pathDev || stIno !== pathIno) {
-        throw new SourceLostError(`Session source identity changed during open: ${session.sourceLocation}`);
-      }
-      if (isUnlinkedStat(st)) {
-        throw new SourceLostError(`Session source has been unlinked: ${session.sourceLocation}`);
-      }
-      if (session.pinnedDev !== undefined && !fileIdentityEqual(stDev, session.pinnedDev)) {
-        throw new SourceLostError("Source file device does not match pin");
-      }
-      if (session.pinnedIno !== undefined && !fileIdentityEqual(stIno, session.pinnedIno)) {
-        throw new SourceLostError("Source file inode does not match pin");
-      }
-      const targetSize = statSizeToSafeNumber(st);
-      if (targetSize < pathSize) {
-        throw new SourceLostError(`Session source shrunk during open: ${session.sourceLocation}`);
-      }
-      dev = stDev;
-      ino = stIno;
-      const result = streamCompleteJsonlLinesFromFd(
-        fd,
-        (trimmed) => {
-          seq += 1;
-          const ev = parseGenericEventLine(trimmed, seq, { preserveOmittedTimestamp: true });
-          if (ev) {
-            events.push(ev);
+    const { handoffOffset, prefixSha256, minObservedSize, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+      session.sourceLocation,
+      {
+        pinnedDev: session.pinnedDev,
+        pinnedIno: session.pinnedIno,
+        maxFileBytes: this.maxHistoryBytes,
+        maxLines: this.maxHistoryLines,
+        readChunk: this.historyReadChunk,
+        lstatSync: this.historyLstatFn,
+        fstatSync: this.historyFstatFn,
+      },
+      (trimmed) => {
+        seq += 1;
+        const ev = parseGenericEventLine(trimmed, seq, { preserveOmittedTimestamp: true });
+        if (ev) {
+          if (canonicalWorkspaceRoot !== undefined) {
+            const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+            if (!check.allowed) {
+              throw new WorkspaceDriftError(check.offendingPath);
+            }
           }
-        },
-        { maxBytes: targetSize, readChunk: this.historyReadChunk, parseCompleteFinalLine: true },
-      );
-      if (result.eofEarly) {
-        throw new SourceLostError(`Session source truncated during read: ${session.sourceLocation}`);
-      }
-      consumedOffset = result.consumedOffset;
-      consumedSha256 = result.consumedSha256;
-      minObservedSize = Math.max(targetSize, pathSize, result.bytesRead);
-    } finally {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close error
-      }
-    }
-
-    this.historyStates.set(session, {
+          if (events.length + 1 > this.maxHistoryEvents) {
+            throw new HistoryLimitError(
+              `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+            );
+          }
+          events.push(ev);
+        }
+      },
+    );
+    this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
-      offset: consumedOffset,
+      offset: handoffOffset,
       minObservedSize,
-      prefixSha256: consumedSha256,
       dev,
       ino,
+      prefixSha256,
       seq,
     });
     return events;
@@ -298,25 +289,34 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    let handoff: GenericHistoryState | undefined;
-    if (session.startOffset !== undefined) {
-      this.historyStates.delete(session);
-    } else {
-      const candidate = this.historyStates.get(session);
-      if (candidate) {
-        if (candidate.sourceLocation !== session.sourceLocation) {
-          this.historyStates.delete(session);
-        } else {
-          if (
-            (session.pinnedDev !== undefined && !fileIdentityEqual(session.pinnedDev, candidate.dev)) ||
-            (session.pinnedIno !== undefined && !fileIdentityEqual(session.pinnedIno, candidate.ino))
-          ) {
-            throw new SourceLostError("Source file identity does not match history handoff");
-          }
-          handoff = candidate;
-        }
-      }
+    const pendingHandoff = this.historyHandoffs.get(session);
+
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
+
+    const handoff =
+      session.startOffset === undefined &&
+      pendingHandoff !== undefined &&
+      pendingHandoff.sourceLocation === session.sourceLocation &&
+      (session.pinnedDev === undefined || sameStatId(session.pinnedDev, pendingHandoff.dev)) &&
+      (session.pinnedIno === undefined || sameStatId(session.pinnedIno, pendingHandoff.ino))
+        ? pendingHandoff
+        : undefined;
+
+    if (handoff?.invalidated) {
+      throw new SourceLostError(
+        "History handoff was invalidated by a previous failed watch; re-read history before retrying",
+      );
     }
+
     let seq = handoff?.seq ?? 0;
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
@@ -325,41 +325,74 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       pinnedIno: session.pinnedIno ?? handoff?.ino,
       startOffset: session.startOffset ?? handoff?.offset,
       minObservedSize: session.startOffset === undefined ? handoff?.minObservedSize : undefined,
-      expectedPrefixSha256: session.startOffset === undefined ? handoff?.prefixSha256 : undefined,
-      expectedPrefixBytes: session.startOffset === undefined ? handoff?.offset : undefined,
+      expectedPrefixSha256: handoff?.prefixSha256,
+      verifyPrefixContinuity: true,
+      continuityMode: handoff ? "full" : "anchor",
     });
-    // Consume the handoff only after pinned open/validation succeeds, and strictly before
-    // tailer.start() synchronously drains records and invokes onEvent.
-    if (handoff) {
-      this.historyStates.delete(session);
+    if (handoff && this.historyHandoffs.get(session) === pendingHandoff) {
+      // Consume BEFORE tailer.start() so re-entrant watch() inside synchronous onEvent cannot replay or share state.
+      this.historyHandoffs.delete(session);
     }
     let stopped = false;
-    const stop = tailer.start(
-      (line) => {
-        if (stopped) {
+    let starting = true;
+    let parserMutated = false;
+    let startupError: Error | undefined;
+    let stop: (() => void) | undefined;
+    try {
+      const fail = (error: Error) => {
+        if (stopped) return;
+        stopped = true;
+        tailer.stop();
+        if (starting) {
+          startupError ??= error;
           return;
         }
+        onError?.(error);
+      };
+      stop = tailer.start((line) => {
+        if (stopped) return;
+        parserMutated = true;
         seq += 1;
         const ev = parseGenericEventLine(line, seq);
-        if (ev && !stopped) {
-          onEvent(ev);
-        }
-      },
-      onError
-        ? (error) => {
-            if (stopped) {
+        if (ev) {
+          if (canonicalWorkspaceRoot !== undefined) {
+            const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+            if (!check.allowed) {
+              fail(new WorkspaceDriftError(check.offendingPath));
               return;
             }
-            onError(error);
           }
-        : undefined,
-    );
-    return () => {
-      if (stopped) {
-        return;
+          onEvent(ev);
+        }
+      }, fail);
+      starting = false;
+      if (startupError) {
+        throw startupError;
       }
+      if (stopped) stop();
+    } catch (err) {
       stopped = true;
-      stop();
+      if (handoff) {
+        if (parserMutated) {
+          handoff.invalidated = true;
+        }
+        if (!this.historyHandoffs.has(session)) {
+          this.historyHandoffs.set(session, handoff);
+        }
+      }
+      if (stop) {
+        stop();
+      } else {
+        tailer.stop();
+      }
+      throw err;
+    }
+    if (!handoff && pendingHandoff !== undefined && this.historyHandoffs.get(session) === pendingHandoff) {
+      this.historyHandoffs.delete(session);
+    }
+    return () => {
+      stopped = true;
+      stop?.();
     };
   }
 }

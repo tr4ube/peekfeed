@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexCliAdapter, CodexSessionParser } from "../src/adapters/codex.ts";
-import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
+import { verifyEventWorkspaceContainment, WorkspaceDriftError } from "../src/adapters/drift-guard.ts";
 import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
 import { evaluateScope } from "../src/core/scope.ts";
@@ -89,10 +89,17 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
     expect(ev!.kind).toBe("file_change");
     if (ev!.kind === "file_change") {
       expect(ev!.filePath).toBe("src/app.ts");
-      expect(ev!.context?.extraPaths).toContain(".env");
+      expect(ev!.context?.extraPaths).toContain("/ws/.env");
+      expect(ev!.context?.extraPaths).not.toContain(".env");
     }
     expect(blocklist.checkEvent(ev!)).toEqual({ blocked: true, reason: "blocked_path" });
     expect(pipeline.project(ev!, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // Without any known working directory, bare patch targets are still retained for checks.
+    const [noCwdEv] = feed(new CodexSessionParser(), customApplyPatch(patch));
+    expect(noCwdEv?.kind).toBe("file_change");
+    expect(noCwdEv!.context?.extraPaths).toContain(".env");
+    expect(blocklist.checkEvent(noCwdEv!)).toEqual({ blocked: true, reason: "blocked_path" });
   });
 
   test("rejects multi-file apply_patch escaping workspace via relative or absolute secondary file", () => {
@@ -117,11 +124,12 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
 
       expect(ev).toBeDefined();
       expect(ev!.kind).toBe("file_change");
-      expect(ev!.context?.extraPaths).toContain(escaped);
+      const expectedExtra = escaped.startsWith("/") ? escaped : `/ws/${escaped}`;
+      expect(ev!.context?.extraPaths).toContain(expectedExtra);
       expect(verifyEventWorkspaceContainment(ev!, "/ws")).toEqual({
         allowed: false,
         reason: "workspace_drift",
-        offendingPath: escaped,
+        offendingPath: expectedExtra,
       });
       expect(evaluateScope(ev!, scope)).toEqual({ allowed: false, reason: "repo_mismatch" });
     }
@@ -148,7 +156,8 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
     if (envEv!.kind === "file_change") {
       expect(envEv!.filePath).toBe("src/app.ts");
       expect(envEv!.changeType).toBe("rename");
-      expect(envEv!.context?.extraPaths).toContain(".env");
+      expect(envEv!.context?.extraPaths).toContain("/ws/.env");
+      expect(envEv!.context?.extraPaths).not.toContain(".env");
     }
     expect(blocklist.checkEvent(envEv!)).toEqual({ blocked: true, reason: "blocked_path" });
     expect(pipeline.project(envEv!, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
@@ -170,12 +179,13 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
     expect(outsideEv!.kind).toBe("file_change");
     if (outsideEv!.kind === "file_change") {
       expect(outsideEv!.changeType).toBe("rename");
-      expect(outsideEv!.context?.extraPaths).toContain("../outside/moved.ts");
+      expect(outsideEv!.context?.extraPaths).toContain("/ws/../outside/moved.ts");
+      expect(outsideEv!.context?.extraPaths).not.toContain("../outside/moved.ts");
     }
     expect(verifyEventWorkspaceContainment(outsideEv!, "/ws")).toEqual({
       allowed: false,
       reason: "workspace_drift",
-      offendingPath: "../outside/moved.ts",
+      offendingPath: "/ws/../outside/moved.ts",
     });
     expect(evaluateScope(outsideEv!, scope)).toEqual({ allowed: false, reason: "repo_mismatch" });
   });
@@ -301,11 +311,10 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
       }
       expect(moveDirEv!.context?.repoPath).toBe(sub);
       expect(moveDirEv!.context?.extraPaths).toContain(join(sub, "escape-dir/moved.ts"));
-      // Relative `escape-dir/moved.ts` resolves directly against verified `context.repoPath` (`sub`).
       expect(verifyEventWorkspaceContainment(moveDirEv!, ws)).toEqual({
         allowed: false,
         reason: "workspace_drift",
-        offendingPath: "escape-dir/moved.ts",
+        offendingPath: join(sub, "escape-dir/moved.ts"),
       });
 
       const symlinkMoveFilePatch = [
@@ -328,7 +337,7 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
       expect(verifyEventWorkspaceContainment(moveFileEv!, ws)).toEqual({
         allowed: false,
         reason: "workspace_drift",
-        offendingPath: "link.ts",
+        offendingPath: join(sub, "link.ts"),
       });
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -397,6 +406,366 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
       customApplyPatch("*** Begin Patch\n*** Delete File: src/old.ts\n*** End Patch"),
     );
     expect(delEv!.kind === "file_change" && delEv!.changeType).toBe("delete");
+  });
+
+  test("allows valid multi-file apply_patch from subdirectory cwd adding local.ts and updating ../cli.ts inside workspace", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-codex-multifile-subcwd-")));
+    try {
+      const ws = join(root, "src");
+      const adaptersDir = join(ws, "adapters");
+      mkdirSync(adaptersDir, { recursive: true });
+      writeFileSync(join(ws, "cli.ts"), "export const cli = true;\n", "utf8");
+
+      const multiPatch = [
+        "*** Begin Patch",
+        "*** Add File: local.ts",
+        "+export const local = true;",
+        "*** Update File: ../cli.ts",
+        "@@",
+        "+export const updated = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      // 1. Absolute subdirectory cwd in session_meta: keeps display filePath and cwd-qualified extraPaths only.
+      const [absEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: adaptersDir } },
+        customApplyPatch(multiPatch),
+      );
+      expect(absEv?.kind).toBe("file_change");
+      if (absEv?.kind === "file_change") {
+        expect(absEv.filePath).toBe("local.ts");
+      }
+      expect(absEv!.context?.repoPath).toBe(adaptersDir);
+      expect(absEv!.context?.extraPaths).toEqual([
+        join(adaptersDir, "local.ts"),
+        `${adaptersDir}/../cli.ts`,
+      ]);
+      expect(absEv!.context?.extraPaths).not.toContain("../cli.ts");
+      expect(verifyEventWorkspaceContainment(absEv!, ws)).toEqual({ allowed: true });
+
+      // 2. Workspace-relative subdirectory cwd (`adapters`) also passes without retaining bare `../cli.ts`.
+      const [relEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: "adapters" } },
+        customApplyPatch(multiPatch),
+      );
+      expect(relEv?.kind).toBe("file_change");
+      expect(relEv!.context?.extraPaths).toEqual(["adapters/local.ts", "adapters/../cli.ts"]);
+      expect(relEv!.context?.extraPaths).not.toContain("../cli.ts");
+      expect(verifyEventWorkspaceContainment(relEv!, ws)).toEqual({ allowed: true });
+
+      // 3. Reversed file order (`../cli.ts` primary, `local.ts` secondary) also stays allowed.
+      const reversedPatch = [
+        "*** Begin Patch",
+        "*** Update File: ../cli.ts",
+        "@@",
+        "+export const reversed = true;",
+        "*** Add File: local.ts",
+        "+export const local = true;",
+        "*** End Patch",
+      ].join("\n");
+      const [revEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: adaptersDir } },
+        customApplyPatch(reversedPatch),
+      );
+      expect(revEv?.kind).toBe("file_change");
+      if (revEv?.kind === "file_change") {
+        expect(revEv.filePath).toBe("../cli.ts");
+      }
+      expect(verifyEventWorkspaceContainment(revEv!, ws)).toEqual({ allowed: true });
+
+      // 4. End-to-end CodexCliAdapter readHistory() and watch() allow the multi-file patch.
+      const sessionsDir = join(root, "sessions");
+      mkdirSync(sessionsDir, { recursive: true });
+      const adapter = new CodexCliAdapter({ sessionsDir, pollIntervalMs: 15 });
+
+      const histPath = join(sessionsDir, "rollout-subcwd-ok.jsonl");
+      writeFileSync(
+        histPath,
+        `${JSON.stringify({ type: "session_meta", payload: { cwd: adaptersDir } })}\n${JSON.stringify(customApplyPatch(multiPatch))}\n`,
+        "utf8",
+      );
+      const histEvents = await adapter.readHistory({
+        ...CodexCliAdapter.descriptorForFile(histPath),
+        workspaceRoot: ws,
+      });
+      expect(histEvents).toHaveLength(1);
+      expect(histEvents[0]?.kind).toBe("file_change");
+
+      const livePath = join(sessionsDir, "rollout-subcwd-live-ok.jsonl");
+      writeFileSync(
+        livePath,
+        `${JSON.stringify({ type: "session_meta", payload: { cwd: adaptersDir } })}\n`,
+        "utf8",
+      );
+      const liveEvents: RawAgentEvent[] = [];
+      const liveErrors: Error[] = [];
+      const stop = await adapter.watch(
+        { ...CodexCliAdapter.descriptorForFile(livePath), workspaceRoot: ws },
+        (ev) => liveEvents.push(ev),
+        (err) => liveErrors.push(err),
+      );
+      try {
+        appendFileSync(livePath, `${JSON.stringify(customApplyPatch(multiPatch))}\n`, "utf8");
+        await waitFor(() => liveEvents.length >= 1);
+        expect(liveErrors).toEqual([]);
+        expect(liveEvents).toHaveLength(1);
+        expect(liveEvents[0]?.kind).toBe("file_change");
+      } finally {
+        stop();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects multi-file apply_patch escaping outside workspace via ../../outside.ts and retains bare target when cwd is unknown", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-codex-multifile-escape-")));
+    try {
+      const ws = join(root, "src");
+      const adaptersDir = join(ws, "adapters");
+      mkdirSync(adaptersDir, { recursive: true });
+      writeFileSync(join(root, "outside.ts"), "export const secret = true;\n", "utf8");
+
+      const escapePatch = [
+        "*** Begin Patch",
+        "*** Add File: local.ts",
+        "+export const local = true;",
+        "*** Update File: ../../outside.ts",
+        "@@",
+        "+export const leaked = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const expectedEscaped = `${adaptersDir}/../../outside.ts`;
+      const [ev] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: adaptersDir } },
+        customApplyPatch(escapePatch),
+      );
+      expect(ev?.kind).toBe("file_change");
+      expect(ev!.context?.extraPaths).toContain(expectedEscaped);
+      expect(ev!.context?.extraPaths).not.toContain("../../outside.ts");
+      expect(verifyEventWorkspaceContainment(ev!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: expectedEscaped,
+      });
+
+      // When NO working directory is known, bare targets are retained so containment still rejects them.
+      const noCwdPatch = [
+        "*** Begin Patch",
+        "*** Add File: local.ts",
+        "+export const local = true;",
+        "*** Update File: ../cli.ts",
+        "@@",
+        "+export const cli = true;",
+        "*** End Patch",
+      ].join("\n");
+      const [noCwdEv] = feed(new CodexSessionParser(), customApplyPatch(noCwdPatch));
+      expect(noCwdEv?.kind).toBe("file_change");
+      expect(noCwdEv!.context?.extraPaths).toEqual(["../cli.ts"]);
+      expect(verifyEventWorkspaceContainment(noCwdEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "../cli.ts",
+      });
+
+      // End-to-end CodexCliAdapter readHistory() and watch() reject the escaping patch.
+      const sessionsDir = join(root, "sessions");
+      mkdirSync(sessionsDir, { recursive: true });
+      const adapter = new CodexCliAdapter({ sessionsDir, pollIntervalMs: 15 });
+
+      const histPath = join(sessionsDir, "rollout-subcwd-escape.jsonl");
+      writeFileSync(
+        histPath,
+        `${JSON.stringify({ type: "session_meta", payload: { cwd: adaptersDir } })}\n${JSON.stringify(customApplyPatch(escapePatch))}\n`,
+        "utf8",
+      );
+      let histErr: unknown;
+      try {
+        await adapter.readHistory({
+          ...CodexCliAdapter.descriptorForFile(histPath),
+          workspaceRoot: ws,
+        });
+      } catch (err) {
+        histErr = err;
+      }
+      expect(histErr).toBeInstanceOf(WorkspaceDriftError);
+      expect((histErr as WorkspaceDriftError).offendingPath).toBe(expectedEscaped);
+
+      const livePath = join(sessionsDir, "rollout-subcwd-live-escape.jsonl");
+      writeFileSync(
+        livePath,
+        `${JSON.stringify({ type: "session_meta", payload: { cwd: adaptersDir } })}\n`,
+        "utf8",
+      );
+      const liveEvents: RawAgentEvent[] = [];
+      const liveErrors: Error[] = [];
+      const stop = await adapter.watch(
+        { ...CodexCliAdapter.descriptorForFile(livePath), workspaceRoot: ws },
+        (ev) => liveEvents.push(ev),
+        (err) => liveErrors.push(err),
+      );
+      try {
+        appendFileSync(livePath, `${JSON.stringify(customApplyPatch(escapePatch))}\n`, "utf8");
+        await waitFor(() => liveErrors.length > 0);
+        expect(liveEvents).toEqual([]);
+        expect(liveErrors[0]).toBeInstanceOf(WorkspaceDriftError);
+        expect((liveErrors[0] as WorkspaceDriftError).offendingPath).toBe(expectedEscaped);
+      } finally {
+        stop();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("checks all alternate session directory aliases on multi-file apply_patch", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-codex-multifile-alias-")));
+    try {
+      const ws = join(root, "src");
+      const adaptersDir = join(ws, "adapters");
+      const altSafeDir = join(ws, "alt-safe");
+      const altBadDir = join(ws, "alt-bad");
+      const outside = join(root, "outside");
+      mkdirSync(adaptersDir, { recursive: true });
+      mkdirSync(altSafeDir, { recursive: true });
+      mkdirSync(altBadDir, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(ws, "cli.ts"), "export const cli = true;\n", "utf8");
+      writeFileSync(join(outside, "secret.ts"), "export const secret = true;\n", "utf8");
+      symlinkSync(join(outside, "secret.ts"), join(altBadDir, "local.ts"));
+
+      const multiPatch = [
+        "*** Begin Patch",
+        "*** Add File: local.ts",
+        "+export const local = true;",
+        "*** Update File: ../cli.ts",
+        "@@",
+        "+export const cli = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      // 1. Alternate alias at workspace root causes `../cli.ts` to escape workspace -> rejected.
+      const [rootAliasEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: adaptersDir, workdir: ws } },
+        customApplyPatch(multiPatch),
+      );
+      expect(rootAliasEv?.kind).toBe("file_change");
+      expect(rootAliasEv!.context?.extraPaths).toContain(`${adaptersDir}/../cli.ts`);
+      expect(rootAliasEv!.context?.extraPaths).toContain(`${ws}/../cli.ts`);
+      expect(rootAliasEv!.context?.extraPaths).not.toContain("../cli.ts");
+      expect(verifyEventWorkspaceContainment(rootAliasEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: `${ws}/../cli.ts`,
+      });
+
+      // 2. Relative alternate alias with outward symlink at `alt-bad/local.ts` -> rejected.
+      const [symlinkAliasEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: adaptersDir, workdir: "alt-bad" } },
+        customApplyPatch(multiPatch),
+      );
+      expect(symlinkAliasEv?.kind).toBe("file_change");
+      expect(symlinkAliasEv!.context?.extraPaths).toContain("alt-bad/local.ts");
+      expect(symlinkAliasEv!.context?.extraPaths).toContain("alt-bad/../cli.ts");
+      expect(verifyEventWorkspaceContainment(symlinkAliasEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "alt-bad/local.ts",
+      });
+
+      // 3. Positive control: both primary and relative alternate subdirectories stay inside workspace -> allowed.
+      const [safeAliasEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: adaptersDir, workdir: "alt-safe" } },
+        customApplyPatch(multiPatch),
+      );
+      expect(safeAliasEv?.kind).toBe("file_change");
+      expect(safeAliasEv!.context?.extraPaths).toContain(join(adaptersDir, "local.ts"));
+      expect(safeAliasEv!.context?.extraPaths).toContain(`${adaptersDir}/../cli.ts`);
+      expect(safeAliasEv!.context?.extraPaths).toContain("alt-safe/local.ts");
+      expect(safeAliasEv!.context?.extraPaths).toContain("alt-safe/../cli.ts");
+      expect(safeAliasEv!.context?.extraPaths).not.toContain("../cli.ts");
+      expect(verifyEventWorkspaceContainment(safeAliasEv!, ws)).toEqual({ allowed: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("retains cwd-qualified secondary patch target even when it lexically matches relative primary filePath", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-codex-secondary-cwd-")));
+    try {
+      const ws = join(root, "ws");
+      const subSubDir = join(ws, "sub", "sub");
+      const outside = join(root, "outside");
+      mkdirSync(subSubDir, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(subSubDir, "item.ts"), "export const nested = true;\n", "utf8");
+      writeFileSync(join(outside, "secret.ts"), "export const secret = true;\n", "utf8");
+      symlinkSync(join(outside, "secret.ts"), join(ws, "sub", "item.ts"));
+
+      const multiPatch = [
+        "*** Begin Patch",
+        "*** Update File: sub/item.ts",
+        "@@",
+        "+export const nested = false;",
+        "*** Update File: item.ts",
+        "@@",
+        "+export const leaked = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [ev] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: "sub" } },
+        customApplyPatch(multiPatch),
+      );
+      expect(ev?.kind).toBe("file_change");
+      if (ev?.kind === "file_change") {
+        expect(ev.filePath).toBe("sub/item.ts");
+      }
+      expect(ev!.context?.repoPath).toBe("sub");
+      expect(ev!.context?.extraPaths).toEqual(["sub/sub/item.ts", "sub/item.ts"]);
+      expect(verifyEventWorkspaceContainment(ev!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "sub/item.ts",
+      });
+
+      // Same collision via `Move to: item.ts` and explicit relative `workdir: "sub"` must also be caught.
+      const movePatch = [
+        "*** Begin Patch",
+        "*** Update File: sub/item.ts",
+        "*** Move to: item.ts",
+        "@@",
+        "+export const moved = true;",
+        "*** End Patch",
+      ].join("\n");
+      const [moveEv] = feed(
+        new CodexSessionParser(),
+        fnApplyPatch({ patch: movePatch, workdir: "sub" }),
+      );
+      expect(moveEv?.kind).toBe("file_change");
+      expect(moveEv!.context?.extraPaths).toEqual(["sub/sub/item.ts", "sub/item.ts"]);
+      expect(verifyEventWorkspaceContainment(moveEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "sub/item.ts",
+      });
+
+      // Positive control: replacing the outward symlink with a regular in-workspace file allows the patch.
+      rmSync(join(ws, "sub", "item.ts"));
+      writeFileSync(join(ws, "sub", "item.ts"), "export const safe = true;\n", "utf8");
+      expect(verifyEventWorkspaceContainment(ev!, ws)).toEqual({ allowed: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

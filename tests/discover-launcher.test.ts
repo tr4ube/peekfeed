@@ -19,6 +19,7 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import {
   discoverSessions,
   pickBestWorkspaceSession,
@@ -81,7 +82,7 @@ function fixture(root: string) {
   writeFileSync(join(workspaceDir, ".env"), `DUMMY_SECRET=${SECRET}\n`);
   return {
     workspaceDir, foreignWorkspace, claudePath, codexPath, foreignPath, encodedPath, genericPath,
-    discoverOptions: { workspaceDir, claudeProjectsDir, codexSessionsDir, genericDirs, includeDefaultAgentDirs: false },
+    discoverOptions: { workspaceDir, homeDir: root, claudeProjectsDir, codexSessionsDir, genericDirs, includeDefaultAgentDirs: false },
   };
 }
 
@@ -177,10 +178,16 @@ afterEach(async () => {
 });
 
 async function startLauncher(options: Partial<LauncherServerOptions> = {}) {
+  const consentHomeDir = join(root, "home");
+  mkdirSync(consentHomeDir, { recursive: true });
+  const consentConfigDir = options.consentConfigDir ?? join(root, "consents-config");
+  const consentStore =
+    options.consentStore ??
+    new DirectoryConsentStore({ configDir: consentConfigDir, homeDir: consentHomeDir });
   launcher = new PeekfeedLauncherServer({
     workspaceDir: data.workspaceDir,
     discoverOptions: data.discoverOptions,
-    consentConfigDir: join(root, "consents-config"),
+    consentStore,
     controlFilePath: join(root, "runtime", "launcher.json"),
     renderHtml: ({ workspaceName, tunnelAvailable, bootstrapMode }) =>
       `<title>${workspaceName}</title><p>${Boolean(bootstrapMode)} ${tunnelAvailable}</p>`,
@@ -635,10 +642,15 @@ describe("launcher HTTP server", () => {
     const fakeBinDir = join(data.workspaceDir, ".peekfeed", "bin");
     mkdirSync(fakeBinDir, { recursive: true });
     writeFileSync(join(fakeBinDir, "cloudflared"), "#!/bin/sh\necho pwned\n", { mode: 0o755 });
+    const isoConsentHomeDir = join(root, "iso-home");
+    mkdirSync(isoConsentHomeDir, { recursive: true });
     const isolatedLauncher = new PeekfeedLauncherServer({
       workspaceDir: data.workspaceDir,
       discoverOptions: data.discoverOptions,
-      consentConfigDir: join(root, "iso-consents"),
+      consentStore: new DirectoryConsentStore({
+        configDir: join(root, "iso-consents"),
+        homeDir: isoConsentHomeDir,
+      }),
       controlFilePath: join(root, "iso-runtime", "launcher.json"),
       renderHtml: ({ tunnelAvailable }) => String(tunnelAvailable),
       tunnelBinaryPath: undefined,
@@ -865,8 +877,10 @@ describe("launcher HTTP server", () => {
       expect(discoveredForBind).toHaveLength(1);
       const boundCandidate = discoveredForBind[0];
       expect(boundCandidate?.sourceLocation).toBe(realpathSync(bindFile));
-      expect(typeof boundCandidate!.dev).toBe("bigint");
-      expect(typeof boundCandidate!.ino).toBe("bigint");
+      expect(boundCandidate?.dev).toBeDefined();
+      expect(boundCandidate?.ino).toBeDefined();
+      expect(typeof boundCandidate!.dev === "number" || typeof boundCandidate!.dev === "string").toBe(true);
+      expect(typeof boundCandidate!.ino === "number" || typeof boundCandidate!.ino === "string").toBe(true);
 
       await expect(
         runShare(
@@ -904,8 +918,10 @@ describe("launcher HTTP server", () => {
       expect(discoveredForAll).toHaveLength(1);
       const bestForAll = pickBestWorkspaceSession(discoveredForAll);
       expect(bestForAll?.sourceLocation).toBe(realpathSync(autoAllFile));
-      expect(typeof bestForAll!.dev).toBe("bigint");
-      expect(typeof bestForAll!.ino).toBe("bigint");
+      expect(bestForAll?.dev).toBeDefined();
+      expect(bestForAll?.ino).toBeDefined();
+      expect(typeof bestForAll!.dev === "number" || typeof bestForAll!.dev === "string").toBe(true);
+      expect(typeof bestForAll!.ino === "number" || typeof bestForAll!.ino === "string").toBe(true);
 
       await expect(
         runShare(
@@ -942,8 +958,10 @@ describe("launcher HTTP server", () => {
       expect(discoveredForWatch).toHaveLength(1);
       const bestForWatch = pickBestWorkspaceSession(discoveredForWatch);
       expect(bestForWatch?.sourceLocation).toBe(realpathSync(autoWatchFile));
-      expect(typeof bestForWatch!.dev).toBe("bigint");
-      expect(typeof bestForWatch!.ino).toBe("bigint");
+      expect(bestForWatch?.dev).toBeDefined();
+      expect(bestForWatch?.ino).toBeDefined();
+      expect(typeof bestForWatch!.dev === "number" || typeof bestForWatch!.dev === "string").toBe(true);
+      expect(typeof bestForWatch!.ino === "number" || typeof bestForWatch!.ino === "string").toBe(true);
 
       await expect(
         runShare(

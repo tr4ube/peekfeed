@@ -1055,8 +1055,10 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     expect(found?.agent).toBe("antigravity");
     expect(found?.sourceLocation).toBe(targetPath);
     expect(found?.matchesWorkspace).toBe(true);
-    expect(found?.dev).toBeTypeOf("bigint");
-    expect(found?.ino).toBeTypeOf("bigint");
+    expect(found?.dev).toBeDefined();
+    expect(found?.ino).toBeDefined();
+    expect(typeof found!.dev === "number" || typeof found!.dev === "string").toBe(true);
+    expect(typeof found!.ino === "number" || typeof found!.ino === "string").toBe(true);
   });
 
   test("findSessionByBindNonce enforces the (dev, ino) pinned at discovery when the file is replaced", async () => {
@@ -1091,7 +1093,8 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     const control = await findSessionByBindNonce(nonce, options());
     expect(control?.sourceLocation).toBe(targetPath);
     const pinnedIno = control?.ino;
-    expect(pinnedIno).toBeTypeOf("bigint");
+    expect(pinnedIno).toBeDefined();
+    expect(typeof pinnedIno === "number" || typeof pinnedIno === "string").toBe(true);
 
     // Replace the file (new inode, same path and same matching content) after discovery pinned the old one.
     let hookCalls = 0;
@@ -1113,7 +1116,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     // A fresh discovery pins the replacement's inode and binds again.
     const rebound = await findSessionByBindNonce(nonce, options());
     expect(rebound?.sourceLocation).toBe(targetPath);
-    expect(rebound?.ino).toBe(lstatSync(targetPath, { bigint: true }).ino);
+    expect(rebound?.ino).toBe(lstatSync(targetPath).ino);
     expect(rebound?.ino).not.toBe(pinnedIno);
   });
 

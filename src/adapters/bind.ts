@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -10,17 +10,16 @@ import {
   type BigIntStats,
   type Stats,
 } from "node:fs";
+import { resolve } from "node:path";
+import type { ConsentCheckStatus, DirectoryConsentSnapshot, DirectoryConsentStore } from "./consents.ts";
 import {
-  discoverSessions,
+  discoverSessionsWithMeta,
   type DiscoveredAgentKind,
   type DiscoveredSession,
   type DiscoverSessionsOptions,
 } from "./discover.ts";
-import {
-  isUnlinkedStat,
-  normalizeFileIdentityId,
-  type FileIdentityId,
-} from "./jsonl-tailer.ts";
+import { isWithin } from "./drift-guard.ts";
+import { parseExactStatId, parseExactStatSize, sameStatId, type FileStatId } from "./stat-id.ts";
 
 /**
  * Zero-Patch Nonce Bind.
@@ -40,6 +39,9 @@ export const BIND_NONCE_PREFIX = "pf-bind-";
 
 const BIND_NONCE_PATTERN = /^pf-bind-[0-9a-f]{8,32}$/;
 const DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
+const DEFAULT_MAX_BASELINE_PREFIX_BYTES = 64 * 1024 * 1024;
+const BASELINE_IO_CHUNK_BYTES = 64 * 1024;
+const EMPTY_SHA256_HEX = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
 const DEFAULT_MAX_CANDIDATES = 40;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 400;
@@ -96,22 +98,25 @@ export class AmbiguousBindNonceError extends Error {
 /**
  * Thrown when a bind-nonce scan matched a session but omitted additional eligible candidates
  * (due to `maxCandidates` or discovery `limit`) or could not inspect one or more candidates
- * (due to identity changes or I/O errors), so uniqueness across all eligible sessions cannot
- * be proven.
+ * (due to identity changes, discovery truncation, or I/O errors), so uniqueness across all
+ * eligible sessions cannot be proven.
  */
 export class IncompleteBindScanError extends Error {
   readonly scannedCandidates: number;
   readonly omittedCandidates: number;
   readonly discoveryTruncated: boolean;
   readonly unreadableCandidates: number;
+  readonly unverifiedCandidates: number;
 
   constructor(details: {
     scannedCandidates: number;
     omittedCandidates: number;
     discoveryTruncated: boolean;
     unreadableCandidates?: number;
+    unverifiedCandidates?: number;
   }) {
     const unreadableCandidates = details.unreadableCandidates ?? 0;
+    const unverifiedCandidates = details.unverifiedCandidates ?? 0;
     const reasons: string[] = [];
     if (details.omittedCandidates > 0) {
       reasons.push(
@@ -119,10 +124,13 @@ export class IncompleteBindScanError extends Error {
       );
     }
     if (details.discoveryTruncated) {
-      reasons.push("session discovery was truncated by limit");
+      reasons.push("session discovery was truncated");
     }
     if (unreadableCandidates > 0) {
       reasons.push(`${unreadableCandidates} candidate(s) could not be read or changed identity during scan`);
+    }
+    if (unverifiedCandidates > 0) {
+      reasons.push(`${unverifiedCandidates} candidate(s) exceeded maxScanBytes without a complete interval scan`);
     }
     super(
       `Incomplete bind nonce scan: cannot prove uniqueness (${reasons.join("; ") || "eligible candidates omitted"})`,
@@ -132,7 +140,32 @@ export class IncompleteBindScanError extends Error {
     this.omittedCandidates = details.omittedCandidates;
     this.discoveryTruncated = details.discoveryTruncated;
     this.unreadableCandidates = unreadableCandidates;
+    this.unverifiedCandidates = unverifiedCandidates;
   }
+}
+
+/**
+ * Thrown when a bind-nonce scan configured to abort on revocation detects that an Antigravity
+ * candidate's directory consent was revoked before or during scanning.
+ */
+export class BindConsentRevokedError extends Error {
+  constructor() {
+    super("Bind nonce scan aborted: Antigravity directory consent was revoked");
+    this.name = "BindConsentRevokedError";
+  }
+}
+
+export interface BindScanConsentOptions {
+  /** Consent store used to revalidate Antigravity candidates before read, after match, and before return. */
+  consentStore?: DirectoryConsentStore;
+  /** Optional explicit Antigravity brain directory override matching discovery options. */
+  antigravityBrainDir?: string;
+  /**
+   * How to handle revoked/invalid Antigravity consent during candidate scanning:
+   * - `"skip"` (default): skip/discard unauthorized candidates without reading them.
+   * - `"throw"`: throw {@link BindConsentRevokedError} immediately without reading the revoked candidate.
+   */
+  onRevokedConsent?: "skip" | "throw";
 }
 
 export interface BindScanFsOps {
@@ -144,6 +177,40 @@ export interface BindScanFsOps {
   closeSync?: typeof closeSync;
 }
 
+export interface BindCandidateBaseline {
+  readonly sourceLocation: string;
+  readonly agent?: DiscoveredAgentKind;
+  readonly dev: FileStatId;
+  readonly ino: FileStatId;
+  /**
+   * Verified JSONL record boundary offset at baseline capture (`0` or immediately after `\n`),
+   * backing up over any trailing unfinished record so a record completed after nonce issuance
+   * is scanned in full.
+   */
+  readonly offset: number;
+  /**
+   * Hex-encoded SHA-256 digest of `[0, offset)` captured in bounded chunks. Present whenever
+   * `!incomplete` and re-verified before trusting `offset` on files larger than `maxScanBytes`.
+   */
+  readonly prefixSha256?: string;
+  /**
+   * `true` when the baseline could not be cryptographically anchored at a complete record
+   * boundary within configured bounds (e.g., the trailing unfinished record already exceeded
+   * `maxScanBytes` or `offset` exceeded `maxBaselinePrefixBytes`). Scanning a file larger than
+   * `maxScanBytes` with an incomplete baseline fails closed as `"incomplete"`.
+   */
+  readonly incomplete?: boolean;
+}
+
+export interface CaptureBaselineOptions {
+  /** Scan window budget used to bound trailing unfinished JSONL records (default 256 KiB). */
+  maxScanBytes?: number;
+  /** Upper cap in bytes on pre-baseline prefixes hashed with SHA-256 (default 64 MiB). */
+  maxBaselinePrefixBytes?: number;
+}
+
+export type BindBaselineMap = ReadonlyMap<string, BindCandidateBaseline>;
+
 export interface BindSearchOptions extends DiscoverSessionsOptions {
   /**
    * Default `false`: only sessions verified to belong to `workspaceDir` are scanned.
@@ -153,8 +220,16 @@ export interface BindSearchOptions extends DiscoverSessionsOptions {
   allowAnyWorkspace?: boolean;
   /** Tail bytes scanned per candidate file (default 256 KiB). */
   maxScanBytes?: number;
+  /** Upper cap in bytes on pre-baseline prefixes hashed/verified with SHA-256 (default 64 MiB). */
+  maxBaselinePrefixBytes?: number;
   /** Maximum number of (newest) candidate files scanned per search (default 40). */
   maxCandidates?: number;
+  /**
+   * Optional baseline snapshot captured via {@link captureBindBaseline} before revealing the
+   * nonce. Allows verifying each existing candidate's entire post-issuance interval `[offset, size]`
+   * without failing on pre-existing log history larger than `maxScanBytes`.
+   */
+  baseline?: BindBaselineMap;
   /**
    * Test seam: invoked after discovery pinned each candidate's `(dev, ino)` and before any file
    * is scanned, so tests can swap a file and prove the pinned identity is enforced.
@@ -1848,22 +1923,68 @@ interface CandidateVersionStamp {
 type TailBindScanOutcome =
   | { status: "match"; stamp: CandidateVersionStamp }
   | { status: "no_match"; stamp: CandidateVersionStamp }
+  | { status: "incomplete"; stamp: CandidateVersionStamp }
   | { status: "changed" }
   | { status: "unreadable" };
+
+function parseSha256Hex(value: string | undefined): Buffer | undefined {
+  if (typeof value !== "string" || !/^[0-9a-fA-F]{64}$/.test(value)) return undefined;
+  const buf = Buffer.from(value, "hex");
+  return buf.length === 32 ? buf : undefined;
+}
+
+function readStatTimestamp(
+  stat: { ctimeNs?: unknown; mtimeNs?: unknown; ctimeMs?: unknown; mtimeMs?: unknown },
+  field: "ctime" | "mtime",
+): bigint | number | undefined {
+  const ns = field === "ctime" ? stat.ctimeNs : stat.mtimeNs;
+  if (typeof ns === "bigint") return ns;
+  const ms = field === "ctime" ? stat.ctimeMs : stat.mtimeMs;
+  if (typeof ms === "number" && Number.isFinite(ms)) return ms;
+  return undefined;
+}
+
+function readExactFdRange(
+  fd: number,
+  buffer: Buffer,
+  length: number,
+  position: number,
+  fsReadSync: typeof readSync,
+): boolean {
+  let totalRead = 0;
+  while (totalRead < length) {
+    const remaining = length - totalRead;
+    let bytesRead: number;
+    try {
+      bytesRead = fsReadSync(fd, buffer, totalRead, remaining, position + totalRead);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EINTR") continue;
+      return false;
+    }
+    if (bytesRead <= 0 || bytesRead > remaining) return false;
+    totalRead += bytesRead;
+  }
+  return true;
+}
+
+function toBigIntStatField(value: number | bigint): bigint | undefined {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return BigInt(Math.trunc(value));
+  return undefined;
+}
 
 function nsToMs(ns: bigint): number {
   return Number(ns / 1_000_000_000n) * 1000 + Number(ns % 1_000_000_000n) / 1_000_000;
 }
 
 function extractVersionStamp(stat: Stats | BigIntStats): CandidateVersionStamp | undefined {
-  if (!stat.isFile() || isUnlinkedStat(stat)) return undefined;
-  const nlink = normalizeFileIdentityId(stat.nlink);
-  if (nlink === null || nlink <= 0n) return undefined;
-  const dev = normalizeFileIdentityId(stat.dev);
-  const ino = normalizeFileIdentityId(stat.ino);
-  const size = normalizeFileIdentityId(stat.size);
-  if (dev === null || ino === null || size === null) return undefined;
-  if (size > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+  if (!stat.isFile()) return undefined;
+  const nlink = toBigIntStatField(stat.nlink);
+  if (nlink === undefined || nlink <= 0n) return undefined;
+  const dev = parseExactStatId(stat.dev);
+  const ino = parseExactStatId(stat.ino);
+  const size = parseExactStatSize(stat.size);
+  if (dev === undefined || ino === undefined || size === undefined) return undefined;
 
   const big = stat as Partial<BigIntStats>;
   const mtimeNs = typeof big.mtimeNs === "bigint" ? big.mtimeNs : undefined;
@@ -1872,7 +1993,7 @@ function extractVersionStamp(stat: Stats | BigIntStats): CandidateVersionStamp |
   const ctimeMs = ctimeNs !== undefined ? nsToMs(ctimeNs) : Number(stat.ctimeMs);
   if (!Number.isFinite(mtimeMs) || !Number.isFinite(ctimeMs)) return undefined;
 
-  return { dev, ino, size, mtimeNs, ctimeNs, mtimeMs, ctimeMs };
+  return { dev, ino, size: BigInt(size), mtimeNs, ctimeNs, mtimeMs, ctimeMs };
 }
 
 function versionStampsEqual(a: CandidateVersionStamp, b: CandidateVersionStamp): boolean {
@@ -1892,34 +2013,352 @@ function versionStampsEqual(a: CandidateVersionStamp, b: CandidateVersionStamp):
 
 function matchesExpectedIdentity(
   stamp: CandidateVersionStamp,
-  expectedIdentity?: { dev?: FileIdentityId; ino?: FileIdentityId },
+  expectedIdentity?: { dev?: FileStatId; ino?: FileStatId },
 ): boolean {
-  if (expectedIdentity?.dev !== undefined) {
-    const expectedDev = normalizeFileIdentityId(expectedIdentity.dev);
-    if (expectedDev === null || stamp.dev !== expectedDev) return false;
+  if (expectedIdentity?.dev !== undefined && !sameStatId(expectedIdentity.dev, stamp.dev)) {
+    return false;
   }
-  if (expectedIdentity?.ino !== undefined) {
-    const expectedIno = normalizeFileIdentityId(expectedIdentity.ino);
-    if (expectedIno === null || stamp.ino !== expectedIno) return false;
+  if (expectedIdentity?.ino !== undefined && !sameStatId(expectedIdentity.ino, stamp.ino)) {
+    return false;
   }
   return true;
 }
 
+function hashOpenFdPrefix(
+  fd: number,
+  byteLength: number,
+  fsReadSync: typeof readSync,
+): { digest: Buffer; lastByte: number | undefined } | undefined {
+  const hash = createHash("sha256");
+  if (byteLength === 0) {
+    return { digest: hash.digest(), lastByte: undefined };
+  }
+  const chunkSize = Math.min(BASELINE_IO_CHUNK_BYTES, byteLength);
+  const chunk = Buffer.allocUnsafe(chunkSize);
+  let pos = 0;
+  let lastByte: number | undefined;
+  while (pos < byteLength) {
+    const toRead = Math.min(chunkSize, byteLength - pos);
+    if (!readExactFdRange(fd, chunk, toRead, pos, fsReadSync)) {
+      return undefined;
+    }
+    hash.update(chunk.subarray(0, toRead));
+    lastByte = chunk[toRead - 1];
+    pos += toRead;
+  }
+  return { digest: hash.digest(), lastByte };
+}
+
 /**
- * Inspect the last `maxScanBytes` of a regular, non-symlinked candidate file for a bind execution record.
- * Captures a BigInt content-version stamp (`dev`, `ino`, `size`, `mtimeNs`, `ctimeNs`) from the open fd
- * at read time and verifies path/inode identity and stamp stability before returning.
- * Returns `{ status: "changed" }` when a candidate's content-version stamp mutated mid-read while its
- * `(dev, ino)` identity stayed intact, and `{ status: "unreadable" }` whenever identity verification fails
- * or an I/O / premature-EOF error prevents inspecting the planned window.
+ * Back up from `statSize` to the start of any trailing unfinished JSONL record (the byte
+ * immediately after the last `\n` before `statSize`, or `0` if there is no `\n` and the file fits
+ * within `maxScanBytes`). If the trailing unfinished record alone exceeds `maxScanBytes`, marks
+ * `incomplete: true` so scanning a file larger than `maxScanBytes` fails closed.
+ */
+function findTrailingRecordBoundary(
+  fd: number,
+  statSize: number,
+  maxScanBytes: number,
+  fsReadSync: typeof readSync,
+): { boundaryOffset: number; incomplete: boolean } | undefined {
+  if (statSize === 0) {
+    return { boundaryOffset: 0, incomplete: false };
+  }
+  // A newline at index `k` yields `boundaryOffset = k + 1` with `statSize - boundaryOffset <= maxScanBytes`
+  // iff `k >= statSize - maxScanBytes - 1`.
+  const windowStart = Math.max(0, statSize - maxScanBytes - 1);
+  const windowLen = statSize - windowStart;
+  const chunk = Buffer.allocUnsafe(Math.min(BASELINE_IO_CHUNK_BYTES, windowLen));
+  let cursor = statSize;
+  while (cursor > windowStart) {
+    const chunkStart = Math.max(windowStart, cursor - chunk.length);
+    const chunkLen = cursor - chunkStart;
+    if (!readExactFdRange(fd, chunk, chunkLen, chunkStart, fsReadSync)) {
+      return undefined;
+    }
+    const relNewline = chunk.subarray(0, chunkLen).lastIndexOf(0x0a);
+    if (relNewline !== -1) {
+      return { boundaryOffset: chunkStart + relNewline + 1, incomplete: false };
+    }
+    cursor = chunkStart;
+  }
+  if (windowStart === 0 && statSize <= maxScanBytes) {
+    return { boundaryOffset: 0, incomplete: false };
+  }
+  return { boundaryOffset: 0, incomplete: true };
+}
+
+/**
+ * Snapshot a candidate file's exact canonical identity `(dev, ino)`, verified JSONL record
+ * boundary offset, and cryptographic SHA-256 digest of `[0, offset)` at nonce issuance.
+ * Returns `undefined` if the path is not canonical, is a symlink, is not a regular file, fails
+ * identity checks, or cannot be stat'd/read safely.
+ */
+export function captureCandidateBaseline(
+  candidate: { sourceLocation: string; agent?: DiscoveredAgentKind; dev?: FileStatId; ino?: FileStatId },
+  fsOps?: BindScanFsOps,
+  options?: CaptureBaselineOptions,
+): BindCandidateBaseline | undefined {
+  const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
+  const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
+  const fsOpenSync = fsOps?.openSync ?? openSync;
+  const fsFstatSync = fsOps?.fstatSync ?? fstatSync;
+  const fsReadSync = fsOps?.readSync ?? readSync;
+  const fsCloseSync = fsOps?.closeSync ?? closeSync;
+  const maxScanBytes = positiveInt(options?.maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const maxBaselinePrefixBytes = positiveInt(options?.maxBaselinePrefixBytes, DEFAULT_MAX_BASELINE_PREFIX_BYTES);
+  let fd: number | undefined;
+  try {
+    if (fsRealpathSync(candidate.sourceLocation) !== candidate.sourceLocation) return undefined;
+    fd = fsOpenSync(candidate.sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    const stat = fsFstatSync(fd, { bigint: true } as Parameters<typeof fstatSync>[1]);
+    const statDev = parseExactStatId(stat.dev);
+    const statIno = parseExactStatId(stat.ino);
+    const statSize = parseExactStatSize(stat.size);
+    const statCtime = readStatTimestamp(stat, "ctime");
+    const statMtime = readStatTimestamp(stat, "mtime");
+    if (
+      !stat.isFile() ||
+      stat.nlink === 0n ||
+      stat.nlink === (0 as unknown as bigint) ||
+      statDev === undefined ||
+      statIno === undefined ||
+      statSize === undefined ||
+      statCtime === undefined ||
+      statMtime === undefined
+    ) {
+      return undefined;
+    }
+    if (candidate.dev !== undefined && !sameStatId(candidate.dev, statDev)) return undefined;
+    if (candidate.ino !== undefined && !sameStatId(candidate.ino, statIno)) return undefined;
+
+    const boundary = findTrailingRecordBoundary(fd, statSize, maxScanBytes, fsReadSync);
+    if (!boundary) return undefined;
+
+    let offset = boundary.boundaryOffset;
+    let prefixSha256: string | undefined;
+    let incomplete = boundary.incomplete;
+
+    if (!incomplete) {
+      if (offset > maxBaselinePrefixBytes) {
+        incomplete = true;
+      } else if (offset === 0) {
+        prefixSha256 = EMPTY_SHA256_HEX;
+      } else {
+        const hashed = hashOpenFdPrefix(fd, offset, fsReadSync);
+        if (!hashed) return undefined;
+        // Re-verify the hashed prefix ends at LF (guards against concurrent in-place mutation
+        // between boundary search and prefix hashing).
+        if (hashed.lastByte !== 0x0a) {
+          offset = 0;
+          incomplete = true;
+        } else {
+          prefixSha256 = hashed.digest.toString("hex");
+        }
+      }
+    }
+
+    const pathStat = fsLstatSync(candidate.sourceLocation, { bigint: true } as Parameters<typeof lstatSync>[1]);
+    const pathDev = parseExactStatId(pathStat.dev);
+    const pathIno = parseExactStatId(pathStat.ino);
+    if (
+      pathStat.isSymbolicLink() ||
+      !pathStat.isFile() ||
+      pathStat.nlink === 0n ||
+      pathStat.nlink === (0 as unknown as bigint) ||
+      pathDev === undefined ||
+      pathIno === undefined ||
+      pathDev !== statDev ||
+      pathIno !== statIno ||
+      fsRealpathSync(candidate.sourceLocation) !== candidate.sourceLocation
+    ) {
+      return undefined;
+    }
+
+    const postFdStat = fsFstatSync(fd, { bigint: true } as Parameters<typeof fstatSync>[1]);
+    const postDev = parseExactStatId(postFdStat.dev);
+    const postIno = parseExactStatId(postFdStat.ino);
+    const postSize = parseExactStatSize(postFdStat.size);
+    const postCtime = readStatTimestamp(postFdStat, "ctime");
+    const postMtime = readStatTimestamp(postFdStat, "mtime");
+    if (
+      !postFdStat.isFile() ||
+      postFdStat.nlink === 0n ||
+      postFdStat.nlink === (0 as unknown as bigint) ||
+      postDev === undefined ||
+      postIno === undefined ||
+      postSize === undefined ||
+      postDev !== statDev ||
+      postIno !== statIno
+    ) {
+      return undefined;
+    }
+    if (
+      postSize !== statSize ||
+      postCtime === undefined ||
+      postMtime === undefined ||
+      postCtime !== statCtime ||
+      postMtime !== statMtime
+    ) {
+      offset = 0;
+      prefixSha256 = undefined;
+      incomplete = true;
+    }
+
+    return {
+      sourceLocation: candidate.sourceLocation,
+      ...(candidate.agent !== undefined ? { agent: candidate.agent } : {}),
+      dev: statDev,
+      ino: statIno,
+      offset,
+      ...(prefixSha256 !== undefined ? { prefixSha256 } : {}),
+      ...(incomplete ? { incomplete: true } : {}),
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fsCloseSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Snapshot all currently discoverable eligible candidates' `(dev, ino, offset, prefixSha256)`
+ * baselines before revealing a newly generated bind nonce. Pass the returned map as
+ * `options.baseline` to {@link findSessionByBindNonce} or {@link waitForBindNonce}.
+ */
+export async function captureBindBaseline(options: BindSearchOptions = {}): Promise<BindBaselineMap> {
+  const {
+    allowAnyWorkspace = false,
+    maxScanBytes,
+    maxBaselinePrefixBytes,
+    maxCandidates,
+    baseline: _baseline,
+    onCandidatesDiscovered: _onCandidatesDiscovered,
+    fsOps,
+    ...discoverOptions
+  } = options;
+  const candidateCap = positiveInt(maxCandidates, DEFAULT_MAX_CANDIDATES);
+  const requestedLimit =
+    typeof discoverOptions.limit === "number" && Number.isFinite(discoverOptions.limit)
+      ? Math.max(0, Math.floor(discoverOptions.limit))
+      : discoverOptions.limit === Infinity
+        ? Infinity
+        : Math.max(candidateCap * 4, 200);
+  const baselines = new Map<string, BindCandidateBaseline>();
+  if (requestedLimit === 0) return baselines;
+
+  const callerFilter = discoverOptions.sessionFilter;
+  const isEligibleForBind = (session: DiscoveredSession): boolean =>
+    (session.matchesWorkspace ||
+      (allowAnyWorkspace && typeof session.resolvedWorkspaceDir === "string" && session.resolvedWorkspaceDir !== "")) &&
+    (!callerFilter || callerFilter(session));
+
+  const { sessions } = await discoverSessionsWithMeta({
+    ...discoverOptions,
+    sessionFilter: isEligibleForBind,
+    limit: requestedLimit,
+  });
+
+  const captureOptions: CaptureBaselineOptions = {
+    maxScanBytes,
+    maxBaselinePrefixBytes,
+  };
+  const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
+  const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
+  let consentSnapshot: DirectoryConsentSnapshot | undefined;
+  const isWithinExplicitAntigravityRoot = (sourceLocation: string): boolean => {
+    if (
+      discoverOptions.antigravityBrainDir === undefined ||
+      discoverOptions.antigravityBrainDir.trim() === ""
+    ) {
+      return false;
+    }
+    try {
+      const canonicalRoot = fsRealpathSync(resolve(discoverOptions.antigravityBrainDir));
+      const rootStat = fsLstatSync(canonicalRoot, { bigint: true } as Parameters<typeof lstatSync>[1]);
+      if (!rootStat.isDirectory()) return false;
+      return isWithin(canonicalRoot, sourceLocation) && fsRealpathSync(sourceLocation) === sourceLocation;
+    } catch {
+      return false;
+    }
+  };
+  const isAntigravityAuthorized = (sourceLocation: string): boolean => {
+    if (!discoverOptions.consentStore) {
+      return isWithinExplicitAntigravityRoot(sourceLocation);
+    }
+    const checked = checkAntigravityCandidateConsent(
+      discoverOptions.consentStore,
+      consentSnapshot,
+      sourceLocation,
+      discoverOptions.antigravityBrainDir,
+      fsRealpathSync,
+    );
+    consentSnapshot = checked.snapshot;
+    return checked.status === "valid";
+  };
+
+  for (const session of sessions) {
+    if (session.agent === "antigravity" && !isAntigravityAuthorized(session.sourceLocation)) {
+      continue;
+    }
+    const entry = captureCandidateBaseline(
+      {
+        sourceLocation: session.sourceLocation,
+        agent: session.agent,
+        dev: session.dev,
+        ino: session.ino,
+      },
+      fsOps,
+      captureOptions,
+    );
+    if (!entry) continue;
+    if (session.agent === "antigravity" && !isAntigravityAuthorized(session.sourceLocation)) {
+      continue;
+    }
+    baselines.set(session.sourceLocation, entry);
+  }
+  for (const [sourceLocation, entry] of [...baselines.entries()]) {
+    if (entry.agent === "antigravity" && !isAntigravityAuthorized(sourceLocation)) {
+      baselines.delete(sourceLocation);
+    }
+  }
+  return baselines;
+}
+
+/**
+ * Inspect the post-baseline interval (bounded by `maxScanBytes`) of a regular, non-symlinked
+ * candidate file for a bind execution record.
+ * Captures a BigInt content-version stamp (`dev`, `ino`, `size`, `mtimeNs`, `ctimeNs`) from the
+ * open fd at read time and verifies path/inode identity and stamp stability before returning.
+ * - Returns `{ status: "unreadable" }` whenever pre-read or post-read path/inode identity
+ *   verification fails or an I/O / premature-EOF error prevents inspecting the planned window.
+ * - Returns `{ status: "changed" }` when a candidate's content-version stamp mutated mid-read
+ *   while its `(dev, ino)` identity stayed intact.
+ * - Returns `{ status: "incomplete", stamp }` when the candidate did not match within the last
+ *   `maxScanBytes` AND either the pre-baseline prefix `[0, baselineOffset)` could not be
+ *   cryptographically verified unchanged (missing/incomplete baseline, same-inode rewrite, or
+ *   non-LF boundary) OR bytes after `baselineOffset` fell outside the scanned window.
  */
 function scanFileTailForBindExecution(
   sourceLocation: string,
   agent: DiscoveredAgentKind,
   nonce: string,
   maxScanBytes: number,
-  expectedIdentity?: { dev?: FileIdentityId; ino?: FileIdentityId },
+  expectedIdentity?: {
+    dev?: FileStatId;
+    ino?: FileStatId;
+    baselineOffset?: number;
+    baselinePrefixSha256?: string;
+    baselineIncomplete?: boolean;
+  },
   fsOps?: BindScanFsOps,
+  maxBaselinePrefixBytes: number = DEFAULT_MAX_BASELINE_PREFIX_BYTES,
 ): TailBindScanOutcome {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
   const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
@@ -1956,46 +2395,112 @@ function scanFileTailForBindExecution(
       return "ok";
     };
 
-    const fileSize = Number(preStamp.size);
-    if (fileSize === 0) {
+    const statSize = Number(preStamp.size);
+    if (statSize === 0) {
       const postStatus = verifyPostReadPathAndStamp();
       if (postStatus === "ok") return { status: "no_match", stamp: preStamp };
       return { status: postStatus };
     }
 
-    const length = Math.min(fileSize, maxScanBytes);
-    const start = fileSize - length;
+    const rawBaseline = expectedIdentity?.baselineOffset;
+    const expectedPrefixDigest = parseSha256Hex(expectedIdentity?.baselinePrefixSha256);
+
+    let intervalStart = 0;
+    let intervalTruncated = false;
+    let verifiedBaselineBoundary = false;
+
+    if (statSize > maxScanBytes) {
+      // When the file exceeds maxScanBytes, we can only skip [0, baselineOffset) if:
+      // 1. Baseline capture succeeded completely at a verified record boundary,
+      // 2. baselineOffset is in (0, statSize] and within the prefix verification cap,
+      // 3. The post-baseline interval [baselineOffset, statSize] fits within maxScanBytes, AND
+      // 4. [0, baselineOffset) still matches the captured SHA-256 digest and ends with LF (0x0a),
+      //    proving no same-inode rewrite occurred.
+      const candidateBaselineUsable =
+        expectedIdentity?.baselineIncomplete !== true &&
+        typeof rawBaseline === "number" &&
+        Number.isSafeInteger(rawBaseline) &&
+        rawBaseline > 0 &&
+        rawBaseline <= statSize &&
+        rawBaseline <= maxBaselinePrefixBytes &&
+        statSize - rawBaseline <= maxScanBytes &&
+        expectedPrefixDigest !== undefined;
+
+      if (candidateBaselineUsable) {
+        const hashed = hashOpenFdPrefix(fd, rawBaseline, fsReadSync);
+        if (!hashed) return { status: "unreadable" };
+        const prefixMatches =
+          hashed.digest.length === expectedPrefixDigest.length &&
+          timingSafeEqual(hashed.digest, expectedPrefixDigest) &&
+          hashed.lastByte === 0x0a;
+        if (prefixMatches) {
+          intervalStart = rawBaseline;
+          verifiedBaselineBoundary = true;
+          intervalTruncated = false;
+        } else {
+          // Same-inode rewrite or non-LF boundary: fail closed unless the tail itself matches.
+          intervalStart = 0;
+          intervalTruncated = true;
+        }
+      } else {
+        intervalStart = 0;
+        intervalTruncated = true;
+      }
+    }
+
+    if (statSize === intervalStart) {
+      const postStatus = verifyPostReadPathAndStamp();
+      if (postStatus !== "ok") return { status: postStatus };
+      return intervalTruncated
+        ? { status: "incomplete", stamp: preStamp }
+        : { status: "no_match", stamp: preStamp };
+    }
+
+    const intervalBytes = statSize - intervalStart;
+    if (intervalBytes > maxScanBytes) {
+      intervalTruncated = true;
+    }
+    const length = intervalTruncated ? maxScanBytes : intervalBytes;
+    const start = statSize - length;
     const hasPrecedingByte = start > 0;
     const readStart = hasPrecedingByte ? start - 1 : 0;
     const readLength = length + (hasPrecedingByte ? 1 : 0);
     const buffer = Buffer.alloc(readLength);
 
-    let totalRead = 0;
-    while (totalRead < readLength) {
-      const remaining = readLength - totalRead;
-      const bytesRead = fsReadSync(fd, buffer, totalRead, remaining, readStart + totalRead);
-      if (bytesRead <= 0 || bytesRead > remaining) return { status: "unreadable" };
-      totalRead += bytesRead;
+    if (!readExactFdRange(fd, buffer, readLength, readStart, fsReadSync)) {
+      return { status: "unreadable" };
     }
-
     // Recheck candidate pathname identity and content-version stamp while fd is still open so an
-    // unlinked, symlink-swapped, replaced, or concurrently appended transcript is never accepted stale.
+    // unlinked, symlink-swapped, replaced, or concurrently rewritten/appended transcript is never
+    // accepted stale.
     const postStatus = verifyPostReadPathAndStamp();
     if (postStatus !== "ok") return { status: postStatus };
 
     const startsAtLineBoundary = !hasPrecedingByte || buffer[0] === 0x0a;
     let haystack = hasPrecedingByte ? buffer.subarray(1, readLength) : buffer.subarray(0, readLength);
     if (!startsAtLineBoundary) {
+      if (verifiedBaselineBoundary) {
+        // Concurrent in-place mutation changed the verified LF boundary mid-scan; fail closed.
+        intervalTruncated = true;
+      }
       // Window starts mid-line; discard only the incomplete leading line fragment.
       const firstNewline = haystack.indexOf(0x0a);
-      if (firstNewline === -1) return { status: "no_match", stamp: preStamp };
+      if (firstNewline === -1) {
+        return intervalTruncated
+          ? { status: "incomplete", stamp: preStamp }
+          : { status: "no_match", stamp: preStamp };
+      }
       haystack = haystack.subarray(firstNewline + 1);
     }
 
-    if (haystack.indexOf(nonce) === -1) return { status: "no_match", stamp: preStamp };
-    const lines = haystack.toString("utf8").split("\n");
-    return transcriptLinesHaveBindExecution(lines, agent, nonce)
-      ? { status: "match", stamp: preStamp }
+    if (haystack.indexOf(nonce) !== -1) {
+      const lines = haystack.toString("utf8").split("\n");
+      if (transcriptLinesHaveBindExecution(lines, agent, nonce)) {
+        return { status: "match", stamp: preStamp };
+      }
+    }
+    return intervalTruncated
+      ? { status: "incomplete", stamp: preStamp }
       : { status: "no_match", stamp: preStamp };
   } catch {
     return { status: "unreadable" };
@@ -2013,7 +2518,7 @@ function scanFileTailForBindExecution(
 function verifyPostPassCandidateStamp(
   sourceLocation: string,
   recordedStamp: CandidateVersionStamp,
-  expectedIdentity?: { dev?: FileIdentityId; ino?: FileIdentityId },
+  expectedIdentity?: { dev?: FileStatId; ino?: FileStatId },
   fsOps?: BindScanFsOps,
 ): "ok" | "changed" | "unreadable" {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
@@ -2040,59 +2545,226 @@ export interface BindCandidateScanReport<T> {
   match: T | undefined;
   scannedCandidates: number;
   unreadableCandidates: number;
+  unverifiedCandidates?: number;
+  unstableCandidates?: number;
 }
 
-export interface ScanCandidatesForBindNonceOptions {
+export interface ScanCandidatesForBindNonceOptions extends BindScanConsentOptions {
   /**
-   * When true, throw {@link IncompleteBindScanError} if ANY candidate was unreadable,
+   * When true, throw {@link IncompleteBindScanError} if ANY candidate was unreadable or unverified,
    * even when no candidate matched in the scanned tail (e.g. revalidating a cached bind match).
    */
   failOnUnreadable?: boolean;
+  /**
+   * Optional canonical `sourceLocation` of an already-matched candidate whose own post-match
+   * tail growth (`"incomplete"` status) should not count as an unverified competitor during
+   * cached-match revalidation (identity, readability, consent, and stability are still verified).
+   */
+  ignoreUnverifiedSourceLocation?: string;
 }
 
-/**
- * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`, returning both the
- * unique match (if any) and the unreadable/unstable candidate count. Captures a content-version
- * stamp (`dev`, `ino`, `size`, `mtimeNs`, `ctimeNs`) for every candidate when its tail is read and
- * re-stats every scanned candidate after the pass finishes, retrying up to
- * {@link DEFAULT_MAX_BIND_SCAN_RETRIES} times if any candidate changed concurrently so a concurrent
- * append to an earlier candidate during sequential scanning can never yield a stale unique match.
- * Throws {@link AmbiguousBindNonceError} when more than one candidate matched.
- */
-export function scanCandidatesForBindNonceReport<
-  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: FileIdentityId; ino?: FileIdentityId },
->(
-  nonce: string,
-  candidates: readonly T[],
-  maxScanBytes?: number,
-  fsOps?: BindScanFsOps,
-): BindCandidateScanReport<T> {
-  assertBindNonce(nonce);
-  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+function checkSnapshotConsent(
+  snapshot: DirectoryConsentSnapshot,
+  agent: "antigravity",
+  dir: string,
+): ConsentCheckStatus {
+  try {
+    if (typeof snapshot.checkConsentStatus === "function") {
+      return snapshot.checkConsentStatus(agent, dir);
+    }
+    return snapshot.hasValidConsent(agent, dir) ? "valid" : "invalid";
+  } catch {
+    return "io_error";
+  }
+}
+
+function checkAntigravityCandidateConsent(
+  store: DirectoryConsentStore,
+  currentSnapshot: DirectoryConsentSnapshot | undefined,
+  sourceLocation: string,
+  explicitBrainDir: string | undefined,
+  fsRealpathSync: typeof realpathSync = realpathSync,
+): { snapshot: DirectoryConsentSnapshot | undefined; status: ConsentCheckStatus } {
+  let snapshot: DirectoryConsentSnapshot;
+  try {
+    snapshot =
+      typeof store.refreshSnapshot === "function"
+        ? store.refreshSnapshot(currentSnapshot)
+        : store.snapshot();
+  } catch {
+    return { snapshot: undefined, status: "io_error" };
+  }
+
+  if (explicitBrainDir !== undefined) {
+    const status = checkSnapshotConsent(snapshot, "antigravity", explicitBrainDir);
+    if (status !== "valid") {
+      return { snapshot, status };
+    }
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = fsRealpathSync(resolve(explicitBrainDir));
+    } catch {
+      return { snapshot, status: "invalid" };
+    }
+    return {
+      snapshot,
+      status: isWithin(canonicalRoot, sourceLocation) ? "valid" : "invalid",
+    };
+  }
+
+  let sawIoError = false;
+  for (const grant of snapshot.grants) {
+    if (grant.agent !== "antigravity" || !isWithin(grant.realpath, sourceLocation)) continue;
+    const status = checkSnapshotConsent(snapshot, "antigravity", grant.realpath);
+    if (status === "valid") {
+      return { snapshot, status: "valid" };
+    }
+    if (status === "io_error") {
+      sawIoError = true;
+    }
+  }
+  return { snapshot, status: sawIoError ? "io_error" : "invalid" };
+}
+
+function scanCandidateListReport<
+  T extends {
+    sourceLocation: string;
+    agent: DiscoveredAgentKind;
+    dev?: FileStatId;
+    ino?: FileStatId;
+    baselineOffset?: number;
+    baselinePrefixSha256?: string;
+    baselineIncomplete?: boolean;
+    baseline?: BindCandidateBaseline;
+  },
+>(options: {
+  nonce: string;
+  candidates: readonly T[];
+  scanBytes: number;
+  maxBaselinePrefixBytes: number;
+  fsOps?: BindScanFsOps;
+  consentStore?: DirectoryConsentStore;
+  antigravityBrainDir?: string;
+  onRevokedConsent: "skip" | "throw";
+  baseline?: BindBaselineMap;
+  eligibleLocations?: ReadonlySet<string>;
+  ignoreUnverifiedSourceLocation?: string;
+}): {
+  match: T | undefined;
+  scannedCandidates: number;
+  unreadableCandidates: number;
+  unverifiedCandidates: number;
+  unstableCandidates: number;
+  consentSnapshotErrored: boolean;
+} {
+  const {
+    nonce,
+    candidates,
+    scanBytes,
+    maxBaselinePrefixBytes,
+    fsOps,
+    consentStore,
+    antigravityBrainDir,
+    onRevokedConsent,
+    baseline,
+    eligibleLocations,
+    ignoreUnverifiedSourceLocation,
+  } = options;
 
   for (let attempt = 0; attempt <= DEFAULT_MAX_BIND_SCAN_RETRIES; attempt += 1) {
+    // Scan every candidate (no early return) so a second match or unreadable/unverified candidate is detected and binding fails closed.
     const matches = new Map<string, T>();
-    const scannedStamps: Array<{ candidate: T; stamp: CandidateVersionStamp }> = [];
+    const scannedStamps: Array<{
+      candidate: T;
+      stamp: CandidateVersionStamp;
+      expectedDev?: FileStatId;
+      expectedIno?: FileStatId;
+    }> = [];
     let unreadableCandidates = 0;
+    let unverifiedCandidates = 0;
     let changedDuringPass = 0;
+    let consentSnapshot: DirectoryConsentSnapshot | undefined;
+    let consentSnapshotErrored = false;
+
+    const verifyAntigravityConsent = (sourceLocation: string): boolean => {
+      if (!consentStore) return true;
+      const checked = checkAntigravityCandidateConsent(
+        consentStore,
+        consentSnapshot,
+        sourceLocation,
+        antigravityBrainDir,
+        fsOps?.realpathSync ?? realpathSync,
+      );
+      consentSnapshot = checked.snapshot;
+      if (checked.status === "io_error") {
+        consentSnapshotErrored = true;
+        return false;
+      }
+      if (checked.status !== "valid") {
+        if (onRevokedConsent === "throw") {
+          throw new BindConsentRevokedError();
+        }
+        return false;
+      }
+      return true;
+    };
 
     for (const candidate of candidates) {
+      if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
+        continue;
+      }
+      if (candidate.baseline && candidate.baseline.sourceLocation !== candidate.sourceLocation) {
+        unreadableCandidates += 1;
+        continue;
+      }
+      const base = baseline?.get(candidate.sourceLocation) ?? candidate.baseline;
+      if (
+        base &&
+        ((candidate.dev !== undefined && !sameStatId(candidate.dev, base.dev)) ||
+          (candidate.ino !== undefined && !sameStatId(candidate.ino, base.ino)))
+      ) {
+        // Candidate inode changed between baseline capture and discovery; fail closed.
+        unreadableCandidates += 1;
+        continue;
+      }
+      const expectedDev = base ? base.dev : candidate.dev;
+      const expectedIno = base ? base.ino : candidate.ino;
       const outcome = scanFileTailForBindExecution(
         candidate.sourceLocation,
         candidate.agent,
         nonce,
         scanBytes,
-        {
-          dev: candidate.dev,
-          ino: candidate.ino,
-        },
+        base
+          ? {
+              dev: base.dev,
+              ino: base.ino,
+              baselineOffset: base.offset,
+              baselinePrefixSha256: base.prefixSha256,
+              baselineIncomplete: base.incomplete,
+            }
+          : {
+              dev: candidate.dev,
+              ino: candidate.ino,
+              baselineOffset: candidate.baselineOffset,
+              baselinePrefixSha256: candidate.baselinePrefixSha256,
+              baselineIncomplete: candidate.baselineIncomplete,
+            },
         fsOps,
+        maxBaselinePrefixBytes,
       );
       if (outcome.status === "match") {
+        if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
+          continue;
+        }
         matches.set(candidate.sourceLocation, candidate);
-        scannedStamps.push({ candidate, stamp: outcome.stamp });
+        scannedStamps.push({ candidate, stamp: outcome.stamp, expectedDev, expectedIno });
       } else if (outcome.status === "no_match") {
-        scannedStamps.push({ candidate, stamp: outcome.stamp });
+        scannedStamps.push({ candidate, stamp: outcome.stamp, expectedDev, expectedIno });
+      } else if (outcome.status === "incomplete") {
+        if (candidate.sourceLocation !== ignoreUnverifiedSourceLocation) {
+          unverifiedCandidates += 1;
+        }
+        scannedStamps.push({ candidate, stamp: outcome.stamp, expectedDev, expectedIno });
       } else if (outcome.status === "changed") {
         changedDuringPass += 1;
       } else {
@@ -2100,14 +2772,39 @@ export function scanCandidatesForBindNonceReport<
       }
     }
 
+    // If a baseline was captured at nonce issuance, any baseline candidate that disappeared from the
+    // eligible set (other than a revoked Antigravity session under onRevokedConsent === "skip") cannot
+    // be proven non-matching.
+    if (baseline && eligibleLocations) {
+      for (const [sourceLocation, base] of baseline) {
+        if (eligibleLocations.has(sourceLocation)) continue;
+        if (base.agent === "antigravity" && !verifyAntigravityConsent(sourceLocation)) {
+          continue;
+        }
+        unreadableCandidates += 1;
+      }
+    }
+
+    // Revalidate every retained Antigravity match after all candidates finish scanning so a
+    // revocation occurring during a later candidate's scan is handled per onRevokedConsent
+    // before counting matches or reporting ambiguity.
+    for (const [sourceLocation, candidate] of [...matches.entries()]) {
+      if (candidate.agent === "antigravity" && !verifyAntigravityConsent(sourceLocation)) {
+        matches.delete(sourceLocation);
+      }
+    }
     if (matches.size > 1) throw new AmbiguousBindNonceError();
 
     let postPassUnstable = 0;
-    for (const { candidate, stamp } of scannedStamps) {
+    for (const { candidate, stamp, expectedDev, expectedIno } of scannedStamps) {
+      if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
+        matches.delete(candidate.sourceLocation);
+        continue;
+      }
       const postStatus = verifyPostPassCandidateStamp(
         candidate.sourceLocation,
         stamp,
-        { dev: candidate.dev, ino: candidate.ino },
+        { dev: expectedDev, ino: expectedIno },
         fsOps,
       );
       if (postStatus !== "ok") {
@@ -2122,6 +2819,9 @@ export function scanCandidatesForBindNonceReport<
         match,
         scannedCandidates: candidates.length,
         unreadableCandidates,
+        unverifiedCandidates,
+        unstableCandidates: 0,
+        consentSnapshotErrored,
       };
     }
 
@@ -2131,6 +2831,9 @@ export function scanCandidatesForBindNonceReport<
         match,
         scannedCandidates: candidates.length,
         unreadableCandidates: unreadableCandidates + totalUnstable,
+        unverifiedCandidates,
+        unstableCandidates: totalUnstable,
+        consentSnapshotErrored,
       };
     }
   }
@@ -2139,18 +2842,94 @@ export function scanCandidatesForBindNonceReport<
     match: undefined,
     scannedCandidates: candidates.length,
     unreadableCandidates: candidates.length,
+    unverifiedCandidates: 0,
+    unstableCandidates: candidates.length,
+    consentSnapshotErrored: false,
+  };
+}
+
+/**
+ * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`, returning both the
+ * unique match (if any) and the unreadable/unstable candidate count. Captures a content-version
+ * stamp (`dev`, `ino`, `size`, `mtimeNs`, `ctimeNs`) for every candidate when its tail is read and
+ * re-stats every scanned candidate after the pass finishes, retrying up to
+ * {@link DEFAULT_MAX_BIND_SCAN_RETRIES} times if any candidate changed concurrently so a concurrent
+ * append to an earlier candidate during sequential scanning can never yield a stale unique match.
+ * Throws {@link AmbiguousBindNonceError} when more than one candidate matched, throws
+ * {@link BindConsentRevokedError} when `options.onRevokedConsent === "throw"` and an Antigravity
+ * candidate's consent is revoked, and throws {@link IncompleteBindScanError} when Antigravity
+ * consent verification encounters an I/O error.
+ */
+export function scanCandidatesForBindNonceReport<
+  T extends {
+    sourceLocation: string;
+    agent: DiscoveredAgentKind;
+    dev?: FileStatId;
+    ino?: FileStatId;
+    baselineOffset?: number;
+    baselinePrefixSha256?: string;
+    baselineIncomplete?: boolean;
+    baseline?: BindCandidateBaseline;
+  },
+>(
+  nonce: string,
+  candidates: readonly T[],
+  maxScanBytes?: number,
+  fsOps?: BindScanFsOps,
+  options?: ScanCandidatesForBindNonceOptions,
+): BindCandidateScanReport<T> {
+  assertBindNonce(nonce);
+  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const report = scanCandidateListReport({
+    nonce,
+    candidates,
+    scanBytes,
+    maxBaselinePrefixBytes: DEFAULT_MAX_BASELINE_PREFIX_BYTES,
+    fsOps,
+    consentStore: options?.consentStore,
+    antigravityBrainDir: options?.antigravityBrainDir,
+    onRevokedConsent: options?.onRevokedConsent ?? "skip",
+    ignoreUnverifiedSourceLocation: options?.ignoreUnverifiedSourceLocation,
+  });
+  if (report.consentSnapshotErrored) {
+    throw new IncompleteBindScanError({
+      scannedCandidates: report.scannedCandidates,
+      omittedCandidates: 0,
+      discoveryTruncated: true,
+      unreadableCandidates: report.unreadableCandidates,
+      unverifiedCandidates: report.unverifiedCandidates,
+    });
+  }
+  return {
+    match: report.match,
+    scannedCandidates: report.scannedCandidates,
+    unreadableCandidates: report.unreadableCandidates,
+    ...(report.unverifiedCandidates > 0 ? { unverifiedCandidates: report.unverifiedCandidates } : {}),
+    ...(report.unstableCandidates > 0 ? { unstableCandidates: report.unstableCandidates } : {}),
   };
 }
 
 /**
  * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
  * Returns the single matching candidate, `undefined` when none match, throws
- * {@link AmbiguousBindNonceError} when more than one candidate matched, and throws
+ * {@link AmbiguousBindNonceError} when more than one candidate matched, throws
  * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate
- * (or whenever `options.failOnUnreadable` is true and any candidate is unreadable).
+ * (or whenever `options.failOnUnreadable` is true and any candidate is unreadable/unverified) or
+ * when Antigravity consent verification encounters an I/O error, and throws
+ * {@link BindConsentRevokedError} when `options.onRevokedConsent === "throw"` and an Antigravity
+ * candidate's consent is revoked before reading, after matching, or before returning.
  */
 export function scanCandidatesForBindNonce<
-  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: FileIdentityId; ino?: FileIdentityId },
+  T extends {
+    sourceLocation: string;
+    agent: DiscoveredAgentKind;
+    dev?: FileStatId;
+    ino?: FileStatId;
+    baselineOffset?: number;
+    baselinePrefixSha256?: string;
+    baselineIncomplete?: boolean;
+    baseline?: BindCandidateBaseline;
+  },
 >(
   nonce: string,
   candidates: readonly T[],
@@ -2158,13 +2937,18 @@ export function scanCandidatesForBindNonce<
   fsOps?: BindScanFsOps,
   options?: ScanCandidatesForBindNonceOptions,
 ): T | undefined {
-  const report = scanCandidatesForBindNonceReport(nonce, candidates, maxScanBytes, fsOps);
-  if (report.unreadableCandidates > 0 && (report.match !== undefined || options?.failOnUnreadable)) {
+  const report = scanCandidatesForBindNonceReport(nonce, candidates, maxScanBytes, fsOps, options);
+  const unverifiedCandidates = report.unverifiedCandidates ?? 0;
+  if (
+    (report.unreadableCandidates > 0 || unverifiedCandidates > 0) &&
+    (report.match !== undefined || options?.failOnUnreadable)
+  ) {
     throw new IncompleteBindScanError({
       scannedCandidates: report.scannedCandidates,
       omittedCandidates: 0,
       discoveryTruncated: false,
       unreadableCandidates: report.unreadableCandidates,
+      unverifiedCandidates,
     });
   }
   return report.match;
@@ -2173,18 +2957,28 @@ export function scanCandidatesForBindNonce<
 /**
  * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did,
  * throws {@link AmbiguousBindNonceError} when several did, and throws
- * {@link IncompleteBindScanError} when a match is found but eligible candidates were omitted
- * (by `maxCandidates` or discovery `limit`) or unreadable/changed identity so uniqueness cannot
- * be proven (fail closed — never guess).
+ * {@link IncompleteBindScanError} when discovery was truncated (including by `limit`) or a match
+ * is found while eligible candidates were omitted (by `maxCandidates`), unreadable/changed
+ * identity, or had post-baseline intervals exceeding `maxScanBytes` so uniqueness cannot be
+ * proven (fail closed — never guess).
  */
 export async function findSessionByBindNonce(
   nonce: string,
   options: BindSearchOptions = {},
 ): Promise<DiscoveredSession | undefined> {
   assertBindNonce(nonce);
-  const { allowAnyWorkspace = false, maxScanBytes, maxCandidates, onCandidatesDiscovered, fsOps, ...discoverOptions } =
-    options;
+  const {
+    allowAnyWorkspace = false,
+    maxScanBytes,
+    maxBaselinePrefixBytes,
+    maxCandidates,
+    baseline,
+    onCandidatesDiscovered,
+    fsOps,
+    ...discoverOptions
+  } = options;
   const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const baselinePrefixCap = positiveInt(maxBaselinePrefixBytes, DEFAULT_MAX_BASELINE_PREFIX_BYTES);
   const candidateCap = positiveInt(maxCandidates, DEFAULT_MAX_CANDIDATES);
   const requestedLimit =
     typeof discoverOptions.limit === "number" && Number.isFinite(discoverOptions.limit)
@@ -2197,47 +2991,63 @@ export async function findSessionByBindNonce(
       ? requestedLimit + 1
       : requestedLimit;
 
-  const rawSessions = await discoverSessions({
+  if (requestedLimit === 0) return undefined;
+
+  const callerFilter = discoverOptions.sessionFilter;
+  const isEligibleForBind = (session: DiscoveredSession): boolean =>
+    (session.matchesWorkspace ||
+      (allowAnyWorkspace && typeof session.resolvedWorkspaceDir === "string" && session.resolvedWorkspaceDir !== "")) &&
+    (!callerFilter || callerFilter(session));
+
+  const { sessions: rawSessions, truncated } = await discoverSessionsWithMeta({
     ...discoverOptions,
-    // Discovery sorts workspace matches first; fetch one extra slot so truncation of eligible
-    // sessions is detected rather than silently dropping candidates beyond the limit.
+    // Apply eligibility before bounded collection so ineligible transcripts never evict eligible candidates,
+    // and fetch one extra slot so truncation of eligible sessions is detected.
+    sessionFilter: isEligibleForBind,
     limit: probeLimit,
   });
 
   const discoveryOverflow = Number.isFinite(requestedLimit) && rawSessions.length > requestedLimit;
   const sessions = discoveryOverflow ? rawSessions.slice(0, requestedLimit) : rawSessions;
-  // Because discoverSessions orders matchesWorkspace=true before matchesWorkspace=false, an
-  // overflow when allowAnyWorkspace is false omits an eligible session iff the first dropped
-  // entry still matches the workspace. When allowAnyWorkspace is true, non-workspace sessions
-  // are ordered by updatedAt regardless of resolvedWorkspaceDir, so any overflow may have
-  // omitted an eligible session.
-  const discoveryTruncated =
-    discoveryOverflow && (allowAnyWorkspace || Boolean(rawSessions[requestedLimit]?.matchesWorkspace));
+  // Because discoverSessionsWithMeta already filtered candidates with isEligibleForBind,
+  // every entry in rawSessions is eligible; any overflow therefore omitted an eligible session.
+  const limitTruncated = discoveryOverflow;
 
-  const eligible = sessions
-    .filter((session) =>
-      session.matchesWorkspace ||
-      (allowAnyWorkspace && typeof session.resolvedWorkspaceDir === "string" && session.resolvedWorkspaceDir !== ""),
-    )
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const eligible = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+  const eligibleLocations = new Set(eligible.map((s) => s.sourceLocation));
 
   const candidates = eligible.slice(0, candidateCap);
   const omittedCandidates = eligible.length - candidates.length;
 
   await onCandidatesDiscovered?.(candidates);
 
-  // Scan every candidate (no early return) with content-version stamp validation so a concurrent
-  // append, second match, or unreadable candidate is detected and binding fails closed.
-  const report = scanCandidatesForBindNonceReport(nonce, candidates, scanBytes, fsOps);
+  // Scan every candidate (no early return) with content-version stamp validation, baseline
+  // prefix verification, and Antigravity consent checks so any concurrent append, second match,
+  // unreadable/unverified candidate, or discovery truncation fails closed.
+  const report = scanCandidateListReport({
+    nonce,
+    candidates,
+    scanBytes,
+    maxBaselinePrefixBytes: baselinePrefixCap,
+    fsOps,
+    consentStore: discoverOptions.consentStore,
+    antigravityBrainDir: discoverOptions.antigravityBrainDir,
+    onRevokedConsent: "skip",
+    baseline,
+    eligibleLocations,
+  });
+  const discoveryTruncated = truncated || limitTruncated || report.consentSnapshotErrored;
   if (
-    report.match !== undefined &&
-    (omittedCandidates > 0 || discoveryTruncated || report.unreadableCandidates > 0)
+    discoveryTruncated ||
+    (report.match !== undefined &&
+      (omittedCandidates > 0 || report.unreadableCandidates > 0 || report.unverifiedCandidates > 0))
   ) {
     throw new IncompleteBindScanError({
       scannedCandidates: candidates.length,
       omittedCandidates,
       discoveryTruncated,
       unreadableCandidates: report.unreadableCandidates,
+      unverifiedCandidates: report.unverifiedCandidates,
     });
   }
   return report.match;

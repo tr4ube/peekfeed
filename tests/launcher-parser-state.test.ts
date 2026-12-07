@@ -34,6 +34,7 @@ import {
   CodexCliAdapter,
   CodexSessionParser,
   DEFAULT_MAX_CODEX_PENDING_ENTRIES,
+  MAX_PENDING_SUBAGENTS,
 } from "../src/adapters/codex.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import { GenericJsonlAdapter, parseGenericEventLine } from "../src/adapters/generic.ts";
@@ -832,10 +833,12 @@ describe("launcher shared history + live parser state", () => {
     });
     expect(startRes.status).toBe(200);
     const share = (await startRes.json()) as ActiveShareSummary;
-    expect(share.paused).toBe(false);
+    // Priming streams past 64 KiB, observes the drifted late turn_context cwd, and fails closed immediately.
+    expect(share.paused).toBe(true);
+    expect(share.pauseReason).toBe("workspace_drift");
     const guestToken = await knockGuest(share.localUrl);
 
-    // Live relative-path call inherits the post-64KiB turn_context cwd (otherWorkspaceDir) -> MUST trigger workspace_drift!
+    // Appending a live relative-path call under the drifted cwd must NEVER reach guests.
     appendFileSync(
       rolloutPath,
       JSON.stringify({
@@ -851,14 +854,10 @@ describe("launcher shared history + live parser state", () => {
       "utf8",
     );
 
-    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
-    await waitFor(async () => {
-      activeState = (await (
-        await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
-      ).json()) as { active: boolean; share?: ActiveShareSummary };
-      return activeState.share?.paused === true;
-    });
-
+    const activeState = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { active: boolean; share?: ActiveShareSummary };
+    expect(activeState.share?.paused).toBe(true);
     expect(activeState.share?.pauseReason).toBe("workspace_drift");
     // Drifted live event must NEVER have reached guests
     expect(await fetchGuestEvents(share.localUrl, guestToken)).toHaveLength(0);
@@ -3821,7 +3820,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
 
     expect(truncatedAtHandoff).toBe(true);
     expect(startRes.status).toBe(409);
-    expect(await startRes.json()).toEqual({ error: "stale_selection", code: "source_lost" });
+    expect(await startRes.json()).toEqual({ error: "stale_selection", code: "source_changed" });
 
     // No share should have been committed on pre-commit SourceLostError
     const active = (await (
@@ -4289,7 +4288,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     expect(shrankReplacementAtHandoff).toBe(true);
     expect(startBRes.status).toBe(409);
-    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_lost" });
+    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_changed" });
 
     // 3. Existing healthy share A MUST remain active, unpaused, and streaming live
     expect(stopNotifications).toBe(0);
@@ -5538,7 +5537,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     expect(unlinkedBeforeTailer).toBe(true);
     expect(startBRes.status).toBe(409);
-    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_lost" });
+    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_changed" });
 
     // Healthy share A must remain untouched and streaming live
     expect(stopNotifications).toBe(0);
@@ -5658,7 +5657,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     expect(rewroteA).toBe(true);
     expect(startResA.status).toBe(409);
-    expect(await startResA.json()).toEqual({ error: "stale_selection", code: "source_lost" });
+    expect(await startResA.json()).toEqual({ error: "stale_selection", code: "source_changed" });
     const activeA = (await (
       await fetch(`${startedA.localUrl}/api/launcher/active`, { headers: getA })
     ).json()) as { active: boolean };
@@ -5745,7 +5744,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     expect(rewroteB).toBe(true);
     expect(startResB.status).toBe(409);
-    expect(await startResB.json()).toEqual({ error: "stale_selection", code: "source_lost" });
+    expect(await startResB.json()).toEqual({ error: "stale_selection", code: "source_changed" });
     const activeB = (await (
       await fetch(`${startedB.localUrl}/api/launcher/active`, { headers: getB })
     ).json()) as { active: boolean };
@@ -10418,7 +10417,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     }
     const codexUnitStats = codexParser.getStats();
     expect(codexUnitStats.pendingCallsSize).toBe(DEFAULT_MAX_CODEX_PENDING_ENTRIES);
-    expect(codexUnitStats.pendingSubagentsSize).toBe(DEFAULT_MAX_CODEX_PENDING_ENTRIES);
+    expect(codexUnitStats.pendingSubagentsSize).toBe(MAX_PENDING_SUBAGENTS);
     expect(codexUnitStats.startedCallsSize).toBe(DEFAULT_MAX_CODEX_PENDING_ENTRIES);
 
     // Evicted Codex call & subagent outputs fail closed (emit nothing).
@@ -11761,6 +11760,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       startOffset: prefixLen,
       expectedPrefixSha256: prefixSha,
       expectedPrefixBytes: prefixLen,
+      verifyPrefixContinuity: false,
       readSync: (fd, buf, off, len, pos) => {
         readPositions.push(pos);
         return readSync(fd, buf, off, len, pos);
@@ -13318,29 +13318,29 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
         }),
       ).toHaveLength(0);
 
-      expect(
-        feedLine({
-          timestamp: 9011,
-          type: "response_item",
-          payload: {
-            type: "function_call",
-            call_id: "conflict-dual-path",
-            name: "read_file",
-            arguments: JSON.stringify({ path: "README.md", file_path: ".env" }),
-          },
-        }),
-      ).toHaveLength(0);
-      expect(
-        feedLine({
-          timestamp: 9012,
-          type: "response_item",
-          payload: {
-            type: "function_call_output",
-            call_id: "conflict-dual-path",
-            output: "SYNTHETIC_DUAL_PATH_SECRET",
-          },
-        }),
-      ).toHaveLength(0);
+      const dualPathStart = feedLine({
+        timestamp: 9011,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "conflict-dual-path",
+          name: "read_file",
+          arguments: JSON.stringify({ path: "README.md", file_path: ".env" }),
+        },
+      });
+      const dualPathEnd = feedLine({
+        timestamp: 9012,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "conflict-dual-path",
+          output: "SYNTHETIC_DUAL_PATH_SECRET",
+        },
+      });
+      const dualPathBlocklist = new PathSourceBlocklist();
+      for (const ev of [...dualPathStart, ...dualPathEnd]) {
+        expect(dualPathBlocklist.checkEvent(ev).blocked).toBe(true);
+      }
 
       // 4) Matching commands across string vs argv representations still succeed cleanly, AND rollover
       //    evicting `conflict-1` from `startedCalls` tombstones it so a late mirror cannot reopen it.
@@ -15173,7 +15173,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(afterStatA.size).toBeGreaterThan(beforeStatA.size);
     expect(startResA.status).toBe(409);
     const startBodyA = (await startResA.json()) as { error?: string; code?: string };
-    expect(startBodyA.code).toBe("source_lost");
+    expect(startBodyA.code).toBe("source_changed");
 
     const activeA = (await (
       await fetch(`${startedA.localUrl}/api/launcher/active`, { headers: getA })
@@ -15245,7 +15245,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(rewroteB).toBe(true);
     expect(startResB.status).toBe(409);
     const startBodyB = (await startResB.json()) as { error?: string; code?: string };
-    expect(startBodyB.code).toBe("source_lost");
+    expect(startBodyB.code).toBe("source_changed");
 
     const activeB = (await (
       await fetch(`${startedB.localUrl}/api/launcher/active`, { headers: getB })

@@ -278,7 +278,7 @@ describe("Publisher adapters (Claude Code, Codex CLI, Generic JSONL)", () => {
         `{"type":"assistant","uuid":"big-1","timestamp":"2026-12-06T02:00:00.000Z","message":{"role":"assistant","content":[${claudeBlocks}]}}\n`,
         "utf8",
       );
-      const claudeAdapter = new ClaudeCodeAdapter({ projectsDir: tempDir });
+      const claudeAdapter = new ClaudeCodeAdapter({ projectsDir: tempDir, maxHistoryEvents: 200_000 });
       const claudeHistory = await claudeAdapter.readHistory(ClaudeCodeAdapter.descriptorForFile(claudeFile));
       expect(claudeHistory).toHaveLength(count);
 
@@ -301,7 +301,7 @@ describe("Publisher adapters (Claude Code, Codex CLI, Generic JSONL)", () => {
       }));
       const parseSpy = spyOn(CodexSessionParser.prototype, "parseLine").mockReturnValue(syntheticBatch);
       try {
-        const codexAdapter = new CodexCliAdapter({ sessionsDir: tempDir });
+        const codexAdapter = new CodexCliAdapter({ sessionsDir: tempDir, maxHistoryEvents: 200_000 });
         const codexHistory = await codexAdapter.readHistory(CodexCliAdapter.descriptorForFile(codexFile));
         expect(codexHistory).toHaveLength(count);
       } finally {

@@ -726,7 +726,7 @@ describe("AntigravityTranscriptAdapter", () => {
       "utf8",
     );
 
-    const adapter = new AntigravityTranscriptAdapter({ brainDir: fixture });
+    const adapter = new AntigravityTranscriptAdapter({ brainDir: fixture, maxHistoryEvents: 200_000 });
     const desc = AntigravityTranscriptAdapter.descriptorForFile(transcriptPath);
     const history = await adapter.readHistory(desc);
     expect(history).toHaveLength(count);

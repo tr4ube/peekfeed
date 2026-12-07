@@ -1709,7 +1709,8 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
         summary: "exec_command call",
         command: undefined,
       });
-      expect(JSON.stringify(liveMirror)).not.toContain("PRIVATE_DUMMY");
+      expect(JSON.stringify({ ...liveMirror[0], context: undefined })).not.toContain("PRIVATE_DUMMY");
+      expect(liveMirror[0]!.context?.extraCommands).toEqual(["echo PRIVATE_DUMMY"]);
       expect(JSON.stringify(liveMirror)).not.toContain("custom_private_tool");
 
       expect(liveCompletion).toHaveLength(1);
@@ -1720,7 +1721,8 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
         summary: "exec_command call (completed)",
         command: undefined,
       });
-      expect(JSON.stringify(liveCompletion)).not.toContain("PRIVATE_DUMMY");
+      expect(JSON.stringify({ ...liveCompletion[0], context: undefined })).not.toContain("PRIVATE_DUMMY");
+      expect(liveCompletion[0]!.context?.extraCommands).toEqual(["echo PRIVATE_DUMMY"]);
       expect(JSON.stringify(liveCompletion)).not.toContain("custom_private_tool");
 
       const session = new SharedStreamSession({
@@ -1738,6 +1740,7 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
       const serialized = JSON.stringify(guestEvents);
       expect(guestEvents).toHaveLength(2);
       expect(serialized).not.toContain("PRIVATE_DUMMY");
+      expect(serialized).not.toContain("extraCommands");
       expect(serialized).not.toContain("custom_private_tool");
     }
 
@@ -1770,7 +1773,8 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
         command: undefined,
         summary: "exec_command call",
       });
-      expect(JSON.stringify(liveMirror)).not.toContain("PRIVATE_DUMMY");
+      expect(JSON.stringify({ ...liveMirror[0], context: undefined })).not.toContain("PRIVATE_DUMMY");
+      expect(liveMirror[0]!.context?.extraCommands).toEqual(["echo PRIVATE_DUMMY"]);
       expect(verifyEventWorkspaceContainment(liveMirror[0]!, "/ws")).toMatchObject({
         allowed: false,
         reason: "workspace_drift",
@@ -1811,7 +1815,8 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
         command: undefined,
         summary: "exec_command call",
       });
-      expect(JSON.stringify(liveMirror)).not.toContain("PRIVATE_DUMMY");
+      expect(JSON.stringify({ ...liveMirror[0], context: undefined })).not.toContain("PRIVATE_DUMMY");
+      expect(liveMirror[0]!.context?.extraCommands).toEqual(["echo PRIVATE_DUMMY"]);
       expect(blocklist.checkEvent(liveMirror[0]!, { workspaceRoot: "/ws" })).toEqual({
         blocked: true,
         reason: "blocked_path",
@@ -2062,7 +2067,393 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
         command: undefined,
         summary: "exec_command call (completed)",
       });
-      expect(JSON.stringify(liveEnd)).not.toContain("PRIVATE_DUMMY");
+      expect(JSON.stringify({ ...liveEnd[0], context: undefined })).not.toContain("PRIVATE_DUMMY");
+      expect(liveEnd[0]!.context?.extraCommands).toEqual(["echo PRIVATE_DUMMY"]);
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+        workspaceRoot: "/ws",
+      });
+      const guest = session.knock();
+      expect(session.ingest(liveEnd[0]!)).toMatchObject({ status: "emitted" });
+      const guestSerialized = JSON.stringify(session.getRecentEventsForGuest(guest.guestId));
+      expect(guestSerialized).not.toContain("PRIVATE_DUMMY");
+      expect(guestSerialized).not.toContain("extraCommands");
+    }
+  });
+
+  test("withheld pre-cutoff commands are enforced against session extraDenyPatterns via context.extraCommands and never projected to guests", () => {
+    const sinceTs = 1_000;
+    const parser = new CodexSessionParser({ sinceTs });
+    parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+
+    const preStart = parser.parseLine(
+      JSON.stringify({
+        timestamp: 999,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-custom-deny",
+          name: "shell",
+          arguments: JSON.stringify({
+            command: "cat custom-secret-dir/token.txt",
+            workdir: "/ws",
+          }),
+        },
+      }),
+    );
+    const liveCompletion = parser.parseLine(
+      JSON.stringify({
+        timestamp: 1_002,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call-custom-deny",
+          output: "SYNTHETIC_CUSTOM_SECRET_STDOUT",
+        },
+      }),
+    );
+
+    expect(preStart).toHaveLength(1);
+    expect(liveCompletion).toHaveLength(1);
+    expect(liveCompletion[0]).toMatchObject({
+      kind: "tool_call",
+      ts: 1_002,
+      toolName: "tool",
+      command: undefined,
+      rawStdout: "SYNTHETIC_CUSTOM_SECRET_STDOUT",
+    });
+    expect(liveCompletion[0]!.context?.extraCommands).toEqual(["cat custom-secret-dir/token.txt"]);
+
+    const customBlocklist = new PathSourceBlocklist({
+      extraDenyPatterns: ["**/custom-secret-dir/**"],
+    });
+    expect(customBlocklist.checkEvent(liveCompletion[0]!, { workspaceRoot: "/ws" })).toEqual({
+      blocked: true,
+      reason: "blocked_path",
+    });
+    // Malformed non-array / non-string extraCommands fail closed.
+    expect(
+      customBlocklist.checkEvent(
+        {
+          ...liveCompletion[0]!,
+          context: { repoPath: "/ws", extraCommands: ["ok", 42 as unknown as string] },
+        },
+        { workspaceRoot: "/ws" },
+      ),
+    ).toEqual({ blocked: true, reason: "blocked_path" });
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+      disclosure: { level: "activity_plus_chat", includeRawStdout: true },
+      blocklist: { extraDenyPatterns: ["**/custom-secret-dir/**"] },
+      workspaceRoot: "/ws",
+    });
+    const guest = session.knock();
+    expect(session.ingest(preStart[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(session.ingest(liveCompletion[0]!)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    const guestEvents = session.getRecentEventsForGuest(guest.guestId);
+    expect(guestEvents).toEqual([]);
+    expect(JSON.stringify(guestEvents)).not.toContain("SYNTHETIC_CUSTOM_SECRET_STDOUT");
+    expect(JSON.stringify(guestEvents)).not.toContain("custom-secret-dir");
+    expect(JSON.stringify(guestEvents)).not.toContain("extraCommands");
+  });
+
+  test("eligible mirror does not expose pre-cutoff shell wrapper path while retaining it in context.extraCommands", () => {
+    const sinceTs = 1_000;
+
+    // 1. Pre-cutoff wrapped start -> eligible unwrapped start mirror -> eligible commandless completion.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-wrapper-mirror",
+            name: "shell",
+            arguments: JSON.stringify({
+              command: '/opt/private-install/bin/bash -lc "echo ok"',
+              workdir: "/ws",
+            }),
+          },
+        }),
+      );
+      const liveMirror = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_001,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-wrapper-mirror",
+            command: ["echo", "ok"],
+            cwd: "/ws",
+          },
+        }),
+      );
+      const liveCompletion = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_002,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-wrapper-mirror",
+            output: "ok",
+          },
+        }),
+      );
+
+      expect(liveMirror).toHaveLength(1);
+      expect(liveMirror[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_001,
+        command: "echo ok",
+        summary: "exec_command: echo ok",
+      });
+      expect(liveMirror[0]!.context?.extraCommands).toEqual([
+        '/opt/private-install/bin/bash -lc "echo ok"',
+      ]);
+      expect(JSON.stringify({ ...liveMirror[0], context: undefined })).not.toContain(
+        "/opt/private-install/bin/bash",
+      );
+
+      expect(liveCompletion).toHaveLength(1);
+      expect(liveCompletion[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_002,
+        command: "echo ok",
+        summary: "exec_command: echo ok (completed)",
+      });
+      expect(liveCompletion[0]!.context?.extraCommands).toEqual([
+        '/opt/private-install/bin/bash -lc "echo ok"',
+      ]);
+      expect(JSON.stringify({ ...liveCompletion[0], context: undefined })).not.toContain(
+        "/opt/private-install/bin/bash",
+      );
+
+      // Guests see only the eligible command, never the pre-cutoff wrapper path.
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+        workspaceRoot: "/ws",
+      });
+      const guest = session.knock();
+      expect(session.ingest(liveMirror[0]!)).toMatchObject({ status: "emitted" });
+      expect(session.ingest(liveCompletion[0]!)).toMatchObject({ status: "emitted" });
+      const serialized = JSON.stringify(session.getRecentEventsForGuest(guest.guestId));
+      expect(serialized).toContain("echo ok");
+      expect(serialized).not.toContain("/opt/private-install/bin/bash");
+      expect(serialized).not.toContain("private-install");
+      expect(serialized).not.toContain("extraCommands");
+
+      // And custom blocklist patterns still catch the withheld pre-cutoff wrapper path!
+      const strictBlocklist = new PathSourceBlocklist({
+        extraDenyPatterns: ["**/private-install/**"],
+      });
+      expect(strictBlocklist.checkEvent(liveMirror[0]!, { workspaceRoot: "/ws" })).toEqual({
+        blocked: true,
+        reason: "blocked_path",
+      });
+      expect(strictBlocklist.checkEvent(liveCompletion[0]!, { workspaceRoot: "/ws" })).toEqual({
+        blocked: true,
+        reason: "blocked_path",
+      });
+    }
+
+    // 2. Pre-cutoff wrapped start -> eligible exec_command_end with unwrapped command (no live start mirror).
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-wrapper-end-only",
+            name: "shell",
+            arguments: JSON.stringify({
+              command: '/opt/private-install/bin/bash -lc "echo ok"',
+              workdir: "/ws",
+            }),
+          },
+        }),
+      );
+      const liveCompletion = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_002,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-wrapper-end-only",
+            command: ["echo", "ok"],
+            cwd: "/ws",
+            stdout: "ok",
+          },
+        }),
+      );
+      expect(liveCompletion).toHaveLength(1);
+      expect(liveCompletion[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_002,
+        toolName: "tool",
+        command: "echo ok",
+        summary: "tool: echo ok (completed)",
+      });
+      expect(JSON.stringify({ ...liveCompletion[0], context: undefined })).not.toContain(
+        "/opt/private-install/bin/bash",
+      );
+      expect(liveCompletion[0]!.context?.extraCommands).toEqual([
+        '/opt/private-install/bin/bash -lc "echo ok"',
+      ]);
+    }
+  });
+
+  test("late pre-cutoff mirror cannot overwrite an eligible tool name", () => {
+    const sinceTs = 1_000;
+
+    // 1. Eligible start (`name: "tool"` at 1001) -> late pre-cutoff mirror (`name: "private_internal_tool"` at 999) -> eligible completion (1002).
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+
+      const eligibleStart = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_001,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-late-pre-name",
+            name: "tool",
+            arguments: JSON.stringify({ command: "echo hi", workdir: "/ws" }),
+          },
+        }),
+      );
+      const latePreMirror = parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-late-pre-name",
+            name: "private_internal_tool",
+            arguments: JSON.stringify({ command: "echo hi", workdir: "/ws" }),
+          },
+        }),
+      );
+      const eligibleCompletion = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_002,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-late-pre-name",
+            output: "hi",
+          },
+        }),
+      );
+
+      expect(eligibleStart).toHaveLength(1);
+      expect(eligibleStart[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_001,
+        toolName: "tool",
+        summary: "tool: echo hi",
+      });
+      expect(latePreMirror).toEqual([]);
+      expect(eligibleCompletion).toHaveLength(1);
+      expect(eligibleCompletion[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_002,
+        toolName: "tool",
+        command: "echo hi",
+        summary: "tool: echo hi (completed)",
+      });
+      expect(JSON.stringify(eligibleCompletion)).not.toContain("private_internal_tool");
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+        workspaceRoot: "/ws",
+      });
+      const guest = session.knock();
+      expect(session.ingest(eligibleStart[0]!)).toMatchObject({ status: "emitted" });
+      expect(session.ingest(eligibleCompletion[0]!)).toMatchObject({ status: "emitted" });
+      const serialized = JSON.stringify(session.getRecentEventsForGuest(guest.guestId));
+      expect(serialized).not.toContain("private_internal_tool");
+    }
+
+    // 2. Subsequent eligible mirror can still legitimately upgrade `"tool"` to an eligible name.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_001,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-late-pre-then-eligible-upgrade",
+            name: "tool",
+            arguments: JSON.stringify({ command: "echo hi", workdir: "/ws" }),
+          },
+        }),
+      );
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-late-pre-then-eligible-upgrade",
+            name: "private_internal_tool",
+            arguments: JSON.stringify({ command: "echo hi", workdir: "/ws" }),
+          },
+        }),
+      );
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_001,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-late-pre-then-eligible-upgrade",
+            command: ["echo", "hi"],
+            cwd: "/ws",
+          },
+        }),
+      );
+      const eligibleCompletion = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_002,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-late-pre-then-eligible-upgrade",
+            output: "hi",
+          },
+        }),
+      );
+      expect(eligibleCompletion).toHaveLength(1);
+      expect(eligibleCompletion[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_002,
+        toolName: "exec_command",
+        command: "echo hi",
+        summary: "exec_command: echo hi (completed)",
+      });
+      expect(JSON.stringify(eligibleCompletion)).not.toContain("private_internal_tool");
     }
   });
 });

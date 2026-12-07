@@ -1,6 +1,6 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
-import type { RawAgentEvent } from "../core/model.ts";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import type { PathSourceBlocklist } from "../security/blocklist.ts";
 
 export type DriftCheckResult =
@@ -19,8 +19,31 @@ export interface WorkspaceContainmentOptions {
   blocklist?: PathSourceBlocklist;
 }
 
+export class WorkspaceDriftError extends Error {
+  readonly code = "workspace_drift" as const;
+  readonly offendingPath: string;
+
+  constructor(
+    offendingPath: string,
+    message = "Workspace drift detected: transcript referenced a path outside the verified workspace",
+  ) {
+    super(message);
+    this.name = "WorkspaceDriftError";
+    this.offendingPath = offendingPath;
+  }
+}
+
 /** Placeholder offending path reported when a call's observed-path list overflowed. */
 export const OVERFLOW_OFFENDING_PATH = "(observed paths overflow)";
+
+export function canonicalizeWorkspaceRoot(workspaceRoot: string): string {
+  const realRoot = realpathSync.native(resolve(workspaceRoot));
+  const stat = statSync(realRoot, { bigint: true });
+  if (!stat.isDirectory()) {
+    throw new Error("Workspace root must be a directory");
+  }
+  return realRoot;
+}
 
 export function isWithin(root: string, path: string): boolean {
   const remainder = relative(root, path);
@@ -76,6 +99,54 @@ function formatMalformedPath(value: unknown): string {
   } catch {
     return "(malformed path)";
   }
+}
+
+export function verifyPathsWorkspaceContainment(
+  paths: readonly (string | undefined)[],
+  canonicalWorkspaceRoot: string,
+): DriftCheckResult {
+  for (const path of paths) {
+    if (path === undefined) continue;
+    if (typeof path !== "string" || path.length === 0) {
+      return {
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: formatMalformedPath(path),
+      };
+    }
+    try {
+      const absolute = isAbsolute(path);
+      // Preserve intermediate symlinks and dot segments for the filesystem lookup.
+      const target = absolute
+        ? path
+        : `${canonicalWorkspaceRoot}${canonicalWorkspaceRoot.endsWith(sep) ? "" : sep}${path}`;
+      if (absolute || !escapesRelativeRoot(path)) {
+        const canonicalTarget = canonicalizePath(target);
+        if (isWithin(canonicalWorkspaceRoot, canonicalTarget)) {
+          continue;
+        }
+      }
+    } catch {
+      // Unverifiable paths fail closed.
+    }
+    return { allowed: false, reason: "workspace_drift", offendingPath: path };
+  }
+  return { allowed: true };
+}
+
+export function verifyContextWorkspaceContainment(
+  context: EventContext | undefined,
+  canonicalWorkspaceRoot: string,
+): DriftCheckResult {
+  if (!context) return { allowed: true };
+  if (context.observedPathsOverflowed) {
+    // The retained observed-path list is incomplete, so containment cannot be proven.
+    return { allowed: false, reason: "workspace_drift", offendingPath: OVERFLOW_OFFENDING_PATH };
+  }
+  return verifyPathsWorkspaceContainment(
+    [context.repoPath, context.sourcePath, ...(context.extraPaths ?? [])],
+    canonicalWorkspaceRoot,
+  );
 }
 
 export function verifyEventWorkspaceContainment(
@@ -152,7 +223,7 @@ export function verifyEventWorkspaceContainment(
   }
 
   const relativeBaseDepth = relativeDepthWithin(canonicalWorkspaceRoot, relativeBase);
-  const paths: unknown[] = [event.context?.sourcePath];
+  const rootRelativePaths: unknown[] = [event.context?.sourcePath];
 
   const rawExtraPaths: unknown = event.context?.extraPaths;
   if (rawExtraPaths !== undefined) {
@@ -172,9 +243,84 @@ export function verifyEventWorkspaceContainment(
           offendingPath: formatMalformedPath(entry),
         };
       }
-      paths.push(entry);
+      rootRelativePaths.push(entry);
     }
   }
+
+  for (const path of rootRelativePaths) {
+    if (path === undefined) continue;
+    if (typeof path !== "string" || path.length === 0) {
+      return {
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: formatMalformedPath(path),
+      };
+    }
+    try {
+      const absolute = isAbsolute(path);
+      // Context sourcePath and extraPaths are already workspace-relative or absolute.
+      const target = absolute
+        ? path
+        : `${canonicalWorkspaceRoot}${canonicalWorkspaceRoot.endsWith(sep) ? "" : sep}${path}`;
+      if (absolute || !escapesRelativeRoot(path)) {
+        const canonicalTarget = canonicalizePath(target);
+        if (isWithin(canonicalWorkspaceRoot, canonicalTarget)) {
+          if (
+            blocklist &&
+            (blocklist.isBlockedPath(path) ||
+              blocklist.isBlockedPath(canonicalTarget) ||
+              blocklist.isBlockedResolvedPath(path, {
+                baseDirs: [canonicalWorkspaceRoot, relativeBase],
+                failClosedOnUnresolvableSymlink: true,
+              }))
+          ) {
+            return { allowed: false, reason: "blocked_path", offendingPath: path };
+          }
+          // Defense in depth: if a generic producer supplied a repoPath-relative extraPath
+          // (without `..`) that exists as a symlink or file under `relativeBase`, verify that
+          // target does not escape the workspace or hit a blocked path either.
+          if (
+            !absolute &&
+            relativeBase !== canonicalWorkspaceRoot &&
+            !escapesRelativeRoot(path, relativeBaseDepth)
+          ) {
+            const repoRelativeTarget = `${relativeBase}${relativeBase.endsWith(sep) ? "" : sep}${path}`;
+            let repoRelativeExists = false;
+            try {
+              repoRelativeExists = lstatSync(repoRelativeTarget, { throwIfNoEntry: false }) !== undefined;
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (code !== "ENOENT" && code !== "ENOTDIR") {
+                throw err;
+              }
+            }
+            if (repoRelativeExists) {
+              const canonicalRepoRelative = canonicalizePath(repoRelativeTarget);
+              if (!isWithin(canonicalWorkspaceRoot, canonicalRepoRelative)) {
+                return { allowed: false, reason: "workspace_drift", offendingPath: path };
+              }
+              if (
+                blocklist &&
+                (blocklist.isBlockedPath(canonicalRepoRelative) ||
+                  blocklist.isBlockedResolvedPath(path, {
+                    baseDirs: [relativeBase],
+                    failClosedOnUnresolvableSymlink: true,
+                  }))
+              ) {
+                return { allowed: false, reason: "blocked_path", offendingPath: path };
+              }
+            }
+          }
+          continue;
+        }
+      }
+    } catch {
+      // Unverifiable paths fail closed.
+    }
+    return { allowed: false, reason: "workspace_drift", offendingPath: path };
+  }
+
+  const paths: unknown[] = [];
 
   if (event.kind === "file_change" || event.kind === "tool_call") paths.push(event.filePath);
 
@@ -275,6 +421,19 @@ export function verifyEventWorkspaceContainment(
       // Unverifiable paths fail closed.
     }
     return { allowed: false, reason: "workspace_drift", offendingPath: path };
+  }
+  return { allowed: true };
+}
+
+export function checkRecordBatchContainment(
+  events: readonly RawAgentEvent[],
+  canonicalWorkspaceRoot: string,
+): DriftCheckResult {
+  for (const ev of events) {
+    const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot);
+    if (!check.allowed) {
+      return check;
+    }
   }
   return { allowed: true };
 }

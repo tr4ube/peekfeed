@@ -113,6 +113,11 @@ export interface EventContext {
    */
   extraPaths?: string[];
   /**
+   * Additional observed commands (e.g. withheld pre-cutoff commands or alternate shell-wrapper
+   * spellings beyond `command`). Internal-only metadata for blocklist checks; never projected to viewers.
+   */
+  extraCommands?: string[];
+  /**
    * Set when a single tool call named more distinct paths than the adapter retains. The retained
    * list is then incomplete, so drift, scope and blocklist checks must fail closed. Internal-only.
    */

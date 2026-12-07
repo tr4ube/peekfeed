@@ -1,5 +1,5 @@
 import type { PublisherKind, RawAgentEvent } from "../core/model.ts";
-import type { FileIdentityId } from "./jsonl-tailer.ts";
+import type { FileStatId } from "./stat-id.ts";
 
 export interface SessionDescriptor {
   kind: PublisherKind;
@@ -9,11 +9,13 @@ export interface SessionDescriptor {
   startedAt?: number;
   updatedAt?: number;
   sourceLocation: string;
-  /** Optional pinned device/inode identity verified via fstat on the open fd. */
-  pinnedDev?: FileIdentityId;
-  pinnedIno?: FileIdentityId;
+  /** Optional pinned device/inode identity verified via exact 64-bit fstat on the open fd. */
+  pinnedDev?: FileStatId;
+  pinnedIno?: FileStatId;
   /** Optional starting byte offset when resuming right after a bounded history read. */
   startOffset?: number;
+  /** Optional workspace root; when set, adapters enforce record-level containment before emitting any event. */
+  workspaceRoot?: string;
 }
 
 export interface PublisherAdapter {

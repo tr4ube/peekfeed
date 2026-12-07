@@ -1264,6 +1264,7 @@ const PICKER_SCRIPT = `
     let currentSnapshotId = "";
     let sessionsLoaded = false;
     let sessionsAmbiguous = false;
+    let sessionsTruncated = false;
     let ambiguousPins = [];
     let pinnedSessionKey = "";
     let pinnedSessionObj = null;
@@ -2210,12 +2211,17 @@ const PICKER_SCRIPT = `
       const listEl = document.getElementById("ambiguous-candidates-list");
       const bannerEl = document.getElementById("ambiguous-banner-text");
       const ctaBtn = document.getElementById("btn-ambiguous-start");
+      const nonceBoxEl = document.getElementById("nonce-box");
+      const nonceBtnEl = document.getElementById("btn-nonce-bind");
       const nonceCmdEl = document.getElementById("nonce-cmd-text");
       const nonceWaitEl = document.getElementById("nonce-wait-badge");
       const nonceStatusEl = document.getElementById("nonce-status-text");
+      const canNonceBind = Boolean(sessionsAmbiguous && !sessionsTruncated && ambiguousPins.length >= 2);
 
       if (bannerEl) {
-        bannerEl.textContent = "⚠ 同じリポジトリで " + matched.length + " 件が直近更新 — 対象を選んでください";
+        bannerEl.textContent = sessionsTruncated
+          ? "⚠ セッション探索が上限に達したため自動選択を保留しました — 対象を選んでください"
+          : ("⚠ 同じリポジトリで " + matched.length + " 件が直近更新 — 対象を選んでください");
       }
       if (listEl) {
         clearEl(listEl);
@@ -2226,11 +2232,17 @@ const PICKER_SCRIPT = `
           appendChildSafe(listEl, node);
         }
       }
+      if (nonceBoxEl) {
+        nonceBoxEl.classList.toggle("hidden", !canNonceBind);
+      }
+      if (nonceBtnEl) {
+        nonceBtnEl.disabled = !canNonceBind || isBusy;
+      }
       if (nonceCmdEl) {
         nonceCmdEl.textContent = activeNonceCommand || "echo pf-bind-...";
       }
       if (nonceWaitEl) {
-        const waitingForNonce = Boolean(activeNonce && (noncePollTimer !== null || noncePollInFlightGen === bindGeneration));
+        const waitingForNonce = Boolean(canNonceBind && activeNonce && (noncePollTimer !== null || noncePollInFlightGen === bindGeneration));
         nonceWaitEl.classList.toggle("hidden", !waitingForNonce);
       }
       if (nonceStatusEl) {
@@ -2399,7 +2411,8 @@ const PICKER_SCRIPT = `
 
       if (loadingEl) loadingEl.classList.add("hidden");
 
-      if (sessionsAmbiguous && matched.length > 0) {
+      const requiresExplicitChoice = sessionsAmbiguous || (sessionsTruncated && !explicitlySelectedKey);
+      if (requiresExplicitChoice && matched.length > 0) {
         if (shutterEl) shutterEl.classList.add("hidden");
         if (firstrunEl) firstrunEl.classList.add("hidden");
         if (ambigEl) ambigEl.classList.remove("hidden");
@@ -2433,8 +2446,15 @@ const PICKER_SCRIPT = `
       currentSessions = list;
       currentSnapshotId = data && typeof data.snapshotId === "string" ? data.snapshotId : "";
       sessionsAmbiguous = Boolean(data && data.ambiguous);
+      sessionsTruncated = Boolean(data && data.truncated);
       ambiguousPins = Array.isArray(data && data.ambiguousPins) ? data.ambiguousPins : [];
       sessionsLoaded = true;
+      if (
+        (!sessionsAmbiguous || sessionsTruncated || ambiguousPins.length < 2) &&
+        (activeNonce || noncePollTimer !== null || noncePollAbort)
+      ) {
+        stopNoncePolling();
+      }
 
       const byKey = new Map();
       const byPin = new Map();
@@ -2503,8 +2523,8 @@ const PICKER_SCRIPT = `
         return;
       }
 
-      // If ambiguous, do NOT auto-pin (Enter and CTA stay locked until user chooses)
-      if (sessionsAmbiguous) {
+      // If ambiguous or truncated, do NOT auto-pin (Enter and CTA stay locked until user chooses)
+      if (sessionsAmbiguous || sessionsTruncated) {
         return;
       }
 
@@ -2513,6 +2533,8 @@ const PICKER_SCRIPT = `
         pinnedSessionKey = data.focus;
         pinnedSessionObj = byKey.get(data.focus);
         pinnedSessionStale = false;
+      } else if (data && data.focus === null) {
+        return;
       } else if (matched.length > 0) {
         pinnedSessionKey = sessionKey(matched[0]);
         pinnedSessionObj = matched[0];
@@ -3213,7 +3235,7 @@ const PICKER_SCRIPT = `
     }
 
     async function startNonceBind() {
-      if (isBusy || authState !== "ready") return;
+      if (isBusy || authState !== "ready" || !sessionsAmbiguous || sessionsTruncated || ambiguousPins.length < 2) return;
       stopNoncePolling();
       const startGen = bindGeneration;
       nonceStatusText = "特定コマンドを発行中...";
@@ -3223,10 +3245,27 @@ const PICKER_SCRIPT = `
           method: "POST",
           body: JSON.stringify({ snapshotId: currentSnapshotId || undefined, pins: ambiguousPins }),
         }, true, () => authState === "ready" && bindGeneration === startGen);
-        if (!res || bindGeneration !== startGen || authState !== "ready") return;
+        if (
+          !res ||
+          bindGeneration !== startGen ||
+          authState !== "ready" ||
+          !sessionsAmbiguous ||
+          sessionsTruncated ||
+          ambiguousPins.length < 2
+        ) {
+          return;
+        }
         let data = null;
         try { data = await res.json(); } catch {}
-        if (bindGeneration !== startGen || authState !== "ready") return;
+        if (
+          bindGeneration !== startGen ||
+          authState !== "ready" ||
+          !sessionsAmbiguous ||
+          sessionsTruncated ||
+          ambiguousPins.length < 2
+        ) {
+          return;
+        }
         const nonce = data && typeof data.nonce === "string" ? data.nonce : "";
         if (!res.ok || !nonce) {
           nonceStatusText = (data && data.error) ? String(data.error) : "特定コマンドの発行に失敗しました";
@@ -3970,7 +4009,7 @@ const PICKER_SCRIPT = `
       if (isBusy || authState !== "ready" || activeShare) return;
       const tag = e.target && typeof e.target.tagName === "string" ? e.target.tagName.toUpperCase() : "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON" || tag === "A" || tag === "SELECT") return;
-      if (sessionsAmbiguous && !explicitlySelectedKey) return;
+      if ((sessionsAmbiguous || sessionsTruncated) && !explicitlySelectedKey) return;
       if (!pinnedSessionObj || pinnedSessionStale) return;
       if (typeof e.preventDefault === "function") e.preventDefault();
       void startShare(buildDiscoveredTarget(pinnedSessionObj), "shutter");
@@ -4248,7 +4287,7 @@ export function renderLauncherPickerHtml(options: LauncherPickerUiOptions): stri
 
       <div id="ambiguous-candidates-list" class="candidate-list"></div>
 
-      <div class="nonce-box">
+      <div id="nonce-box" class="nonce-box">
         <div class="nonce-top">
           <span id="nonce-cmd-text" class="nonce-cmd">echo pf-bind-...</span>
           <button type="button" class="btn-sm amber-soft" id="btn-nonce-bind">特定コマンドをコピー</button>
