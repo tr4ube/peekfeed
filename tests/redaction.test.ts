@@ -888,4 +888,152 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(multiWord.text).toContain("[REDACTED:SECRET]");
     expect(multiWord.text).toContain("next_key: visible");
   });
+
+  test("redacts explicit YAML mapping keys (? key / : value) across block, flow, quoted, indented, and multiline forms", () => {
+    const cases: Array<{ label: string; input: string; preserve?: string[] }> = [
+      {
+        label: "basic explicit mapping",
+        input: "? password\n: dummy marker",
+      },
+      {
+        label: "CRLF explicit mapping with sibling key",
+        input: "? password\r\n: dummy marker\r\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "indented explicit mapping",
+        input: "config:\n  ? password\n  : dummy marker\n  user: alice",
+        preserve: ["user: alice"],
+      },
+      {
+        label: "sequence-prefixed explicit mapping",
+        input: "items:\n  - ? password\n    : dummy marker\n  - ? user\n    : alice",
+        preserve: ["alice"],
+      },
+      {
+        label: "double-quoted explicit key with extra spacing",
+        input: '?   "password"\n:   dummy marker',
+      },
+      {
+        label: "single-quoted explicit key with comments and blank lines",
+        input: "? 'password' # key comment\n# middle comment\n\n: dummy marker",
+      },
+      {
+        label: "next-line indented key after ?",
+        input: "?\n  # key comment\n  password\n: dummy marker",
+      },
+      {
+        label: "extra spaces before colon",
+        input: "? password\n  : dummy marker",
+      },
+      {
+        label: "node properties on explicit key and value",
+        input: "? &k !!str\n  password\n: &v !!str\n  dummy marker",
+      },
+      {
+        label: "block scalar explicit key",
+        input: "? |-\n  password\n: dummy marker",
+      },
+      {
+        label: "folded double-quoted explicit key",
+        input: '? "pass\\\n  word"\n: dummy marker',
+      },
+      {
+        label: "block scalar value (literal)",
+        input: "? password\n: |\n  dummy\n  marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "block scalar value (folded strip with explicit indent)",
+        input: "? password\n: >2-\n    dummy\n\n    marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "next-line block scalar value",
+        input: "? password\n:\n  |\n    dummy\n    marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "multiline double-quoted value",
+        input: '? password\n: "dummy\n  marker"\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "multiline single-quoted value",
+        input: "? password\n: 'dummy\n  marker'\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "multiline plain scalar value",
+        input: "? password\n: dummy\n  marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "next-line indented value after colon and comment",
+        input: "? password\n: # value comment\n  dummy marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "flow mapping explicit key across newline",
+        input: "{\n  ? password\n  : dummy marker,\n  user: alice\n}",
+        preserve: ["user: alice"],
+      },
+      {
+        label: "flow sequence single-pair explicit mapping",
+        input: "[? \"password\"\n: dummy marker]",
+      },
+      {
+        label: "single-line block explicit key with spaces",
+        input: "? password : dummy marker",
+      },
+      {
+        label: "other sensitive field names",
+        input: [
+          "? secret\n: dummy marker",
+          "? token\n: dummy marker",
+          "? api_key\n: dummy marker",
+          "? private_key\n: dummy marker",
+          "? client_secret\n: dummy marker",
+          "? access_token\n: dummy marker",
+        ].join("\n"),
+      },
+    ];
+
+    for (const c of cases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      expect(res.text, c.label).not.toContain("dummy");
+      expect(res.text, c.label).not.toContain("marker");
+      expect(res.text, c.label).toContain("[REDACTED:SECRET]");
+      expect(res.count, c.label).toBeGreaterThan(0);
+      expect(res.categories, c.label).toContain("secret_field");
+      for (const keep of c.preserve ?? []) {
+        expect(res.text, `${c.label} preserve ${keep}`).toContain(keep);
+      }
+      // Idempotency check
+      const res2 = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(res2.count, `${c.label} idempotent`).toBe(0);
+      expect(res2.text, `${c.label} idempotent text`).toBe(res.text);
+    }
+
+    // Non-sensitive explicit YAML keys, empty explicit keys, bare tags, and prose stay intact.
+    const benign = [
+      "? user\n: alice",
+      "? password\n? user\n: alice",
+      "? password\n: !!str",
+      "? password\n: # empty\nnext_key: visible",
+      "Did you check your password?\n: yes indeed",
+    ];
+    for (const input of benign) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(input);
+      expect(res.count).toBe(0);
+    }
+
+    // Linear-time guard on adversarial comment/question-mark floods.
+    const flood = "? password\n" + "# ? comment\n".repeat(25_000) + "next_key: visible";
+    const start = performance.now();
+    const floodRes = scrubSecretsAndPii(flood, { redactHighEntropy: false });
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(floodRes.count).toBe(0);
+  });
 });

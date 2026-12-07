@@ -576,9 +576,478 @@ const YAML_NEXT_LINE_PROPERTY_ONLY_RE = new RegExp(
 const YAML_BLOCK_SCALAR_REST_RE = new RegExp(
   `^${YAML_NODE_PROPERTIES_PREFIX}${YAML_BLOCK_SCALAR_INDICATOR}(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
 );
+const YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE = new RegExp(
+  `^${YAML_BLOCK_SCALAR_INDICATOR}(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+);
+const YAML_EXPLICIT_PREFIX_RE = /^([ \t]*(?:(?:-[ \t]+)|(?::[ \t]+))*)\?(?=$|[ \t])/;
+const YAML_EXPLICIT_COLON_BLOCK_HEADER_RE = new RegExp(
+  `^[ \\t]+${YAML_NODE_PROPERTIES_PREFIX}(${YAML_BLOCK_SCALAR_INDICATOR})(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+);
+const YAML_EXPLICIT_COLON_KEY_ONLY_RE = new RegExp(
+  `^(?:[ \\t]+${YAML_NODE_PROPERTY_PAIR})?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+);
+const YAML_EXPLICIT_Q_RE = /\?(?=[ \t\r\n]|$)/g;
 const YAML_NON_VERBATIM_PROPERTY_AT_RE = new RegExp(YAML_NON_VERBATIM_PROPERTY, "y");
+const ASCII_SECRET_KEY_CHARS_RE = /^[A-Za-z0-9_-]+$/;
+const SECRET_FIELD_KEY_SUFFIX_RE =
+  /(?:^|[_-])(?:password|passphrase|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)$/i;
 const KV_SECRET_KEY_SEP_RE = new RegExp(`(${KV_SECRET_KEY_PATTERN})([ \\t]*([:=])[ \\t]*)`, "gi");
 const VERBATIM_TAG_EQ_SECRET_RE = new RegExp(`(${KV_SECRET_KEY_PATTERN})(=)`, "gi");
+
+function isSecretFieldKeyCharCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 45
+  );
+}
+
+function isSecretFieldKeyName(candidate: string): boolean {
+  if (candidate.length === 0 || !ASCII_SECRET_KEY_CHARS_RE.test(candidate)) {
+    return false;
+  }
+  const tail = candidate.length > 32 ? candidate.slice(-32) : candidate;
+  return SECRET_FIELD_KEY_SUFFIX_RE.test(tail);
+}
+
+function findNonVerbatimPropertyEndIn(input: string, startPos: number, inFlow: boolean): number {
+  YAML_NON_VERBATIM_PROPERTY_AT_RE.lastIndex = startPos;
+  const propMatch = YAML_NON_VERBATIM_PROPERTY_AT_RE.exec(input);
+  if (!propMatch) {
+    return -1;
+  }
+  const end = propMatch.index + propMatch[0].length;
+  if (end < input.length) {
+    const afterCode = input.charCodeAt(end);
+    const isFlowEnd = inFlow && (afterCode === 44 || afterCode === 125 || afterCode === 93);
+    if (!isHorizontalSpaceCode(afterCode) && !isEolCode(afterCode) && !isFlowEnd) {
+      return -1;
+    }
+  }
+  return end;
+}
+
+function createVerbatimTagFinder(input: string): (startPos: number) => number {
+  // Interval cache for strictly O(n) verbatim-tag lookahead: if an unclosed `!<...` starting at
+  // `noVerbatimCloseStart` hits whitespace/EOL/EOF at `noVerbatimCloseEnd` without seeing `>`,
+  // no `!<` in `[noVerbatimCloseStart, noVerbatimCloseEnd)` can close before the same boundary.
+  let noVerbatimCloseStart = -1;
+  let noVerbatimCloseEnd = -1;
+  return (startPos: number): number => {
+    if (
+      startPos + 2 >= input.length ||
+      input.charCodeAt(startPos) !== 33 ||
+      input.charCodeAt(startPos + 1) !== 60
+    ) {
+      return -1;
+    }
+    if (startPos >= noVerbatimCloseStart && startPos < noVerbatimCloseEnd) {
+      return -1;
+    }
+    let i = startPos + 2;
+    while (i < input.length) {
+      const c = input.charCodeAt(i);
+      if (c === 62) {
+        // YAML 1.2 c-verbatim-tag requires at least one URI character (`!<...>`), rejecting `!<>`.
+        return i > startPos + 2 ? i + 1 : -1;
+      }
+      if (isVerbatimTagWhitespaceCode(input, i)) {
+        noVerbatimCloseStart = startPos;
+        noVerbatimCloseEnd = i;
+        return -1;
+      }
+      i += 1;
+    }
+    noVerbatimCloseStart = startPos;
+    noVerbatimCloseEnd = i;
+    return -1;
+  };
+}
+
+interface ExplicitYamlKeyMatch {
+  colonPos: number;
+  colonLineStart: number;
+  afterSep: number;
+  colonIndent: number;
+  hasSpaceAfterSep: boolean;
+  isFlow: boolean;
+  keyPropBodySpans: Array<[number, number]>;
+}
+
+/**
+ * Parses a YAML explicit mapping key (`? <sensitive-key>` followed by matching `:`) in either
+ * block or flow context, handling optional YAML node properties (`&anchor`, `!tag`, `!<...>`),
+ * comments/blank lines, unquoted/single-quoted/double-quoted/block-scalar keys, and CRLF/LF.
+ */
+function parseYamlExplicitSecretKeyAndColon(
+  input: string,
+  qPos: number,
+  qCol: number,
+  isFlowContext: boolean,
+  findVerbatimTagEnd: (pos: number) => number,
+  getLineEndFrom: (pos: number) => number,
+): ExplicitYamlKeyMatch | null {
+  if (qPos >= input.length || input.charCodeAt(qPos) !== 63) {
+    return null;
+  }
+  let pos = qPos + 1;
+  if (pos >= input.length) {
+    return null;
+  }
+  const afterQCode = input.charCodeAt(pos);
+  if (!isHorizontalSpaceCode(afterQCode) && !isEolCode(afterQCode)) {
+    return null;
+  }
+
+  const skipToNextKeyNode = (eolPos: number): number => {
+    let p = advancePastEol(input, eolPos);
+    while (p < input.length) {
+      const lineEnd = getLineEndFrom(p);
+      const indent = leadingIndentLengthAt(input, p);
+      const contentStart = p + indent;
+      if (contentStart >= lineEnd || input.charCodeAt(contentStart) === 35) {
+        p = advancePastEol(input, lineEnd);
+        continue;
+      }
+      if (indent === 0 && isYamlDocumentMarkerAt(input, contentStart)) {
+        return -1;
+      }
+      if (isFlowContext) {
+        const c = input.charCodeAt(contentStart);
+        if (isYamlFlowPlainStopCode(c) || c === 58) {
+          return -1;
+        }
+        return contentStart;
+      }
+      if (indent > qCol) {
+        return contentStart;
+      }
+      return -1;
+    }
+    return -1;
+  };
+
+  while (pos < input.length && isHorizontalSpaceCode(input.charCodeAt(pos))) {
+    pos += 1;
+  }
+  if (pos >= input.length) {
+    return null;
+  }
+  if (isEolCode(input.charCodeAt(pos))) {
+    pos = skipToNextKeyNode(pos);
+    if (pos === -1) {
+      return null;
+    }
+  } else if (pos > qPos + 1 && input.charCodeAt(pos) === 35) {
+    const commentEnd = getLineEndFrom(pos);
+    if (commentEnd >= input.length) {
+      return null;
+    }
+    pos = skipToNextKeyNode(commentEnd);
+    if (pos === -1) {
+      return null;
+    }
+  }
+
+  // Allow up to 2 optional YAML node properties (`&anchor`, `!tag`, `!<...>`) before the key node.
+  const keyPropBodySpans: Array<[number, number]> = [];
+  for (let p = 0; p < 2 && pos < input.length; p += 1) {
+    let isVerbatim = false;
+    let propEnd = findVerbatimTagEnd(pos);
+    if (propEnd !== -1) {
+      isVerbatim = true;
+    } else {
+      propEnd = findNonVerbatimPropertyEndIn(input, pos, isFlowContext);
+      if (propEnd === -1) {
+        break;
+      }
+    }
+
+    if (isVerbatim) {
+      keyPropBodySpans.push([pos + 2, propEnd - 1]);
+    } else if (propEnd > pos + 1) {
+      keyPropBodySpans.push([pos + 1, propEnd]);
+    }
+
+    let wsEnd = propEnd;
+    while (wsEnd < input.length && isHorizontalSpaceCode(input.charCodeAt(wsEnd))) {
+      wsEnd += 1;
+    }
+    if (wsEnd >= input.length) {
+      return null;
+    }
+    const nextCode = input.charCodeAt(wsEnd);
+    if (isEolCode(nextCode)) {
+      pos = skipToNextKeyNode(wsEnd);
+      if (pos === -1) {
+        return null;
+      }
+      continue;
+    }
+    if (wsEnd > propEnd && nextCode === 35) {
+      const commentEnd = getLineEndFrom(wsEnd);
+      if (commentEnd >= input.length) {
+        return null;
+      }
+      pos = skipToNextKeyNode(commentEnd);
+      if (pos === -1) {
+        return null;
+      }
+      continue;
+    }
+    if (wsEnd > propEnd || isVerbatim) {
+      pos = wsEnd;
+      continue;
+    }
+    return null;
+  }
+
+  if (pos >= input.length) {
+    return null;
+  }
+
+  const keyStartCode = input.charCodeAt(pos);
+  let keyWasQuoted = false;
+  let afterKeyPos = -1;
+  let colonProbePos = -1;
+
+  if (keyStartCode === 34) {
+    // Double-quoted key (supports YAML `\` + EOL line folding and `\xHH` / `\uHHHH` escapes).
+    let i = pos + 1;
+    let decoded = "";
+    let closed = false;
+    while (i < input.length) {
+      const c = input.charCodeAt(i);
+      if (c === 34) {
+        closed = true;
+        afterKeyPos = i + 1;
+        break;
+      }
+      if (isEolCode(c)) {
+        return null;
+      }
+      if (c === 92) {
+        if (i + 1 >= input.length) {
+          return null;
+        }
+        const nextCode = input.charCodeAt(i + 1);
+        if (isEolCode(nextCode)) {
+          let cont = advancePastEol(input, i + 1);
+          while (cont < input.length && isHorizontalSpaceCode(input.charCodeAt(cont))) {
+            cont += 1;
+          }
+          i = cont;
+          continue;
+        }
+        if (nextCode === 120 && i + 3 < input.length) {
+          const hex = input.slice(i + 2, i + 4);
+          if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+            return null;
+          }
+          const charCode = Number.parseInt(hex, 16);
+          if (!isSecretFieldKeyCharCode(charCode) || decoded.length >= 256) {
+            return null;
+          }
+          decoded += String.fromCharCode(charCode);
+          i += 4;
+          continue;
+        }
+        if (nextCode === 117 && i + 5 < input.length) {
+          const hex = input.slice(i + 2, i + 6);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+            return null;
+          }
+          const charCode = Number.parseInt(hex, 16);
+          if (!isSecretFieldKeyCharCode(charCode) || decoded.length >= 256) {
+            return null;
+          }
+          decoded += String.fromCharCode(charCode);
+          i += 6;
+          continue;
+        }
+        return null;
+      }
+      if (!isSecretFieldKeyCharCode(c) || decoded.length >= 256) {
+        return null;
+      }
+      decoded += input[i]!;
+      i += 1;
+    }
+    if (!closed || !isSecretFieldKeyName(decoded)) {
+      return null;
+    }
+    keyWasQuoted = true;
+  } else if (keyStartCode === 39) {
+    // Single-quoted key.
+    let i = pos + 1;
+    let closed = false;
+    while (i < input.length) {
+      const c = input.charCodeAt(i);
+      if (c === 39) {
+        if (i + 1 < input.length && input.charCodeAt(i + 1) === 39) {
+          return null;
+        }
+        closed = true;
+        afterKeyPos = i + 1;
+        break;
+      }
+      if (!isSecretFieldKeyCharCode(c) || i - (pos + 1) >= 256) {
+        return null;
+      }
+      i += 1;
+    }
+    if (!closed || !isSecretFieldKeyName(input.slice(pos + 1, afterKeyPos - 1))) {
+      return null;
+    }
+    keyWasQuoted = true;
+  } else if (!isFlowContext && (keyStartCode === 124 || keyStartCode === 62)) {
+    // Block-scalar explicit key (e.g. `? |-\n  password\n: dummy marker`).
+    const headerEnd = getLineEndFrom(pos);
+    if (!YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(input.slice(pos, headerEnd))) {
+      return null;
+    }
+    if (headerEnd >= input.length) {
+      return null;
+    }
+    let linePos = advancePastEol(input, headerEnd);
+    let bodyKey = "";
+    let nonBlankBodyLines = 0;
+    while (linePos < input.length) {
+      const lineEnd = getLineEndFrom(linePos);
+      const indent = leadingIndentLengthAt(input, linePos);
+      const contentStart = linePos + indent;
+      if (contentStart >= lineEnd) {
+        linePos = advancePastEol(input, lineEnd);
+        continue;
+      }
+      if (indent === 0 && isYamlDocumentMarkerAt(input, contentStart)) {
+        return null;
+      }
+      if (indent <= qCol) {
+        colonProbePos = linePos;
+        break;
+      }
+      nonBlankBodyLines += 1;
+      if (nonBlankBodyLines > 1) {
+        return null;
+      }
+      const trimmed = input.slice(contentStart, lineEnd).trim();
+      if (!isSecretFieldKeyName(trimmed)) {
+        return null;
+      }
+      bodyKey = trimmed;
+      linePos = advancePastEol(input, lineEnd);
+    }
+    if (!bodyKey || colonProbePos === -1) {
+      return null;
+    }
+  } else {
+    // Unquoted secret key.
+    let kEnd = pos;
+    while (kEnd < input.length && isSecretFieldKeyCharCode(input.charCodeAt(kEnd))) {
+      kEnd += 1;
+    }
+    if (kEnd === pos || !isSecretFieldKeyName(input.slice(pos, kEnd))) {
+      return null;
+    }
+    afterKeyPos = kEnd;
+  }
+
+  if (colonProbePos === -1) {
+    let p = afterKeyPos;
+    while (p < input.length && isHorizontalSpaceCode(input.charCodeAt(p))) {
+      p += 1;
+    }
+    if (p >= input.length) {
+      return null;
+    }
+
+    // Same-line `:` inside a flow collection (`{? password : dummy}`, `{? "password":dummy}`).
+    if (isFlowContext && input.charCodeAt(p) === 58) {
+      const afterColonIdx = p + 1;
+      if (
+        afterColonIdx < input.length &&
+        !keyWasQuoted &&
+        !isYamlFlowIndicatorOrBoundaryAt(input, afterColonIdx)
+      ) {
+        return null;
+      }
+      let afterSep = afterColonIdx;
+      while (afterSep < input.length && isHorizontalSpaceCode(input.charCodeAt(afterSep))) {
+        afterSep += 1;
+      }
+      return {
+        colonPos: p,
+        colonLineStart: -1,
+        afterSep,
+        colonIndent: qCol,
+        hasSpaceAfterSep: afterSep > afterColonIdx,
+        isFlow: true,
+        keyPropBodySpans,
+      };
+    }
+
+    // Otherwise, key line must end cleanly (optional `# comment` preceded by space, then EOL).
+    if (input.charCodeAt(p) === 35) {
+      if (p === afterKeyPos) {
+        return null;
+      }
+      p = getLineEndFrom(p);
+    }
+    if (p >= input.length || !isEolCode(input.charCodeAt(p))) {
+      return null;
+    }
+    colonProbePos = advancePastEol(input, p);
+  }
+
+  // Locate the matching `:` value line, skipping blank lines and comment-only lines.
+  let linePos = colonProbePos;
+  while (linePos < input.length) {
+    const lineEnd = getLineEndFrom(linePos);
+    const indent = leadingIndentLengthAt(input, linePos);
+    const contentStart = linePos + indent;
+    if (contentStart >= lineEnd || input.charCodeAt(contentStart) === 35) {
+      linePos = advancePastEol(input, lineEnd);
+      continue;
+    }
+    if (indent === 0 && isYamlDocumentMarkerAt(input, contentStart)) {
+      return null;
+    }
+    if (input.charCodeAt(contentStart) !== 58) {
+      return null;
+    }
+    if (!isFlowContext && indent < qCol) {
+      return null;
+    }
+    const afterColonIdx = contentStart + 1;
+    if (afterColonIdx < input.length) {
+      const afterColonCode = input.charCodeAt(afterColonIdx);
+      const validAfterColon = isFlowContext
+        ? keyWasQuoted || isYamlFlowIndicatorOrBoundaryAt(input, afterColonIdx)
+        : isHorizontalSpaceCode(afterColonCode) || isEolCode(afterColonCode);
+      if (!validAfterColon) {
+        return null;
+      }
+    }
+    let afterSep = afterColonIdx;
+    while (afterSep < input.length && isHorizontalSpaceCode(input.charCodeAt(afterSep))) {
+      afterSep += 1;
+    }
+    return {
+      colonPos: contentStart,
+      colonLineStart: linePos,
+      afterSep,
+      colonIndent: indent,
+      hasSpaceAfterSep: afterSep > afterColonIdx,
+      isFlow: isFlowContext,
+      keyPropBodySpans,
+    };
+  }
+
+  return null;
+}
 
 interface TextLine {
   content: string;
@@ -1093,6 +1562,29 @@ function scrubYamlBlockScalars(input: string): { text: string; count: number } {
   }
 
   const lines = splitLinesPreservingEol(input);
+  const hasExplicitKeyCandidate = input.includes("?");
+  let lineStarts: number[] | undefined;
+  let findVerbatimTagEndInBlock: ((pos: number) => number) | undefined;
+  let cachedBlockLineEndStart = -1;
+  let cachedBlockLineEnd = -1;
+  const getBlockLineEndFrom = (pos: number): number => {
+    if (pos >= cachedBlockLineEndStart && pos <= cachedBlockLineEnd) {
+      return cachedBlockLineEnd;
+    }
+    const end = findLineEnd(input, pos);
+    cachedBlockLineEndStart = pos;
+    cachedBlockLineEnd = end;
+    return end;
+  };
+  if (hasExplicitKeyCandidate) {
+    lineStarts = new Array<number>(lines.length);
+    let offset = 0;
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      lineStarts[idx] = offset;
+      offset += lines[idx]!.content.length + lines[idx]!.eol.length;
+    }
+    findVerbatimTagEndInBlock = createVerbatimTagFinder(input);
+  }
   const out: string[] = [];
   let count = 0;
   let i = 0;
@@ -1131,6 +1623,62 @@ function scrubYamlBlockScalars(input: string): { text: string; count: number } {
             continue;
           }
           break;
+        }
+      } else if (hasExplicitKeyCandidate) {
+        const explicitPrefix = YAML_EXPLICIT_PREFIX_RE.exec(line.content);
+        if (explicitPrefix) {
+          const qCol = explicitPrefix[1]!.length;
+          const explicit = parseYamlExplicitSecretKeyAndColon(
+            input,
+            lineStarts![i]! + qCol,
+            qCol,
+            false,
+            findVerbatimTagEndInBlock!,
+            getBlockLineEndFrom,
+          );
+          if (explicit && explicit.colonLineStart !== -1) {
+            let colonLineIdx = i + 1;
+            while (
+              colonLineIdx < lines.length &&
+              lineStarts![colonLineIdx]! < explicit.colonLineStart
+            ) {
+              colonLineIdx += 1;
+            }
+            if (
+              colonLineIdx < lines.length &&
+              lineStarts![colonLineIdx] === explicit.colonLineStart
+            ) {
+              const afterColon = lines[colonLineIdx]!.content.slice(explicit.colonIndent + 1);
+              if (YAML_EXPLICIT_COLON_BLOCK_HEADER_RE.test(afterColon)) {
+                keyIndent = explicit.colonIndent;
+                headerEndIdx = colonLineIdx;
+              } else if (YAML_EXPLICIT_COLON_KEY_ONLY_RE.test(afterColon)) {
+                let probe = colonLineIdx + 1;
+                while (probe < lines.length) {
+                  const probeContent = lines[probe]!.content;
+                  const trimmed = probeContent.trim();
+                  if (trimmed.length === 0 || trimmed.startsWith("#")) {
+                    probe += 1;
+                    continue;
+                  }
+                  const probeIndent = leadingIndentLength(probeContent);
+                  if (probeIndent <= explicit.colonIndent) {
+                    break;
+                  }
+                  if (YAML_NEXT_LINE_BLOCK_SCALAR_RE.test(probeContent)) {
+                    keyIndent = explicit.colonIndent;
+                    headerEndIdx = probe;
+                    break;
+                  }
+                  if (YAML_NEXT_LINE_PROPERTY_ONLY_RE.test(probeContent)) {
+                    probe += 1;
+                    continue;
+                  }
+                  break;
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -1427,9 +1975,9 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   let currentLineIndent = 0;
   let inLeadingIndent = true;
   let lineIsBlockPrefix = true;
-  let pendingBlockDash = false;
+  let pendingBlockIndicator = false;
   let prevNonWsCode = -1;
-  let prevNonWsWasDashSpace = false;
+  let prevNonWsWasBlockIndicatorSpace = false;
   let inLineComment = false;
   const yamlFlowStack: Array<{ kind: 123 | 91; indent: number }> = [];
   let flowQuote: 0 | 34 | 39 = 0;
@@ -1470,11 +2018,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   let topLevelPropBlockIndent = -1;
   let blockPropertyKeyIndent = -1;
   let blockPrefixPropCount = 0;
-  // Interval cache for strictly O(n) verbatim-tag lookahead: if an unclosed `!<...` starting at
-  // `noVerbatimCloseStart` hits whitespace/EOL/EOF at `noVerbatimCloseEnd` without seeing `>`,
-  // no `!<` in `[noVerbatimCloseStart, noVerbatimCloseEnd)` can close before the same boundary.
-  let noVerbatimCloseStart = -1;
-  let noVerbatimCloseEnd = -1;
+  const findVerbatimTagEnd = createVerbatimTagFinder(input);
   let verbatimTagEnd = -1;
   let verbatimTagAtBlockPrefix = false;
   let verbatimTagBlockIndent = -1;
@@ -1502,7 +2046,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   const finishVerbatimTag = () => {
     verbatimTagEnd = -1;
     prevNonWsCode = 62;
-    prevNonWsWasDashSpace = false;
+    prevNonWsWasBlockIndicatorSpace = false;
     if (yamlFlowStack.length > 0) {
       flowTokenState = "after_verbatim_tag";
     } else {
@@ -1526,7 +2070,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     const endPos = nonVerbatimPropEnd;
     nonVerbatimPropEnd = -1;
     prevNonWsCode = endPos > 0 ? input.charCodeAt(endPos - 1) : -1;
-    prevNonWsWasDashSpace = false;
+    prevNonWsWasBlockIndicatorSpace = false;
     if (yamlFlowStack.length > 0) {
       flowTokenState = "in_property";
     } else {
@@ -1540,52 +2084,8 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     }
   };
 
-  const findNonVerbatimPropertyEnd = (startPos: number, inFlow: boolean): number => {
-    YAML_NON_VERBATIM_PROPERTY_AT_RE.lastIndex = startPos;
-    const propMatch = YAML_NON_VERBATIM_PROPERTY_AT_RE.exec(input);
-    if (!propMatch) {
-      return -1;
-    }
-    const end = propMatch.index + propMatch[0].length;
-    if (end < input.length) {
-      const afterCode = input.charCodeAt(end);
-      const isFlowEnd = inFlow && (afterCode === 44 || afterCode === 125 || afterCode === 93);
-      if (!isHorizontalSpaceCode(afterCode) && !isEolCode(afterCode) && !isFlowEnd) {
-        return -1;
-      }
-    }
-    return end;
-  };
-
-  const findVerbatimTagEnd = (startPos: number): number => {
-    if (
-      startPos + 2 >= input.length ||
-      input.charCodeAt(startPos) !== 33 ||
-      input.charCodeAt(startPos + 1) !== 60
-    ) {
-      return -1;
-    }
-    if (startPos >= noVerbatimCloseStart && startPos < noVerbatimCloseEnd) {
-      return -1;
-    }
-    let i = startPos + 2;
-    while (i < input.length) {
-      const c = input.charCodeAt(i);
-      if (c === 62) {
-        // YAML 1.2 c-verbatim-tag requires at least one URI character (`!<...>`), rejecting `!<>`.
-        return i > startPos + 2 ? i + 1 : -1;
-      }
-      if (isVerbatimTagWhitespaceCode(input, i)) {
-        noVerbatimCloseStart = startPos;
-        noVerbatimCloseEnd = i;
-        return -1;
-      }
-      i += 1;
-    }
-    noVerbatimCloseStart = startPos;
-    noVerbatimCloseEnd = i;
-    return -1;
-  };
+  const findNonVerbatimPropertyEnd = (startPos: number, inFlow: boolean): number =>
+    findNonVerbatimPropertyEndIn(input, startPos, inFlow);
 
   // O(1)-amortized line-end cache so repeated lookups on a single physical line never rescan.
   let cachedLineEndStart = -1;
@@ -1633,9 +2133,9 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         currentLineIndent = 0;
         inLeadingIndent = true;
         lineIsBlockPrefix = true;
-        pendingBlockDash = false;
+        pendingBlockIndicator = false;
         prevNonWsCode = -1;
-        prevNonWsWasDashSpace = false;
+        prevNonWsWasBlockIndicatorSpace = false;
         inLineComment = false;
         if (trackFlowBraces) {
           flowQuoteEscape = false;
@@ -1657,11 +2157,11 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         if (inLeadingIndent) {
           currentLineIndent += 1;
         }
-        if (pendingBlockDash) {
-          pendingBlockDash = false;
+        if (pendingBlockIndicator) {
+          pendingBlockIndicator = false;
         }
-        if (prevNonWsCode === 45) {
-          prevNonWsWasDashSpace = true;
+        if (prevNonWsCode === 45 || prevNonWsCode === 63 || prevNonWsCode === 58) {
+          prevNonWsWasBlockIndicatorSpace = true;
         }
         if (trackFlowBraces) {
           if (flowQuote === 34 && flowQuoteEscape) {
@@ -1701,15 +2201,18 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       }
 
       const wasInLeadingIndent = inLeadingIndent;
-      const wasValidBlockPrefix = lineIsBlockPrefix && !pendingBlockDash;
+      const wasValidBlockPrefix = lineIsBlockPrefix && !pendingBlockIndicator;
       inLeadingIndent = false;
 
       if (lineIsBlockPrefix) {
-        if (pendingBlockDash) {
+        if (pendingBlockIndicator) {
           lineIsBlockPrefix = false;
-          pendingBlockDash = false;
-        } else if (code === 45 && blockPropertyKeyIndent === -1) {
-          pendingBlockDash = true;
+          pendingBlockIndicator = false;
+        } else if (
+          (code === 45 || code === 63 || code === 58) &&
+          blockPropertyKeyIndent === -1
+        ) {
+          pendingBlockIndicator = true;
         } else {
           lineIsBlockPrefix = false;
         }
@@ -1738,7 +2241,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
             flowQuote = 0;
             flowTokenState = "after_json_node";
             prevNonWsCode = 34;
-            prevNonWsWasDashSpace = false;
+            prevNonWsWasBlockIndicatorSpace = false;
           }
           scannedPos += 1;
           continue;
@@ -1756,7 +2259,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               flowQuote = 0;
               flowTokenState = "after_json_node";
               prevNonWsCode = 39;
-              prevNonWsWasDashSpace = false;
+              prevNonWsWasBlockIndicatorSpace = false;
             }
           }
           scannedPos += 1;
@@ -1770,7 +2273,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
             (wasInLeadingIndent ||
               prevNonWsCode === 58 ||
               prevNonWsCode === 61 ||
-              prevNonWsWasDashSpace ||
+              prevNonWsWasBlockIndicatorSpace ||
               topLevelPropertyState === 2 ||
               topLevelPropertyState === 3);
           const canStartVerbatimTag = code === 33 && (flowCanStartNode || canStartTopLevelProperty);
@@ -1857,7 +2360,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
             pendingSingleQuoteEscape = false;
             flowAtEntryStart = false;
             prevNonWsCode = code;
-            prevNonWsWasDashSpace = false;
+            prevNonWsWasBlockIndicatorSpace = false;
             scannedPos += 1;
             continue;
           } else if (code === 123 || code === 91) {
@@ -1869,7 +2372,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               prevNonWsCode === 123 ||
               prevNonWsCode === 44 ||
               prevNonWsCode === 61 ||
-              prevNonWsWasDashSpace ||
+              prevNonWsWasBlockIndicatorSpace ||
               topLevelPropertyState === 2 ||
               topLevelPropertyState === 3
             ) {
@@ -2010,50 +2513,121 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       }
 
       prevNonWsCode = code;
-      prevNonWsWasDashSpace = false;
+      prevNonWsWasBlockIndicatorSpace = false;
       scannedPos += 1;
     }
   };
 
-  let match: RegExpExecArray | null;
-  while ((match = KV_SECRET_KEY_SEP_RE.exec(input)) !== null) {
-    const matchStart = match.index;
-    const afterSep = matchStart + match[0].length;
-    const sep = match[3]!;
+  const hasExplicitYamlCandidate = input.includes("?") && input.includes(":");
+  YAML_EXPLICIT_Q_RE.lastIndex = 0;
+  let kvMatch: RegExpExecArray | null = KV_SECRET_KEY_SEP_RE.exec(input);
+  let qMatch: RegExpExecArray | null = hasExplicitYamlCandidate
+    ? YAML_EXPLICIT_Q_RE.exec(input)
+    : null;
 
-    advanceScannerTo(matchStart, true);
+  const advanceCursorsTo = (pos: number) => {
+    if (kvMatch !== null && kvMatch.index < pos) {
+      KV_SECRET_KEY_SEP_RE.lastIndex = pos;
+      kvMatch = KV_SECRET_KEY_SEP_RE.exec(input);
+    }
+    if (qMatch !== null && qMatch.index < pos) {
+      YAML_EXPLICIT_Q_RE.lastIndex = pos;
+      qMatch = YAML_EXPLICIT_Q_RE.exec(input);
+    }
+  };
 
-    // Inside a valid closed YAML verbatim tag URI (`!<...>`), keep the tag opaque to YAML
-    // delimiter/flow-depth/quote tracking and ignore `:` URI segments (`!<tag:...:password:v1>`),
-    // while still redacting recognized credential `=` query/param values within tag URI bounds.
-    if (verbatimTagEnd > scannedPos) {
-      if (sep !== "=") {
+  while (kvMatch !== null || qMatch !== null) {
+    const isExplicitQ = qMatch !== null && (kvMatch === null || qMatch.index < kvMatch.index);
+
+    let afterSep: number;
+    let sep: string;
+    let isYamlBlockMappingLine: boolean;
+    let isYamlFlowMappingEntry: boolean;
+    let isYamlContext: boolean;
+    let continuationBaseIndent: number;
+    let hasSpaceAfterSep: boolean;
+
+    if (isExplicitQ) {
+      const qPos = qMatch!.index;
+      qMatch = YAML_EXPLICIT_Q_RE.exec(input);
+
+      advanceScannerTo(qPos, true);
+
+      if (
+        verbatimTagEnd > scannedPos ||
+        nonVerbatimPropEnd > scannedPos ||
+        flowQuote !== 0 ||
+        inLineComment
+      ) {
         continue;
       }
-      const tagContentEnd = verbatimTagEnd - 1;
-      let valueEnd = afterSep;
-      while (valueEnd < tagContentEnd && !isYamlTagParamStopCode(input.charCodeAt(valueEnd))) {
-        valueEnd += 1;
-      }
-      const rawValue = input.slice(afterSep, valueEnd);
-      if (rawValue && !ALREADY_REDACTED_EXACT_RE.test(rawValue)) {
-        out += input.slice(copyFrom, afterSep);
-        out += "[REDACTED:SECRET]";
-        copyFrom = valueEnd;
-        count += 1;
-      }
-      KV_SECRET_KEY_SEP_RE.lastIndex = valueEnd;
-      advanceScannerTo(valueEnd, true);
-      continue;
-    }
 
-    // Inside a valid shorthand YAML tag (`!example?password=...`, `!!tag?token=...`) or anchor
-    // (`&a?password=...`), redact recognized credential `=` param values within property bounds
-    // while preserving YAML block/flow property tracking for subsequent keys and values.
-    if (nonVerbatimPropEnd > scannedPos) {
-      if (sep === "=") {
+      const hasValidBlockPrefix = lineIsBlockPrefix && !pendingBlockIndicator;
+      const isBlockExplicit =
+        yamlFlowStack.length === 0 && hasValidBlockPrefix && blockPropertyKeyIndent === -1;
+      const isFlowExplicit =
+        yamlFlowStack.length > 0 &&
+        (flowAtEntryStart ||
+          prevNonWsCode === 123 ||
+          prevNonWsCode === 91 ||
+          prevNonWsCode === 44);
+      if (!isBlockExplicit && !isFlowExplicit) {
+        continue;
+      }
+
+      const explicit = parseYamlExplicitSecretKeyAndColon(
+        input,
+        qPos,
+        qPos - currentLineStart,
+        isFlowExplicit,
+        findVerbatimTagEnd,
+        getLineEndFrom,
+      );
+      if (!explicit) {
+        continue;
+      }
+
+      for (const [bodyStart, bodyEnd] of explicit.keyPropBodySpans) {
+        if (bodyStart < copyFrom) {
+          continue;
+        }
+        const propScrub = scrubYamlTagParamBody(input.slice(bodyStart, bodyEnd));
+        if (propScrub.count > 0) {
+          out += input.slice(copyFrom, bodyStart);
+          out += propScrub.text;
+          copyFrom = bodyEnd;
+          count += propScrub.count;
+        }
+      }
+
+      afterSep = explicit.afterSep;
+      sep = ":";
+      isYamlBlockMappingLine = !explicit.isFlow;
+      isYamlFlowMappingEntry = explicit.isFlow;
+      isYamlContext = true;
+      continuationBaseIndent = explicit.isFlow
+        ? yamlFlowStack[yamlFlowStack.length - 1]!.indent
+        : explicit.colonIndent;
+      hasSpaceAfterSep = explicit.hasSpaceAfterSep;
+    } else {
+      const match = kvMatch!;
+      kvMatch = KV_SECRET_KEY_SEP_RE.exec(input);
+      const matchStart = match.index;
+      afterSep = matchStart + match[0].length;
+      sep = match[3]!;
+
+      advanceScannerTo(matchStart, true);
+
+      // Inside a valid closed YAML verbatim tag URI (`!<...>`), keep the tag opaque to YAML
+      // delimiter/flow-depth/quote tracking and ignore `:` URI segments (`!<tag:...:password:v1>`),
+      // while still redacting recognized credential `=` query/param values within tag URI bounds.
+      if (verbatimTagEnd > scannedPos) {
+        if (sep !== "=") {
+          continue;
+        }
+        const tagContentEnd = verbatimTagEnd - 1;
         let valueEnd = afterSep;
-        while (valueEnd < nonVerbatimPropEnd && !isYamlTagParamStopCode(input.charCodeAt(valueEnd))) {
+        while (valueEnd < tagContentEnd && !isYamlTagParamStopCode(input.charCodeAt(valueEnd))) {
           valueEnd += 1;
         }
         const rawValue = input.slice(afterSep, valueEnd);
@@ -2063,42 +2637,71 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           copyFrom = valueEnd;
           count += 1;
         }
-        KV_SECRET_KEY_SEP_RE.lastIndex = valueEnd;
+        advanceCursorsTo(valueEnd);
         advanceScannerTo(valueEnd, true);
         continue;
       }
-      if (afterSep < nonVerbatimPropEnd) {
-        continue;
-      }
-    }
 
-    const hasValidBlockPrefix = lineIsBlockPrefix && !pendingBlockDash;
-    const isYamlBlockMappingLine = sep === ":" && hasValidBlockPrefix;
-    const isYamlFlowMappingEntry =
-      sep === ":" &&
-      yamlFlowStack.length > 0 &&
-      flowQuote === 0 &&
-      !inLineComment &&
-      (hasValidBlockPrefix ||
-        flowAtEntryStart ||
-        prevNonWsCode === 123 ||
-        prevNonWsCode === 91 ||
-        prevNonWsCode === 44);
-    const isYamlContext = isYamlBlockMappingLine || isYamlFlowMappingEntry;
-    const continuationBaseIndent = isYamlFlowMappingEntry
-      ? yamlFlowStack[yamlFlowStack.length - 1]!.indent
-      : isYamlBlockMappingLine
-        ? blockPropertyKeyIndent !== -1
-          ? blockPropertyKeyIndent
-          : matchStart - currentLineStart
-        : -1;
-    const hasSpaceAfterSep =
-      afterSep > matchStart && isHorizontalSpaceCode(input.charCodeAt(afterSep - 1));
+      // Inside a valid shorthand YAML tag (`!example?password=...`, `!!tag?token=...`) or anchor
+      // (`&a?password=...`), redact recognized credential `=` param values within property bounds
+      // while preserving YAML block/flow property tracking for subsequent keys and values.
+      if (nonVerbatimPropEnd > scannedPos) {
+        if (sep === "=") {
+          let valueEnd = afterSep;
+          while (
+            valueEnd < nonVerbatimPropEnd &&
+            !isYamlTagParamStopCode(input.charCodeAt(valueEnd))
+          ) {
+            valueEnd += 1;
+          }
+          const rawValue = input.slice(afterSep, valueEnd);
+          if (rawValue && !ALREADY_REDACTED_EXACT_RE.test(rawValue)) {
+            out += input.slice(copyFrom, afterSep);
+            out += "[REDACTED:SECRET]";
+            copyFrom = valueEnd;
+            count += 1;
+          }
+          advanceCursorsTo(valueEnd);
+          advanceScannerTo(valueEnd, true);
+          continue;
+        }
+        if (afterSep < nonVerbatimPropEnd) {
+          continue;
+        }
+      }
+
+      const hasValidBlockPrefix = lineIsBlockPrefix && !pendingBlockIndicator;
+      isYamlBlockMappingLine = sep === ":" && hasValidBlockPrefix;
+      isYamlFlowMappingEntry =
+        sep === ":" &&
+        yamlFlowStack.length > 0 &&
+        flowQuote === 0 &&
+        !inLineComment &&
+        (hasValidBlockPrefix ||
+          flowAtEntryStart ||
+          prevNonWsCode === 123 ||
+          prevNonWsCode === 91 ||
+          prevNonWsCode === 44);
+      isYamlContext = isYamlBlockMappingLine || isYamlFlowMappingEntry;
+      continuationBaseIndent = isYamlFlowMappingEntry
+        ? yamlFlowStack[yamlFlowStack.length - 1]!.indent
+        : isYamlBlockMappingLine
+          ? blockPropertyKeyIndent !== -1
+            ? blockPropertyKeyIndent
+            : matchStart - currentLineStart
+          : -1;
+      hasSpaceAfterSep =
+        afterSep > matchStart && isHorizontalSpaceCode(input.charCodeAt(afterSep - 1));
+    }
 
     let valueStart = afterSep;
     let isNextLineIndented = false;
 
     if (valueStart >= input.length) {
+      if (isExplicitQ) {
+        advanceCursorsTo(afterSep);
+        advanceScannerTo(afterSep, true);
+      }
       continue;
     }
 
@@ -2112,6 +2715,10 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           isYamlFlowMappingEntry,
         );
         if (nextNode === -1) {
+          if (isExplicitQ) {
+            advanceCursorsTo(afterSep);
+            advanceScannerTo(afterSep, true);
+          }
           continue;
         }
         valueStart = nextNode;
@@ -2129,7 +2736,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               )
             : -1;
         if (nextNode === -1) {
-          KV_SECRET_KEY_SEP_RE.lastIndex = commentLineEnd;
+          advanceCursorsTo(commentLineEnd);
           advanceScannerTo(commentLineEnd, true);
           continue;
         }
@@ -2139,6 +2746,10 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         isYamlFlowMappingEntry &&
         (startCode === 44 || startCode === 125 || startCode === 93)
       ) {
+        if (isExplicitQ) {
+          advanceCursorsTo(valueStart);
+          advanceScannerTo(valueStart, true);
+        }
         continue;
       }
     } else if (isEolCode(input.charCodeAt(valueStart))) {
@@ -2277,7 +2888,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       }
 
       if (propExhaustedWithoutValue) {
-        KV_SECRET_KEY_SEP_RE.lastIndex = propEndPos;
+        advanceCursorsTo(propEndPos);
         advanceScannerTo(propEndPos, true);
         continue;
       }
@@ -2294,7 +2905,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       isYamlContext &&
       (input[valueStart] === "{" || isYamlNestedMappingEntryAt(input, valueStart))
     ) {
-      KV_SECRET_KEY_SEP_RE.lastIndex = valueStart;
+      advanceCursorsTo(valueStart);
       continue;
     }
 
@@ -2481,7 +3092,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       if (isYamlBlockMappingLine && (firstChar === "|" || firstChar === ">")) {
         const lineEnd = getLineEndFrom(valueStart);
         if (YAML_BLOCK_SCALAR_REST_RE.test(input.slice(valueStart, lineEnd))) {
-          KV_SECRET_KEY_SEP_RE.lastIndex = lineEnd;
+          advanceCursorsTo(lineEnd);
           advanceScannerTo(lineEnd, false);
           continue;
         }
@@ -2490,7 +3101,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       // An inline flow mapping (`password: {api_key: ...}`) is a nested collection, not a plain
       // scalar — let the loop advance into `{...}` to inspect any nested secret keys.
       if (isYamlBlockMappingLine && !hasYamlNodeProperty && firstChar === "{") {
-        KV_SECRET_KEY_SEP_RE.lastIndex = valueStart;
+        advanceCursorsTo(valueStart);
         continue;
       }
 
@@ -2526,7 +3137,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
 
     const rawValue = input.slice(valueStart + openQuote.length, valueEnd);
     if (!rawValue || ALREADY_REDACTED_EXACT_RE.test(rawValue)) {
-      KV_SECRET_KEY_SEP_RE.lastIndex = matchEnd;
+      advanceCursorsTo(matchEnd);
       advanceScannerTo(matchEnd, false);
       if (yamlFlowStack.length > 0 && matchEnd > valueStart) {
         flowTokenState = closeQuote ? "after_json_node" : "in_plain";
@@ -2539,7 +3150,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     out += `${openQuote}[REDACTED:SECRET]${closeQuote}`;
     copyFrom = matchEnd;
     count += 1;
-    KV_SECRET_KEY_SEP_RE.lastIndex = matchEnd;
+    advanceCursorsTo(matchEnd);
     advanceScannerTo(matchEnd, false);
     if (yamlFlowStack.length > 0 && matchEnd > valueStart) {
       flowTokenState = closeQuote ? "after_json_node" : "in_plain";

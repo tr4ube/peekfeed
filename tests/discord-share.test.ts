@@ -70,6 +70,44 @@ describe("formatDiscordShareMessage", () => {
       expect(msg).toContain("終了");
     }
   });
+
+  test("scrubs explicit YAML mapping secrets completely before collapsing whitespace in Discord and OG output", () => {
+    const payloads = [
+      "? password\n: dummy marker",
+      "? password\r\n: dummy marker",
+      '  ? "password"\n  : dummy marker',
+      "? 'api_key'\n: dummy marker",
+      "?\n  secret\n: dummy marker",
+      "? token # comment\n# blank next\n\n: dummy marker",
+      "? password\n: |\n  dummy\n  marker",
+      '? password\n: "dummy\n  marker"',
+      "? password\n: 'dummy\n  marker'",
+      "? private_key\n  : dummy marker",
+      "{? password\n: dummy marker}",
+    ];
+
+    for (const payload of payloads) {
+      const msg = formatDiscordShareMessage({
+        shareUrl: "https://demo.example.test",
+        goal: payload,
+        admissionMode: "auto",
+      });
+      expect(msg, payload).not.toContain("dummy");
+      expect(msg, payload).not.toContain("marker");
+      expect(msg, payload).toContain("\\[REDACTED:SECRET\\]");
+
+      const og = renderOpenGraphMetaTags({
+        shareUrl: "https://demo.example.test",
+        title: payload,
+        goal: payload,
+        admissionMode: "auto",
+        state: "active",
+      });
+      expect(og, payload).not.toContain("dummy");
+      expect(og, payload).not.toContain("marker");
+      expect(og, payload).toContain("[REDACTED:SECRET]");
+    }
+  });
 });
 
 describe("renderOpenGraphMetaTags", () => {
