@@ -37,13 +37,14 @@ const SENSITIVE_CLI_FLAG_SUFFIXES = new Set([
 ]);
 const URL_QUERY_OR_HASH_RE = /([a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'`<>?#]+)([?#][^\s"'`<>]*)/gi;
 const SECRET_FIELD_KEY_CORE =
-  "(?:[A-Za-z0-9]+[_.-]+)*(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token|authtoken|credential|credentials)";
+  "(?:[A-Za-z0-9]+[_.-]+)*(?:passwords?|passwd|pwd|passphrases?|secret[_-]?keys?|secretkeys?|secrets?|tokens?|api[_-]?keys?|apikeys?|access[_-]?tokens?|refresh[_-]?tokens?|client[_-]?secrets?|private[_-]?keys?|auth[_-]?tokens?|authtokens?|credentials?)";
 const SECRET_FIELD_KEY_EXACT_RE = new RegExp(`^${SECRET_FIELD_KEY_CORE}$`, "i");
 const LINE_SECRET_YAML_OR_KV_RE = new RegExp(
   `^([ \\t]*)((?:-[ \\t]+)+)?(["']?)(${SECRET_FIELD_KEY_CORE})\\3([ \\t]*)([:=])(?!\\/\\/)([ \\t]*)([^\\r\\n]*)$`,
   "i",
 );
 const YAML_MAPPING_KEY_LINE_RE = /^[ \t]*["']?[A-Za-z0-9_.-]+["']?[ \t]*:(?:[ \t]|$)/;
+const YAML_SEQUENCE_ITEM_LINE_RE = /^[ \t]*-(?:[ \t]|$)/;
 const YAML_BLOCK_SCALAR_HEADER_RE = /^[|>](?:[+-]\d?|\d[+-]?)?(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 const TRAILING_SECRET_KEY_RE = new RegExp(
   `(?:^|[\\s,{])["']?(?:(?:proxy-)?authorization|(?:set-)?cookie|${SECRET_FIELD_KEY_CORE})["']?[ \\t]*[:=][ \\t]*(?:[|>](?:[+-]\\d?|\\d[+-]?)?(?:[ \\t]+#[^\\r\\n]*)?)?[ \\t]*$`,
@@ -1062,6 +1063,7 @@ interface SecretContinuationIndent {
   itemIndent: number;
   keyIndent: number;
   mode: "block" | "plain";
+  allowEqualIndentSequence?: boolean;
 }
 
 function measureLeadingIndent(text: string): number {
@@ -1092,6 +1094,15 @@ function isSecretContinuationLine(
   lineIndent: number,
   cont: SecretContinuationIndent,
 ): boolean {
+  // YAML permits block sequence entries (`- ...` or bare `-`) under an empty mapping value
+  // to share the exact indentation column of the parent mapping key (`keyIndent`).
+  if (
+    cont.allowEqualIndentSequence &&
+    lineIndent === cont.keyIndent &&
+    YAML_SEQUENCE_ITEM_LINE_RE.test(line)
+  ) {
+    return true;
+  }
   if (lineIndent <= cont.itemIndent) {
     return false;
   }
@@ -1102,6 +1113,40 @@ function isSecretContinuationLine(
     return true;
   }
   return !YAML_MAPPING_KEY_LINE_RE.test(line);
+}
+
+function scanUnclosedQuoteContinuation(
+  line: string,
+  quote: '"' | "'",
+): { closed: boolean; end: number } {
+  const len = line.length;
+  let i = 0;
+  while (i < len) {
+    const ch = line[i]!;
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < len && line[i + 1] !== "\r" && line[i + 1] !== "\n") {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        return { closed: true, end: i + 1 };
+      }
+    } else if (ch === "'") {
+      if (line.startsWith("'\\''", i)) {
+        // POSIX shell escaped single quote (`'\''`) inside single-quoted string.
+        i += 4;
+        continue;
+      }
+      if (i + 1 < len && line[i + 1] === "'") {
+        // YAML doubled single-quote escape (`''`) or adjacent empty single-quoted string.
+        i += 2;
+        continue;
+      }
+      return { closed: true, end: i + 1 };
+    }
+    i += 1;
+  }
+  return { closed: false, end: len };
 }
 
 function isSecretKeyStartCharCode(code: number): boolean {
@@ -1161,6 +1206,7 @@ function isStructuredValueTerminator(ch: string, enclosingQuote: '"' | "'" | nul
 function scanSingleQuotedScalar(
   text: string,
   openIndex = 0,
+  allowBackslashEscape = true,
 ): { contentEnd: number; end: number; closed: boolean } {
   const len = text.length;
   let i = openIndex + 1;
@@ -1169,11 +1215,22 @@ function scanSingleQuotedScalar(
     if (c === "\r" || c === "\n") {
       return { contentEnd: i, end: i, closed: false };
     }
-    if (c === "\\" && i + 1 < len && text[i + 1] !== "\r" && text[i + 1] !== "\n") {
+    if (
+      allowBackslashEscape &&
+      c === "\\" &&
+      i + 1 < len &&
+      text[i + 1] !== "\r" &&
+      text[i + 1] !== "\n"
+    ) {
       i += 2;
       continue;
     }
     if (c === "'") {
+      if (text.startsWith("'\\''", i)) {
+        // POSIX shell escaped single quote (`'\''`) inside single-quoted string.
+        i += 4;
+        continue;
+      }
       if (i + 1 < len && text[i + 1] === "'") {
         // YAML doubled single-quote escape (`''`)
         i += 2;
@@ -1405,12 +1462,15 @@ function tryMatchQuotedKey(
  * `[ERROR] password: first dummy words`, `ERR password=first dummy words`,
  * `{"passphrase":"dummy words","status":"ok"}`).
  */
-function redactInlineAndStructuredSecretFields(text: string): string {
+function redactInlineAndStructuredSecretFields(
+  text: string,
+): { text: string; unclosedQuote: '"' | "'" | null } {
   const len = text.length;
   let out = "";
   let chunkStart = 0;
   let enclosingQuote: '"' | "'" | null = null;
   let braceDepth = 0;
+  let unclosedQuote: '"' | "'" | null = null;
   let i = 0;
 
   const redactScalarAt = (valStart: number, inStructuredObject: boolean): number => {
@@ -1459,10 +1519,22 @@ function redactInlineAndStructuredSecretFields(text: string): string {
     }
 
     if ((first === '"' || first === "'") && first !== enclosingQuote) {
-      const scanned =
+      let scanned =
         first === '"'
           ? scanQuotedStringElement(text, valStart, '"', enclosingQuote)
-          : scanSingleQuotedScalar(text, valStart);
+          : scanSingleQuotedScalar(text, valStart, true);
+      if (!scanned.closed && first === "'" && enclosingQuote === null) {
+        const literalScanned = scanSingleQuotedScalar(text, valStart, false);
+        if (literalScanned.closed) {
+          let afterPos = literalScanned.end;
+          while (afterPos < len && (text[afterPos] === " " || text[afterPos] === "\t")) {
+            afterPos += 1;
+          }
+          if (afterPos >= len || isStructuredValueTerminator(text[afterPos]!, enclosingQuote)) {
+            scanned = literalScanned;
+          }
+        }
+      }
       if (scanned.closed) {
         let afterPos = scanned.end;
         while (afterPos < len && (text[afterPos] === " " || text[afterPos] === "\t")) {
@@ -1476,6 +1548,12 @@ function redactInlineAndStructuredSecretFields(text: string): string {
           }
           return scanned.end;
         }
+      }
+      if (!scanned.closed && enclosingQuote === null) {
+        unclosedQuote = first;
+        out += text.slice(chunkStart, valStart) + "[REDACTED:SECRET]";
+        chunkStart = len;
+        return len;
       }
       const scalarEnd = scanUnquotedScalarEnd(
         text,
@@ -1610,21 +1688,25 @@ function redactInlineAndStructuredSecretFields(text: string): string {
   }
 
   if (chunkStart === 0) {
-    return text;
+    return { text, unclosedQuote };
   }
-  return out + text.slice(chunkStart);
+  return { text: out + text.slice(chunkStart), unclosedQuote };
 }
 
 /**
  * Redacts complete scalar values for line-oriented YAML / key-value secret fields,
  * prefixed diagnostics (e.g. `[ERROR] password: first dummy words`,
  * `ERR password=first dummy words`), and structured JSON/flow fields (e.g.
- * `{"passphrase":"dummy words"}`), and reports YAML indentation when indented
- * continuation lines belong to the sensitive scalar.
+ * `{"passphrase":"dummy words"}`), and reports YAML indentation or unclosed-quote
+ * state when subsequent lines belong to the sensitive value.
  */
 function redactLineSecretFields(
   line: string,
-): { text: string; secretContinuation: SecretContinuationIndent | null } {
+): {
+  text: string;
+  secretContinuation: SecretContinuationIndent | null;
+  unclosedQuote: '"' | "'" | null;
+} {
   const lineMatch = LINE_SECRET_YAML_OR_KV_RE.exec(line);
   if (lineMatch) {
     const leadingWs = lineMatch[1]!;
@@ -1642,17 +1724,26 @@ function redactLineSecretFields(
       leadingIndent + (lastDashIdx > 0 ? measureInlineWidth(listPrefix.slice(0, lastDashIdx)) : 0);
     const keyIndent = leadingIndent + (listPrefix ? measureInlineWidth(listPrefix) : 0);
     const blockContinuation: SecretContinuationIndent = { itemIndent, keyIndent, mode: "block" };
+    const mappingBlockContinuation: SecretContinuationIndent = {
+      itemIndent,
+      keyIndent,
+      mode: "block",
+      allowEqualIndentSequence: sep === ":",
+    };
     const plainContinuation: SecretContinuationIndent = { itemIndent, keyIndent, mode: "plain" };
     const trimmed = rawValue.trim();
 
-    if (!trimmed || YAML_BLOCK_SCALAR_HEADER_RE.test(trimmed)) {
-      return { text: line, secretContinuation: blockContinuation };
+    if (!trimmed || (sep === ":" && afterSep.length > 0 && trimmed.startsWith("#"))) {
+      return { text: line, secretContinuation: mappingBlockContinuation, unclosedQuote: null };
+    }
+    if (YAML_BLOCK_SCALAR_HEADER_RE.test(trimmed)) {
+      return { text: line, secretContinuation: blockContinuation, unclosedQuote: null };
     }
     if (isAlreadyRedactedToken(trimmed)) {
-      return { text: line, secretContinuation: null };
+      return { text: line, secretContinuation: null, unclosedQuote: null };
     }
     if (trimmed === "{" || trimmed === "[") {
-      return { text: line, secretContinuation: blockContinuation };
+      return { text: line, secretContinuation: blockContinuation, unclosedQuote: null };
     }
     if (rawValue[0] === "{" || rawValue[0] === "[") {
       const closeChar = rawValue[0] === "{" ? "}" : "]";
@@ -1663,30 +1754,43 @@ function redactLineSecretFields(
           return {
             text: `${prefix}[REDACTED:SECRET]${after}`,
             secretContinuation: null,
+            unclosedQuote: null,
           };
         }
         const siblingMatch = /^([ \t]*[,;])([ \t]*["']?[A-Za-z0-9_.-]+["']?[ \t]*[:=].*)$/.exec(
           after,
         );
         if (siblingMatch) {
+          const siblingRedacted = redactInlineAndStructuredSecretFields(siblingMatch[2]!);
           return {
-            text: `${prefix}[REDACTED:SECRET]${siblingMatch[1]!}${redactInlineAndStructuredSecretFields(siblingMatch[2]!)}`,
+            text: `${prefix}[REDACTED:SECRET]${siblingMatch[1]!}${siblingRedacted.text}`,
             secretContinuation: null,
+            unclosedQuote: siblingRedacted.unclosedQuote,
           };
         }
       }
       return {
         text: `${prefix}[REDACTED:SECRET]`,
         secretContinuation: sep === ":" ? blockContinuation : null,
+        unclosedQuote: null,
       };
     }
 
     const firstChar = rawValue[0];
     if (firstChar === '"' || firstChar === "'") {
-      const scanned =
+      let scanned =
         firstChar === '"'
           ? scanQuotedStringElement(rawValue, 0, '"')
-          : scanSingleQuotedScalar(rawValue, 0);
+          : scanSingleQuotedScalar(rawValue, 0, true);
+      if (!scanned.closed && firstChar === "'") {
+        const literalScanned = scanSingleQuotedScalar(rawValue, 0, false);
+        if (
+          literalScanned.closed &&
+          /^[ \t]*[,}\];]*[ \t]*$/.test(rawValue.slice(literalScanned.end))
+        ) {
+          scanned = literalScanned;
+        }
+      }
       if (scanned.closed) {
         const inner = rawValue.slice(1, scanned.contentEnd);
         const after = rawValue.slice(scanned.end);
@@ -1698,6 +1802,7 @@ function redactLineSecretFields(
           return {
             text: `${prefix}${firstChar}${redactedInner}${firstChar}${after}`,
             secretContinuation: null,
+            unclosedQuote: null,
           };
         }
         const siblingMatch = /^([ \t]*[,;])([ \t]*["']?[A-Za-z0-9_.-]+["']?[ \t]*[:=].*)$/.exec(
@@ -1706,27 +1811,38 @@ function redactLineSecretFields(
         if (siblingMatch) {
           const redactedInner =
             inner.length === 0 || isAlreadyRedactedToken(inner) ? inner : "[REDACTED:SECRET]";
+          const siblingRedacted = redactInlineAndStructuredSecretFields(siblingMatch[2]!);
           return {
-            text: `${prefix}${firstChar}${redactedInner}${firstChar}${siblingMatch[1]!}${redactInlineAndStructuredSecretFields(siblingMatch[2]!)}`,
+            text: `${prefix}${firstChar}${redactedInner}${firstChar}${siblingMatch[1]!}${siblingRedacted.text}`,
             secretContinuation: null,
+            unclosedQuote: siblingRedacted.unclosedQuote,
           };
         }
+        return {
+          text: `${prefix}[REDACTED:SECRET]`,
+          secretContinuation: sep === ":" ? plainContinuation : null,
+          unclosedQuote: null,
+        };
       }
       return {
         text: `${prefix}[REDACTED:SECRET]`,
-        secretContinuation: sep === ":" ? blockContinuation : null,
+        secretContinuation: null,
+        unclosedQuote: firstChar,
       };
     }
 
     return {
       text: `${prefix}[REDACTED:SECRET]`,
       secretContinuation: sep === ":" ? plainContinuation : null,
+      unclosedQuote: null,
     };
   }
 
+  const inlineRedacted = redactInlineAndStructuredSecretFields(line);
   return {
-    text: redactInlineAndStructuredSecretFields(line),
+    text: inlineRedacted.text,
     secretContinuation: null,
+    unclosedQuote: inlineRedacted.unclosedQuote,
   };
 }
 
@@ -1739,6 +1855,7 @@ function scrubDiagnosticLine(
   pendingArraySecretValue: boolean;
   inArrayBlockComment: boolean;
   secretContinuation: SecretContinuationIndent | null;
+  unclosedQuote: '"' | "'" | null;
 } {
   // Redact arbitrary scheme://userinfo@host URIs (with or without `:password`, including
   // commas and all RFC 3986 sub-delims) BEFORE scrubSecretsAndPii so user-only credentials
@@ -1765,6 +1882,7 @@ function scrubDiagnosticLine(
   const fieldRedacted = redactLineSecretFields(text);
   text = fieldRedacted.text;
   const secretContinuation = fieldRedacted.secretContinuation;
+  const unclosedQuote = fieldRedacted.unclosedQuote;
 
   // Mask known workspace literal secrets BEFORE pattern/entropy/path scrubbing so low-entropy
   // unlabeled values (including ones containing emails/IPs/path fragments) are masked intact.
@@ -1812,7 +1930,7 @@ function scrubDiagnosticLine(
     return `${prefix}[REDACTED:SECRET]`;
   });
 
-  return { text, pendingArraySecretValue, inArrayBlockComment, secretContinuation };
+  return { text, pendingArraySecretValue, inArrayBlockComment, secretContinuation, unclosedQuote };
 }
 
 function boundRedactedLine(line: string, maxLineChars: number): string {
@@ -1863,6 +1981,7 @@ export class TunnelDiagnosticLog {
     let pendingLine = "";
     let streamSuppressed = false;
     let inPrivateKeyBlock = false;
+    let pendingUnclosedQuote: '"' | "'" | null = null;
     let pendingSecretContinuation: SecretContinuationIndent | null = null;
     let pendingArraySecretValue = false;
     let inArrayBlockComment = false;
@@ -1871,6 +1990,7 @@ export class TunnelDiagnosticLog {
       pendingLine = "";
       streamSuppressed = true;
       inPrivateKeyBlock = false;
+      pendingUnclosedQuote = null;
       pendingSecretContinuation = null;
       pendingArraySecretValue = false;
       inArrayBlockComment = false;
@@ -1883,8 +2003,9 @@ export class TunnelDiagnosticLog {
       const lineIndent = isBlank ? 0 : measureLeadingIndent(cleanLine);
 
       // Track pendingSecretContinuation independently of PEM mode: it stays active across
-      // more-indented lines, blank lines, and nested indented PEM blocks, ending when a
-      // non-blank line dedents back to or below the sensitive field's indentation.
+      // more-indented lines, blank lines, equal-indent YAML sequences (when allowed), and
+      // nested indented PEM blocks, ending when a non-blank line dedents back to or below
+      // the sensitive field's indentation.
       if (
         pendingSecretContinuation !== null &&
         !isBlank &&
@@ -1901,8 +2022,80 @@ export class TunnelDiagnosticLog {
             .replace(PEM_SINGLE_LINE_RE, "[REDACTED:PRIVATE_KEY]");
           if (!PEM_BEGIN_RE.test(afterEnd)) {
             inPrivateKeyBlock = false;
+            if (pendingUnclosedQuote !== null) {
+              const quoteScan = scanUnclosedQuoteContinuation(afterEnd, pendingUnclosedQuote);
+              if (quoteScan.closed) {
+                pendingUnclosedQuote = null;
+              }
+            }
           }
         }
+        return;
+      }
+
+      if (pendingUnclosedQuote !== null) {
+        pendingArraySecretValue = false;
+        inArrayBlockComment = false;
+        if (isBlank) {
+          return;
+        }
+        if (PEM_BEGIN_RE.test(cleanLine)) {
+          const afterSingleLineScrub = cleanLine.replace(
+            PEM_SINGLE_LINE_RE,
+            "[REDACTED:PRIVATE_KEY]",
+          );
+          const remainingBegin = PEM_BEGIN_RE.exec(afterSingleLineScrub);
+          if (remainingBegin) {
+            const beforeBegin = afterSingleLineScrub.slice(0, remainingBegin.index);
+            if (scanUnclosedQuoteContinuation(beforeBegin, pendingUnclosedQuote).closed) {
+              pendingUnclosedQuote = null;
+            }
+            inPrivateKeyBlock = true;
+            this.appendRedactedLine("[REDACTED:PRIVATE_KEY]");
+            return;
+          }
+        }
+        const quoteScan = scanUnclosedQuoteContinuation(cleanLine, pendingUnclosedQuote);
+        if (!quoteScan.closed) {
+          this.appendRedactedLine("[REDACTED:SECRET]");
+          return;
+        }
+        pendingUnclosedQuote = null;
+        const afterQuote = cleanLine.slice(quoteScan.end);
+        const siblingMatch = /^([ \t]*[,;])([ \t]*["']?[A-Za-z0-9_.-]+["']?[ \t]*[:=].*)$/.exec(
+          afterQuote,
+        );
+        if (siblingMatch) {
+          const scrubbedSibling = scrubDiagnosticLine(
+            siblingMatch[2]!,
+            this.workspaceRoot,
+            this.literalSecretMasker,
+          );
+          if (scrubbedSibling.unclosedQuote !== null) {
+            pendingUnclosedQuote = scrubbedSibling.unclosedQuote;
+          } else if (scrubbedSibling.secretContinuation !== null) {
+            pendingSecretContinuation = scrubbedSibling.secretContinuation;
+          }
+          if (scrubbedSibling.pendingArraySecretValue) {
+            pendingArraySecretValue = true;
+            inArrayBlockComment = scrubbedSibling.inArrayBlockComment;
+          }
+          this.appendRedactedLine(
+            `[REDACTED:SECRET]${siblingMatch[1]!}${scrubbedSibling.text.trimEnd()}`,
+          );
+          return;
+        }
+        if (afterQuote.trim().length > 0 && !/^[ \t]*[,}\];]*[ \t]*$/.test(afterQuote)) {
+          const scrubbedTail = scrubDiagnosticLine(
+            afterQuote,
+            this.workspaceRoot,
+            this.literalSecretMasker,
+          );
+          if (scrubbedTail.unclosedQuote !== null) {
+            pendingUnclosedQuote = scrubbedTail.unclosedQuote;
+          }
+        }
+        this.appendRedactedLine("[REDACTED:SECRET]");
         return;
       }
 
@@ -1921,9 +2114,13 @@ export class TunnelDiagnosticLog {
             this.appendRedactedLine("[REDACTED:PRIVATE_KEY]");
           } else {
             const beforeBegin = afterSingleLineScrub.slice(0, remainingBegin.index);
-            const scrubbedPrefix = beforeBegin
-              ? scrubDiagnosticLine(beforeBegin, this.workspaceRoot, this.literalSecretMasker).text
-              : "";
+            const scrubbedPrefixResult = beforeBegin
+              ? scrubDiagnosticLine(beforeBegin, this.workspaceRoot, this.literalSecretMasker)
+              : null;
+            if (scrubbedPrefixResult?.unclosedQuote) {
+              pendingUnclosedQuote = scrubbedPrefixResult.unclosedQuote;
+            }
+            const scrubbedPrefix = scrubbedPrefixResult ? scrubbedPrefixResult.text : "";
             this.appendRedactedLine(`${scrubbedPrefix}[REDACTED:PRIVATE_KEY]`);
           }
           return;
@@ -1964,7 +2161,9 @@ export class TunnelDiagnosticLog {
         this.workspaceRoot,
         this.literalSecretMasker,
       );
-      if (scrubbedResult.secretContinuation !== null) {
+      if (scrubbedResult.unclosedQuote !== null) {
+        pendingUnclosedQuote = scrubbedResult.unclosedQuote;
+      } else if (scrubbedResult.secretContinuation !== null) {
         pendingSecretContinuation = scrubbedResult.secretContinuation;
       } else if (
         TRAILING_SECRET_KEY_RE.test(workingLine) ||

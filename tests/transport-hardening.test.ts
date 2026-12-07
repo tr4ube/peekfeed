@@ -14886,3 +14886,318 @@ describe("Astra PR #26 fifth re-review regression tests (workspace PATH exclusio
     },
   );
 });
+
+describe("Astra PR #26 sixth re-review regression tests (multiline quoted env values & equal-indent YAML sequences)", () => {
+  test("Finding 1: TunnelDiagnosticLog and CommandTunnelAdapter mask multiline double-quoted and single-quoted env values across chunks while keeping subsequent diagnostics visible", async () => {
+    // 1. Exact reproduction: two-line double-quoted PASSWORD assignment.
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog
+      .createStreamCollector()
+      .push('PASSWORD="dummyLineOne\ndummyLineTwo"\nstatus: visible_after_exact_dq\n');
+    const exactFormatted = exactLog.format();
+    expect(exactFormatted).not.toContain("dummyLineOne");
+    expect(exactFormatted).not.toContain("dummyLineTwo");
+    expect(exactFormatted).toContain("PASSWORD=[REDACTED:SECRET]");
+    expect(exactFormatted).toContain("status: visible_after_exact_dq");
+
+    // 2. Comprehensive double-quoted and single-quoted multiline env/prefixed cases.
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 12000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+    collector.push(
+      [
+        // Double-quoted multiline with blank line inside quotes
+        'API_TOKEN="dqFirstSecret',
+        "",
+        "dqMiddleSecret",
+        'dqFinalSecret"',
+        "service_host: visible-after-dq.example.test",
+        // Double-quoted multiline with escaped quotes and escaped backslash before closing quote
+        'SECRET_KEY="escOpenSecret',
+        'still \\"escapedInnerSecret\\" hidden',
+        'endsWithBackslashSecret \\\\"',
+        "mode: visible-after-esc-dq",
+        // Opening quote alone on line 1
+        'PASSPHRASE="',
+        "onlyOnLineTwoSecret",
+        '"',
+        "region: visible-after-open-only",
+        // Prefixed export and bracketed multiline double-quoted assignments
+        'export PASSWORD="exportFirstSecret',
+        'exportSecondSecret"',
+        "[INFO] ready_after_export",
+        '[ERROR] API_KEY="prefixedFirstSecret',
+        'prefixedSecondSecret"',
+        "[INFO] ready_after_prefix",
+        // Multiline PEM inside double quotes
+        'PRIVATE_KEY="-----BEGIN PRIVATE KEY-----',
+        "syntheticQuotedPemBodyLine",
+        '-----END PRIVATE KEY-----"',
+        "check: visible-after-quoted-pem",
+        // Single-quoted multiline assignment
+        "PASSWORD='sqFirstSecret",
+        "sqSecondSecret'",
+        "status: visible-after-sq",
+        // Single-quoted multiline containing double quotes, YAML '' and POSIX '\''
+        "AUTH_TOKEN='sqEmbedFirst",
+        'contains "doubleQuotedSecret" inside',
+        "it''s yamlDoubledSecret",
+        "it'\\''s posixEscapedSecret",
+        "sqEmbedLast'",
+        "node: visible-after-sq-complex",
+        // Single-line POSIX single-quoted value ending with literal backslash MUST close on line 1
+        "TOKEN='trailingBackslashLiteral\\'",
+        "visible_after_trail_bs: keep_visible",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    const forbidden = [
+      "dqFirstSecret",
+      "dqMiddleSecret",
+      "dqFinalSecret",
+      "escOpenSecret",
+      "escapedInnerSecret",
+      "endsWithBackslashSecret",
+      "onlyOnLineTwoSecret",
+      "exportFirstSecret",
+      "exportSecondSecret",
+      "prefixedFirstSecret",
+      "prefixedSecondSecret",
+      "syntheticQuotedPemBodyLine",
+      "sqFirstSecret",
+      "sqSecondSecret",
+      "sqEmbedFirst",
+      "doubleQuotedSecret",
+      "yamlDoubledSecret",
+      "posixEscapedSecret",
+      "sqEmbedLast",
+      "trailingBackslashLiteral",
+    ];
+    for (const leaked of forbidden) {
+      expect(formatted).not.toContain(leaked);
+    }
+
+    expect(formatted).toContain("API_TOKEN=[REDACTED:SECRET]");
+    expect(formatted).toContain("service_host: visible-after-dq.example.test");
+    expect(formatted).toContain("mode: visible-after-esc-dq");
+    expect(formatted).toContain("region: visible-after-open-only");
+    expect(formatted).toContain("export PASSWORD=[REDACTED:SECRET]");
+    expect(formatted).toContain("[INFO] ready_after_export");
+    expect(formatted).toContain("[ERROR] API_KEY=[REDACTED:SECRET]");
+    expect(formatted).toContain("[INFO] ready_after_prefix");
+    expect(formatted).toContain("check: visible-after-quoted-pem");
+    expect(formatted).toContain("status: visible-after-sq");
+    expect(formatted).toContain("node: visible-after-sq-complex");
+    expect(formatted).toContain("TOKEN='[REDACTED:SECRET]'");
+    expect(formatted).toContain("visible_after_trail_bs: keep_visible");
+
+    // 3. Stream chunks split mid-value across push() calls (both double-quoted and single-quoted).
+    const chunkedLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    const chunked = chunkedLog.createStreamCollector();
+    chunked.push('PASS');
+    chunked.push('WORD="chunkDqPart');
+    chunked.push('One\nchunkDq');
+    // Mid-value before closing quote and newline: nothing from line 2 should be visible yet.
+    expect(chunkedLog.format()).not.toContain("chunkDq");
+    expect(chunkedLog.format()).toContain("PASSWORD=[REDACTED:SECRET]");
+    chunked.push('PartTwo"\nordinary_after_chunk_dq: ok\n');
+    chunked.push("CLIENT_SECRET='chunkSq");
+    chunked.push("One\nchunkSqTwo");
+    expect(chunkedLog.format()).not.toContain("chunkSq");
+    chunked.push("'\nordinary_after_chunk_sq: ok\n");
+
+    const chunkedFormatted = chunkedLog.format();
+    for (const leaked of ["chunkDqPartOne", "chunkDqPartTwo", "chunkSqOne", "chunkSqTwo"]) {
+      expect(chunkedFormatted).not.toContain(leaked);
+    }
+    expect(chunkedFormatted).toContain("ordinary_after_chunk_dq: ok");
+    expect(chunkedFormatted).toContain("ordinary_after_chunk_sq: ok");
+
+    // 4. End-to-end CommandTunnelAdapter startup error with chunk-split multiline quoted env values.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write('PASSWORD="cmdEnvLineOne\ncmdEnv');
+          fake.stderr.write('LineTwo"\n');
+          fake.stderr.write("API_SECRET='cmdSqLineOne\ncmdSq");
+          fake.stderr.write("LineTwo'\n");
+          fake.stderr.write("diagnostic_reason: visible_after_multiline_env\n");
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let caught: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "stream-multiline-env-e2e" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    for (const leaked of [
+      "cmdEnvLineOne",
+      "cmdEnvLineTwo",
+      "cmdSqLineOne",
+      "cmdSqLineTwo",
+    ]) {
+      expect(msg).not.toContain(leaked);
+    }
+    expect(msg).toContain("PASSWORD=[REDACTED:SECRET]");
+    expect(msg).toContain("API_SECRET=[REDACTED:SECRET]");
+    expect(msg).toContain("diagnostic_reason: visible_after_multiline_env");
+  });
+
+  test("Finding 2: TunnelDiagnosticLog and CommandTunnelAdapter mask equal-indent YAML sequences under sensitive mapping keys while preserving sibling fields and indented sequences", async () => {
+    // 1. Exact reproduction: top-level credentials: with equal-indent sequence entries + sibling.
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog
+      .createStreamCollector()
+      .push("credentials:\n- secretOneVal\n- secretTwoVal\nsibling: visible_after_eq_seq\n");
+    const exactFormatted = exactLog.format();
+    expect(exactFormatted).not.toContain("secretOneVal");
+    expect(exactFormatted).not.toContain("secretTwoVal");
+    expect(exactFormatted).toContain("credentials:");
+    expect(exactFormatted).toContain("sibling: visible_after_eq_seq");
+
+    // 2. Comprehensive equal-indent, nested object/multiline, indented, and parent-sequence cases.
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 12000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+    collector.push(
+      [
+        // Equal-indent sequence at indent 0 with scalars, blank line, nested object, bare dash, and block scalar
+        "credentials: # synthetic credential entries",
+        "- topScalarCredOne",
+        "",
+        "- user: svcAccountHidden",
+        "  value: nestedObjectSecretOne",
+        "  nested:",
+        "    leaf: deepLeafSecretTwo",
+        "-",
+        "  bareDashMultilineSecret",
+        "- |",
+        "  seqBlockSecretLineOne",
+        "  seqBlockSecretLineTwo",
+        "sibling: visible-after-top-eq-seq",
+        // Consecutive plural sensitive mapping keys (tokens:, secrets:) with equal-indent sequences
+        "tokens:",
+        "- tokSeqAlpha",
+        "- tokSeqBeta",
+        "secrets:",
+        "- secSeqGamma",
+        "- secSeqDelta",
+        "host: visible-after-tokens-and-secrets",
+        // Indented mapping key with equal-indent sequence followed by same-indent sibling
+        "auth:",
+        "  credentials:",
+        "  - nestedEqCredOne",
+        "  - key: nestedEqObjKey",
+        "    val: nestedEqObjVal",
+        "  region: visible-auth-sibling",
+        // Normal indented YAML sequence (indent > N) still works identically
+        "api_keys:",
+        "  - indentedKeyOne",
+        "  - indentedKeyTwo",
+        "status: visible-after-indented-seq",
+        // Sensitive mapping key inside a parent YAML sequence item:
+        // masks equal-indent entries at keyIndent, preserves sibling key at keyIndent AND parent seq item at itemIndent
+        "accounts:",
+        "  - credentials:",
+        "    - acctCredOne",
+        "    - name: acctNested",
+        "      val: acctCredTwo",
+        "    service_host: visible-acct-key-sibling",
+        "  - label: visible-next-acct-item",
+        // Non-first sensitive key inside a parent YAML sequence item followed directly by next parent item
+        "profiles:",
+        "  - name: visible-profile-one",
+        "    tokens:",
+        "    - profileTokOne",
+        "    - profileTokTwo",
+        "  - name: visible-profile-two",
+        // YAML document separator `---` after an equal-indent sequence ends continuation
+        "passwords:",
+        "- docOnePassSecret",
+        "---",
+        "next_doc_service: visible-after-doc-sep",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    const forbidden = [
+      "topScalarCredOne",
+      "svcAccountHidden",
+      "nestedObjectSecretOne",
+      "deepLeafSecretTwo",
+      "bareDashMultilineSecret",
+      "seqBlockSecretLineOne",
+      "seqBlockSecretLineTwo",
+      "tokSeqAlpha",
+      "tokSeqBeta",
+      "secSeqGamma",
+      "secSeqDelta",
+      "nestedEqCredOne",
+      "nestedEqObjKey",
+      "nestedEqObjVal",
+      "indentedKeyOne",
+      "indentedKeyTwo",
+      "acctCredOne",
+      "acctNested",
+      "acctCredTwo",
+      "profileTokOne",
+      "profileTokTwo",
+      "docOnePassSecret",
+    ];
+    for (const leaked of forbidden) {
+      expect(formatted).not.toContain(leaked);
+    }
+
+    expect(formatted).toContain("sibling: visible-after-top-eq-seq");
+    expect(formatted).toContain("host: visible-after-tokens-and-secrets");
+    expect(formatted).toContain("  region: visible-auth-sibling");
+    expect(formatted).toContain("status: visible-after-indented-seq");
+    expect(formatted).toContain("    service_host: visible-acct-key-sibling");
+    expect(formatted).toContain("  - label: visible-next-acct-item");
+    expect(formatted).toContain("  - name: visible-profile-one");
+    expect(formatted).toContain("  - name: visible-profile-two");
+    expect(formatted).toContain("next_doc_service: visible-after-doc-sep");
+
+    // 3. End-to-end CommandTunnelAdapter startup error with equal-indent YAML sequence.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write("credentials:\n");
+          fake.stderr.write("- cmdYamlSecretAlpha\n");
+          fake.stderr.write("- user: cmdYamlObjHidden\n");
+          fake.stderr.write("  value: cmdYamlSecretBeta\n");
+          fake.stderr.write("sibling: visible_yaml_eq_seq_e2e\n");
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let caught: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "stream-yaml-eq-seq-e2e" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    for (const leaked of ["cmdYamlSecretAlpha", "cmdYamlObjHidden", "cmdYamlSecretBeta"]) {
+      expect(msg).not.toContain(leaked);
+    }
+    expect(msg).toContain("credentials:");
+    expect(msg).toContain("sibling: visible_yaml_eq_seq_e2e");
+  });
+});
