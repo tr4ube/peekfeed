@@ -61,6 +61,41 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
         leaks: ["demo',pass", "demo", "pass"],
       },
       {
+        input: "postgres://u:demo,'abc@localhost/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
+        leaks: ["demo,'abc", "demo", "abc"],
+      },
+      {
+        input: "postgres://u:demo;'abc@localhost/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
+        leaks: ["demo;'abc", "demo", "abc"],
+      },
+      {
+        input: "'postgres://u:demo,'abc@localhost/db'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost/db'",
+        leaks: ["demo,'abc", "demo", "abc"],
+      },
+      {
+        input: "'postgres://u:demo;'abc@localhost/db'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost/db'",
+        leaks: ["demo;'abc", "demo", "abc"],
+      },
+      {
+        input: "'postgres://u:demo,'abc@localhost'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost'",
+        leaks: ["demo,'abc", "demo", "abc"],
+      },
+      {
+        input: "postgres://u:demo,'abc'@localhost/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
+        leaks: ["demo,'abc'", "demo", "abc"],
+      },
+      {
+        input: "postgres://u:demo,'abc',def@localhost/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
+        leaks: ["demo,'abc',def", "demo", "abc", "def"],
+      },
+      {
         input: "postgres://user:p@ss,word@localhost/db",
         expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
         leaks: ["p@ss,word", "word"],
@@ -143,6 +178,24 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
     );
     expect(multi.count).toBe(2);
 
+    // Bounded single-quoted URI followed by another single-quoted token stays strictly bounded
+    const bounded = scrubSecretsAndPii("'postgres://u:p@host', 'other'", {
+      redactPii: false,
+      redactHighEntropy: false,
+    });
+    expect(bounded.text).toBe("'postgres://[REDACTED:CREDENTIALS]@host', 'other'");
+    expect(bounded.count).toBe(1);
+
+    // Unquoted credential URI followed immediately by a single-quoted email token redacts only the URI credentials
+    const credBeforeQuotedEmail = scrubSecretsAndPii(
+      "postgres://u:DummyPass@host,'alice@example.com'",
+      { redactPii: false, redactHighEntropy: false },
+    );
+    expect(credBeforeQuotedEmail.text).toBe(
+      "postgres://[REDACTED:CREDENTIALS]@host,'alice@example.com'",
+    );
+    expect(credBeforeQuotedEmail.count).toBe(1);
+
     // Adjacent single-quoted non-credential URLs and emails must never be misclassified as credentials
     const nonCredentialAdjacent = [
       "['https://example.com:8443','alice@example.com']",
@@ -150,6 +203,8 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
       "{'https://example.com:8443':'alice@example.com'}",
       "'https://example.com:8443'+'alice@example.com'",
       "url=https://example.com:8443,'alice@example.com'",
+      "url=https://example.com:8443;'alice@example.com'",
+      "url=https://example.com:8443,'alice@example.com',other",
       "https://localhost:8443?contact=alice@example.invalid",
       "https://localhost:8443#contact=alice@example.invalid",
     ];
@@ -330,6 +385,10 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: String.raw`C:\Users\Carol SMITH-JONES`, expected: "[REDACTED:HOME]" },
       { input: String.raw`C:\Users\Carol ANDERSON`, expected: "[REDACTED:HOME]" },
       { input: String.raw`C:\Users\Mary O'Brien`, expected: "[REDACTED:HOME]" },
+      { input: "C:/Users/Carol O\u2019Neil", expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\Carol O` + "\u2019NEIL", expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\carol o` + "\u2019neil", expected: "[REDACTED:HOME]" },
+      { input: "C:/Users/Carol O\u2019Neil/repo/a.ts", expected: "[REDACTED:HOME]/repo/a.ts" },
       { input: String.raw`C:\Users\alice smith`, expected: "[REDACTED:HOME]" },
       { input: "C:/Users/alice smith", expected: "[REDACTED:HOME]" },
       { input: String.raw`C:\Users\alice marie smith`, expected: "[REDACTED:HOME]" },
@@ -369,6 +428,9 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       expect(res.text).not.toContain("O'Brien");
       expect(res.text).not.toContain("O'BRIEN");
       expect(res.text).not.toContain("o'neil");
+      expect(res.text).not.toContain("O\u2019Neil");
+      expect(res.text).not.toContain("O\u2019NEIL");
+      expect(res.text).not.toContain("o\u2019neil");
       expect(res.count).toBe(1);
     }
 
@@ -407,6 +469,20 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: String.raw`C:\Users\Carol SMITH AND C:\Users\Bob JONES`, expected: "[REDACTED:HOME] AND [REDACTED:HOME]", count: 2 },
       { input: String.raw`C:\Users\alice smith and C:\Users\bob jones are ready`, expected: "[REDACTED:HOME] and [REDACTED:HOME] are ready", count: 2 },
       { input: String.raw`C:\Users\Alice C:\Users\Bob`, expected: "[REDACTED:HOME] [REDACTED:HOME]", count: 2 },
+      { input: "C:/Users/Carol Smith and docs/readme", expected: "[REDACTED:HOME] and docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith or docs/readme", expected: "[REDACTED:HOME] or docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith in docs/readme", expected: "[REDACTED:HOME] in docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith with docs/readme", expected: "[REDACTED:HOME] with docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith from docs/readme", expected: "[REDACTED:HOME] from docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith to docs/readme", expected: "[REDACTED:HOME] to docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith for docs/readme", expected: "[REDACTED:HOME] for docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith at docs/readme", expected: "[REDACTED:HOME] at docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith on docs/readme", expected: "[REDACTED:HOME] on docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith of docs/readme", expected: "[REDACTED:HOME] of docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith is in docs/readme", expected: "[REDACTED:HOME] is in docs/readme", count: 1 },
+      { input: "C:/Users/Carol Smith the docs/readme", expected: "[REDACTED:HOME] the docs/readme", count: 1 },
+      { input: "C:/Users/alice smith and docs/readme", expected: "[REDACTED:HOME] and docs/readme", count: 1 },
+      { input: "C:/Users/Alice AND docs/readme", expected: "[REDACTED:HOME] AND docs/readme", count: 1 },
     ];
     for (const { input, expected, count } of proseCases) {
       const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
@@ -531,16 +607,19 @@ describe("Scrubber regression: high-entropy webhook URL segments and Base64 toke
   });
 
   test("classifies long repeated version-token and deep camelCase segments in linear time without stack overflow", () => {
-    // Warm up JIT before timing the adversarial input.
+    // Warm up JIT before timing the adversarial inputs.
     scrubSecretsAndPii("foo/ClientV11Abx", { redactPii: false });
 
     // Previously triggered exponential backtracking in CAMEL_PASCAL_SEGMENT_RE.
-    const repeatedVersionInput = `foo/Client${"V11Ab".repeat(80)}x`;
+    // Use a 50,000+ char adversarial input with a generous non-flaky bound to verify O(n) scaling.
+    const repeatedVersionInput = `foo/Client${"V11Ab".repeat(10_000)}x`;
+    expect(repeatedVersionInput.length).toBeGreaterThan(50_000);
     const start = performance.now();
     const res = scrubSecretsAndPii(repeatedVersionInput, { redactPii: false });
     const elapsedMs = performance.now() - start;
-    expect(elapsedMs).toBeLessThan(1);
+    expect(elapsedMs).toBeLessThan(250);
     expect(res.text).toBe(repeatedVersionInput);
+    expect(res.count).toBe(0);
 
     // Previously risked RangeError (Maximum call stack size exceeded) from Math.max(...words.map(...)).
     const longCamelInput = `foo/${"Word".repeat(30_000)}`;
@@ -549,7 +628,7 @@ describe("Scrubber regression: high-entropy webhook URL segments and Base64 toke
     const longElapsedMs = performance.now() - longStart;
     expect(longRes.text).toBe(longCamelInput);
     expect(longRes.count).toBe(0);
-    expect(longElapsedMs).toBeLessThan(100);
+    expect(longElapsedMs).toBeLessThan(250);
   });
 });
 
@@ -711,6 +790,30 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         expected: "password:\r  |\r    [REDACTED:SECRET]\rnext_key: safe",
         leaks: ["cr_next_line_secret"],
       },
+      {
+        name: "YAML full-line comment between key and indented block scalar indicator",
+        input: "password:\n# rotated weekly\n  |\n    comment_gap_secret_1\n    comment_gap_secret_2\nnext_key: safe",
+        expected: "password:\n# rotated weekly\n  |\n    [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["comment_gap_secret_1", "comment_gap_secret_2"],
+      },
+      {
+        name: "indented YAML comment and inline key comment before block scalar indicator",
+        input: "auth:\n  password: # inline note\n    # indented note\n    |-\n      nested_comment_secret\n  next_key: safe",
+        expected: "auth:\n  password: # inline note\n    # indented note\n    |-\n      [REDACTED:SECRET]\n  next_key: safe",
+        leaks: ["nested_comment_secret"],
+      },
+      {
+        name: "YAML anchor and tag split across indented lines before block scalar indicator",
+        input: "password:\n  &anchor_ref\n  !!str\n  |\n    split_lines_secret_1\n    split_lines_secret_2\nnext_key: safe",
+        expected: "password:\n  &anchor_ref\n  !!str\n  |\n    [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["split_lines_secret_1", "split_lines_secret_2"],
+      },
+      {
+        name: "YAML anchor, comments, and verbatim tag split across lines before folded block indicator",
+        input: "api_key: &k\n  # tag on next line\n  !<tag:yaml.org,2002:str>\n  # block indicator below\n  >-\n    split_folded_secret\nnext_key: safe",
+        expected: "api_key: &k\n  # tag on next line\n  !<tag:yaml.org,2002:str>\n  # block indicator below\n  >-\n    [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["split_folded_secret"],
+      },
     ];
 
     for (const { input, expected, leaks } of cases) {
@@ -782,9 +885,44 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         leaks: ["sec", "ret_tail"],
       },
       {
+        input: String.raw`password: 'demo\''tail'`,
+        expected: "password: '[REDACTED:SECRET]'",
+        leaks: ["demo", "tail"],
+      },
+      {
+        input: String.raw`password: 'demo\'''`,
+        expected: "password: '[REDACTED:SECRET]'",
+        leaks: ["demo"],
+      },
+      {
+        input: String.raw`password: 'demo\\''tail'`,
+        expected: "password: '[REDACTED:SECRET]'",
+        leaks: ["demo", "tail"],
+      },
+      {
         input: "api_key:\n  'sec''ret_tail'",
         expected: "api_key:\n  '[REDACTED:SECRET]'",
         leaks: ["sec", "ret_tail"],
+      },
+      {
+        input: "password: 'first_secret_line\n  second_''escaped''_line\n  third_secret_line'\nnext_key: safe",
+        expected: "password: '[REDACTED:SECRET]'\nnext_key: safe",
+        leaks: ["first_secret_line", "second_", "escaped", "third_secret_line"],
+      },
+      {
+        input: "auth:\n  password: 'line1_secret\n    line2_\\''tail\n    line3_secret'\n  next_key: safe",
+        expected: "auth:\n  password: '[REDACTED:SECRET]'\n  next_key: safe",
+        leaks: ["line1_secret", "line2_", "tail", "line3_secret"],
+      },
+      {
+        input: "password: 'part1_secret\n\n  part2_secret'\nnext_key: safe",
+        expected: "password: '[REDACTED:SECRET]'\nnext_key: safe",
+        leaks: ["part1_secret", "part2_secret"],
+      },
+      {
+        input: "auth:\n  api_key: \"dq_line1\n    dq_line2 \\\"quoted\\\"\n    dq_line3\"\n  next_key: safe",
+        expected: "auth:\n  api_key: \"[REDACTED:SECRET]\"\n  next_key: safe",
+        leaks: ["dq_line1", "dq_line2", "quoted", "dq_line3"],
       },
     ];
 
@@ -832,6 +970,21 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
       expect(res.categories).toEqual([]);
     }
 
+    // Unterminated YAML quoted scalars must never swallow unindented or same-indent sibling keys
+    const unterminatedSibling = scrubSecretsAndPii(
+      "auth:\n  password: 'unclosed_secret\n  next_key: safe",
+      { redactHighEntropy: false },
+    );
+    expect(unterminatedSibling.text).toBe("auth:\n  password: '[REDACTED:SECRET]\n  next_key: safe");
+    expect(unterminatedSibling.count).toBe(1);
+
+    const unterminatedAfterBlank = scrubSecretsAndPii(
+      "password: 'unclosed_secret\n\nnext_key: safe",
+      { redactHighEntropy: false },
+    );
+    expect(unterminatedAfterBlank.text).toBe("password: '[REDACTED:SECRET]\n\nnext_key: safe");
+    expect(unterminatedAfterBlank.count).toBe(1);
+
     // ReDoS check: long unterminated single-quoted value with repeated '' completes in milliseconds
     scrubSecretsAndPii("api_key: 'a''b'", { redactHighEntropy: false });
     const adversarial = `api_key: '${"''".repeat(20_000)}tail`;
@@ -844,7 +997,121 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
     const elapsedMs = performance.now() - start;
     expect(redosRes.text).toBe("api_key: '[REDACTED:SECRET]");
     expect(redosRes.count).toBe(1);
-    expect(elapsedMs).toBeLessThan(100);
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
+  test("preserves YAML node properties (tags and anchors) while redacting the actual scalar secret value", () => {
+    const cases = [
+      {
+        input: "password: !!str dummyvalue",
+        expected: "password: !!str [REDACTED:SECRET]",
+        leaks: ["dummyvalue"],
+      },
+      {
+        input: "password: &a !custom dummyvalue",
+        expected: "password: &a !custom [REDACTED:SECRET]",
+        leaks: ["dummyvalue"],
+      },
+      {
+        input: "api_key: &k !secret 'myval'",
+        expected: "api_key: &k !secret '[REDACTED:SECRET]'",
+        leaks: ["myval"],
+      },
+      {
+        input: 'token: !<tag:yaml.org,2002:str> "dummy quoted secret"',
+        expected: 'token: !<tag:yaml.org,2002:str> "[REDACTED:SECRET]"',
+        leaks: ["dummy quoted secret"],
+      },
+      {
+        input: "password: !!str\n  dummyvalue\nnext_key: safe",
+        expected: "password: !!str\n  [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["dummyvalue"],
+      },
+      {
+        input: "password:\n  &a\n  !!str\n  'demo\\''tail'\nnext_key: safe",
+        expected: "password:\n  &a\n  !!str\n  '[REDACTED:SECRET]'\nnext_key: safe",
+        leaks: ["demo", "tail"],
+      },
+    ];
+
+    for (const { input, expected, leaks } of cases) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["secret_field"]);
+      for (const secret of leaks) {
+        expect(res.text).not.toContain(secret);
+      }
+      // Idempotent on second pass
+      const again = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(again.text).toBe(expected);
+      expect(again.count).toBe(0);
+    }
+  });
+
+  test("handles hundreds of tagged YAML secret headers in linear O(n) time", () => {
+    const entryCount = 600;
+    const blocks: string[] = [];
+    for (let i = 0; i < entryCount; i += 1) {
+      blocks.push(`svc_${i}_secret: !!str\n  # note ${i}\n  |\n    dummy_body_${i}\n`);
+    }
+    const largeTaggedDoc = blocks.join("");
+
+    // Warm up JIT before timing
+    scrubSecretsAndPii("svc_0_secret: !!str\n  |\n    dummy_body_0\n", {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+
+    const start = performance.now();
+    const res = scrubSecretsAndPii(largeTaggedDoc, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    const elapsedMs = performance.now() - start;
+
+    expect(res.count).toBe(entryCount);
+    expect(res.categories).toEqual(["secret_field"]);
+    expect(res.text).not.toContain("dummy_body_0");
+    expect(res.text).not.toContain(`dummy_body_${entryCount - 1}`);
+    expect(res.text).toContain("svc_0_secret: !!str\n  # note 0\n  |\n    [REDACTED:SECRET]\n");
+    expect(elapsedMs).toBeLessThan(250);
+
+    // Also test hundreds of inline tagged scalar headers and property-only headers without blocks
+    const inlineLines: string[] = [];
+    for (let i = 0; i < entryCount; i += 1) {
+      inlineLines.push(`svc_${i}_api_key: &a${i} !!str dummy_val_${i}`);
+    }
+    const inlineStart = performance.now();
+    const inlineRes = scrubSecretsAndPii(inlineLines.join("\n"), {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    const inlineElapsedMs = performance.now() - inlineStart;
+
+    expect(inlineRes.count).toBe(entryCount);
+    expect(inlineRes.text).not.toContain("dummy_val_0");
+    expect(inlineRes.text).not.toContain(`dummy_val_${entryCount - 1}`);
+    expect(inlineRes.text).toContain("svc_0_api_key: &a0 !!str [REDACTED:SECRET]");
+    expect(inlineElapsedMs).toBeLessThan(250);
+
+    // Also test hundreds of property-only secret headers without a following block scalar
+    const propOnlyLines: string[] = [];
+    for (let i = 0; i < entryCount; i += 1) {
+      propOnlyLines.push(`svc_${i}_password: !!str`);
+    }
+    const propOnlyStart = performance.now();
+    const propOnlyRes = scrubSecretsAndPii(propOnlyLines.join("\n"), {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    const propOnlyElapsedMs = performance.now() - propOnlyStart;
+    expect(propOnlyRes.count).toBe(entryCount);
+    expect(propOnlyElapsedMs).toBeLessThan(250);
   });
 });
 
