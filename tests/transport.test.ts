@@ -3088,4 +3088,150 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
     expect(redacted).toContain('curl "--user=[REDACTED:CREDENTIALS]" https://example.test/l');
     expect(redacted).toContain("curl '--user=[REDACTED:CREDENTIALS]' https://example.test/m");
   });
+
+  test("redactTunnelDiagnosticOutput scrubs bracketed URL queries/paths while preserving outer brackets", () => {
+    const bracketedUrlInput = [
+      "GET https://[::1]/?item[]=dummycode#dummyfrag HTTP/1.1",
+      "plain https://example.test/?item[]=dummycode2#dummyfrag2",
+      "filter https://example.test/api?filters[token]=dummycode3#dummyfrag3",
+      "wrapped [https://[::1]/?item[]=dummycode4#dummyfrag4]",
+      "nested [url=https://build:dummy-pass@[::1]:8443/items[0]?filters[token]=dummycode5#frag[1]]: timeout",
+      "paren (https://example.test/wiki/Foo_(bar)?item[]=dummycode6#dummyfrag6): ok",
+      "relative GET /api?item[]=dummycode7#dummyfrag7 HTTP/1.1",
+      "relwrap [/api?filters[token]=dummycode8]",
+      "midbracket https://example.test/?pass=abc]defdummy#fragdummy",
+    ].join("\n");
+
+    const redacted = redactTunnelDiagnosticOutput(bracketedUrlInput);
+    for (const secret of [
+      "dummycode",
+      "dummyfrag",
+      "dummycode2",
+      "dummyfrag2",
+      "dummycode3",
+      "dummyfrag3",
+      "dummycode4",
+      "dummyfrag4",
+      "dummy-pass",
+      "dummycode5",
+      "frag[1]",
+      "dummycode6",
+      "dummyfrag6",
+      "dummycode7",
+      "dummyfrag7",
+      "dummycode8",
+      "defdummy",
+      "fragdummy",
+    ]) {
+      expect(redacted).not.toContain(secret);
+    }
+
+    expect(redacted).toContain("GET https://[::1]/?[REDACTED:QUERY]#[REDACTED:FRAGMENT] HTTP/1.1");
+    expect(redacted).toContain("plain https://example.test/?[REDACTED:QUERY]#[REDACTED:FRAGMENT]");
+    expect(redacted).toContain(
+      "filter https://example.test/api?[REDACTED:QUERY]#[REDACTED:FRAGMENT]",
+    );
+    expect(redacted).toContain("wrapped [https://[::1]/?[REDACTED:QUERY]#[REDACTED:FRAGMENT]]");
+    expect(redacted).toContain(
+      "nested [url=https://[REDACTED:CREDENTIALS]@[::1]:8443/items[0]?[REDACTED:QUERY]#[REDACTED:FRAGMENT]]: timeout",
+    );
+    expect(redacted).toContain(
+      "paren (https://example.test/wiki/Foo_(bar)?[REDACTED:QUERY]#[REDACTED:FRAGMENT]): ok",
+    );
+    expect(redacted).toContain(
+      "relative GET /api?[REDACTED:QUERY]#[REDACTED:FRAGMENT] HTTP/1.1",
+    );
+    expect(redacted).toContain("relwrap [/api?[REDACTED:QUERY]]");
+    expect(redacted).toContain(
+      "midbracket https://example.test/?[REDACTED:QUERY]#[REDACTED:FRAGMENT]",
+    );
+
+    // Idempotent on second pass
+    expect(redactTunnelDiagnosticOutput(redacted)).toBe(redacted);
+  });
+
+  test("redactTunnelDiagnosticOutput scrubs mixed-quoted and unterminated -u/--user shell arguments in linear time", () => {
+    const mixedInput = [
+      'curl --user build:"dummy phrase one" https://example.test/a',
+      "curl -u build:'dummy phrase two' https://example.test/b",
+      'curl --user=build:"dummy phrase three" https://example.test/c',
+      'curl --user "build":"dummy phrase four" https://example.test/d',
+      'curl --user \'user\':"dummy phrase five" https://example.test/e',
+      'curl --user build:"a \\"nested\\" secret" https://example.test/f',
+      "curl --user build:$'ansi \\'quoted\\' secret' https://example.test/g",
+      "curl -u=build:'eq single phrase' https://example.test/h",
+      'curl -u"build":"attached mixed phrase" https://example.test/i',
+      'curl "--user=build:"\'outer concat phrase\' https://example.test/j',
+      '{"cmd":"curl --user build:\\"json escaped phrase\\" https://example.test/k"}',
+      "curl --user build:`backtick secret phrase` https://example.test/m",
+      "curl --user build:escaped\\ space\\ secret https://example.test/n",
+      "curl --user build:'posix '\\''inner'\\'' secret' https://example.test/o",
+      'curl --user "build:trailing\\\\" https://example.test/p',
+      'curl --user-agent "KeepAgent/1.0" https://example.test/q',
+      'curl --user build:"unterminated mixed secret tail https://example.test/l',
+      "curl -u 'user':\"unterminated second secret tail",
+    ].join("\n");
+
+    const redacted = redactTunnelDiagnosticOutput(mixedInput);
+    for (const secret of [
+      "dummy phrase one",
+      "dummy phrase two",
+      "dummy phrase three",
+      "dummy phrase four",
+      "dummy phrase five",
+      "nested",
+      "ansi",
+      "quoted",
+      "eq single phrase",
+      "attached mixed phrase",
+      "outer concat phrase",
+      "json escaped phrase",
+      "backtick secret phrase",
+      "escaped\\ space\\ secret",
+      "posix",
+      "inner",
+      "trailing",
+      "unterminated mixed secret tail",
+      "unterminated second secret tail",
+    ]) {
+      expect(redacted).not.toContain(secret);
+    }
+
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/a");
+    expect(redacted).toContain("curl -u [REDACTED:CREDENTIALS] https://example.test/b");
+    expect(redacted).toContain("curl --user=[REDACTED:CREDENTIALS] https://example.test/c");
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/d");
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/e");
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/f");
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/g");
+    expect(redacted).toContain("curl -u=[REDACTED:CREDENTIALS] https://example.test/h");
+    expect(redacted).toContain("curl -u[REDACTED:CREDENTIALS] https://example.test/i");
+    expect(redacted).toContain('curl "--user=[REDACTED:CREDENTIALS]" https://example.test/j');
+    expect(redacted).toContain(
+      '{"cmd":"curl --user [REDACTED:CREDENTIALS] https://example.test/k"}',
+    );
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/m");
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/n");
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/o");
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS] https://example.test/p");
+    expect(redacted).toContain('curl --user-agent "KeepAgent/1.0" https://example.test/q');
+    expect(redacted).toContain("curl --user [REDACTED:CREDENTIALS]\ncurl -u [REDACTED:CREDENTIALS]");
+
+    // Idempotent on second pass
+    expect(redactTunnelDiagnosticOutput(redacted)).toBe(redacted);
+
+    // Linear-time smoke check on adversarial long unterminated quotes & bracketed URLs (no ReDoS)
+    const start = Date.now();
+    const adversarial = [
+      `curl --user build:"${'\\"'.repeat(10_000)}unterminated_secret_end`,
+      `curl --user ${"a".repeat(5_000)}:'${"x".repeat(5_000)}unterminated_sq_end`,
+      `https://[::1]/?${"item[]=".repeat(5_000)}secret_end`,
+    ].join("\n");
+    const advRedacted = redactTunnelDiagnosticOutput(adversarial);
+    const elapsedMs = Date.now() - start;
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(advRedacted).not.toContain("unterminated_secret_end");
+    expect(advRedacted).not.toContain("unterminated_sq_end");
+    expect(advRedacted).not.toContain("secret_end");
+  });
 });
