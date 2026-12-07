@@ -2,11 +2,15 @@ import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
+  hasWin32TrailingDotOrSpace,
   isValidWin32CanonicalSegment,
   isWin32LocalDrivePath,
   isWin32UncOrDevicePath,
+  isWin32VerbatimPath,
   normalizePathForMatch,
+  normalizeWin32LookupSegment,
   resolvePathForMatch,
+  stripWin32TrailingDotsAndSpaces,
   type Win32HandleStepResult,
   type Win32HandleTraversalOps,
   type Win32RootOpenResult,
@@ -195,6 +199,49 @@ function normalizeTrimmedTildeCandidate(
     normalized = `home/${normalized.slice(2)}`;
   }
   return collapseSingleDotSegments(normalized);
+}
+
+function shouldApplyWin32TrailingNormalization(
+  rawPath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (platform === "win32") {
+    return true;
+  }
+  const trimmed = trimAsciiShellWhitespace(rawPath, platform);
+  return /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\");
+}
+
+function normalizeWin32TrailingDotsAndSpaces(normalizedPath: string): string {
+  const leadingSlash = normalizedPath.startsWith("/");
+  const body = leadingSlash ? normalizedPath.slice(1) : normalizedPath;
+  const parts = body.split("/");
+  let changed = false;
+  const normalizedParts: string[] = [];
+  for (const part of parts) {
+    if (part === "" || part === "." || part === "..") {
+      if (part !== "") {
+        normalizedParts.push(part);
+      }
+      continue;
+    }
+    if (hasWin32TrailingDotOrSpace(part)) {
+      changed = true;
+      const stripped = stripWin32TrailingDotsAndSpaces(part);
+      if (stripped.length > 0) {
+        normalizedParts.push(stripped);
+      }
+    } else {
+      normalizedParts.push(part);
+    }
+  }
+  if (!changed) {
+    return normalizedPath;
+  }
+  if (normalizedParts.length === 0) {
+    return leadingSlash ? "/" : ".";
+  }
+  return leadingSlash ? `/${normalizedParts.join("/")}` : normalizedParts.join("/");
 }
 
 function getBasename(normalizedPath: string): string {
@@ -390,11 +437,13 @@ function walkWin32PathForBlocklist(
     let stack: Win32HandleFrame[] = [{ handle: rootRes.handle, canonical: rootRes.canonicalPath }];
     let current = rootRes.canonicalPath;
     let currentIsFile = false;
-    let queue: Array<{ seg: string; fromSymlink: boolean }> = parsedRoot.segments
+    const rootIsVerbatim = isWin32VerbatimPath(fsPath);
+    let queue: Array<{ seg: string; fromSymlink: boolean; isVerbatim: boolean }> = parsedRoot.segments
       .filter((seg) => seg !== "" && seg !== ".")
       .map((seg) => ({
         seg,
         fromSymlink: false,
+        isVerbatim: rootIsVerbatim,
       }));
     let queueIdx = 0;
     const traversed: TraversedCandidate[] = [];
@@ -408,7 +457,7 @@ function walkWin32PathForBlocklist(
     };
     const joinRemaining = (
       base: string,
-      items: ReadonlyArray<{ seg: string; fromSymlink: boolean }>,
+      items: ReadonlyArray<{ seg: string; fromSymlink: boolean; isVerbatim: boolean }>,
       startIdx: number,
     ): string => {
       if (startIdx >= items.length) {
@@ -419,6 +468,21 @@ function walkWin32PathForBlocklist(
         parts.push(items[i]!.seg);
       }
       return joinPreservingSegmentsForPlatform(base, parts.join(win32.sep), "win32");
+    };
+    const hasUnsafeRemainingWin32Segment = (
+      items: ReadonlyArray<{ seg: string; fromSymlink: boolean; isVerbatim: boolean }>,
+      startIdx: number,
+    ): boolean => {
+      for (let i = startIdx; i < items.length; i += 1) {
+        const rem = items[i]!;
+        if (rem.seg === "" || rem.seg === "." || rem.seg === "..") {
+          continue;
+        }
+        if (normalizeWin32LookupSegment(rem.seg, rem.isVerbatim) === null) {
+          return true;
+        }
+      }
+      return false;
     };
 
     let currentFullPath = joinRemaining(current, queue, queueIdx);
@@ -468,12 +532,20 @@ function walkWin32PathForBlocklist(
         continue;
       }
 
-      const next = win32.join(current, seg);
+      const lookupSeg = normalizeWin32LookupSegment(seg, item.isVerbatim);
+      if (lookupSeg === null) {
+        return { traversed: [], blockedByError: true };
+      }
+
+      const next = win32.join(current, lookupSeg);
       if (next.length > MAX_WALK_PATH_LENGTH) {
         return { traversed: [], blockedByError: true };
       }
       const fullNext = currentFullPath;
       if (currentIsFile || stack.length === 0) {
+        if (hasUnsafeRemainingWin32Segment(queue, queueIdx)) {
+          return { traversed: [], blockedByError: true };
+        }
         record(current, current);
         record(fullNext, fullNext);
         break;
@@ -481,22 +553,41 @@ function walkWin32PathForBlocklist(
 
       let step: Win32HandleStepResult;
       try {
-        step = handleOps.stepComponent(stack[stack.length - 1]!.handle, seg);
+        step = handleOps.stepComponent(stack[stack.length - 1]!.handle, lookupSeg);
       } catch {
         return { traversed: [], blockedByError: true };
       }
 
       if (step.kind === "missing") {
+        if (hasUnsafeRemainingWin32Segment(queue, queueIdx)) {
+          return { traversed: [], blockedByError: true };
+        }
         record(fullNext, fullNext);
+        if (lookupSeg !== seg) {
+          const normalizedFull = joinRemaining(next, queue, queueIdx);
+          if (normalizedFull.length > MAX_WALK_PATH_LENGTH) {
+            return { traversed: [], blockedByError: true };
+          }
+          record(next, normalizedFull);
+          if (normalizedFull !== next) {
+            record(normalizedFull, normalizedFull);
+          }
+        }
         break;
       }
       if (step.kind === "not_dir") {
+        if (hasUnsafeRemainingWin32Segment(queue, queueIdx)) {
+          return { traversed: [], blockedByError: true };
+        }
         record(current, current);
         record(fullNext, fullNext);
         break;
       }
       if (step.kind === "error") {
         if (step.code === "ENAMETOOLONG" && ignoreNameTooLong && !item.fromSymlink) {
+          if (hasUnsafeRemainingWin32Segment(queue, queueIdx)) {
+            return { traversed: [], blockedByError: true };
+          }
           record(fullNext, fullNext);
           break;
         }
@@ -561,9 +652,14 @@ function walkWin32PathForBlocklist(
           stack = [{ handle: targetRootRes.handle, canonical: targetRootRes.canonicalPath }];
           current = targetRootRes.canonicalPath;
           currentIsFile = false;
+          const targetIsVerbatim = isWin32VerbatimPath(linkTarget);
           const filteredTargetSegments = targetParts.segments.filter((s) => s !== "" && s !== ".");
           queue = [
-            ...filteredTargetSegments.map((targetSeg) => ({ seg: targetSeg, fromSymlink: true })),
+            ...filteredTargetSegments.map((targetSeg) => ({
+              seg: targetSeg,
+              fromSymlink: true,
+              isVerbatim: targetIsVerbatim,
+            })),
             ...queue.slice(queueIdx),
           ];
           queueIdx = 0;
@@ -590,6 +686,7 @@ function walkWin32PathForBlocklist(
             ...filteredRelSegments.map((targetSeg) => ({
               seg: targetSeg,
               fromSymlink: true,
+              isVerbatim: false,
             })),
             ...queue.slice(queueIdx),
           ];
@@ -896,6 +993,7 @@ function walkWin32BlocklistCanonicalHandle(
   initialCanonical: string,
   initialIsFile: boolean,
   segments: readonly string[],
+  isVerbatim: boolean,
   handleOps: Win32HandleTraversalOps,
   trackHandle: (handle: unknown) => unknown,
   hops: { count: number },
@@ -945,11 +1043,16 @@ function walkWin32BlocklistCanonicalHandle(
       continue;
     }
 
+    const lookupSeg = normalizeWin32LookupSegment(seg, isVerbatim);
+    if (lookupSeg === null) {
+      return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+    }
+
     if (missingParts.length > 0) {
       if (!allowMissing) {
         return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
       }
-      missingParts.push(seg);
+      missingParts.push(lookupSeg);
       continue;
     }
 
@@ -958,7 +1061,7 @@ function walkWin32BlocklistCanonicalHandle(
         return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
       }
       sawNotDir = true;
-      missingParts.push(seg);
+      missingParts.push(lookupSeg);
       continue;
     }
 
@@ -966,13 +1069,13 @@ function walkWin32BlocklistCanonicalHandle(
       return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
     }
 
-    const next = win32.join(current, seg);
+    const next = win32.join(current, lookupSeg);
     if (next.length > MAX_WALK_PATH_LENGTH) {
       return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
     }
     let step: Win32HandleStepResult;
     try {
-      step = handleOps.stepComponent(stack[stack.length - 1]!.handle, seg);
+      step = handleOps.stepComponent(stack[stack.length - 1]!.handle, lookupSeg);
     } catch {
       return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
     }
@@ -981,7 +1084,7 @@ function walkWin32BlocklistCanonicalHandle(
       if (!allowMissing) {
         return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
       }
-      missingParts.push(seg);
+      missingParts.push(lookupSeg);
       continue;
     }
 
@@ -990,13 +1093,13 @@ function walkWin32BlocklistCanonicalHandle(
         return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
       }
       sawNotDir = true;
-      missingParts.push(seg);
+      missingParts.push(lookupSeg);
       continue;
     }
 
     if (step.kind === "error") {
       if (step.code === "ENAMETOOLONG" && ignoreNameTooLong && allowMissing) {
-        missingParts.push(seg);
+        missingParts.push(lookupSeg);
         continue;
       }
       return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
@@ -1045,6 +1148,7 @@ function walkWin32BlocklistCanonicalHandle(
           targetRootRes.canonicalPath,
           false,
           targetParts.segments,
+          isWin32VerbatimPath(linkTarget),
           handleOps,
           trackHandle,
           hops,
@@ -1068,6 +1172,7 @@ function walkWin32BlocklistCanonicalHandle(
           current,
           false,
           relSegments,
+          false,
           handleOps,
           trackHandle,
           hops,
@@ -1170,6 +1275,7 @@ function tryCanonicalizeForBlocklist(
         rootRes.canonicalPath,
         false,
         parsedRoot.segments,
+        isWin32VerbatimPath(fsPath),
         handleOps,
         trackHandle,
         { count: 0 },
@@ -1797,6 +1903,22 @@ export class PathSourceBlocklist {
     if (trimmedTilde !== null && trimmedTilde !== literal && this.isBlockedNormalizedCandidate(trimmedTilde)) {
       return true;
     }
+    if (shouldApplyWin32TrailingNormalization(filePath, this.platform)) {
+      const win32Literal = normalizeWin32TrailingDotsAndSpaces(literal);
+      if (win32Literal !== literal && this.isBlockedNormalizedCandidate(win32Literal)) {
+        return true;
+      }
+      if (trimmedTilde !== null) {
+        const win32Trimmed = normalizeWin32TrailingDotsAndSpaces(trimmedTilde);
+        if (
+          win32Trimmed !== trimmedTilde &&
+          win32Trimmed !== win32Literal &&
+          this.isBlockedNormalizedCandidate(win32Trimmed)
+        ) {
+          return true;
+        }
+      }
+    }
     return false;
   }
 
@@ -1817,6 +1939,27 @@ export class PathSourceBlocklist {
       const rel = getPathApi(this.platform).relative(anchor, candidatePath);
       if (rel.length > 0 && this.isBlockedRawPath(rel)) {
         return true;
+      }
+    }
+    if (this.platform === "win32") {
+      const win32Candidate = normalizeWin32TrailingDotsAndSpaces(normCandidate);
+      const win32Anchor = normalizeWin32TrailingDotsAndSpaces(normAnchor);
+      if (win32Candidate !== normCandidate || win32Anchor !== normAnchor) {
+        const win32AnchorPrefix = win32Anchor === "/" ? "/" : `${win32Anchor}/`;
+        if (win32Candidate.startsWith(win32AnchorPrefix)) {
+          const rawRel = win32Candidate.slice(win32AnchorPrefix.length);
+          if (rawRel.length > 0 && this.isBlockedRawPath(rawRel)) {
+            return true;
+          }
+        }
+        const win32CandidateFs = win32Candidate.replaceAll("/", "\\");
+        const win32AnchorFs = win32Anchor.replaceAll("/", "\\");
+        if (isWithinForPlatform(win32AnchorFs, win32CandidateFs, "win32")) {
+          const rel = win32.relative(win32AnchorFs, win32CandidateFs);
+          if (rel.length > 0 && this.isBlockedRawPath(rel)) {
+            return true;
+          }
+        }
       }
     }
     return false;

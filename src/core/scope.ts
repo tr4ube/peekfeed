@@ -110,10 +110,72 @@ export function isValidWin32CanonicalSegment(name: string): boolean {
   );
 }
 
-function parseWin32LocalDrivePath(rawPath: string): { root: string; segments: string[] } | null {
+export function isWin32VerbatimPath(rawPath: string): boolean {
+  return rawPath.startsWith("\\\\?\\");
+}
+
+/**
+ * Returns true when a Win32 path segment (other than `.` or `..`) ends with an ASCII period (`.`)
+ * or space (` `), which ordinary Win32 APIs (non-`\\?\`) strip before opening the entry in the
+ * NT kernel.
+ */
+export function hasWin32TrailingDotOrSpace(segment: string): boolean {
+  if (segment.length === 0 || segment === "." || segment === "..") {
+    return false;
+  }
+  const last = segment.charCodeAt(segment.length - 1);
+  return last === 0x2e || last === 0x20;
+}
+
+/**
+ * Strips trailing ASCII periods (`.`) and spaces (` `) from a single Win32 path segment
+ * (preserving `.` and `..` verbatim), matching ordinary Win32 path normalization.
+ */
+export function stripWin32TrailingDotsAndSpaces(segment: string): string {
+  if (segment === "." || segment === "..") {
+    return segment;
+  }
+  let end = segment.length;
+  while (end > 0) {
+    const code = segment.charCodeAt(end - 1);
+    if (code === 0x2e || code === 0x20) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return segment.slice(0, end);
+}
+
+/**
+ * Normalizes a Win32 path segment before handle-relative `NtOpenFile` lookup:
+ * - Segments without trailing `.` / ` ` are returned unchanged.
+ * - Verbatim `\\?\` paths with trailing `.` / ` ` fail closed (`null`) because canonicalization
+ *   strips `\\?\` and ordinary Win32 opens the stripped spelling, making them ambiguous.
+ * - Ordinary Win32 paths strip trailing `.` and ` `; if stripping yields `""`, `"."`, or `".."`
+ *   (e.g. `"..."`, `"   "`, `". "`, `".. "`), fails closed (`null`).
+ */
+export function normalizeWin32LookupSegment(segment: string, isVerbatim: boolean): string | null {
+  if (!hasWin32TrailingDotOrSpace(segment)) {
+    return segment;
+  }
+  if (isVerbatim) {
+    return null;
+  }
+  const stripped = stripWin32TrailingDotsAndSpaces(segment);
+  if (stripped.length === 0 || stripped === "." || stripped === "..") {
+    return null;
+  }
+  return stripped;
+}
+
+function parseWin32LocalDrivePath(
+  rawPath: string,
+): { root: string; segments: string[]; isVerbatim: boolean } | null {
   if (!rawPath || rawPath.includes("\0") || !isWin32LocalDrivePath(rawPath)) {
     return null;
   }
+  const isVerbatim = isWin32VerbatimPath(rawPath);
   let winPath = rawPath.replaceAll("/", "\\");
   const device = /^\\\\[?.]\\(.*)$/s.exec(winPath);
   if (device) {
@@ -126,6 +188,7 @@ function parseWin32LocalDrivePath(rawPath: string): { root: string; segments: st
   return {
     root: `${drive[1]!.toUpperCase()}\\`,
     segments: drive[2]!.split("\\"),
+    isVerbatim,
   };
 }
 
@@ -180,6 +243,7 @@ interface Win32WalkState {
 function walkWin32CanonicalHandle(
   initial: Win32WalkState,
   segments: readonly string[],
+  isVerbatim: boolean,
   handleOps: Win32HandleTraversalOps,
   trackHandle: (handle: unknown) => unknown,
   bounds: { hops: number; steps: number },
@@ -226,11 +290,16 @@ function walkWin32CanonicalHandle(
       continue;
     }
 
+    const lookupSegment = normalizeWin32LookupSegment(segment, isVerbatim);
+    if (lookupSegment === null) {
+      return null;
+    }
+
     if (!rootExists || missingParts.length > 0) {
       if (!allowMissing) {
         return null;
       }
-      missingParts.push(segment);
+      missingParts.push(lookupSegment);
       continue;
     }
 
@@ -241,7 +310,7 @@ function walkWin32CanonicalHandle(
     const parentHandle = stack[stack.length - 1]!.handle;
     let step: Win32HandleStepResult;
     try {
-      step = handleOps.stepComponent(parentHandle, segment);
+      step = handleOps.stepComponent(parentHandle, lookupSegment);
     } catch {
       return null;
     }
@@ -250,7 +319,7 @@ function walkWin32CanonicalHandle(
       if (!allowMissing) {
         return null;
       }
-      missingParts.push(segment);
+      missingParts.push(lookupSegment);
       continue;
     }
 
@@ -326,6 +395,7 @@ function walkWin32CanonicalHandle(
             missingParts: [],
           },
           parsedTarget.segments,
+          parsedTarget.isVerbatim,
           handleOps,
           trackHandle,
           bounds,
@@ -349,6 +419,7 @@ function walkWin32CanonicalHandle(
             missingParts: [],
           },
           relSegments,
+          false,
           handleOps,
           trackHandle,
           bounds,
@@ -378,7 +449,7 @@ function walkWin32CanonicalHandle(
 }
 
 function runWin32CanonicalWalk(
-  parsed: { root: string; segments: string[] },
+  parsed: { root: string; segments: string[]; isVerbatim: boolean },
   handleOps: Win32HandleTraversalOps | undefined,
   allowMissingRoot: boolean,
   allowMissing: boolean,
@@ -429,6 +500,7 @@ function runWin32CanonicalWalk(
     const walked = walkWin32CanonicalHandle(
       initialState,
       parsed.segments,
+      parsed.isVerbatim,
       handleOps,
       trackHandle,
       { hops: 0, steps: 0 },
@@ -642,6 +714,13 @@ function parseAndResolvePath(input: unknown, relativeFlavor: PathFlavor = "win32
       segments.pop();
       continue;
     }
+    if (
+      flavor === "win32" &&
+      hasWin32TrailingDotOrSpace(segment) &&
+      normalizeWin32LookupSegment(segment, false) === null
+    ) {
+      return null;
+    }
     segments.push(segment);
   }
 
@@ -740,6 +819,13 @@ function resolveRelativeAgainstAnchor(
       }
       segments.pop();
       continue;
+    }
+    if (
+      flavor === "win32" &&
+      hasWin32TrailingDotOrSpace(segment) &&
+      normalizeWin32LookupSegment(segment, false) === null
+    ) {
+      return null;
     }
     segments.push(segment);
   }

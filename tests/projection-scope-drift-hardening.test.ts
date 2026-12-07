@@ -9918,11 +9918,13 @@ describe("Astra security & correctness regression hardening", () => {
     expect(openHandles.size).toBe(0);
   });
 
-  test("61. PowerShell bridge configures BOM-less UTF-8 for input and output before handshake and preserves non-ASCII Unicode paths (café)", () => {
-    // Part A: Static verification of WIN32_POWERSHELL_BRIDGE_SCRIPT UTF-8 setup before handshake.
+  test("61. PowerShell bridge uses console-independent BOM-less UTF-8 streams before handshake and preserves non-ASCII Unicode paths (café)", () => {
+    // Part A: Static verification of WIN32_POWERSHELL_BRIDGE_SCRIPT UTF-8 setup before handshake
+    // without touching Win32 Console encoding setters (which throw when spawned hidden without a console).
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("[Console]::InputEncoding");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("[Console]::OutputEncoding");
+
     const utf8NewIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("[System.Text.UTF8Encoding]::new($false)");
-    const inputEncIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("[Console]::InputEncoding = $utf8NoBom");
-    const outputEncIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("[Console]::OutputEncoding = $utf8NoBom");
     const psOutEncIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("$OutputEncoding = $utf8NoBom");
     const streamReaderIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf(
       "[System.IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8NoBom, $false)",
@@ -9930,18 +9932,24 @@ describe("Astra security & correctness regression hardening", () => {
     const streamWriterIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf(
       "[System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8NoBom)",
     );
+    const autoFlushIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("$bridgeOut.AutoFlush = $true");
     const readyIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf('{"ready":true}');
     const readLineIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("$bridgeIn.ReadLine()");
 
     expect(utf8NewIdx).toBeGreaterThan(-1);
-    expect(inputEncIdx).toBeGreaterThan(utf8NewIdx);
-    expect(outputEncIdx).toBeGreaterThan(utf8NewIdx);
     expect(psOutEncIdx).toBeGreaterThan(utf8NewIdx);
-    expect(streamReaderIdx).toBeGreaterThan(outputEncIdx);
-    expect(streamWriterIdx).toBeGreaterThan(outputEncIdx);
+    expect(streamReaderIdx).toBeGreaterThan(utf8NewIdx);
+    expect(streamWriterIdx).toBeGreaterThan(utf8NewIdx);
+    expect(autoFlushIdx).toBeGreaterThan(streamWriterIdx);
     expect(readyIdx).toBeGreaterThan(streamReaderIdx);
-    expect(readyIdx).toBeGreaterThan(streamWriterIdx);
+    expect(readyIdx).toBeGreaterThan(autoFlushIdx);
     expect(readLineIdx).toBeGreaterThan(readyIdx);
+
+    // Verify production worker spawns hidden child with redirected stdio pipes and shell: false.
+    const bridgeSource = readFileSync(join(import.meta.dir, "..", "src", "core", "win32-handle-ops.ts"), "utf8");
+    expect(bridgeSource).toContain('stdio: ["pipe", "pipe", "ignore"]');
+    expect(bridgeSource).toContain("windowsHide: true");
+    expect(bridgeSource).toContain("shell: false");
 
     // Part B: End-to-end UTF-8 non-ASCII round-trip (`café` / `résumé.txt`) through the worker bridge.
     const dir = createFixtureDir();
@@ -10005,8 +10013,34 @@ describe("Astra security & correctness regression hardening", () => {
       const fileRes = unicodeOps!.stepComponent(cafeRes.handle, "résumé.txt");
       expect(fileRes).toEqual({ kind: "file", canonicalName: "résumé.txt" });
 
+      // Missing non-ASCII sibling still reports missing cleanly.
+      expect(unicodeOps!.stepComponent(cafeRes.handle, "missing-résumé.txt")).toEqual({
+        kind: "missing",
+      });
+
       unicodeOps!.closeHandle(cafeRes.handle);
       unicodeOps!.closeHandle(rootRes.handle);
+
+      // Verify canonicalizePath also resolves via real dir/file steps (never vacuous missing).
+      const recordedSteps: Array<{ segment: string; kind: Win32HandleStepResult["kind"] }> = [];
+      const spiedOps: Win32HandleTraversalOps = {
+        openRootDir: (root) => unicodeOps!.openRootDir(root),
+        stepComponent: (handle, segment) => {
+          const step = unicodeOps!.stepComponent(handle, segment);
+          recordedSteps.push({ segment, kind: step.kind });
+          return step;
+        },
+        closeHandle: (handle) => unicodeOps!.closeHandle(handle),
+      };
+      const canon = canonicalizePath("C:\\café\\résumé.txt", {
+        platform: "win32",
+        fsOps: { win32HandleOps: spiedOps },
+      });
+      expect(canon).toBe("C:\\café\\résumé.txt");
+      expect(recordedSteps).toEqual([
+        { segment: "café", kind: "dir" },
+        { segment: "résumé.txt", kind: "file" },
+      ]);
     } finally {
       unicodeOps!.shutdown();
     }
@@ -10019,11 +10053,16 @@ describe("Astra security & correctness regression hardening", () => {
     expect(seenRows).toEqual([
       { segment: "café", hex: Buffer.from("café", "utf8").toString("hex") },
       { segment: "résumé.txt", hex: Buffer.from("résumé.txt", "utf8").toString("hex") },
+      { segment: "missing-résumé.txt", hex: Buffer.from("missing-résumé.txt", "utf8").toString("hex") },
+      { segment: "café", hex: Buffer.from("café", "utf8").toString("hex") },
+      { segment: "résumé.txt", hex: Buffer.from("résumé.txt", "utf8").toString("hex") },
     ]);
 
-    // Part C: On real Windows hosts, verify non-ASCII `café` traversal through the real PowerShell bridge.
+    // Part C: On real Windows hosts, verify hidden-child PowerShell bridge startup and real
+    // `dir`/`file` stepComponent handles for non-ASCII `café` / `résumé.txt` (never vacuous missing).
     if (process.platform === "win32") {
       const launch = resolveTrustedWindowsPowerShellLaunch(process.env, existsSyncSafe);
+      expect(launch).not.toBeNull();
       if (launch) {
         const ws = mkdtempSync(join(realpathSync(tmpdir()), "pf-win32-utf8-"));
         tempDirs.push(ws);
@@ -10042,15 +10081,61 @@ describe("Astra security & correctness regression hardening", () => {
           retireOnTimeout: true,
         });
         expect(livePsOps).toBeDefined();
+        const openedHandles: unknown[] = [];
         try {
+          const driveMatch = /^([A-Za-z]:\\)(.*)$/.exec(ws);
+          expect(driveMatch).not.toBeNull();
+          const driveRoot = driveMatch![1]!;
+          const wsSegments = driveMatch![2]!.split(/[\\/]+/).filter(Boolean);
+
+          const rootStep = livePsOps!.openRootDir(driveRoot);
+          expect(rootStep.kind).toBe("dir");
+          if (rootStep.kind !== "dir") throw new Error("expected real Windows root dir handle");
+          openedHandles.push(rootStep.handle);
+
+          let currentHandle = rootStep.handle;
+          for (const seg of wsSegments) {
+            const segStep = livePsOps!.stepComponent(currentHandle, seg);
+            expect(segStep.kind).toBe("dir");
+            if (segStep.kind !== "dir") throw new Error(`expected dir handle for ${seg}`);
+            openedHandles.push(segStep.handle);
+            currentHandle = segStep.handle;
+          }
+
+          // Directly assert `stepComponent` returns real `dir` and `file` entries (NOT `missing`).
+          const cafeStep = livePsOps!.stepComponent(currentHandle, "café");
+          expect(cafeStep.kind).toBe("dir");
+          if (cafeStep.kind !== "dir") throw new Error("expected real dir handle for café");
+          openedHandles.push(cafeStep.handle);
+          expect(cafeStep.canonicalName).toBe("café");
+
+          const resumeStep = livePsOps!.stepComponent(cafeStep.handle, "résumé.txt");
+          expect(resumeStep).toEqual({ kind: "file", canonicalName: "résumé.txt" });
+
+          const missingStep = livePsOps!.stepComponent(cafeStep.handle, "nonexistent-résumé.txt");
+          expect(missingStep).toEqual({ kind: "missing" });
+
+          const liveRecordedSteps: Array<{ segment: string; kind: Win32HandleStepResult["kind"] }> = [];
+          const spiedLiveOps: Win32HandleTraversalOps = {
+            openRootDir: (root) => livePsOps!.openRootDir(root),
+            stepComponent: (handle, segment) => {
+              const step = livePsOps!.stepComponent(handle, segment);
+              liveRecordedSteps.push({ segment, kind: step.kind });
+              return step;
+            },
+            closeHandle: (handle) => livePsOps!.closeHandle(handle),
+          };
           const liveCanon = canonicalizePath(resumeFile, {
             platform: "win32",
-            fsOps: { win32HandleOps: livePsOps! },
+            fsOps: { win32HandleOps: spiedLiveOps },
           });
           expect(liveCanon.toLowerCase()).toBe(resumeFile.toLowerCase());
-          expect(liveCanon).toContain("café");
-          expect(liveCanon).toContain("résumé.txt");
+          expect(liveRecordedSteps).toContainEqual({ segment: "café", kind: "dir" });
+          expect(liveRecordedSteps).toContainEqual({ segment: "résumé.txt", kind: "file" });
         } finally {
+          for (let i = openedHandles.length - 1; i >= 0; i -= 1) {
+            livePsOps!.closeHandle(openedHandles[i]);
+          }
           livePsOps!.shutdown();
         }
       }
@@ -10173,6 +10258,204 @@ describe("Astra security & correctness regression hardening", () => {
     }
 
     expect(await waitForPidExit(gen2Pid, 2_000)).toBe(true);
+  });
+
+  test("63. Win32 trailing-dot and trailing-space component aliases cannot bypass blocklist, attachment filtering, scope containment, or drift-guard", () => {
+    const winFs = createSyntheticWin32HandleFs({
+      existingDirs: [
+        "C:\\",
+        "C:\\ws",
+        "C:\\ws\\.ssh",
+        "C:\\ws\\private",
+        "C:\\ws\\src",
+        "C:\\outside",
+      ],
+      existingFiles: [
+        "C:\\ws\\credentials.json",
+        "C:\\ws\\.env",
+        "C:\\ws\\.ssh\\id_rsa",
+        "C:\\ws\\.ssh\\config",
+        "C:\\ws\\id_rsa",
+        "C:\\ws\\private\\secret.txt",
+        "C:\\ws\\src\\app.ts",
+        "C:\\ws\\notes.txt",
+        "C:\\outside\\secret.txt",
+      ],
+      reparsePoints: new Map([
+        ["C:\\ws\\priv-alias", "C:\\ws\\private"],
+        ["C:\\ws\\cred-link", "C:\\ws\\credentials.json"],
+        ["C:\\ws\\outside-alias", "C:\\outside"],
+      ]),
+    });
+
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      extraDenyPatterns: ["private/**"],
+      platform: "win32",
+      fsOps: winFs.fsOps,
+    });
+
+    // Denied filenames/directories with Win32 trailing dots and trailing spaces MUST be blocked.
+    const blockedCases = [
+      "C:\\ws\\credentials.json",
+      "C:\\ws\\credentials.json.",
+      "C:\\ws\\credentials.json..",
+      "C:\\ws\\credentials.json...",
+      "C:\\ws\\credentials.json ",
+      "C:\\ws\\credentials.json . . ",
+      "C:\\ws\\.env.",
+      "C:\\ws\\.env ",
+      "C:\\ws\\id_rsa ",
+      "C:\\ws\\id_rsa.",
+      "C:\\ws\\.ssh.\\id_rsa",
+      "C:\\ws\\.ssh./config",
+      "C:\\ws\\.ssh \\config",
+      "C:\\ws\\private.\\secret.txt",
+      "C:\\ws.\\private\\secret.txt",
+      "C:\\ws\\priv-alias.\\note.txt",
+      "C:\\ws\\priv-alias \\note.txt",
+      "C:\\ws\\cred-link.",
+      "C:\\ws\\cred-link ",
+      "\\\\?\\C:\\ws\\credentials.json.",
+      "\\\\?\\C:\\ws\\priv-alias.\\note.txt",
+      "C:\\ws\\.. \\outside.txt",
+      "C:\\ws\\...\\note.txt",
+      "credentials.json.",
+      ".ssh.\\config",
+    ];
+    for (const candidate of blockedCases) {
+      expect(blocklist.isBlockedPath(candidate, "C:\\ws"), `expected blocked: ${candidate}`).toBe(true);
+    }
+
+    // Normal non-blocked paths remain allowed.
+    expect(blocklist.isBlockedPath("C:\\ws\\src\\app.ts", "C:\\ws")).toBe(false);
+    expect(blocklist.isBlockedPath("C:\\ws\\notes.txt", "C:\\ws")).toBe(false);
+    expect(blocklist.isBlockedPath("C:\\ws\\notes.txt.", "C:\\ws")).toBe(false);
+
+    // Command scanner blocks trailing-dot/space secret/junction references without false positives on prose periods.
+    expect(blocklist.containsBlockedPathReference("type C:\\ws\\credentials.json.", "C:\\ws")).toBe(true);
+    expect(blocklist.containsBlockedPathReference('type "C:\\ws\\credentials.json "', "C:\\ws")).toBe(true);
+    expect(blocklist.containsBlockedPathReference("type C:\\ws\\priv-alias.\\note.txt", "C:\\ws")).toBe(true);
+    expect(blocklist.containsBlockedPathReference('echo "All tests passed."', "C:\\ws")).toBe(false);
+
+    // Attachment projection blocks trailing-dot sourcePath spellings so denied bytes cannot be attached.
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: "C:\\ws",
+      blocklist: {
+        workspaceRoot: "C:\\ws",
+        extraDenyPatterns: ["private/**"],
+        platform: "win32",
+        fsOps: winFs.fsOps,
+      },
+    });
+    const storedAttachments: ProjectedAttachment[] = [];
+    const projResult = pipeline.project(
+      {
+        id: "msg-win32-dot-att",
+        ts: 1_700_000_000_000,
+        kind: "message",
+        role: "assistant",
+        text: "Sending files",
+        context: { repoPath: "C:\\ws" },
+        attachments: [
+          {
+            name: "copy.json",
+            sourcePath: "C:\\ws\\credentials.json.",
+            mimeType: "application/json",
+            kind: "file",
+            dataBase64: Buffer.from('{"dummy":"blocked"}').toString("base64"),
+          },
+          {
+            name: "alias-note.txt",
+            sourcePath: "C:\\ws\\priv-alias.\\note.txt",
+            mimeType: "text/plain",
+            kind: "file",
+            dataBase64: Buffer.from("blocked via junction").toString("base64"),
+          },
+          {
+            name: "app.ts",
+            sourcePath: "C:\\ws\\src\\app.ts",
+            mimeType: "text/plain",
+            kind: "file",
+            dataBase64: Buffer.from("export const ok = 1;\n").toString("base64"),
+          },
+        ],
+      },
+      1,
+      { ...DEFAULT_DISCLOSURE_CONFIG, attachmentPolicy: "auto_share" },
+      {
+        onAttachment: (att) => storedAttachments.push(att),
+      },
+    );
+    expect(projResult.status).toBe("emitted");
+    if (projResult.status !== "emitted" || projResult.event.kind !== "chat") {
+      throw new Error("expected emitted chat event");
+    }
+    expect(projResult.event.redactions.categories).toContain("blocked_path");
+    expect(storedAttachments.map((a) => a.name)).toEqual(["app.ts"]);
+    expect(projResult.event.payload.attachments?.map((a) => a.name)).toEqual(["app.ts"]);
+
+    // Scope containment & drift-guard reject trailing-dot/space junction escapes and ambiguous dot-space segments.
+    const winOpts = { platform: "win32" as const, fsOps: winFs.fsOps };
+    for (const escapePath of [
+      "C:\\ws\\outside-alias.\\secret.txt",
+      "C:\\ws\\outside-alias \\secret.txt",
+      "\\\\?\\C:\\ws\\outside-alias.\\secret.txt",
+      "C:\\ws\\.. \\outside.txt",
+      "C:\\ws\\...\\secret.txt",
+    ]) {
+      expect(isPathWithin(escapePath, "C:\\ws", undefined, "C:\\ws", winOpts), `scope reject: ${escapePath}`).toBe(
+        false,
+      );
+      expect(
+        verifyEventWorkspaceContainment(
+          {
+            id: "fc-escape",
+            ts: 1_700_000_000_001,
+            kind: "file_change",
+            filePath: escapePath,
+            changeType: "modify",
+            context: { repoPath: "C:\\ws" },
+          },
+          "C:\\ws",
+          winOpts,
+        ).allowed,
+        `drift-guard reject: ${escapePath}`,
+      ).toBe(false);
+    }
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "fc-rel-escape",
+          ts: 1_700_000_000_002,
+          kind: "file_change",
+          filePath: "outside-alias.\\secret.txt",
+          changeType: "modify",
+          context: { repoPath: "C:\\ws" },
+        },
+        "C:\\ws",
+        winOpts,
+      ).allowed,
+    ).toBe(false);
+
+    expect(isPathWithin("C:\\ws\\src\\app.ts", "C:\\ws", undefined, "C:\\ws", winOpts)).toBe(true);
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "fc-ok",
+          ts: 1_700_000_000_003,
+          kind: "file_change",
+          filePath: "C:\\ws\\src\\app.ts",
+          changeType: "modify",
+          context: { repoPath: "C:\\ws" },
+        },
+        "C:\\ws",
+        winOpts,
+      ),
+    ).toEqual({ allowed: true });
+
+    expect(winFs.pathnameCalls).toEqual([]);
+    expect(winFs.openHandles.size).toBe(0);
   });
 });
 

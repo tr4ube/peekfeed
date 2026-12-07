@@ -5,9 +5,11 @@ import {
   canonicalizePath,
   isValidWin32CanonicalSegment,
   isWin32LocalDrivePath,
+  isWin32VerbatimPath,
   isWithin,
   joinPreservingSegments,
   MAX_ATTACHMENTS_PER_EVENT,
+  normalizeWin32LookupSegment,
   type ScopeFsOps,
   type ScopeRuntimeOptions,
   type Win32HandleStepResult,
@@ -138,10 +140,13 @@ function driftResult(offendingPath: unknown): DriftCheckResult {
   };
 }
 
-function parseWin32LocalDrivePath(rawPath: string): { root: string; segments: string[] } | null {
+function parseWin32LocalDrivePath(
+  rawPath: string,
+): { root: string; segments: string[]; isVerbatim: boolean } | null {
   if (!rawPath || rawPath.includes("\0") || !isWin32LocalDrivePath(rawPath)) {
     return null;
   }
+  const isVerbatim = isWin32VerbatimPath(rawPath);
   let winPath = rawPath.replaceAll("/", "\\");
   const device = /^\\\\[?.]\\(.*)$/s.exec(winPath);
   if (device) {
@@ -154,6 +159,7 @@ function parseWin32LocalDrivePath(rawPath: string): { root: string; segments: st
   return {
     root: `${drive[1]!.toUpperCase()}\\`,
     segments: drive[2]!.split("\\"),
+    isVerbatim,
   };
 }
 
@@ -474,6 +480,7 @@ interface Win32WalkState {
 function walkWin32SegmentsContained(
   initial: Win32WalkState,
   segments: readonly string[],
+  isVerbatim: boolean,
   canonicalWorkspaceRoot: string,
   handleOps: Win32HandleTraversalOps,
   trackHandle: (handle: unknown) => unknown,
@@ -538,11 +545,16 @@ function walkWin32SegmentsContained(
       continue;
     }
 
+    const lookupSegment = normalizeWin32LookupSegment(segment, isVerbatim);
+    if (lookupSegment === null) {
+      return null;
+    }
+
     if (missingParts.length > 0) {
       if (!allowMissing) {
         return null;
       }
-      missingParts.push(segment);
+      missingParts.push(lookupSegment);
       if (!checkCurrentPosition()) {
         return null;
       }
@@ -553,14 +565,14 @@ function walkWin32SegmentsContained(
       return null;
     }
 
-    const nextCandidate = win32.join(currentCanonical, segment);
+    const nextCandidate = win32.join(currentCanonical, lookupSegment);
     if (!isWin32LexicalPreStepAllowed(nextCandidate, canonicalWorkspaceRoot, enteredWorkspace)) {
       return null;
     }
 
     let step: Win32HandleStepResult;
     try {
-      step = handleOps.stepComponent(stack[stack.length - 1]!.handle, segment);
+      step = handleOps.stepComponent(stack[stack.length - 1]!.handle, lookupSegment);
     } catch {
       return null;
     }
@@ -569,7 +581,7 @@ function walkWin32SegmentsContained(
       if (!allowMissing) {
         return null;
       }
-      missingParts.push(segment);
+      missingParts.push(lookupSegment);
       if (!checkCurrentPosition()) {
         return null;
       }
@@ -654,6 +666,7 @@ function walkWin32SegmentsContained(
             enteredWorkspace: isWithin(canonicalWorkspaceRoot, targetRootRes.canonicalPath, "win32"),
           },
           parsedTarget.segments,
+          parsedTarget.isVerbatim,
           canonicalWorkspaceRoot,
           handleOps,
           trackHandle,
@@ -671,6 +684,7 @@ function walkWin32SegmentsContained(
             enteredWorkspace,
           },
           relSegments,
+          false,
           canonicalWorkspaceRoot,
           handleOps,
           trackHandle,
@@ -761,6 +775,7 @@ function resolveWin32ContainedPath(
           enteredWorkspace: isWithin(normalizedWorkspaceRoot, rootRes.canonicalPath, "win32"),
         },
         parsedBase.segments,
+        parsedBase.isVerbatim,
         normalizedWorkspaceRoot,
         handleOps,
         trackHandle,
@@ -775,6 +790,7 @@ function resolveWin32ContainedPath(
       const walked = walkWin32SegmentsContained(
         { ...baseWalk.state, enteredWorkspace: true },
         relSegments,
+        false,
         normalizedWorkspaceRoot,
         handleOps,
         trackHandle,
@@ -808,6 +824,7 @@ function resolveWin32ContainedPath(
         enteredWorkspace: isWithin(normalizedWorkspaceRoot, rootRes.canonicalPath, "win32"),
       },
       parsedPath.segments,
+      parsedPath.isVerbatim,
       normalizedWorkspaceRoot,
       handleOps,
       trackHandle,

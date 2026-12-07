@@ -1039,8 +1039,6 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "& {",
   "$ErrorActionPreference = 'Stop'",
   "$utf8NoBom = [System.Text.UTF8Encoding]::new($false)",
-  "[Console]::InputEncoding = $utf8NoBom",
-  "[Console]::OutputEncoding = $utf8NoBom",
   "$OutputEncoding = $utf8NoBom",
   "$code = @'",
   "using System;",
