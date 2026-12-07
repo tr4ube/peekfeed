@@ -733,6 +733,16 @@ function isYamlFlowPlainStopCode(code: number): boolean {
   return code === 44 || code === 91 || code === 93 || code === 123 || code === 125;
 }
 
+function isYamlFlowIndicatorOrBoundaryAt(input: string, pos: number): boolean {
+  if (pos >= input.length) {
+    return true;
+  }
+  const nextCode = input.charCodeAt(pos);
+  return (
+    isHorizontalSpaceCode(nextCode) || isEolCode(nextCode) || isYamlFlowPlainStopCode(nextCode)
+  );
+}
+
 /**
  * Scans a single line of a YAML plain scalar starting at `start` without slicing the remaining
  * line. Stops at EOL, a YAML inline comment (`[ \t]#`), (in flow context) flow indicators and
@@ -1272,6 +1282,17 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   let flowQuote: 0 | 34 | 39 = 0;
   let flowQuoteEscape = false;
   let pendingSingleQuoteEscape = false;
+  // Tracks whether the YAML flow scanner is at a token-start position where a new flow node
+  // (and therefore a single/double-quoted scalar) may start:
+  // - "expect_node": at flow collection start (`{`, `[`), after `,`, mapping `:`, explicit `?`,
+  //   or whitespace/EOL ending a YAML node property (`&anchor`, `!tag`)
+  // - "in_property": inside a `&anchor` or `!tag` token started at "expect_node"
+  // - "in_plain": inside a plain scalar; quotes encountered here are literal characters, even
+  //   after internal spaces or multiline continuation breaks
+  // - "after_json_node": immediately after a closed `"..."`, `'...'`, `}`, or `]`; allows
+  //   JSON-style adjacent `:` without following whitespace while rejecting stray opening quotes
+  let flowTokenState: "expect_node" | "in_property" | "in_plain" | "after_json_node" =
+    "expect_node";
 
   // O(1)-amortized line-end cache so repeated lookups on a single physical line never rescan.
   let cachedLineEndStart = -1;
@@ -1306,6 +1327,9 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         if (trackFlowBraces) {
           flowQuoteEscape = false;
           pendingSingleQuoteEscape = false;
+          if (flowQuote === 0 && (yamlFlowStack.length === 0 || flowTokenState === "in_property")) {
+            flowTokenState = "expect_node";
+          }
         }
         continue;
       }
@@ -1320,8 +1344,12 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         if (prevNonWsCode === 45) {
           prevNonWsWasDashSpace = true;
         }
-        if (trackFlowBraces && flowQuote === 34 && flowQuoteEscape) {
-          flowQuoteEscape = false;
+        if (trackFlowBraces) {
+          if (flowQuote === 34 && flowQuoteEscape) {
+            flowQuoteEscape = false;
+          } else if (flowQuote === 0 && !inLineComment && flowTokenState === "in_property") {
+            flowTokenState = "expect_node";
+          }
         }
         scannedPos += 1;
         continue;
@@ -1351,6 +1379,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           flowQuote = 0;
           flowQuoteEscape = false;
           pendingSingleQuoteEscape = false;
+          flowTokenState = "expect_node";
         } else if (flowQuote === 34) {
           if (flowQuoteEscape) {
             flowQuoteEscape = false;
@@ -1358,6 +1387,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
             flowQuoteEscape = true;
           } else if (code === 34) {
             flowQuote = 0;
+            flowTokenState = "after_json_node";
             prevNonWsCode = 34;
             prevNonWsWasDashSpace = false;
           }
@@ -1375,6 +1405,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               pendingSingleQuoteEscape = true;
             } else {
               flowQuote = 0;
+              flowTokenState = "after_json_node";
               prevNonWsCode = 39;
               prevNonWsWasDashSpace = false;
             }
@@ -1391,15 +1422,8 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
             inLineComment = true;
           } else if (
             yamlFlowStack.length > 0 &&
-            (code === 34 || code === 39) &&
-            (wasInLeadingIndent ||
-              (scannedPos > currentLineStart &&
-                isHorizontalSpaceCode(input.charCodeAt(scannedPos - 1))) ||
-              prevNonWsCode === 123 ||
-              prevNonWsCode === 91 ||
-              prevNonWsCode === 44 ||
-              prevNonWsCode === 58 ||
-              prevNonWsCode === 61)
+            flowTokenState === "expect_node" &&
+            (code === 34 || code === 39)
           ) {
             flowQuote = code as 34 | 39;
             flowQuoteEscape = false;
@@ -1410,6 +1434,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
             continue;
           } else if (code === 123 || code === 91) {
             if (
+              (yamlFlowStack.length > 0 && flowTokenState === "expect_node") ||
               wasInLeadingIndent ||
               prevNonWsCode === 58 ||
               prevNonWsCode === 91 ||
@@ -1421,6 +1446,9 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               if (yamlFlowStack.length < 1024) {
                 yamlFlowStack.push({ kind: code as 123 | 91, indent: currentLineIndent });
               }
+              flowTokenState = "expect_node";
+            } else if (yamlFlowStack.length > 0) {
+              flowTokenState = "in_plain";
             }
           } else if (code === 125 || code === 93) {
             const expectedOpen = code === 125 ? 123 : 91;
@@ -1429,6 +1457,33 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               yamlFlowStack[yamlFlowStack.length - 1]!.kind === expectedOpen
             ) {
               yamlFlowStack.pop();
+              flowTokenState = yamlFlowStack.length > 0 ? "after_json_node" : "expect_node";
+            }
+          } else if (yamlFlowStack.length > 0) {
+            if (code === 44) {
+              flowTokenState = "expect_node";
+            } else if (code === 58) {
+              if (
+                flowTokenState === "after_json_node" ||
+                isYamlFlowIndicatorOrBoundaryAt(input, scannedPos + 1)
+              ) {
+                flowTokenState = "expect_node";
+              } else if (flowTokenState === "expect_node") {
+                flowTokenState = "in_plain";
+              }
+            } else if (code === 63) {
+              if (
+                flowTokenState === "expect_node" &&
+                isYamlFlowIndicatorOrBoundaryAt(input, scannedPos + 1)
+              ) {
+                flowTokenState = "expect_node";
+              } else if (flowTokenState === "expect_node") {
+                flowTokenState = "in_plain";
+              }
+            } else if (flowTokenState === "expect_node") {
+              flowTokenState = code === 33 || code === 38 ? "in_property" : "in_plain";
+            } else if (flowTokenState === "after_json_node") {
+              flowTokenState = "in_plain";
             }
           }
         }
@@ -1872,6 +1927,9 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     if (!rawValue || ALREADY_REDACTED_EXACT_RE.test(rawValue)) {
       KV_SECRET_KEY_SEP_RE.lastIndex = matchEnd;
       advanceScannerTo(matchEnd, false);
+      if (yamlFlowStack.length > 0 && matchEnd > valueStart) {
+        flowTokenState = closeQuote ? "after_json_node" : "in_plain";
+      }
       continue;
     }
 
@@ -1881,6 +1939,9 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     count += 1;
     KV_SECRET_KEY_SEP_RE.lastIndex = matchEnd;
     advanceScannerTo(matchEnd, false);
+    if (yamlFlowStack.length > 0 && matchEnd > valueStart) {
+      flowTokenState = closeQuote ? "after_json_node" : "in_plain";
+    }
   }
 
   if (count === 0) {

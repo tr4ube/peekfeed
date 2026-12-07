@@ -1874,6 +1874,87 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         expected: '{label: "line1\n}", password: [REDACTED:SECRET]}',
         leaks: ["dummy", "secret", "words"],
       },
+      {
+        input: '{label: "a } b", password: dummy secret words}',
+        expected: '{label: "a } b", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: 'a } b', password: dummy secret words}",
+        expected: "{label: 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '{"label":"a } b", password: dummy secret words}',
+        expected: '{"label":"a } b", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '{label: !!str "a } b", password: dummy secret words}',
+        expected: '{label: !!str "a } b", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: &a1 'a } b', password: dummy secret words}",
+        expected: "{label: &a1 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label:\n  'a } b', password: dummy secret words}",
+        expected: "{label:\n  'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '{? "key } 1" : "val } 1", password: dummy secret words}',
+        expected: '{? "key } 1" : "val } 1", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      // Mid-plain-scalar quotes in YAML flow collections are literal characters, not quote openers
+      {
+        input: "{label: six ' feet, password: dummy secret words}",
+        expected: "{label: six ' feet, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '{label: six " inches, password: dummy secret words}',
+        expected: '{label: six " inches, password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{a: it's ok, password: dummy secret words}",
+        expected: "{a: it's ok, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: six\n  ' feet, password: dummy secret words}",
+        expected: "{label: six\n  ' feet, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{six ' feet: ok, password: dummy secret words}",
+        expected: "{six ' feet: ok, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{url: https://example.com/'foo, password: dummy secret words}",
+        expected: "{url: https://example.com/'foo, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{note: why? 'because, password: dummy secret words}",
+        expected: "{note: why? 'because, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "[six ' feet, password: dummy secret words]",
+        expected: "[six ' feet, password: [REDACTED:SECRET]]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '[six " inches, password: dummy secret words]',
+        expected: '[six " inches, password: [REDACTED:SECRET]]',
+        leaks: ["dummy", "secret", "words"],
+      },
       // Compact mappings inside YAML flow sequences
       {
         input: "[password: dummy secret words]",
@@ -2543,6 +2624,62 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
     const elapsedMs = performance.now() - start;
 
     expect(parsedMany).toContain("DummyFinalSingleSecretValue99");
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  test("extracts and masks python-dotenv backtracking single- and double-quoted values with trailing escaped quotes at EOF in linear time", () => {
+    const cases: Array<{ content: string; expectedDecoded: string[] }> = [
+      {
+        // Trailing `\'` at EOF: python-dotenv backtracks final `\'` -> `\` + closing `'`
+        content: String.raw`SECRET='dummy\'part\'`,
+        expectedDecoded: ["dummy'part\\"],
+      },
+      {
+        // Trailing `\'` before newline + EOF
+        content: "SECRET='dummy\\'part\\'\n",
+        expectedDecoded: ["dummy'part\\"],
+      },
+      {
+        // Trailing `\'` followed by an unquoted line with no further `'`
+        content: "SECRET='dummy\\'part\\'\nNEXT_SECRET=DummyAfterBacktrack99",
+        expectedDecoded: ["dummy'part\\", "DummyAfterBacktrack99"],
+      },
+      {
+        // Trailing `\'` followed by inline comment with no `'`
+        content: String.raw`SECRET='dummy\'part\' # trailing comment`,
+        expectedDecoded: ["dummy'part\\"],
+      },
+      {
+        // Odd number of backslashes (3) before trailing `'` at EOF
+        content: String.raw`SECRET='dummy\'part\\\'`,
+        expectedDecoded: ["dummy'part\\\\\\", "dummy'part\\\\"],
+      },
+      {
+        // Double-quoted python-dotenv backtracking at EOF (`\"` -> `\` + closing `"`)
+        content: String.raw`SECRET="dummy\"part\"`,
+        expectedDecoded: ['dummy"part\\'],
+      },
+    ];
+
+    for (const { content, expectedDecoded } of cases) {
+      const parsed = parseEnvLiterals(content);
+      const masker = new EnvLiteralMasker(parsed);
+      for (const secret of expectedDecoded) {
+        expect(parsed).toContain(secret);
+        const masked = masker.mask(`leaked=${secret};`);
+        expect(masked.text).toBe("leaked=[REDACTED:ENV];");
+        expect(masked.count).toBe(1);
+      }
+    }
+
+    // Linear-time verification with many `\'` sequences at EOF (no catastrophic backtracking)
+    const repeated = `LONG_SECRET='${"p\\'".repeat(5000)}`;
+    const expectedTail = `${"p'".repeat(4999)}p\\`;
+    const start = performance.now();
+    const parsedLong = parseEnvLiterals(repeated);
+    const elapsedMs = performance.now() - start;
+
+    expect(parsedLong).toContain(expectedTail);
     expect(elapsedMs).toBeLessThan(200);
   });
 

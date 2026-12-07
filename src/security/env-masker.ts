@@ -58,21 +58,32 @@ function findEscapeAwareClose(src: string, quote: string, from: number): number 
 }
 
 /**
- * Find the first `quote` at or after `from` that is not directly preceded by `\` (matching
- * `python-dotenv`'s `'((?:\\'|[^'])*)'` single-quoted regex, where `\\'` still escapes `'`).
+ * Find the closing `quote` at or after `from` under `python-dotenv`'s quoted regex
+ * (`'((?:\\'|[^'])*)'` / `"((?:\\"|[^"])*)"`).
+ *
+ * Normally returns the first `quote` not directly preceded by `\` (so `\\'` still skips `'`).
+ * When no unescaped `quote` exists before EOF, the regex backtracks the last `\<quote>` so `\`
+ * matches `[^<quote>]` and the trailing `<quote>` closes the scalar — `backtrackClose` records
+ * that position in the same O(n) pass with no backtracking.
  */
-function findBackslashQuoteClose(src: string, quote: string, from: number): number {
+function findBackslashQuoteClose(
+  src: string,
+  quote: string,
+  from: number,
+): { close: number; backtrackClose: number } {
+  let lastEscapedQuote = -1;
   for (let i = from; i < src.length; i += 1) {
     const ch = src[i];
     if (ch === "\\" && src[i + 1] === quote) {
+      lastEscapedQuote = i + 1;
       i += 1;
       continue;
     }
     if (ch === quote) {
-      return i;
+      return { close: i, backtrackClose: -1 };
     }
   }
-  return -1;
+  return { close: -1, backtrackClose: lastEscapedQuote };
 }
 
 function expandQuotedEscapes(
@@ -225,43 +236,47 @@ function parseEnvAssignments(content: string): Array<{ key: string; values: stri
         if (close !== -1) {
           const inner = src.slice(i + 1, close);
           const valueSet = new Set<string>();
-          let escapeAwareClose = close;
-          let naiveClose = close;
-          if (first === '"') {
-            addDoubleQuotedVariants(valueSet, inner);
+          let hasUnclosedEscapeView = false;
+          const altCloses: number[] = [];
+          if (first === '"' || first === "'") {
+            const addVariants = first === '"' ? addDoubleQuotedVariants : addSingleQuotedVariants;
+            addVariants(valueSet, inner);
             if (close > i + 1 && src[close - 1] === "\\") {
-              escapeAwareClose = findEscapeAwareClose(src, first, i + 1);
-              if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
-                addDoubleQuotedVariants(valueSet, src.slice(i + 1, escapeAwareClose));
+              const escapeAwareClose = findEscapeAwareClose(src, first, i + 1);
+              if (escapeAwareClose === -1) {
+                hasUnclosedEscapeView = true;
+              } else {
+                altCloses.push(escapeAwareClose);
+                if (escapeAwareClose !== close) {
+                  addVariants(valueSet, src.slice(i + 1, escapeAwareClose));
+                }
               }
-            }
-          } else if (first === "'") {
-            addSingleQuotedVariants(valueSet, inner);
-            if (close > i + 1 && src[close - 1] === "\\") {
-              escapeAwareClose = findEscapeAwareClose(src, first, i + 1);
-              if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
-                addSingleQuotedVariants(valueSet, src.slice(i + 1, escapeAwareClose));
+
+              const naiveResult = findBackslashQuoteClose(src, first, i + 1);
+              if (naiveResult.close === -1) {
+                hasUnclosedEscapeView = true;
               }
-              naiveClose = findBackslashQuoteClose(src, first, i + 1);
-              if (naiveClose !== -1 && naiveClose !== close && naiveClose !== escapeAwareClose) {
-                addSingleQuotedVariants(valueSet, src.slice(i + 1, naiveClose));
+              const effectiveNaiveClose =
+                naiveResult.close !== -1 ? naiveResult.close : naiveResult.backtrackClose;
+              if (effectiveNaiveClose !== -1) {
+                altCloses.push(effectiveNaiveClose);
+                if (effectiveNaiveClose !== close && effectiveNaiveClose !== escapeAwareClose) {
+                  addVariants(valueSet, src.slice(i + 1, effectiveNaiveClose));
+                }
               }
             }
           } else {
             valueSet.add(inner);
           }
 
-          if (escapeAwareClose === -1 || naiveClose === -1) {
+          if (hasUnclosedEscapeView) {
             valueSet.add(src.slice(i, lineEnd).trim());
           }
           out.push({ key, values: Array.from(valueSet) });
 
           const afterClose = nextLineOffset(src, close + 1);
-          let hasUnclosedEscapeView = false;
-          for (const altClose of [escapeAwareClose, naiveClose]) {
-            if (altClose === -1) {
-              hasUnclosedEscapeView = true;
-            } else if (altClose !== close) {
+          for (const altClose of altCloses) {
+            if (altClose !== close) {
               const afterAltClose = nextLineOffset(src, altClose + 1);
               if (afterAltClose !== afterClose) {
                 enqueue(afterAltClose);
