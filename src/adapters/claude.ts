@@ -1,8 +1,8 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, parseJsonlBufferForHandoff, readPinnedJsonlFile } from "./jsonl-tailer.ts";
 
 export interface ClaudeAdapterOptions {
   /**
@@ -571,6 +571,16 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   readonly kind = "claude" as const;
   private readonly projectsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyHandoffs = new WeakMap<
+    SessionDescriptor,
+    {
+      sourceLocation: string;
+      offset: number;
+      dev: number;
+      ino: number;
+      parser: ClaudeSessionParser;
+    }
+  >();
 
   constructor(options: ClaudeAdapterOptions = {}) {
     this.projectsDir = options.projectsDir;
@@ -621,16 +631,23 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const raw = readFileSync(session.sourceLocation, "utf8");
+    this.historyHandoffs.delete(session);
+    const { content, dev, ino } = readPinnedJsonlFile(session.sourceLocation, {
+      pinnedDev: session.pinnedDev,
+      pinnedIno: session.pinnedIno,
+    });
     const parser = new ClaudeSessionParser();
     const events: RawAgentEvent[] = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue;
-      }
+    const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
       events.push(...parser.parseLine(trimmed));
-    }
+    });
+    this.historyHandoffs.set(session, {
+      sourceLocation: session.sourceLocation,
+      offset: handoffOffset,
+      dev,
+      ino,
+      parser,
+    });
     return events;
   }
 
@@ -639,13 +656,25 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    const parser = new ClaudeSessionParser();
+    const pendingHandoff = this.historyHandoffs.get(session);
+    this.historyHandoffs.delete(session);
+
+    const handoff =
+      session.startOffset === undefined &&
+      pendingHandoff !== undefined &&
+      pendingHandoff.sourceLocation === session.sourceLocation &&
+      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
+      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
+        ? pendingHandoff
+        : undefined;
+
+    const parser = handoff?.parser ?? new ClaudeSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
-      startOffset: session.startOffset,
+      pinnedDev: session.pinnedDev ?? handoff?.dev,
+      pinnedIno: session.pinnedIno ?? handoff?.ino,
+      startOffset: session.startOffset ?? handoff?.offset,
     });
     return tailer.start((line) => {
       for (const ev of parser.parseLine(line)) {

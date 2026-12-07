@@ -586,15 +586,32 @@ function metadataForAntigravity(
   }
 }
 
+function resolveAntigravityWorkspaceMatch(
+  workspace: VerifiedPath | undefined,
+  project: VerifiedPath | undefined,
+  allPathsInWorkspace: boolean,
+): { matchesWorkspace: boolean; resolvedWorkspace?: VerifiedPath } {
+  if (!workspace || !project) {
+    return { matchesWorkspace: false, resolvedWorkspace: project };
+  }
+  if (isWithin(workspace.path, project.path)) {
+    return { matchesWorkspace: true, resolvedWorkspace: project };
+  }
+  if (allPathsInWorkspace && isWithin(project.path, workspace.path)) {
+    // When matching via an ancestor Git root because every observed path lies inside
+    // the selected subdirectory workspace, pin containment to that subdirectory
+    // (and its dev/ino identity) rather than widening to the ancestor Git root.
+    return { matchesWorkspace: true, resolvedWorkspace: workspace };
+  }
+  return { matchesWorkspace: false, resolvedWorkspace: project };
+}
+
 function matchesAntigravityWorkspace(
   workspace: VerifiedPath | undefined,
   project: VerifiedPath | undefined,
   allPathsInWorkspace: boolean,
 ): boolean {
-  return Boolean(workspace && project && (
-    isWithin(workspace.path, project.path) ||
-    (allPathsInWorkspace && isWithin(project.path, workspace.path))
-  ));
+  return resolveAntigravityWorkspaceMatch(workspace, project, allPathsInWorkspace).matchesWorkspace;
 }
 
 function describeSession(
@@ -1212,8 +1229,18 @@ export async function discoverSessionsWithMeta(
             metadataWindowTruncated = true;
             return describeSession(candidate.descriptor, "antigravity", source, false, undefined);
           }
-          const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
-          return describeSession(candidate.descriptor, "antigravity", source, matchesWorkspace, project);
+          const { matchesWorkspace, resolvedWorkspace } = resolveAntigravityWorkspaceMatch(
+            realWorkspace,
+            project,
+            allPathsInWorkspace,
+          );
+          return describeSession(
+            candidate.descriptor,
+            "antigravity",
+            source,
+            matchesWorkspace,
+            resolvedWorkspace,
+          );
         });
         if (candidate.consentDir) {
           antigravityConsentDirs.set(session.id, candidate.consentDir);
@@ -1355,10 +1382,21 @@ export async function resolveExplicitSourcePath(
           "Cannot verify Antigravity source belongs exclusively to this workspace because earlier transcript content was not inspected",
         );
       }
-      if (!matchesAntigravityWorkspace(workspace, root, allPathsInWorkspace)) {
+      const { matchesWorkspace, resolvedWorkspace } = resolveAntigravityWorkspaceMatch(
+        workspace,
+        root,
+        allPathsInWorkspace,
+      );
+      if (!matchesWorkspace) {
         throw new Error("Cannot verify Antigravity source belongs to this workspace");
       }
-      return describeSession(AntigravityTranscriptAdapter.descriptorForFile(path), "antigravity", source, true, root);
+      return describeSession(
+        AntigravityTranscriptAdapter.descriptorForFile(path),
+        "antigravity",
+        source,
+        true,
+        resolvedWorkspace,
+      );
     }
     return describeSession(GenericJsonlAdapter.descriptorForFile(path), "generic", source, true, workspace);
   }, suppliedPath);

@@ -1009,6 +1009,13 @@ export class PeekfeedLauncherServer {
       if (session.wsIno !== undefined && wsStat.ino !== session.wsIno) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
+      if (session.agent === "antigravity" && !isWithin(this.canonicalWorkspaceDir, wsReal)) {
+        throw new HttpError(
+          422,
+          "Cannot verify workspace boundary for this session; launch peekfeed from its workspace or resolve a verified session",
+          "unresolvable_workspace",
+        );
+      }
 
       return {
         fd,

@@ -1,8 +1,8 @@
-import { readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, parseJsonlBufferForHandoff, readPinnedJsonlFile } from "./jsonl-tailer.ts";
 
 const VALID_KINDS = new Set([
   "goal_update",
@@ -36,6 +36,16 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyHandoffs = new WeakMap<
+    SessionDescriptor,
+    {
+      sourceLocation: string;
+      offset: number;
+      dev: number;
+      ino: number;
+      seq: number;
+    }
+  >();
 
   constructor(options: { filePath?: string; pollIntervalMs?: number } = {}) {
     this.filePath = options.filePath;
@@ -67,20 +77,27 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const raw = readFileSync(session.sourceLocation, "utf8");
+    this.historyHandoffs.delete(session);
+    const { content, dev, ino } = readPinnedJsonlFile(session.sourceLocation, {
+      pinnedDev: session.pinnedDev,
+      pinnedIno: session.pinnedIno,
+    });
     const events: RawAgentEvent[] = [];
     let seq = 0;
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue;
-      }
+    const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
       seq += 1;
       const ev = parseGenericEventLine(trimmed, seq);
       if (ev) {
         events.push(ev);
       }
-    }
+    });
+    this.historyHandoffs.set(session, {
+      sourceLocation: session.sourceLocation,
+      offset: handoffOffset,
+      dev,
+      ino,
+      seq,
+    });
     return events;
   }
 
@@ -89,13 +106,25 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    let seq = 0;
+    const pendingHandoff = this.historyHandoffs.get(session);
+    this.historyHandoffs.delete(session);
+
+    const handoff =
+      session.startOffset === undefined &&
+      pendingHandoff !== undefined &&
+      pendingHandoff.sourceLocation === session.sourceLocation &&
+      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
+      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
+        ? pendingHandoff
+        : undefined;
+
+    let seq = handoff?.seq ?? 0;
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
-      startOffset: session.startOffset,
+      pinnedDev: session.pinnedDev ?? handoff?.dev,
+      pinnedIno: session.pinnedIno ?? handoff?.ino,
+      startOffset: session.startOffset ?? handoff?.offset,
     });
     return tailer.start((line) => {
       seq += 1;

@@ -1,9 +1,9 @@
-import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer, SourceLostError } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, parseJsonlBufferForHandoff, readPinnedJsonlFile } from "./jsonl-tailer.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -788,86 +788,22 @@ export class CodexCliAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     this.historyHandoffs.delete(session);
-    const fd = openSync(
-      session.sourceLocation,
-      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
-    );
-    let st;
-    let bytesRead = 0;
-    const chunks: Buffer[] = [];
-    try {
-      st = fstatSync(fd);
-      if (!st.isFile()) {
-        throw new SourceLostError("Codex session source is not a regular file");
-      }
-      if (session.pinnedDev !== undefined && st.dev !== session.pinnedDev) {
-        throw new SourceLostError("Codex session source device does not match pin");
-      }
-      if (session.pinnedIno !== undefined && st.ino !== session.pinnedIno) {
-        throw new SourceLostError("Codex session source inode does not match pin");
-      }
-      if (st.nlink === 0) {
-        throw new SourceLostError("Codex session source has been unlinked");
-      }
-      const chunkSize = 65536;
-      while (bytesRead < st.size) {
-        const toRead = Math.min(chunkSize, st.size - bytesRead);
-        const buf = Buffer.allocUnsafe(toRead);
-        const n = readSync(fd, buf, 0, toRead, bytesRead);
-        if (n <= 0) {
-          break;
-        }
-        chunks.push(buf.subarray(0, n));
-        bytesRead += n;
-      }
-    } finally {
-      closeSync(fd);
-    }
+    const { content, dev, ino } = readPinnedJsonlFile(session.sourceLocation, {
+      pinnedDev: session.pinnedDev,
+      pinnedIno: session.pinnedIno,
+    });
 
-    const fullBuffer = chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, bytesRead);
     const parser = new CodexSessionParser();
     const events: RawAgentEvent[] = [];
-
-    let cursor = 0;
-    let nlIdx = fullBuffer.indexOf(0x0a, cursor);
-    while (nlIdx !== -1) {
-      let lineEnd = nlIdx;
-      if (lineEnd > cursor && fullBuffer[lineEnd - 1] === 0x0d) {
-        lineEnd -= 1;
-      }
-      const trimmed = fullBuffer.subarray(cursor, lineEnd).toString("utf8").trim();
-      if (trimmed) {
-        events.push(...parser.parseLine(trimmed));
-      }
-      cursor = nlIdx + 1;
-      nlIdx = fullBuffer.indexOf(0x0a, cursor);
-    }
-
-    let handoffOffset = bytesRead;
-    if (cursor < fullBuffer.length) {
-      const trimmed = fullBuffer.subarray(cursor).toString("utf8").trim();
-      if (trimmed) {
-        let isValidJson = false;
-        try {
-          JSON.parse(trimmed);
-          isValidJson = true;
-        } catch {
-          isValidJson = false;
-        }
-        if (isValidJson) {
-          events.push(...parser.parseLine(trimmed));
-        } else {
-          // Leave offset at the start of an incomplete trailing line so watch() parses it once finished.
-          handoffOffset = cursor;
-        }
-      }
-    }
+    const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
+      events.push(...parser.parseLine(trimmed));
+    });
 
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
-      dev: st.dev,
-      ino: st.ino,
+      dev,
+      ino,
       parser,
     });
     return events;

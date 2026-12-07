@@ -1,4 +1,14 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  watch,
+  type FSWatcher,
+  type Stats,
+} from "node:fs";
 
 export class SourceLostError extends Error {
   readonly code = "source_lost" as const;
@@ -7,6 +17,182 @@ export class SourceLostError extends Error {
     super(message);
     this.name = "SourceLostError";
   }
+}
+
+export interface ReadPinnedJsonlOptions {
+  /** Expected device ID for strict open-fd pinning. */
+  pinnedDev?: number;
+  /** Expected inode for strict open-fd pinning. */
+  pinnedIno?: number;
+}
+
+export interface ReadPinnedJsonlResult {
+  content: Buffer;
+  bytesRead: number;
+  dev: number;
+  ino: number;
+}
+
+/**
+ * Safely reads a regular JSONL file from an open descriptor opened with
+ * `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`, rejecting symlinks, non-files,
+ * unlinked files, `(dev, ino)` pin mismatches, and mid-read rotation.
+ */
+export function readPinnedJsonlFile(
+  filePath: string,
+  options: ReadPinnedJsonlOptions = {},
+): ReadPinnedJsonlResult {
+  const strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
+  let pathStat: Stats;
+  try {
+    pathStat = lstatSync(filePath);
+  } catch (err) {
+    if (strictPin && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new SourceLostError("Source file disappeared before history read");
+    }
+    throw err;
+  }
+  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+    throw new SourceLostError("Source file is a symlink or non-file");
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP") {
+      throw new SourceLostError("Source file is a symlink");
+    }
+    if (strictPin && code === "ENOENT") {
+      throw new SourceLostError("Source file disappeared during open");
+    }
+    throw err;
+  }
+
+  let st: Stats;
+  let bytesRead = 0;
+  const chunks: Buffer[] = [];
+  try {
+    st = fstatSync(fd);
+    if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
+      throw new SourceLostError("Source file identity changed during open");
+    }
+    if (options.pinnedDev !== undefined && st.dev !== options.pinnedDev) {
+      throw new SourceLostError("Source file device does not match pin");
+    }
+    if (options.pinnedIno !== undefined && st.ino !== options.pinnedIno) {
+      throw new SourceLostError("Source file inode does not match pin");
+    }
+    if (st.nlink === 0) {
+      throw new SourceLostError("Source file has been unlinked");
+    }
+
+    const chunkSize = 65536;
+    while (bytesRead < st.size) {
+      const toRead = Math.min(chunkSize, st.size - bytesRead);
+      const buf = Buffer.allocUnsafe(toRead);
+      let n: number;
+      try {
+        n = readSync(fd, buf, 0, toRead, bytesRead);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
+          continue;
+        }
+        throw err;
+      }
+      if (n <= 0) {
+        break;
+      }
+      chunks.push(buf.subarray(0, n));
+      bytesRead += n;
+    }
+
+    const postFdStat = fstatSync(fd);
+    if (
+      !postFdStat.isFile() ||
+      postFdStat.nlink === 0 ||
+      postFdStat.dev !== st.dev ||
+      postFdStat.ino !== st.ino
+    ) {
+      throw new SourceLostError("Source file was unlinked or changed during history read");
+    }
+    let postPathStat: Stats;
+    try {
+      postPathStat = lstatSync(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new SourceLostError("Source file disappeared during history read");
+      }
+      throw err;
+    }
+    if (
+      postPathStat.isSymbolicLink() ||
+      !postPathStat.isFile() ||
+      postPathStat.dev !== st.dev ||
+      postPathStat.ino !== st.ino
+    ) {
+      throw new SourceLostError("Source file rotated during history read");
+    }
+  } finally {
+    closeSync(fd);
+  }
+
+  return {
+    content: chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, bytesRead),
+    bytesRead,
+    dev: st.dev,
+    ino: st.ino,
+  };
+}
+
+/**
+ * Iterates complete newline-delimited JSON lines in `buffer`, invoking `onLine` for each
+ * non-empty trimmed line, and parses a trailing unterminated line only if it is valid JSON.
+ * Returns the byte offset where live tailing should resume so an incomplete trailing line
+ * is parsed once finished.
+ */
+export function parseJsonlBufferForHandoff(
+  buffer: Buffer,
+  onLine: (trimmedLine: string) => void,
+): number {
+  let cursor = 0;
+  let nlIdx = buffer.indexOf(0x0a, cursor);
+  while (nlIdx !== -1) {
+    let lineEnd = nlIdx;
+    if (lineEnd > cursor && buffer[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    const trimmed = buffer.subarray(cursor, lineEnd).toString("utf8").trim();
+    if (trimmed) {
+      onLine(trimmed);
+    }
+    cursor = nlIdx + 1;
+    nlIdx = buffer.indexOf(0x0a, cursor);
+  }
+
+  let handoffOffset = buffer.length;
+  if (cursor < buffer.length) {
+    const trimmed = buffer.subarray(cursor).toString("utf8").trim();
+    if (trimmed) {
+      let isValidJson = false;
+      try {
+        JSON.parse(trimmed);
+        isValidJson = true;
+      } catch {
+        isValidJson = false;
+      }
+      if (isValidJson) {
+        onLine(trimmed);
+      } else {
+        handoffOffset = cursor;
+      }
+    }
+  }
+  return handoffOffset;
 }
 
 export interface JsonlTailerOptions {
@@ -78,14 +264,34 @@ export class JsonlFileTailer {
   }
 
   private openPinnedFd(): void {
-    const pathStat = lstatSync(this.filePath);
+    let pathStat: Stats;
+    try {
+      pathStat = lstatSync(this.filePath);
+    } catch (err) {
+      if (this.strictPin && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new SourceLostError("Source file disappeared before live tailing started");
+      }
+      throw err;
+    }
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError("Source file is a symlink or non-file");
     }
-    const fd = openSync(
-      this.filePath,
-      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
-    );
+    let fd: number;
+    try {
+      fd = openSync(
+        this.filePath,
+        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP") {
+        throw new SourceLostError("Source file is a symlink");
+      }
+      if (this.strictPin && code === "ENOENT") {
+        throw new SourceLostError("Source file disappeared during open");
+      }
+      throw err;
+    }
     try {
       const fdStat = fstatSync(fd);
       if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {

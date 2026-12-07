@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync,
-  type Stats,
-} from "node:fs";
+import { lstatSync, readdirSync, realpathSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import {
+  JsonlFileTailer,
+  parseJsonlBufferForHandoff,
+  readPinnedJsonlFile,
+  SourceLostError,
+} from "./jsonl-tailer.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface AntigravityAdapterOptions {
@@ -270,6 +272,16 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly brainDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyHandoffs = new WeakMap<
+    SessionDescriptor,
+    {
+      sourceLocation: string;
+      offset: number;
+      dev: number;
+      ino: number;
+      parser: AntigravitySessionParser;
+    }
+  >();
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
@@ -324,17 +336,36 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const { path, stat } = checkedSource(session.sourceLocation, this.canonicalBrainDir());
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    let raw: string;
-    try {
-      if (!sameFile(fstatSync(fd), stat)) throw new Error("Antigravity transcript changed before history read");
-      raw = readFileSync(fd, "utf8");
-    } finally {
-      closeSync(fd);
+    this.historyHandoffs.delete(session);
+    const root = this.canonicalBrainDir();
+    const { path, stat } = checkedSource(session.sourceLocation, root);
+    if (session.pinnedDev !== undefined && stat.dev !== session.pinnedDev) {
+      throw new SourceLostError("Antigravity transcript device does not match pin");
+    }
+    if (session.pinnedIno !== undefined && stat.ino !== session.pinnedIno) {
+      throw new SourceLostError("Antigravity transcript inode does not match pin");
+    }
+    const { content, dev, ino } = readPinnedJsonlFile(path, {
+      pinnedDev: session.pinnedDev ?? stat.dev,
+      pinnedIno: session.pinnedIno ?? stat.ino,
+    });
+    const post = checkedSource(session.sourceLocation, root);
+    if (post.path !== path || post.stat.dev !== dev || post.stat.ino !== ino) {
+      throw new SourceLostError("Antigravity transcript changed during history read");
     }
     const parser = new AntigravitySessionParser();
-    return raw.split(/\r?\n/).flatMap((line) => line.trim() ? parser.parseLine(line) : []);
+    const events: RawAgentEvent[] = [];
+    const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
+      events.push(...parser.parseLine(trimmed));
+    });
+    this.historyHandoffs.set(session, {
+      sourceLocation: session.sourceLocation,
+      offset: handoffOffset,
+      dev,
+      ino,
+      parser,
+    });
+    return events;
   }
 
   async watch(
@@ -342,16 +373,33 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const pendingHandoff = this.historyHandoffs.get(session);
+    this.historyHandoffs.delete(session);
+
+    const handoff =
+      session.startOffset === undefined &&
+      pendingHandoff !== undefined &&
+      pendingHandoff.sourceLocation === session.sourceLocation &&
+      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
+      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
+        ? pendingHandoff
+        : undefined;
+
     const root = this.canonicalBrainDir();
     const source = resolve(session.sourceLocation);
     const { path, stat } = checkedSource(source, root);
-    const parser = new AntigravitySessionParser();
+    const expectedDev = session.pinnedDev ?? handoff?.dev ?? stat.dev;
+    const expectedIno = session.pinnedIno ?? handoff?.ino ?? stat.ino;
+    if (stat.dev !== expectedDev || stat.ino !== expectedIno) {
+      throw new SourceLostError("Antigravity transcript identity does not match pin");
+    }
+    const parser = handoff?.parser ?? new AntigravitySessionParser();
     const tailer = new JsonlFileTailer(path, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev ?? stat.dev,
-      pinnedIno: session.pinnedIno ?? stat.ino,
-      startOffset: session.startOffset,
+      pinnedDev: expectedDev,
+      pinnedIno: expectedIno,
+      startOffset: session.startOffset ?? handoff?.offset,
     });
     if (!sameFile(lstatSync(path), stat)) throw new Error("Antigravity transcript changed before live tailing");
     let stopped = false;

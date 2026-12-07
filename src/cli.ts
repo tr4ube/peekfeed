@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { realpathSync, statSync, type Stats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
@@ -16,6 +17,7 @@ import {
   type DiscoveredSession,
 } from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
+import { SourceLostError } from "./adapters/jsonl-tailer.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
 import { WorkspaceSensorAdapter } from "./adapters/workspace-sensor.ts";
@@ -365,7 +367,151 @@ export async function resolveAutoDetectedShareSession(options: {
   return best;
 }
 
-async function runShare(flags: Record<string, string | boolean>): Promise<void> {
+export interface TranscriptShareTarget {
+  agent: string;
+  sessionPath: string;
+  title?: string;
+  pinnedDev?: number;
+  pinnedIno?: number;
+  requireCanonicalPath?: boolean;
+  boundWorkspaceDir?: string;
+  pinnedWsDev?: number;
+  pinnedWsIno?: number;
+  antigravityBrainDir?: string;
+  pollIntervalMs?: number;
+}
+
+export function verifyPinnedWorkspaceIdentity(
+  workspaceDir: string,
+  expectedDev?: number,
+  expectedIno?: number,
+): void {
+  if (expectedDev === undefined && expectedIno === undefined) {
+    return;
+  }
+  let realPath: string;
+  let st: Stats;
+  try {
+    realPath = realpathSync.native(workspaceDir);
+    st = statSync(realPath);
+  } catch {
+    throw new SourceLostError("Selected workspace directory is no longer accessible");
+  }
+  if (realPath !== workspaceDir || !st.isDirectory()) {
+    throw new SourceLostError("Selected workspace directory changed before sharing started");
+  }
+  if (expectedDev !== undefined && st.dev !== expectedDev) {
+    throw new SourceLostError("Selected workspace directory device does not match pin");
+  }
+  if (expectedIno !== undefined && st.ino !== expectedIno) {
+    throw new SourceLostError("Selected workspace directory inode does not match pin");
+  }
+}
+
+export async function attachTranscriptShareSource(
+  target: TranscriptShareTarget,
+  options: {
+    shareAll: boolean;
+    onEvent: (event: RawAgentEvent) => void;
+    onError?: (error: Error) => void;
+  },
+): Promise<() => Promise<void> | void> {
+  if (target.boundWorkspaceDir) {
+    verifyPinnedWorkspaceIdentity(
+      target.boundWorkspaceDir,
+      target.pinnedWsDev,
+      target.pinnedWsIno,
+    );
+  }
+  if (target.requireCanonicalPath) {
+    let realPath: string;
+    try {
+      realPath = realpathSync.native(target.sessionPath);
+    } catch {
+      throw new SourceLostError("Selected transcript source is no longer accessible");
+    }
+    if (realPath !== target.sessionPath) {
+      throw new SourceLostError("Selected transcript path changed before sharing started");
+    }
+  }
+
+  let adapter: PublisherAdapter;
+  let baseDescriptor: SessionDescriptor;
+  if (target.agent === "claude") {
+    adapter = new ClaudeCodeAdapter({ pollIntervalMs: target.pollIntervalMs });
+    baseDescriptor = ClaudeCodeAdapter.descriptorForFile(target.sessionPath, target.title);
+  } else if (target.agent === "codex") {
+    adapter = new CodexCliAdapter({ pollIntervalMs: target.pollIntervalMs });
+    baseDescriptor = CodexCliAdapter.descriptorForFile(target.sessionPath, target.title);
+  } else if (target.agent === "antigravity") {
+    adapter = new AntigravityTranscriptAdapter({
+      brainDir: target.antigravityBrainDir,
+      pollIntervalMs: target.pollIntervalMs,
+    });
+    baseDescriptor = AntigravityTranscriptAdapter.descriptorForFile(target.sessionPath, target.title);
+  } else {
+    adapter = new GenericJsonlAdapter({
+      filePath: target.sessionPath,
+      pollIntervalMs: target.pollIntervalMs,
+    });
+    baseDescriptor = GenericJsonlAdapter.descriptorForFile(target.sessionPath, target.title);
+  }
+
+  const descriptor: SessionDescriptor = {
+    ...baseDescriptor,
+    ...(target.pinnedDev !== undefined ? { pinnedDev: target.pinnedDev } : {}),
+    ...(target.pinnedIno !== undefined ? { pinnedIno: target.pinnedIno } : {}),
+  };
+
+  let history: RawAgentEvent[] = [];
+  if (options.shareAll) {
+    history = await adapter.readHistory(descriptor);
+  }
+
+  const bufferedLive: RawAgentEvent[] = [];
+  let ready = false;
+  const stop = await adapter.watch(
+    descriptor,
+    (ev) => {
+      if (ready) {
+        options.onEvent(ev);
+      } else {
+        bufferedLive.push(ev);
+      }
+    },
+    options.onError,
+  );
+  for (const ev of history) {
+    options.onEvent(ev);
+  }
+  for (const ev of bufferedLive) {
+    options.onEvent(ev);
+  }
+  ready = true;
+  return stop;
+}
+
+export interface RunShareHooks {
+  discoverOptions?: {
+    claudeProjectsDir?: string;
+    codexSessionsDir?: string;
+    genericDirs?: string[];
+    includeDefaultAgentDirs?: boolean;
+  };
+  hostMetaBaseDir?: string;
+  bindPollIntervalMs?: number;
+  onBindNonceGenerated?: (nonce: string) => Promise<void> | void;
+  onSessionSelected?: (session: DiscoveredSession) => Promise<void> | void;
+  onShareReady?: (info: {
+    session: SharedStreamSession;
+    cleanup: () => Promise<void>;
+  }) => Promise<void> | void;
+}
+
+export async function runShare(
+  flags: Record<string, string | boolean>,
+  hooks?: RunShareHooks,
+): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
   const levelFlag = getStringFlag(flags, "level") ?? "all";
@@ -409,6 +555,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
   let boundWorkspaceDir: string | undefined;
+  let selectedSession: DiscoveredSession | undefined;
   const threadId = getStringFlag(flags, "thread");
   const titleFlag = getStringFlag(flags, "title");
   const environmentId = getStringFlag(flags, "env");
@@ -444,10 +591,16 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     const bindCommand = formatBindCommand(nonce);
     console.error(`[peekfeed] Zero-patch Nonce Bind active (timeout ${Math.ceil(bindTimeoutMs / 1000)}s).`);
     console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
+    await hooks?.onBindNonceGenerated?.(nonce);
     const bound = await waitForBindNonce(nonce, {
       workspaceDir,
       antigravityBrainDir,
-      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+      claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
+      codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
+      genericDirs: hooks?.discoverOptions?.genericDirs,
+      includeDefaultAgentDirs:
+        hooks?.discoverOptions?.includeDefaultAgentDirs ?? flags["no-default-dirs"] !== true,
+      pollIntervalMs: hooks?.bindPollIntervalMs,
       timeoutMs: bindTimeoutMs,
     });
     if (!bound) {
@@ -455,6 +608,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         `Timed out waiting for bind nonce "${nonce}". Run \`${bindCommand}\` inside the target session or use \`--workspace-live\`.`,
       );
     }
+    selectedSession = bound;
     agent = bound.agent;
     sessionPath = bound.sourceLocation;
     autoTitle = bound.title;
@@ -468,13 +622,32 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       workspaceDir,
       explicitAgent,
       antigravityBrainDir,
-      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+      claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
+      codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
+      genericDirs: hooks?.discoverOptions?.genericDirs,
+      includeDefaultAgentDirs:
+        hooks?.discoverOptions?.includeDefaultAgentDirs ?? flags["no-default-dirs"] !== true,
     });
     if (best) {
+      selectedSession = best;
       agent = best.agent;
       sessionPath = best.sourceLocation;
       autoTitle = best.title;
       boundWorkspaceDir = best.resolvedWorkspaceDir;
+    }
+  }
+
+  if (selectedSession) {
+    await hooks?.onSessionSelected?.(selectedSession);
+    if (selectedSession.dev === undefined || selectedSession.ino === undefined) {
+      throw new SourceLostError("Selected session is missing verified file identity");
+    }
+    if (boundWorkspaceDir) {
+      verifyPinnedWorkspaceIdentity(
+        boundWorkspaceDir,
+        selectedSession.wsDev,
+        selectedSession.wsIno,
+      );
     }
   }
 
@@ -653,34 +826,26 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         adapterStops.push(stopT3);
       }
     } else if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
-      let adapter: PublisherAdapter;
-      let descriptor: SessionDescriptor;
-      if (agent === "claude") {
-        adapter = new ClaudeCodeAdapter();
-        descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
-      } else if (agent === "codex") {
-        adapter = new CodexCliAdapter();
-        descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
-      } else if (agent === "antigravity") {
-        adapter = new AntigravityTranscriptAdapter();
-        descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath);
-      } else {
-        adapter = new GenericJsonlAdapter({ filePath: sessionPath });
-        descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
-      }
-
-      if (shareAll) {
-        const history = await adapter.readHistory(descriptor);
-        for (const ev of history) {
-          session.ingest(ev);
-        }
-      }
-      const stopTranscript = await adapter.watch(
-        descriptor,
-        (ev) => {
-          session.ingest(ev);
+      const stopTranscript = await attachTranscriptShareSource(
+        {
+          agent,
+          sessionPath,
+          title: autoTitle,
+          pinnedDev: selectedSession?.dev,
+          pinnedIno: selectedSession?.ino,
+          requireCanonicalPath: selectedSession !== undefined,
+          boundWorkspaceDir,
+          pinnedWsDev: selectedSession?.wsDev,
+          pinnedWsIno: selectedSession?.wsIno,
+          antigravityBrainDir: selectedSession ? antigravityBrainDir : undefined,
         },
-        reportAdapterError,
+        {
+          shareAll,
+          onEvent: (ev) => {
+            session.ingest(ev);
+          },
+          onError: reportAdapterError,
+        },
       );
       adapterStops.push(stopTranscript);
     }
@@ -711,7 +876,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       t3IngestUrl,
       shareUrl: guestSidecar.shareUrl,
       startedAt: now,
-    });
+    }, hooks?.hostMetaBaseDir);
   } catch (err) {
     await cleanupResources();
     throw err;
@@ -765,6 +930,15 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     for (const ev of demoEvents) {
       session.ingest(ev);
     }
+  }
+
+  if (hooks?.onShareReady) {
+    try {
+      await hooks.onShareReady({ session, cleanup: cleanupResources });
+    } finally {
+      await cleanupResources();
+    }
+    return;
   }
 
   let stopTui: (() => void) | undefined;
