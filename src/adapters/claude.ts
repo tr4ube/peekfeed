@@ -377,12 +377,20 @@ export class ClaudeSessionParser {
       const text = extractTextFromContent(parsed.message?.content);
       const sidechainCwd = asNonEmptyString(parsed.cwd);
       const touchedFiles: string[] = [];
+      const sidechainExtraPaths: string[] = [];
       if (Array.isArray(parsed.message?.content)) {
         for (const block of parsed.message.content) {
           if (block?.type === "tool_use") {
-            const fp = pickString(block.input, ["file_path", "path"]);
+            const inputCwd = anchorPathToCwd(pickString(block.input, ["cwd", "workdir"]), sidechainCwd);
+            const effectiveCwd = inputCwd ?? sidechainCwd;
+            if (inputCwd !== undefined) {
+              sidechainExtraPaths.push(inputCwd);
+            }
+            const fp = pickString(block.input, ["file_path", "path", "notebook_path"]);
             if (fp) {
-              touchedFiles.push(anchorPathToCwd(fp, sidechainCwd) ?? fp);
+              const anchored = anchorPathToCwd(fp, effectiveCwd) ?? fp;
+              touchedFiles.push(anchored);
+              sidechainExtraPaths.push(anchored);
             }
           }
         }
@@ -397,7 +405,7 @@ export class ClaudeSessionParser {
         status: "running",
         touchedFiles,
         rawTranscript: text || undefined,
-        context,
+        context: mergeStartContext(context, sidechainCwd, sidechainExtraPaths),
       });
       return events;
     }

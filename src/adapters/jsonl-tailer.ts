@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher, type Stats } from "node:fs";
 
 export class SourceLostError extends Error {
   readonly code = "source_lost" as const;
@@ -198,6 +198,12 @@ export interface JsonlTailerOptions {
   minObservedSize?: number;
   /** Stop with SourceLostError if file shrinks below current offset (default: true). */
   failOnShrink?: boolean;
+  /** Optional custom `fstatSync` hook (defaults to `fs.fstatSync`). */
+  fstatSync?: (fd: number) => Stats;
+  /** Optional custom `lstatSync` hook (defaults to `fs.lstatSync`). */
+  lstatSync?: (path: string) => Stats;
+  /** Optional custom `readSync` hook (defaults to `fs.readSync`). */
+  readSync?: (fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => number;
 }
 
 /**
@@ -212,6 +218,15 @@ export class JsonlFileTailer {
   private readonly explicitStartOffset?: number;
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
+  private readonly fstatFn: (fd: number) => Stats;
+  private readonly lstatFn: (path: string) => Stats;
+  private readonly readFn: (
+    fd: number,
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number | null,
+  ) => number;
   private offset = 0;
   private minObservedSize = 0;
   private pendingChunks: Buffer[] = [];
@@ -242,6 +257,9 @@ export class JsonlFileTailer {
     this.pinnedDev = options.pinnedDev;
     this.pinnedIno = options.pinnedIno;
     this.strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
+    this.fstatFn = options.fstatSync ?? ((fd) => fstatSync(fd));
+    this.lstatFn = options.lstatSync ?? ((path) => lstatSync(path));
+    this.readFn = options.readSync ?? ((fd, buf, off, len, pos) => readSync(fd, buf, off, len, pos));
 
     try {
       this.openPinnedFd();
@@ -265,7 +283,7 @@ export class JsonlFileTailer {
   }
 
   private openPinnedFd(): void {
-    const pathStat = lstatSync(this.filePath);
+    const pathStat = this.lstatFn(this.filePath);
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError("Source file is a symlink or non-file");
     }
@@ -274,7 +292,7 @@ export class JsonlFileTailer {
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
     );
     try {
-      const fdStat = fstatSync(fd);
+      const fdStat = this.fstatFn(fd);
       if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
         throw new SourceLostError("Source file identity changed during open");
       }
@@ -291,6 +309,9 @@ export class JsonlFileTailer {
       if ((this.explicitStartOffset !== undefined || this.minObservedSize > 0) && fdStat.size < minRequiredSize) {
         throw new SourceLostError("Source file shrunk before live tailing started");
       }
+      if (this.failOnShrink && fdStat.size < pathStat.size) {
+        throw new SourceLostError("Source file shrunk before live tailing started");
+      }
       this.pinnedDev = fdStat.dev;
       this.pinnedIno = fdStat.ino;
       this.fd = fd;
@@ -299,7 +320,7 @@ export class JsonlFileTailer {
       } else {
         this.offset = this.startFrom === "start" ? 0 : fdStat.size;
       }
-      this.minObservedSize = Math.max(this.minObservedSize, this.offset, fdStat.size);
+      this.minObservedSize = Math.max(this.minObservedSize, this.offset, fdStat.size, pathStat.size);
       this.pendingLineStartOffset = undefined;
     } catch (err) {
       try {
@@ -339,7 +360,7 @@ export class JsonlFileTailer {
           }
         }
 
-        const fdStat = fstatSync(this.fd!);
+        const fdStat = this.fstatFn(this.fd!);
         if (!fdStat.isFile() || fdStat.nlink === 0) {
           failLost("Source file was unlinked during live tailing");
           return;
@@ -351,7 +372,7 @@ export class JsonlFileTailer {
 
         let pathStat;
         try {
-          pathStat = lstatSync(this.filePath);
+          pathStat = this.lstatFn(this.filePath);
         } catch (err) {
           if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
             failLost("Source file disappeared during live tailing");
@@ -380,9 +401,20 @@ export class JsonlFileTailer {
           this.pendingBytes = 0;
           this.pendingLineStartOffset = undefined;
         }
-        if (fdStat.size > this.minObservedSize) {
-          this.minObservedSize = fdStat.size;
+        this.minObservedSize = Math.max(this.minObservedSize, fdStat.size);
+        if (pathStat.size < Math.max(this.offset, this.minObservedSize)) {
+          if (this.failOnShrink) {
+            failLost("Source file shrunk or rotated during live tailing");
+            return;
+          }
+          this.offset = 0;
+          this.minObservedSize = pathStat.size;
+          this.pendingChunks = [];
+          this.pendingBytes = 0;
+          this.pendingLineStartOffset = undefined;
+          return;
         }
+        this.minObservedSize = Math.max(this.minObservedSize, pathStat.size);
         if (fdStat.size === this.offset) {
           return;
         }
@@ -390,21 +422,28 @@ export class JsonlFileTailer {
         const readStartOffset = this.offset;
         const bytesToRead = fdStat.size - readStartOffset;
         const buffer = Buffer.alloc(bytesToRead);
-        const bytesRead = readSync(this.fd!, buffer, 0, bytesToRead, readStartOffset);
+        const bytesRead = this.readFn(this.fd!, buffer, 0, bytesToRead, readStartOffset);
         if (bytesRead < bytesToRead && this.failOnShrink) {
-          const postReadStat = fstatSync(this.fd!);
+          const postReadStat = this.fstatFn(this.fd!);
+          if (!postReadStat.isFile() || postReadStat.nlink === 0) {
+            failLost("Source file was unlinked during live tailing");
+            return;
+          }
+          if (postReadStat.ino !== this.pinnedIno || postReadStat.dev !== this.pinnedDev) {
+            failLost("Source file descriptor identity mismatch during live tailing");
+            return;
+          }
           if (postReadStat.size < Math.max(this.offset, this.minObservedSize)) {
             failLost("Source file shrunk or rotated during live tailing");
             return;
           }
+          this.minObservedSize = Math.max(this.minObservedSize, postReadStat.size);
         }
         if (bytesRead <= 0) {
           return;
         }
         this.offset = readStartOffset + bytesRead;
-        if (this.offset > this.minObservedSize) {
-          this.minObservedSize = this.offset;
-        }
+        this.minObservedSize = Math.max(this.minObservedSize, this.offset);
 
         const incoming = buffer.subarray(0, bytesRead);
         const lines: Array<{ text: string; startOffset: number; endOffset: number }> = [];

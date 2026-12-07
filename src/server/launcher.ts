@@ -571,8 +571,13 @@ class PreCutoffPendingTracker {
         if (rec?.type === "tool_result") {
           const toolUseId = pickNonEmptyString(rec.tool_use_id);
           if (toolUseId !== undefined) {
-            this.pendingToolIds.delete(toolUseId);
-            this.pendingSubagentIds.delete(toolUseId);
+            // Match ClaudeSessionParser precedence: consume pending subagent first and keep
+            // any same-ID pending tool tracked until a subsequent tool_result retires it.
+            if (this.pendingSubagentIds.has(toolUseId)) {
+              this.pendingSubagentIds.delete(toolUseId);
+            } else {
+              this.pendingToolIds.delete(toolUseId);
+            }
           }
         }
       }
@@ -1760,7 +1765,7 @@ export class PeekfeedLauncherServer {
         }
 
         if (!prepared.paused) {
-          let tailer: JsonlFileTailer | undefined;
+          let tailer: JsonlFileTailer;
           try {
             tailer = new JsonlFileTailer(discovered.sourceLocation, {
               startFrom: "end",
@@ -1772,59 +1777,58 @@ export class PeekfeedLauncherServer {
             });
           } catch (err) {
             if (err instanceof SourceLostError) {
-              prepared.paused = true;
-              prepared.pauseReason = "source_lost";
-            } else {
-              throw err;
+              throw new HttpError(409, "stale_selection", "source_lost");
             }
+            throw err;
           }
-          if (tailer && !prepared.paused) {
-            const activeTailer = tailer;
-            const stopTailer = activeTailer.start(
-              (line, meta) => {
-                if (prepared.paused) return;
-                const recordEvents = recordParser(line);
-                if (crossingCutoffOffset !== undefined && meta.startOffset < crossingCutoffOffset) {
-                  // A record that began before the `from_now` snapshot completed live after startup.
-                  // Keep parser state, drift containment, and pre-cutoff call tracking accurate,
-                  // while suppressing publication of its pre-cutoff events to guests.
-                  if (recordEvents.length > 0) {
-                    const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
-                    if (!batchCheck.allowed) {
-                      prepared.paused = true;
-                      prepared.pauseReason = "workspace_drift";
-                      activeTailer.stop();
-                      return;
-                    }
+          const activeTailer = tailer;
+          const stopTailer = activeTailer.start(
+            (line, meta) => {
+              if (prepared.paused) return;
+              const recordEvents = recordParser(line);
+              if (crossingCutoffOffset !== undefined && meta.startOffset < crossingCutoffOffset) {
+                // A record that began before the `from_now` snapshot completed live after startup.
+                // Keep parser state, drift containment, and pre-cutoff call tracking accurate,
+                // while suppressing publication of its pre-cutoff events to guests.
+                if (recordEvents.length > 0) {
+                  const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+                  if (!batchCheck.allowed) {
+                    prepared.paused = true;
+                    prepared.pauseReason = "workspace_drift";
+                    activeTailer.stop();
+                    return;
                   }
-                  preCutoffTracker?.observePreCutoffRecord(line, recordEvents);
-                  return;
                 }
-                if (recordEvents.length === 0) return;
-                // Validate ALL events from the complete record BEFORE emitting its first event (H3).
-                const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
-                if (!batchCheck.allowed) {
-                  prepared.paused = true;
-                  prepared.pauseReason = "workspace_drift";
-                  activeTailer.stop();
-                  return;
-                }
-                const eventsToIngest = preCutoffTracker
-                  ? preCutoffTracker.sanitizeLiveEvents(line, recordEvents)
-                  : recordEvents;
-                for (const ev of eventsToIngest) {
-                  if (prepared.paused) break;
-                  session.ingest(ev);
-                }
-              },
-              (err) => {
-                if (prepared.paused) return;
+                preCutoffTracker?.observePreCutoffRecord(line, recordEvents);
+                return;
+              }
+              if (recordEvents.length === 0) return;
+              // Validate ALL events from the complete record BEFORE emitting its first event (H3).
+              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+              if (!batchCheck.allowed) {
                 prepared.paused = true;
-                prepared.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
+                prepared.pauseReason = "workspace_drift";
                 activeTailer.stop();
-              },
-            );
-            prepared.stopAdapter = stopTailer;
+                return;
+              }
+              const eventsToIngest = preCutoffTracker
+                ? preCutoffTracker.sanitizeLiveEvents(line, recordEvents)
+                : recordEvents;
+              for (const ev of eventsToIngest) {
+                if (prepared.paused) break;
+                session.ingest(ev);
+              }
+            },
+            (err) => {
+              if (prepared.paused) return;
+              prepared.paused = true;
+              prepared.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
+              activeTailer.stop();
+            },
+          );
+          prepared.stopAdapter = stopTailer;
+          if (prepared.pauseReason === "source_lost") {
+            throw new HttpError(409, "stale_selection", "source_lost");
           }
         }
       } else if (target.kind === "workspace_live") {
@@ -1890,6 +1894,9 @@ export class PeekfeedLauncherServer {
           (discovered?.agent === "antigravity" && !this.isAntigravitySourceAuthorized(discovered.sourceLocation))
         ) {
           throw new HttpError(409, "consent_revoked", "consent_revoked");
+        }
+        if (prepared.pauseReason === "source_lost") {
+          throw new HttpError(409, "stale_selection", "source_lost");
         }
 
         // H7: Complete fallible metadata publication BEFORE stopping active share A.

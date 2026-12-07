@@ -4,6 +4,7 @@ import {
   appendFileSync,
   closeSync,
   constants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -22,6 +23,7 @@ import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ClaudeCodeAdapter, ClaudeSessionParser } from "../src/adapters/claude.ts";
+import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import { GenericJsonlAdapter, parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
   JsonlFileTailer,
@@ -3702,8 +3704,8 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     }
 
     // 2. Launcher from_now test: file ends with partial trailing record, truncated in-place
-    // right between priming and tailer open, then new live data is written -> must pause with source_lost
-    // instead of opening cleanly and suppressing live records under crossingCutoffOffset!
+    // right between priming and tailer open, then new live data is written -> must reject
+    // before commit with 409 stale_selection/source_lost instead of committing a broken share!
     const now = Date.now();
     const launcherPath = join(claudeDir, "proj-partial-shrink", "claude-from-now-partial-shrink.jsonl");
     mkdirSync(dirname(launcherPath), { recursive: true });
@@ -3747,40 +3749,27 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     ).json()) as { sessions: Array<{ pin: string; agent: string }> };
     const pin = sessions.find((s) => s.agent === "claude")!.pin;
 
-    const share = (await (
-      await fetch(`${started.localUrl}/api/launcher/start`, {
-        method: "POST",
-        headers: postHeaders,
-        body: JSON.stringify({
-          clientRequestId: randomUUID(),
-          target: { kind: "discovered", pin },
-          admissionMode: "auto",
-          shareAll: false,
-        }),
-      })
-    ).json()) as ActiveShareSummary;
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
 
     expect(truncatedAtHandoff).toBe(true);
-    expect(share.paused).toBe(true);
-    expect(share.pauseReason).toBe("source_lost");
+    expect(startRes.status).toBe(409);
+    expect(await startRes.json()).toEqual({ error: "stale_selection", code: "source_lost" });
 
-    // Appending subsequent live data cannot resume or leak past the source_lost pause
-    appendFileSync(
-      launcherPath,
-      JSON.stringify({
-        type: "assistant",
-        uuid: "live-after-shrink",
-        cwd: workspaceDir,
-        timestamp: Date.now() + 2000,
-        message: { role: "assistant", content: "Live data written after partial truncation" },
-      }) + "\n",
-      "utf8",
-    );
+    // No share should have been committed on pre-commit SourceLostError
     const active = (await (
       await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
-    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
-    expect(active.share.paused).toBe(true);
-    expect(active.share.pauseReason).toBe("source_lost");
+    ).json()) as { active: boolean; share?: ActiveShareSummary };
+    expect(active.active).toBe(false);
+    expect(active.share).toBeUndefined();
   });
 
   test("failed from_now replacement priming (maxPrimeBytes, maxPrimeLineBytes, read error, early EOF) rejects before commit and keeps previous active share intact", async () => {
@@ -4012,5 +4001,573 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       return eventsA.some((e) => e.kind === "chat" && e.payload.text === "Share A still streaming live");
     });
     expect(eventsA.some((e) => e.kind === "chat" && e.payload.text === "Share A still streaming live")).toBe(true);
+  });
+
+  test("PreCutoffPendingTracker matches ClaudeSessionParser subagent-first precedence when a pre-cutoff tool and subagent share the same ID", async () => {
+    const now = Date.now();
+    const sharedId = "tu-shared-sub-and-tool";
+    const secretCmd = "echo PRE_CUTOFF_SHARED_ID_COMMAND_ALPHA";
+    const secretFile = join(workspaceDir, "pre-cutoff-shared-notes.txt");
+    const secretSummary = "Pre-cutoff shared-id historical bash description";
+
+    // Pre-cutoff: both a tool_use (Bash) and a subagent (Task) share `sharedId`.
+    // The first tool_result arrives BEFORE the cutoff and consumes ONLY the subagent in
+    // ClaudeSessionParser, leaving the pre-cutoff tool entry pending until the second live result.
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj-shared-id", "claude-shared-tool-subagent-id.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "pre-asst-both",
+        cwd: workspaceDir,
+        timestamp: now - 15_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: sharedId,
+              name: "Bash",
+              input: {
+                command: secretCmd,
+                file_path: secretFile,
+                description: secretSummary,
+              },
+            },
+            {
+              type: "tool_use",
+              id: sharedId,
+              name: "Task",
+              input: {
+                description: "Pre-cutoff subagent sharing tool_use_id",
+              },
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        uuid: "pre-user-first-result",
+        cwd: workspaceDir,
+        timestamp: now - 10_000,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: sharedId,
+              content: "Pre-cutoff subagent completed",
+            },
+          ],
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const pin = sessions.find((s) => s.agent === "claude")!.pin;
+
+    const shareRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(shareRes.status).toBe(200);
+    const share = (await shareRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Live (post-cutoff): second tool_result with the same sharedId consumes the pre-cutoff Bash tool!
+    appendFileSync(
+      sessPath,
+      [
+        {
+          type: "user",
+          uuid: "live-user-second-result",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 2000,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: sharedId,
+                content: "live tool output after cutoff",
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "live-sentinel-shared-id",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 3000,
+          message: { role: "assistant", content: "Live sentinel after shared-id tool_result" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "chat" && e.payload.text === "Live sentinel after shared-id tool_result");
+    });
+
+    const bashCompletions = events.filter((e) => e.kind === "activity" && e.payload.toolName === "Bash");
+    expect(bashCompletions).toHaveLength(1);
+    expect(bashCompletions[0]!.payload.summary).toBe("Bash (completed)");
+    expect(bashCompletions[0]!.payload.command).toBeUndefined();
+    expect(bashCompletions[0]!.payload.filePath).toBeUndefined();
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(secretCmd);
+    expect(serialized).not.toContain("pre-cutoff-shared-notes.txt");
+    expect(serialized).not.toContain(secretSummary);
+  });
+
+  test("replacement share hitting SourceLostError at JsonlFileTailer open rejects with 409 source_lost and keeps existing healthy share active", async () => {
+    const now = Date.now();
+    // Healthy active share A
+    const healthyPath = writeJsonl(
+      join(claudeDir, "proj-keep-healthy", "claude-keep-healthy.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "keep-healthy-pre",
+        cwd: workspaceDir,
+        timestamp: now - 8_000,
+        message: { role: "assistant", content: "Healthy share A pre-cutoff" },
+      },
+    );
+
+    // Replacement transcript B ending with a partial trailing record that will be truncated
+    // right between priming and JsonlFileTailer open -> SourceLostError at tailer open
+    const shrinkingPath = join(claudeDir, "proj-shrink-replace", "claude-shrink-replace.jsonl");
+    mkdirSync(dirname(shrinkingPath), { recursive: true });
+    const completeB =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "replace-b-pre",
+        cwd: workspaceDir,
+        timestamp: now - 4_000,
+        message: { role: "assistant", content: "Replacement B complete pre-cutoff record" },
+      }) + "\n";
+    const partialB =
+      '{"type":"assistant","uuid":"replace-b-partial","cwd":"' +
+      workspaceDir +
+      '","timestamp":' +
+      (now - 3_000) +
+      ',"message":{"role":"assistant","content":"unfinished trailing replacement record';
+    writeFileSync(shrinkingPath, completeB + partialB, "utf8");
+    utimesSync(shrinkingPath, (now - 100) / 1000, (now - 100) / 1000);
+    const consumedB = Buffer.byteLength(completeB, "utf8");
+    const observedB = Buffer.byteLength(completeB + partialB, "utf8");
+
+    let armReplacementShrink = false;
+    let shrankReplacementAtHandoff = false;
+    let stopNotifications = 0;
+    const started = await createLauncher({
+      onShareStopped: () => {
+        stopNotifications += 1;
+      },
+      primeReadChunk: (fd, buffer, offset, length, position) => {
+        const n = readSync(fd, buffer, offset, length, position);
+        if (armReplacementShrink && !shrankReplacementAtHandoff && position + n >= observedB) {
+          shrankReplacementAtHandoff = true;
+          truncateSync(shrinkingPath, consumedB);
+          appendFileSync(shrinkingPath, '{"type":"x"}\n', "utf8");
+        }
+        return n;
+      },
+    }).start();
+
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+
+    const healthySess = sessions.find((s) => s.title.includes("claude-keep-healthy"));
+    const replaceSess = sessions.find((s) => s.title.includes("claude-shrink-replace"));
+    expect(healthySess).toBeDefined();
+    expect(replaceSess).toBeDefined();
+
+    // 1. Start healthy active share A
+    const startARes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: healthySess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startARes.status).toBe(200);
+    const shareA = (await startARes.json()) as ActiveShareSummary;
+    expect(shareA.paused).toBe(false);
+    const guestA = await knockGuest(shareA.localUrl);
+
+    // 2. Attempt replacement share B which shrinks after priming and triggers SourceLostError at tailer open
+    armReplacementShrink = true;
+    const startBRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: replaceSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(shrankReplacementAtHandoff).toBe(true);
+    expect(startBRes.status).toBe(409);
+    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_lost" });
+
+    // 3. Existing healthy share A MUST remain active, unpaused, and streaming live
+    expect(stopNotifications).toBe(0);
+    const activeAfter = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { active: boolean; share?: ActiveShareSummary };
+    expect(activeAfter.active).toBe(true);
+    expect(activeAfter.share?.shareId).toBe(shareA.shareId);
+    expect(activeAfter.share?.paused).toBe(false);
+    expect(activeAfter.share?.pauseReason).toBeNull();
+
+    const guestStatusA = await fetchGuestStatus(shareA.localUrl, guestA);
+    expect(guestStatusA.state).toBe("active");
+
+    appendFileSync(
+      healthyPath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "keep-healthy-live-after-409",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 1000,
+        message: { role: "assistant", content: "Share A unaffected by replacement source_lost" },
+      }) + "\n",
+      "utf8",
+    );
+    let eventsA: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      eventsA = await fetchGuestEvents(shareA.localUrl, guestA);
+      return eventsA.some(
+        (e) => e.kind === "chat" && e.payload.text === "Share A unaffected by replacement source_lost",
+      );
+    });
+    expect(
+      eventsA.some((e) => e.kind === "chat" && e.payload.text === "Share A unaffected by replacement source_lost"),
+    ).toBe(true);
+  });
+
+  test("Claude sidechain records extract notebook_path and anchor relative paths against input.cwd/input.workdir for workspace containment", async () => {
+    const now = Date.now();
+    const outsideDir = join(root, "outside-sidechain-target");
+    const subAppDir = join(workspaceDir, "sidechain-app");
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(subAppDir, { recursive: true });
+    const outsideNotebook = join(outsideDir, "secret-analysis.ipynb");
+    writeFileSync(outsideNotebook, "{}", "utf8");
+    writeFileSync(join(outsideDir, "escape-report.txt"), "OUTSIDE_SIDECHAIN_SECRET\n", "utf8");
+    symlinkSync(outsideDir, join(subAppDir, "linked-assets"));
+
+    const parser = new ClaudeSessionParser();
+
+    // 1. Sidechain NotebookEdit with out-of-workspace notebook_path
+    const nbEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "sc-nb-1",
+        isSidechain: true,
+        agentId: "sub-nb",
+        cwd: workspaceDir,
+        timestamp: now,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-sc-nb",
+              name: "NotebookEdit",
+              input: { notebook_path: outsideNotebook, new_source: "print('hi')" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(nbEvents).toHaveLength(1);
+    const nbEv = nbEvents[0]!;
+    expect(nbEv.kind).toBe("subagent_event");
+    if (nbEv.kind === "subagent_event") {
+      expect(nbEv.touchedFiles).toEqual([outsideNotebook]);
+      expect(nbEv.context?.extraPaths).toContain(outsideNotebook);
+    }
+    const nbCheck = verifyEventWorkspaceContainment(nbEv, workspaceDir);
+    expect(nbCheck.allowed).toBe(false);
+    if (!nbCheck.allowed) {
+      expect(nbCheck.reason).toBe("workspace_drift");
+    }
+
+    // 2. Sidechain tool_use with input.cwd (out of workspace) + relative file_path
+    const cwdEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "sc-cwd-1",
+        isSidechain: true,
+        agentId: "sub-cwd",
+        cwd: workspaceDir,
+        timestamp: now + 1,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-sc-cwd",
+              name: "Read",
+              input: { cwd: outsideDir, file_path: "escape-report.txt" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(cwdEvents).toHaveLength(1);
+    const cwdEv = cwdEvents[0]!;
+    expect(cwdEv.kind).toBe("subagent_event");
+    if (cwdEv.kind === "subagent_event") {
+      expect(cwdEv.touchedFiles).toEqual([`${outsideDir}/escape-report.txt`]);
+      expect(cwdEv.context?.extraPaths).toContain(outsideDir);
+      expect(cwdEv.context?.extraPaths).toContain(`${outsideDir}/escape-report.txt`);
+    }
+    const cwdCheck = verifyEventWorkspaceContainment(cwdEv, workspaceDir);
+    expect(cwdCheck.allowed).toBe(false);
+
+    // 3. Sidechain tool_use with relative input.workdir pointing to in-workspace dir containing an escaping symlink
+    const workdirEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "sc-workdir-1",
+        isSidechain: true,
+        agentId: "sub-workdir",
+        cwd: workspaceDir,
+        timestamp: now + 2,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-sc-workdir",
+              name: "Read",
+              input: { workdir: "sidechain-app", path: "linked-assets/escape-report.txt" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(workdirEvents).toHaveLength(1);
+    const workdirEv = workdirEvents[0]!;
+    expect(workdirEv.kind).toBe("subagent_event");
+    if (workdirEv.kind === "subagent_event") {
+      expect(workdirEv.touchedFiles).toEqual([`${workspaceDir}/sidechain-app/linked-assets/escape-report.txt`]);
+      expect(workdirEv.context?.extraPaths).toContain(`${workspaceDir}/sidechain-app`);
+    }
+    const workdirCheck = verifyEventWorkspaceContainment(workdirEv, workspaceDir);
+    expect(workdirCheck.allowed).toBe(false);
+
+    // 4. End-to-end launcher drift pause when a live sidechain NotebookEdit targets an out-of-workspace notebook
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj-sidechain-nb", "claude-sidechain-nb.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "sc-pre-ok",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "In-workspace pre-cutoff message" },
+      },
+    );
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const pin = sessions.find((s) => s.agent === "claude")!.pin;
+
+    const share = (await (
+      await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      })
+    ).json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      sessPath,
+      [
+        {
+          type: "assistant",
+          uuid: "sc-live-nb-escape",
+          isSidechain: true,
+          agentId: "sub-nb-live",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 1000,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "tu-sc-nb-live",
+                name: "NotebookEdit",
+                input: { notebook_path: outsideNotebook },
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "sc-live-after-drift",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 2000,
+          message: { role: "assistant", content: "Must not publish after sidechain NotebookEdit drift" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const active = (await (
+        await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+      ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+      return active.share?.paused === true;
+    });
+    const active = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(active.share.pauseReason).toBe("workspace_drift");
+
+    const guestEvents = await fetchGuestEvents(share.localUrl, guestToken);
+    expect(JSON.stringify(guestEvents)).not.toContain("Must not publish after sidechain NotebookEdit drift");
+  });
+
+  test("JsonlFileTailer raises SourceLostError when file grows between initial fstat and lstat or post-short-read fstat and then shrinks before next poll", async () => {
+    // Case A: Growth observed by verified same-inode lstat, followed by shrink before next poll
+    const lstatPath = join(root, "tailer-lstat-growth-shrink.jsonl");
+    const initialContent = JSON.stringify({ id: "init-1", text: "baseline" }) + "\n";
+    writeFileSync(lstatPath, initialContent, "utf8");
+    const initialSize = Buffer.byteLength(initialContent, "utf8");
+    const initStat = lstatSync(lstatPath);
+
+    let lstatDrainCalls = 0;
+    let injectedLstatGrowth = false;
+    let shrankAfterLstat = false;
+    let fstatDrainCalls = 0;
+    let openFinishedA = false;
+    const errorsA: Error[] = [];
+
+    const tailerA = new JsonlFileTailer(lstatPath, {
+      startFrom: "end",
+      pollIntervalMs: 15,
+      pinnedDev: initStat.dev,
+      pinnedIno: initStat.ino,
+      fstatSync: (fd) => {
+        if (openFinishedA) {
+          fstatDrainCalls += 1;
+          // Before poll 2's fstat runs, shrink the file back to initialSize (< grown size observed by lstat)
+          if (fstatDrainCalls === 2 && injectedLstatGrowth && !shrankAfterLstat) {
+            shrankAfterLstat = true;
+            truncateSync(lstatPath, initialSize);
+          }
+        }
+        return fstatSync(fd);
+      },
+      lstatSync: (p) => {
+        if (openFinishedA) {
+          lstatDrainCalls += 1;
+          // Between poll 1's initial fstat (size === initialSize === offset) and lstat, grow the file in-place
+          if (lstatDrainCalls === 1 && !injectedLstatGrowth) {
+            injectedLstatGrowth = true;
+            appendFileSync(lstatPath, JSON.stringify({ id: "grown-lstat", text: "extra-bytes" }) + "\n", "utf8");
+          }
+        }
+        return lstatSync(p);
+      },
+    });
+    openFinishedA = true;
+    const stopA = tailerA.start(() => {}, (err) => errorsA.push(err));
+    try {
+      await waitFor(() => errorsA.length >= 1);
+      expect(injectedLstatGrowth).toBe(true);
+      expect(shrankAfterLstat).toBe(true);
+      expect(errorsA[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stopA();
+    }
+
+    // Case B: Growth observed by post-short-read fstat, followed by shrink before next poll
+    const shortReadPath = join(root, "tailer-short-read-growth-shrink.jsonl");
+    const line1 = JSON.stringify({ id: "sr-1", text: "initial-line-for-short-read" }) + "\n";
+    writeFileSync(shortReadPath, line1, "utf8");
+    const size1 = Buffer.byteLength(line1, "utf8");
+    const srInitStat = lstatSync(shortReadPath);
+
+    let openFinishedB = false;
+    let shortReadInjected = false;
+    let shrankAfterShortRead = false;
+    let fstatCallsB = 0;
+    const errorsB: Error[] = [];
+
+    const tailerB = new JsonlFileTailer(shortReadPath, {
+      startFrom: "start",
+      pollIntervalMs: 15,
+      pinnedDev: srInitStat.dev,
+      pinnedIno: srInitStat.ino,
+      readSync: (fd, buffer, offset, length, position) => {
+        if (!shortReadInjected && length > 8) {
+          shortReadInjected = true;
+          // Return a short read while growing the file so post-short-read fstat observes size2 > size1
+          const partialBytes = readSync(fd, buffer, offset, 8, position);
+          appendFileSync(shortReadPath, JSON.stringify({ id: "grown-post-read", text: "more-data" }) + "\n", "utf8");
+          return partialBytes;
+        }
+        return readSync(fd, buffer, offset, length, position);
+      },
+      fstatSync: (fd) => {
+        if (openFinishedB) {
+          fstatCallsB += 1;
+          // Call 1 = poll 1 initial fstat (size1), Call 2 = poll 1 post-short-read fstat (size2 > size1),
+          // Call 3 = poll 2 initial fstat: shrink back to size1 (still >= offset and === initial size1, but < size2!)
+          if (fstatCallsB === 3 && shortReadInjected && !shrankAfterShortRead) {
+            shrankAfterShortRead = true;
+            truncateSync(shortReadPath, size1);
+          }
+        }
+        return fstatSync(fd);
+      },
+    });
+    openFinishedB = true;
+    const stopB = tailerB.start(() => {}, (err) => errorsB.push(err));
+    try {
+      await waitFor(() => errorsB.length >= 1);
+      expect(shortReadInjected).toBe(true);
+      expect(shrankAfterShortRead).toBe(true);
+      expect(errorsB[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stopB();
+    }
   });
 });
