@@ -77,6 +77,40 @@ export class AmbiguousBindNonceError extends Error {
   }
 }
 
+/**
+ * Thrown when a bind-nonce scan matched a session but omitted additional eligible candidates
+ * (due to `maxCandidates` or discovery `limit`), so uniqueness across all eligible sessions
+ * cannot be proven.
+ */
+export class IncompleteBindScanError extends Error {
+  readonly scannedCandidates: number;
+  readonly omittedCandidates: number;
+  readonly discoveryTruncated: boolean;
+
+  constructor(details: {
+    scannedCandidates: number;
+    omittedCandidates: number;
+    discoveryTruncated: boolean;
+  }) {
+    const reasons: string[] = [];
+    if (details.omittedCandidates > 0) {
+      reasons.push(
+        `${details.omittedCandidates} eligible candidate(s) exceeded maxCandidates (${details.scannedCandidates})`,
+      );
+    }
+    if (details.discoveryTruncated) {
+      reasons.push("session discovery was truncated by limit");
+    }
+    super(
+      `Incomplete bind nonce scan: cannot prove uniqueness (${reasons.join("; ") || "eligible candidates omitted"})`,
+    );
+    this.name = "IncompleteBindScanError";
+    this.scannedCandidates = details.scannedCandidates;
+    this.omittedCandidates = details.omittedCandidates;
+    this.discoveryTruncated = details.discoveryTruncated;
+  }
+}
+
 export interface BindSearchOptions extends DiscoverSessionsOptions {
   /**
    * Default `false`: only sessions verified to belong to `workspaceDir` are scanned.
@@ -1012,16 +1046,29 @@ export function transcriptLinesHaveBindExecution(
         const message = asObject(record.message);
         const content = message?.content;
         if (!Array.isArray(content)) continue;
+        const toolUseResultObj = asObject(record.toolUseResult) ?? asObject(record.tool_use_result);
+        const toolUseResultText =
+          typeof record.toolUseResult === "string"
+            ? record.toolUseResult
+            : typeof record.tool_use_result === "string"
+              ? record.tool_use_result
+              : undefined;
         for (const block of content) {
           const b = asObject(block);
           if (b?.type !== "tool_result") continue;
           const toolUseId = nonEmptyTrimmedString(b.tool_use_id);
           if (!toolUseId) continue;
-          const containers: JsonObject[] = [record, message!, b];
+          const containers: JsonObject[] = toolUseResultObj ? [record, message!, b, toolUseResultObj] : [record, message!, b];
           if (
             containers.some(
-              (container) => hasExplicitErrorField(container) || inspectExitCode(container) === "nonzero",
-            )
+              (container) =>
+                hasExplicitErrorField(container) ||
+                inspectExitCode(container) === "nonzero" ||
+                container.interrupted === true ||
+                (typeof container.stderr === "string" && container.stderr.trim().length > 0) ||
+                (typeof container.rawStderr === "string" && container.rawStderr.trim().length > 0),
+            ) ||
+            (toolUseResultText !== undefined && textHasCodexFailureBanner(toolUseResultText))
           ) {
             deniedIds.add(toolUseId);
             continue;
@@ -1482,8 +1529,10 @@ export function scanCandidatesForBindNonce<
 }
 
 /**
- * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did and
- * throws {@link AmbiguousBindNonceError} when several did (fail closed — never guess).
+ * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did,
+ * throws {@link AmbiguousBindNonceError} when several did, and throws
+ * {@link IncompleteBindScanError} when a match is found but eligible candidates were omitted
+ * (by `maxCandidates` or discovery `limit`) so uniqueness cannot be proven (fail closed — never guess).
  */
 export async function findSessionByBindNonce(
   nonce: string,
@@ -1493,20 +1542,43 @@ export async function findSessionByBindNonce(
   const { allowAnyWorkspace = false, maxScanBytes, maxCandidates, onCandidatesDiscovered, ...discoverOptions } = options;
   const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
   const candidateCap = positiveInt(maxCandidates, DEFAULT_MAX_CANDIDATES);
+  const requestedLimit =
+    typeof discoverOptions.limit === "number" && Number.isFinite(discoverOptions.limit)
+      ? Math.max(0, Math.floor(discoverOptions.limit))
+      : discoverOptions.limit === Infinity
+        ? Infinity
+        : Math.max(candidateCap * 4, 200);
+  const probeLimit =
+    Number.isFinite(requestedLimit) && requestedLimit < Number.MAX_SAFE_INTEGER
+      ? requestedLimit + 1
+      : requestedLimit;
 
-  const sessions = await discoverSessions({
+  const rawSessions = await discoverSessions({
     ...discoverOptions,
-    // Discovery sorts workspace matches first; fetch extra so filtering still leaves enough.
-    limit: discoverOptions.limit ?? Math.max(candidateCap * 4, 200),
+    // Discovery sorts workspace matches first; fetch one extra slot so truncation of eligible
+    // sessions is detected rather than silently dropping candidates beyond the limit.
+    limit: probeLimit,
   });
 
-  const candidates = sessions
+  const discoveryOverflow = Number.isFinite(requestedLimit) && rawSessions.length > requestedLimit;
+  const sessions = discoveryOverflow ? rawSessions.slice(0, requestedLimit) : rawSessions;
+  // Because discoverSessions orders matchesWorkspace=true before matchesWorkspace=false, an
+  // overflow when allowAnyWorkspace is false omits an eligible session iff the first dropped
+  // entry still matches the workspace. When allowAnyWorkspace is true, non-workspace sessions
+  // are ordered by updatedAt regardless of resolvedWorkspaceDir, so any overflow may have
+  // omitted an eligible session.
+  const discoveryTruncated =
+    discoveryOverflow && (allowAnyWorkspace || Boolean(rawSessions[requestedLimit]?.matchesWorkspace));
+
+  const eligible = sessions
     .filter((session) =>
       session.matchesWorkspace ||
       (allowAnyWorkspace && typeof session.resolvedWorkspaceDir === "string" && session.resolvedWorkspaceDir !== ""),
     )
-    .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, candidateCap);
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const candidates = eligible.slice(0, candidateCap);
+  const omittedCandidates = eligible.length - candidates.length;
 
   await onCandidatesDiscovered?.(candidates);
 
@@ -1523,6 +1595,13 @@ export async function findSessionByBindNonce(
     }
   }
   if (matches.size > 1) throw new AmbiguousBindNonceError();
+  if (matches.size === 1 && (omittedCandidates > 0 || discoveryTruncated)) {
+    throw new IncompleteBindScanError({
+      scannedCandidates: candidates.length,
+      omittedCandidates,
+      discoveryTruncated,
+    });
+  }
   const [match] = matches.values();
   return match;
 }
@@ -1543,7 +1622,10 @@ function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<vo
   });
 }
 
-/** Polls {@link findSessionByBindNonce}; an ambiguity error is thrown immediately, not retried. */
+/**
+ * Polls {@link findSessionByBindNonce}; ambiguity ({@link AmbiguousBindNonceError}) and
+ * incomplete-scan ({@link IncompleteBindScanError}) errors are thrown immediately, not retried.
+ */
 export async function waitForBindNonce(
   nonce: string,
   options: BindWaitOptions = {},

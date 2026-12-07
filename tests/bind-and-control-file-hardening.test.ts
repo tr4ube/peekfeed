@@ -17,17 +17,21 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  AmbiguousBindNonceError,
+  IncompleteBindScanError,
   findSessionByBindNonce,
   formatBindCommand,
   generateBindNonce,
   isStructuredBindExecutionLine,
   scanCandidatesForBindNonce,
   transcriptLinesHaveBindExecution,
+  waitForBindNonce,
 } from "../src/adapters/bind.ts";
 import { parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
@@ -742,7 +746,8 @@ describe("bind.ts hardening", () => {
       ).toBe(false);
 
       // Explicit non-final status (e.g. running, pending, in_progress, queued, empty, null) on the
-      // tool_result block, its metadata, message, or enclosing user record MUST NOT bind even with clean nonce text.
+      // tool_result block, its metadata, message, or enclosing user record MUST NOT bind even with
+      // clean nonce text (including when exit_code: 0 or text-block array is present).
       for (const nonFinalStatus of ["running", "pending", "in_progress", "queued", "", null]) {
         expect(
           transcriptLinesHaveBindExecution(
@@ -753,6 +758,29 @@ describe("bind.ts hardening", () => {
                 message: {
                   content: [
                     { type: "tool_result", tool_use_id: "tu-1", status: nonFinalStatus, content: `${nonce}\n` },
+                  ],
+                },
+              }),
+            ],
+            "claude",
+            nonce,
+          ),
+        ).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              req,
+              line({
+                type: "user",
+                message: {
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "tu-1",
+                      status: nonFinalStatus,
+                      exit_code: 0,
+                      content: [{ type: "text", text: `${nonce}\n` }],
+                    },
                   ],
                 },
               }),
@@ -817,10 +845,214 @@ describe("bind.ts hardening", () => {
         ).toBe(false);
       }
 
-      // Matching non-error tool_result (ordinary status-less, or explicit completed status, string or text-block array)
-      // containing ONLY clean nonce output (with optional benign surrounding whitespace / blank lines) BINDS.
+      // Nonzero exit_code / exitCode, explicit error fields, stderr, or interrupted toolUseResult
+      // on the tool_result block, metadata, message, or enclosing user record MUST NOT bind even
+      // when clean nonce text is present, and MUST invalidate any prior confirmation for the same id.
+      const claudeFailureResults = [
+        line({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", exit_code: 1, content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "tu-1",
+                exit_code: 1,
+                status: "completed",
+                content: [{ type: "text", text: `${nonce}\n` }],
+              },
+            ],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", exitCode: 1, content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", exit_code: -1, content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", exit_code: "1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", exit_code: null, content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [
+              { type: "tool_result", tool_use_id: "tu-1", exit_code: 0, exitCode: 1, content: `${nonce}\n` },
+            ],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "tu-1",
+                metadata: { exit_code: 1 },
+                content: `${nonce}\n`,
+              },
+            ],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "tu-1",
+                metadata: { exitCode: 1 },
+                content: `${nonce}\n`,
+              },
+            ],
+          },
+        }),
+        line({
+          type: "user",
+          exit_code: 1,
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            exit_code: 1,
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", isError: true, content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", denied: true, content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", error: "blocked", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          error: "policy denied",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", stderr: "permission denied", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: { stdout: `${nonce}\n`, stderr: "", exit_code: 1, interrupted: false },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: { stdout: `${nonce}\n`, stderr: "", interrupted: true },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: { stdout: `${nonce}\n`, stderr: "command failed", interrupted: false },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: "Command rejected by user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+      ];
+      for (const failedResult of claudeFailureResults) {
+        expect(transcriptLinesHaveBindExecution([req, failedResult], "claude", nonce)).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution([req, claudeResult("tu-1", `${nonce}\n`, false), failedResult], "claude", nonce),
+        ).toBe(false);
+      }
+      // Later nonzero exit_code without nonce text also invalidates a prior confirmed tool_result.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            req,
+            claudeResult("tu-1", `${nonce}\n`, false),
+            line({
+              type: "user",
+              message: {
+                content: [{ type: "tool_result", tool_use_id: "tu-1", exit_code: 1, content: "" }],
+              },
+            }),
+          ],
+          "claude",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // Matching non-error tool_result (ordinary status-less, or explicit completed status, exit_code: 0,
+      // benign toolUseResult, string or text-block array) containing ONLY clean nonce output BINDS.
       expect(
         transcriptLinesHaveBindExecution([req, claudeResult("tu-1", `${nonce}\n`)], "claude", nonce),
+      ).toBe(true);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            req,
+            line({
+              type: "user",
+              toolUseResult: { stdout: `${nonce}\n`, stderr: "", interrupted: false },
+              message: {
+                content: [
+                  {
+                    type: "tool_result",
+                    tool_use_id: "tu-1",
+                    status: "completed",
+                    exit_code: 0,
+                    content: `${nonce}\n`,
+                  },
+                ],
+              },
+            }),
+          ],
+          "claude",
+          nonce,
+        ),
       ).toBe(true);
       expect(
         transcriptLinesHaveBindExecution([req, claudeResult("tu-1", `\n  ${nonce}  \r\n\n`)], "claude", nonce),
@@ -2408,6 +2640,135 @@ describe("bind.ts hardening", () => {
           { sourceLocation: realpathSync(executedClaude), agent: "claude" },
         ]);
         expect(scanned?.sourceLocation).toBe(realpathSync(executedClaude));
+      } finally {
+        rmSync(bindRoot, { recursive: true, force: true });
+      }
+    });
+
+    test("findSessionByBindNonce fails closed with IncompleteBindScanError when eligible candidates are omitted beyond maxCandidates or discovery limit", async () => {
+      const bindRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-cap-")));
+      try {
+        const ws = join(bindRoot, "repo");
+        const foreignWs = join(bindRoot, "other-repo");
+        const claudeDir = join(bindRoot, "claude");
+        mkdirSync(ws, { recursive: true });
+        mkdirSync(foreignWs, { recursive: true });
+        mkdirSync(join(claudeDir, "proj"), { recursive: true });
+        mkdirSync(join(claudeDir, "foreign"), { recursive: true });
+
+        const writeClaudeSession = (filePath: string, cwd: string, mtimeMs: number, nonceToExec?: string) => {
+          const records = nonceToExec
+            ? [
+                {
+                  type: "assistant",
+                  uuid: "a1",
+                  cwd,
+                  message: {
+                    content: [{ type: "tool_use", id: "tu-1", name: "Bash", input: { command: formatBindCommand(nonceToExec) } }],
+                  },
+                },
+                {
+                  type: "user",
+                  uuid: "u1",
+                  cwd,
+                  message: {
+                    content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonceToExec}\n` }],
+                  },
+                },
+              ]
+            : [{ type: "assistant", uuid: "a0", cwd, message: { content: "idle session" } }];
+          writeFileSync(filePath, records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+          utimesSync(filePath, mtimeMs / 1000, mtimeMs / 1000);
+          return realpathSync(filePath);
+        };
+
+        const searchOpts = {
+          workspaceDir: ws,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+        };
+
+        // 1. Two matching workspace sessions + maxCandidates: 1 MUST fail closed with IncompleteBindScanError
+        //    (never silently return the newest session as a unique match).
+        const dupNonce = generateBindNonce();
+        const olderMatch = writeClaudeSession(join(claudeDir, "proj", "older.jsonl"), ws, 10_000, dupNonce);
+        const newerMatch = writeClaudeSession(join(claudeDir, "proj", "newer.jsonl"), ws, 20_000, dupNonce);
+
+        try {
+          await findSessionByBindNonce(dupNonce, { ...searchOpts, maxCandidates: 1 });
+          throw new Error("Expected IncompleteBindScanError");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          const scanErr = err as IncompleteBindScanError;
+          expect(scanErr.scannedCandidates).toBe(1);
+          expect(scanErr.omittedCandidates).toBe(1);
+          expect(scanErr.discoveryTruncated).toBe(false);
+        }
+
+        // waitForBindNonce must fail closed immediately rather than spinning until timeout.
+        const started = Date.now();
+        await expect(
+          waitForBindNonce(dupNonce, { ...searchOpts, maxCandidates: 1, pollIntervalMs: 20, timeoutMs: 30_000 }),
+        ).rejects.toBeInstanceOf(IncompleteBindScanError);
+        expect(Date.now() - started).toBeLessThan(2_000);
+
+        // Same two matching workspace sessions with discovery limit: 1 MUST also fail closed with IncompleteBindScanError.
+        try {
+          await findSessionByBindNonce(dupNonce, { ...searchOpts, limit: 1 });
+          throw new Error("Expected IncompleteBindScanError on truncated discovery");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          const scanErr = err as IncompleteBindScanError;
+          expect(scanErr.scannedCandidates).toBe(1);
+          expect(scanErr.discoveryTruncated).toBe(true);
+        }
+
+        // When both candidates are scanned (maxCandidates: 2), the duplicate is proven ambiguous.
+        await expect(
+          findSessionByBindNonce(dupNonce, { ...searchOpts, maxCandidates: 2 }),
+        ).rejects.toBeInstanceOf(AmbiguousBindNonceError);
+
+        // 2. Even if only the newest session matches and the omitted older eligible session is idle,
+        //    maxCandidates: 1 cannot prove uniqueness and MUST fail closed; maxCandidates: 2 binds cleanly.
+        const singleNonce = generateBindNonce();
+        writeClaudeSession(olderMatch, ws, 10_000);
+        writeClaudeSession(newerMatch, ws, 20_000, singleNonce);
+
+        await expect(
+          findSessionByBindNonce(singleNonce, { ...searchOpts, maxCandidates: 1 }),
+        ).rejects.toBeInstanceOf(IncompleteBindScanError);
+        const boundBoth = await findSessionByBindNonce(singleNonce, { ...searchOpts, maxCandidates: 2 });
+        expect(boundBoth?.sourceLocation).toBe(newerMatch);
+
+        // 3. When no scanned candidate matches under maxCandidates: 1 (e.g. only the omitted older session matched),
+        //    findSessionByBindNonce returns undefined (binds nothing).
+        const olderOnlyNonce = generateBindNonce();
+        writeClaudeSession(olderMatch, ws, 10_000, olderOnlyNonce);
+        writeClaudeSession(newerMatch, ws, 20_000);
+        expect(await findSessionByBindNonce(olderOnlyNonce, { ...searchOpts, maxCandidates: 1 })).toBeUndefined();
+
+        // 4. Ineligible foreign-workspace sessions do NOT trigger IncompleteBindScanError when allowAnyWorkspace is false,
+        //    even with maxCandidates: 1 or limit: 1; when allowAnyWorkspace is true, they ARE eligible and fail closed.
+        rmSync(olderMatch);
+        const wsOnlyNonce = generateBindNonce();
+        writeClaudeSession(newerMatch, ws, 20_000, wsOnlyNonce);
+        writeClaudeSession(join(claudeDir, "foreign", "foreign.jsonl"), foreignWs, 30_000, wsOnlyNonce);
+
+        expect((await findSessionByBindNonce(wsOnlyNonce, { ...searchOpts, maxCandidates: 1 }))?.sourceLocation).toBe(
+          newerMatch,
+        );
+        expect((await findSessionByBindNonce(wsOnlyNonce, { ...searchOpts, limit: 1 }))?.sourceLocation).toBe(
+          newerMatch,
+        );
+        await expect(
+          findSessionByBindNonce(wsOnlyNonce, { ...searchOpts, allowAnyWorkspace: true, maxCandidates: 1 }),
+        ).rejects.toBeInstanceOf(IncompleteBindScanError);
+        await expect(
+          findSessionByBindNonce(wsOnlyNonce, { ...searchOpts, allowAnyWorkspace: true, limit: 1 }),
+        ).rejects.toBeInstanceOf(IncompleteBindScanError);
+        await expect(
+          findSessionByBindNonce(wsOnlyNonce, { ...searchOpts, allowAnyWorkspace: true, maxCandidates: 2 }),
+        ).rejects.toBeInstanceOf(AmbiguousBindNonceError);
       } finally {
         rmSync(bindRoot, { recursive: true, force: true });
       }
