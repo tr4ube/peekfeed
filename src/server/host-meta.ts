@@ -37,6 +37,16 @@ import {
   type WindowsTrustedAncestorOptions,
 } from "./control-file.ts";
 
+import {
+  acquireLegacyHostMetadataLock,
+  createLegacyHostMetadataLockContext,
+  readBoundedFdUtf8,
+  verifyLegacyPrivateDirectory,
+  type LegacyHostMetadataLockOptions,
+} from "./host-meta-lock.ts";
+
+export type { ReclaimPhaseEvent } from "./host-meta-lock.ts";
+
 export const DEFAULT_HOST_FILE = ".peekfeed/host.json";
 export const HOST_META_LOCK_FILE = ".peekfeed/host.lock";
 
@@ -44,6 +54,7 @@ const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_ABANDONED_INCOMPLETE_LOCK_MS = 30_000;
 const MAX_LOCK_BACKOFF_MS = 50;
 const MAX_IMMEDIATE_STALE_RECOVERIES = 8;
+const MAX_HOST_META_BYTES = 64 * 1024;
 const MAX_RECLAIM_DEPTH = 4;
 const MAX_ANCESTOR_SYMLINK_HOPS = 8;
 const HARD_LINK_UNSUPPORTED_CODES = new Set(["EXDEV", "EPERM", "ENOSYS", "EOPNOTSUPP", "ENOTSUP"]);
@@ -65,7 +76,7 @@ export interface HostMetadata {
   startedAt: number;
 }
 
-export interface PublishHostMetadataOptions {
+export interface PublishHostMetadataOptions extends LegacyHostMetadataLockOptions {
   lockTimeoutMs?: number;
   /**
    * Grace window (in ms) before reclaiming an empty, partial, or unparseable lockfile
@@ -1046,10 +1057,10 @@ function isLockOwnerProvenDead(
   return false;
 }
 
-function writeAllSync(fd: number, payload: Buffer, context: string): void {
+function writeAllSync(fd: number, payload: Buffer, context: string, write = writeSync): void {
   let offset = 0;
   while (offset < payload.length) {
-    const written = writeSync(fd, payload, offset, payload.length - offset);
+    const written = write(fd, payload, offset, payload.length - offset);
     if (written <= 0) {
       throw new Error(`Short write while writing ${context}`);
     }
@@ -5346,15 +5357,38 @@ async function acquireHostMetadataLockAsync(
   }
 }
 
+type LegacyLockContext = ReturnType<typeof createLegacyHostMetadataLockContext>;
+
 function withHostMetadataLock<T>(
   validatedDir: DirectoryIdentity,
   fn: () => T,
-  options?: PublishHostMetadataOptions,
-  aclPass?: DirectoryAclCheckPass,
+  options: PublishHostMetadataOptions | undefined,
+  aclPass: DirectoryAclCheckPass,
+  legacyContext: LegacyLockContext,
 ): T {
+  const acquireLegacy = () => {
+    assertValidatedDirectoryStatOnly(validatedDir);
+    const legacy = acquireLegacyHostMetadataLock(validatedDir.path, options, legacyContext);
+    let step = legacy.next();
+    while (!step.done) {
+      sleepSync(step.value);
+      assertValidatedDirectoryStatOnly(validatedDir);
+      step = legacy.next();
+    }
+    return step.value;
+  };
+
+  // Drain an older writer before waiting on host.lock. During the operation,
+  // hold both locks in a consistent order so both generations serialize writes.
+  acquireLegacy()();
   const release = acquireHostMetadataLock(validatedDir, options, aclPass);
   try {
-    return fn();
+    const releaseLegacy = acquireLegacy();
+    try {
+      return fn();
+    } finally {
+      releaseLegacy();
+    }
   } finally {
     release();
   }
@@ -5363,12 +5397,31 @@ function withHostMetadataLock<T>(
 async function withHostMetadataLockAsync<T>(
   validatedDir: DirectoryIdentity,
   fn: () => Promise<T> | T,
-  options?: PublishHostMetadataOptions,
-  aclPass?: DirectoryAclCheckPass,
+  options: PublishHostMetadataOptions | undefined,
+  aclPass: DirectoryAclCheckPass,
+  legacyContext: LegacyLockContext,
 ): Promise<T> {
+  const acquireLegacy = async () => {
+    assertValidatedDirectoryStatOnly(validatedDir);
+    const legacy = acquireLegacyHostMetadataLock(validatedDir.path, options, legacyContext);
+    let step = legacy.next();
+    while (!step.done) {
+      await sleepAsync(step.value, options?.signal);
+      assertValidatedDirectoryStatOnly(validatedDir);
+      step = legacy.next();
+    }
+    return step.value;
+  };
+
+  (await acquireLegacy())();
   const release = await acquireHostMetadataLockAsync(validatedDir, options, aclPass);
   try {
-    return await fn();
+    const releaseLegacy = await acquireLegacy();
+    try {
+      return await fn();
+    } finally {
+      releaseLegacy();
+    }
   } finally {
     await release();
   }
@@ -5431,6 +5484,26 @@ function snapshotHostMetadata(metadata: HostMetadata): HostMetadataSnapshot {
     hostToken,
     serializedPayload: Buffer.from(`${JSON.stringify(sanitized)}\n`, "utf8"),
   };
+}
+
+function ensurePrivateHostMetadataFd(
+  fd: number,
+  path: string,
+  options?: PublishHostMetadataOptions,
+): void {
+  try {
+    (options?.fchmodSyncImpl ?? fchmodSync)(fd, 0o600);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (!code || !["EOPNOTSUPP", "ENOTSUP", "ENOSYS", "EPERM", "EINVAL"].includes(code)) {
+      throw err;
+    }
+  }
+  const stat = (options?.fstatSyncImpl ?? fstatSync)(fd);
+  if (!stat.isFile() || (stat.mode & 0o7777) !== 0o600) {
+    const mode = (stat.mode & 0o7777).toString(8);
+    throw new Error(`Refusing to use non-private file permissions (mode=0${mode}) for host metadata: ${path}`);
+  }
 }
 
 function stageHostMetadata(
@@ -5530,10 +5603,10 @@ function stageHostMetadata(
         );
         assertStagingFileMatches(temporaryFile, stageFileIdentity, validatedDir.validationOptions);
       }
-      writeAllSync(fd, payload, "staged host metadata");
-      if (process.platform !== "win32") {
-        fchmodSync(fd, 0o600);
+      if (platform !== "win32") {
+        ensurePrivateHostMetadataFd(fd, temporaryFile, options);
       }
+      writeAllSync(fd, payload, "staged host metadata", options?.writeSyncImpl);
       assertValidatedDirectory(validatedDir, aclPass);
       assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity, validatedDir.validationOptions);
       assertStagingFileMatches(temporaryFile, stageFileIdentity, validatedDir.validationOptions);
@@ -5716,10 +5789,10 @@ async function stageHostMetadataAsync(
         );
         assertStagingFileMatches(temporaryFile, stageFileIdentity, validatedDir.validationOptions);
       }
-      writeAllSync(fd, payload, "staged host metadata");
-      if (process.platform !== "win32") {
-        fchmodSync(fd, 0o600);
+      if (platform !== "win32") {
+        ensurePrivateHostMetadataFd(fd, temporaryFile, options);
       }
+      writeAllSync(fd, payload, "staged host metadata", options?.writeSyncImpl);
       await assertValidatedDirectoryAsync(validatedDir, aclPass);
       throwIfPublishAborted(options?.signal);
       assertValidatedDirectoryStatOnly(validatedDir);
@@ -6046,6 +6119,7 @@ function removePublishedHostMetadataLocked(
     ) {
       return;
     }
+    options?.onBeforeCleanupOpen?.();
     try {
       fd = openSync(
         hostMetaPath,
@@ -6061,7 +6135,8 @@ function removePublishedHostMetadataLocked(
     if (!fdStat.isFile() || fdStat.dev !== publishedDev || fdStat.ino !== publishedIno) {
       return;
     }
-    const raw = readFileSync(fd, "utf8");
+    const { content: raw, oversized } = readBoundedFdUtf8(fd, MAX_HOST_META_BYTES, fdStat.size);
+    if (oversized) return;
     let current: { hostToken?: unknown } | null;
     try {
       current = JSON.parse(raw) as { hostToken?: unknown } | null;
@@ -6071,6 +6146,7 @@ function removePublishedHostMetadataLocked(
     if (!current || !tokensMatch(current.hostToken, expectedHostToken)) {
       return;
     }
+    options?.onBeforeCleanupUnlink?.();
     // Always re-verify directory + ACL freshly immediately before unlinking host.json.
     aclPass?.invalidate();
     if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
@@ -6146,6 +6222,7 @@ async function removePublishedHostMetadataLockedAsync(
     ) {
       return;
     }
+    options?.onBeforeCleanupOpen?.();
     try {
       fd = openSync(
         hostMetaPath,
@@ -6161,7 +6238,8 @@ async function removePublishedHostMetadataLockedAsync(
     if (!fdStat.isFile() || fdStat.dev !== publishedDev || fdStat.ino !== publishedIno) {
       return;
     }
-    const raw = readFileSync(fd, "utf8");
+    const { content: raw, oversized } = readBoundedFdUtf8(fd, MAX_HOST_META_BYTES, fdStat.size);
+    if (oversized) return;
     let current: { hostToken?: unknown } | null;
     try {
       current = JSON.parse(raw) as { hostToken?: unknown } | null;
@@ -6171,6 +6249,7 @@ async function removePublishedHostMetadataLockedAsync(
     if (!current || !tokensMatch(current.hostToken, expectedHostToken)) {
       return;
     }
+    options?.onBeforeCleanupUnlink?.();
     // Always re-verify directory + ACL freshly immediately before unlinking host.json.
     aclPass?.invalidate();
     if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
@@ -6257,20 +6336,31 @@ function extractDirectoryValidationOptions(
  * staging, publication, and cleanup, and cleaning up only if device, inode, regular-file status,
  * and `hostToken` still belong to this share.
  */
+export function resolveHostMetadataPath(baseDir = process.cwd()): string {
+  return resolve(baseDir, DEFAULT_HOST_FILE);
+}
+
+export type HostMetadataCleanup = (() => void) & { readonly hostMetaPath: string };
+
 export function publishHostMetadata(
   metadata: HostMetadata,
   baseDir: string = process.cwd(),
   options?: PublishHostMetadataOptions,
-): () => void {
+): HostMetadataCleanup {
   resolveLockTimeoutMs(options?.lockTimeoutMs);
   throwIfPublishAborted(options?.signal);
   const metadataSnapshot = snapshotHostMetadata(metadata);
+  const legacyContext = createLegacyHostMetadataLockContext(options);
   const publishAclPass = new DirectoryAclCheckPass();
   const validatedDir = ensureValidatedHostDirectory(
     resolve(baseDir, ".peekfeed"),
     extractDirectoryValidationOptions(options),
     publishAclPass,
   );
+  if (options?.platformOverride !== "win32" && process.platform !== "win32") {
+    verifyLegacyPrivateDirectory(validatedDir.path, options);
+    assertValidatedDirectoryStatOnly(validatedDir);
+  }
   const staged = stageHostMetadata(validatedDir, metadataSnapshot, options, publishAclPass);
   const cleanupOptions: PublishHostMetadataOptions | undefined = options?.signal
     ? { ...options, signal: undefined }
@@ -6297,6 +6387,7 @@ export function publishHostMetadata(
         },
         cleanupOptions,
         cleanupAclPass,
+        legacyContext,
       );
     } catch (err) {
       if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
@@ -6311,6 +6402,7 @@ export function publishHostMetadata(
     withHostMetadataLock(
       validatedDir,
       () => {
+        options?.onInCriticalSection?.();
         commitStagedHostMetadataLocked(
           staged,
           () => {
@@ -6323,12 +6415,13 @@ export function publishHostMetadata(
       },
       options,
       publishAclPass,
+      legacyContext,
     );
   } finally {
     finalizeStagedHostMetadataCleanup(staged, renamedToHostMeta, cleanupOptions, publishAclPass);
   }
 
-  return removeHostMetadata;
+  return Object.assign(removeHostMetadata, { hostMetaPath: staged.hostMetaPath });
 }
 
 /**
@@ -6346,6 +6439,7 @@ export async function publishHostMetadataAsync(
   resolveLockTimeoutMs(options?.lockTimeoutMs);
   throwIfPublishAborted(options?.signal);
   const metadataSnapshot = snapshotHostMetadata(metadata);
+  const legacyContext = createLegacyHostMetadataLockContext(options);
   const publishAclPass = new DirectoryAclCheckPass();
   const validatedDir = await ensureValidatedHostDirectoryAsync(
     resolve(baseDir, ".peekfeed"),
@@ -6353,6 +6447,10 @@ export async function publishHostMetadataAsync(
     publishAclPass,
     options?.signal,
   );
+  if (options?.platformOverride !== "win32" && process.platform !== "win32") {
+    verifyLegacyPrivateDirectory(validatedDir.path, options);
+    assertValidatedDirectoryStatOnly(validatedDir);
+  }
   const staged = await stageHostMetadataAsync(
     validatedDir,
     metadataSnapshot,
@@ -6384,6 +6482,7 @@ export async function publishHostMetadataAsync(
         },
         cleanupOptions,
         cleanupAclPass,
+        legacyContext,
       );
     } catch (err) {
       if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
@@ -6398,6 +6497,7 @@ export async function publishHostMetadataAsync(
     await withHostMetadataLockAsync(
       validatedDir,
       async () => {
+        options?.onInCriticalSection?.();
         await commitStagedHostMetadataLockedAsync(
           staged,
           () => {
@@ -6410,6 +6510,7 @@ export async function publishHostMetadataAsync(
       },
       options,
       publishAclPass,
+      legacyContext,
     );
   } finally {
     await finalizeStagedHostMetadataCleanupAsync(

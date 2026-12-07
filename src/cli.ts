@@ -68,7 +68,31 @@ import {
   ResponseTooLargeError,
   serveMcpOverStdio,
 } from "./mcp/server.ts";
-import { loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
+import { EnvLiteralMasker, loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
+import {
+  cleanupShareResourcesWithGetters,
+  createSafeShutdownTrigger,
+  createShareShutdownController,
+  createShutdownHandler,
+  createTransportStartupTracker,
+  type GetterShareCleanupTargets,
+  type ShareShutdownController,
+  type ShareShutdownControllerOptions,
+  type SignalTarget,
+  type TransportStartupTracker,
+} from "./cli-shutdown-compat.ts";
+
+export {
+  createSafeShutdownTrigger,
+  createShareShutdownController,
+  createShutdownHandler,
+  createTransportStartupTracker,
+  type GetterShareCleanupTargets,
+  type ShareShutdownController,
+  type ShareShutdownControllerOptions,
+  type SignalTarget,
+  type TransportStartupTracker,
+};
 import {
   defaultLauncherControlFilePath,
   readLauncherControlFile,
@@ -763,7 +787,16 @@ function toCleanupError(err: unknown): Error {
 
 export async function cleanupShareResources(
   targets: ShareCleanupTargets,
-): Promise<CleanupFailure[]> {
+): Promise<CleanupFailure[]>;
+export async function cleanupShareResources(
+  targets: GetterShareCleanupTargets,
+): Promise<void>;
+export async function cleanupShareResources(
+  targets: ShareCleanupTargets | GetterShareCleanupTargets,
+): Promise<CleanupFailure[] | void> {
+  if ("getRemoveHostMetadata" in targets) {
+    return cleanupShareResourcesWithGetters(targets);
+  }
   const failures: CleanupFailure[] = [];
 
   const runStep = async (resource: string, fn: (() => unknown) | undefined) => {
@@ -1512,7 +1545,11 @@ export async function attachTranscriptShareSource(
   };
 }
 
-export interface RunShareHooks {
+export interface RunShareRuntimeOptions {
+  copyToClipboard?: (text: string) => boolean;
+}
+
+export interface RunShareHooks extends RunShareRuntimeOptions {
   discoverOptions?: {
     homeDir?: string;
     claudeProjectsDir?: string;
@@ -2048,6 +2085,13 @@ export async function runShare(
     process.off("SIGTERM", onSignal);
   };
 
+  const clearExpiryWatcher = () => {
+    if (expiryWatcher) {
+      clearInterval(expiryWatcher);
+      expiryWatcher = undefined;
+    }
+  };
+
   const shutdown = createShareShutdown({
     abortStartup: () => {
       shuttingDown = true;
@@ -2055,12 +2099,7 @@ export async function runShare(
         startupAbort.abort();
       }
     },
-    clearExpiryWatcher: () => {
-      if (expiryWatcher) {
-        clearInterval(expiryWatcher);
-        expiryWatcher = undefined;
-      }
-    },
+    clearExpiryWatcher,
     stopTui: () => {
       const stop = stopTui;
       stopTui = undefined;
@@ -2187,14 +2226,19 @@ export async function runShare(
   let discordShareText: string;
   try {
     verifyCliWorkspacePin();
+    const tunnelLiteralSecretMasker = new EnvLiteralMasker([...envLiterals, hostToken]);
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({
         ...internalDeps?.commandTunnelOptions,
         commandTemplate: tunnelCmd,
+        expectedLocalPort: guestStarted.port,
+        workspaceRoot: redactionWorkspace,
+        literalSecretMasker: tunnelLiteralSecretMasker,
       });
       const tunnelStartPromise = adapter.start({
         localPort: guestStarted.port,
         streamId: session.id,
+        expectedLocalPort: guestStarted.port,
         signal: startupAbort.signal,
         onPendingHandle: (handle) => {
           pendingTransportHandle = handle;
@@ -2224,6 +2268,7 @@ export async function runShare(
           await ensureCloudflaredBinary({
             workspaceDir: tunnelWorkspaceDir,
             untrustedWorkspaceDirs,
+            signal: startupAbort.signal,
             onLog: (m) => console.error(sanitizeTerminalText(m)),
           });
         }
@@ -2234,6 +2279,8 @@ export async function runShare(
           ...(explicitTunnelBin ? { binaryPath: explicitTunnelBin } : {}),
           workspaceDir: tunnelWorkspaceDir,
           untrustedWorkspaceDirs,
+          targetWorkspaceDir: redactionWorkspace,
+          literalSecretMasker: tunnelLiteralSecretMasker,
           expectedLocalPort: guestStarted.port,
         });
         const tunnelStartPromise = adapter.start({
@@ -2468,6 +2515,7 @@ export async function runShare(
       throw fatalAdapterError;
     }
 
+    const hostMetaBaseDir = hooks?.hostMetaBaseDir ?? workspaceDir;
     const extraPublishOpts = internalDeps?.publishHostMetadataOptions;
     const publishPromise = publishHostMetadataAsync(
       {
@@ -2478,7 +2526,7 @@ export async function runShare(
         shareUrl,
         startedAt: now,
       },
-      hooks?.hostMetaBaseDir ?? workspaceDir,
+      hostMetaBaseDir,
       {
         ...extraPublishOpts,
         signal: startupAbort.signal,
@@ -2542,9 +2590,11 @@ export async function runShare(
 
     const cliCommands = formatShareCliCommands(shareUrl);
     const reportedHostMetaPath =
-      resolve(workspaceDir) === resolve(process.cwd())
-        ? DEFAULT_HOST_FILE
-        : resolve(workspaceDir, DEFAULT_HOST_FILE);
+      hooks?.hostMetaBaseDir !== undefined ||
+      workspaceFlag !== undefined ||
+      resolve(workspaceDir) !== resolve(process.cwd())
+        ? resolve(hostMetaBaseDir, DEFAULT_HOST_FILE)
+        : DEFAULT_HOST_FILE;
 
     if (jsonOutput) {
       console.log(
@@ -2587,6 +2637,7 @@ export async function runShare(
         shareUrl,
         hostUiUrl: hostStarted.hostUiUrl,
         onStop: shutdown,
+        copyToClipboard: hooks?.copyToClipboard,
       });
       stopTui = tui.start();
       return;
@@ -2611,6 +2662,8 @@ export async function runShare(
       console.log(line);
     }
   } catch (err) {
+    clearExpiryWatcher();
+    onFatalLiveStop = undefined;
     recordPreUrlTunnelStartFailure(err);
     if (hasLifecycleHooks) {
       detachSignalHandlers();
@@ -2962,30 +3015,36 @@ async function runWatch(
   }
 }
 
-async function runMcp(
+export interface RunMcpIo {
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+  log?: (message: string) => void;
+}
+
+export async function runMcp(
   shareUrl: string | undefined,
   flags: Record<string, string | boolean>,
-): Promise<void> {
+  io: RunMcpIo = {},
+): Promise<{ close: () => void }> {
   if (!shareUrl) {
     throw new Error("Usage: peekfeed mcp <share-url>");
   }
+  const log = io.log ?? ((m: string) => console.error(m));
   const guestName = getStringFlag(flags, "name") ?? "MCP Agent";
   const agentName = getStringFlag(flags, "agent") ?? "mcp-client";
   let guestToken = getStringFlag(flags, "token");
 
   if (!guestToken) {
-    const approved = await knockAndWaitForApproval(shareUrl, guestName, agentName, (m) =>
-      console.error(m),
-    );
+    const approved = await knockAndWaitForApproval(shareUrl, guestName, agentName, log);
     guestToken = approved.guestToken;
   }
 
   try {
     const client = new RemoteHttpStreamClient(shareUrl, guestToken);
-    console.error(
+    log(
       `[peekfeed] Read-only MCP stdio server ready for ${sanitizeAndScrubToken(formatRedactedShareUrlForLog(shareUrl), guestToken)}`,
     );
-    serveMcpOverStdio(client);
+    return serveMcpOverStdio(client, io.input, io.output);
   } catch (err) {
     const rawMessage = err instanceof Error ? err.message : String(err);
     throw new Error(sanitizeAndScrubToken(rawMessage, guestToken));

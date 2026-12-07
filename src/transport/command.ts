@@ -5,7 +5,8 @@ import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import { scrubSecretsAndPii } from "../security/scrubber.ts";
+export { createDiagnosticLogBuffer } from "./diagnostic-yaml-state.ts";
+import { TunnelDiagnosticLog, type TunnelLiteralSecretMasker } from "./diagnostics.ts";
 import {
   TunnelTerminationError,
   type PendingTransportHandle,
@@ -13,14 +14,23 @@ import {
   type TransportErrorWithPendingHandle,
   type TransportHandle,
 } from "./types.ts";
-import {
-  redactTunnelDiagnosticOutput,
-  redactTunnelStreamDiagnostics,
-  type TunnelDiagnosticBuffer,
-  type TunnelDiagnosticStream,
-} from "./redact.ts";
 
 export { TunnelTerminationError };
+import {
+  spawnWindowsJobSupervisedCommand,
+  type WindowsJobHandle,
+  type WindowsJobProcess,
+  type WindowsJobSpawner,
+  type WindowsJobSupervisorOptions,
+} from "./windows-job.ts";
+
+export {
+  spawnWindowsJobSupervisedCommand,
+  type WindowsJobHandle,
+  type WindowsJobProcess,
+  type WindowsJobSpawner,
+  type WindowsJobSupervisorOptions,
+};
 
 const HTTPS_SCHEME_RE = /https:\/\//gi;
 const EMPTY_PORT_AUTHORITY_RE = /^https?:\/\/(?:\[[0-9a-f:.]+\]|[^/:?#]+):(?=[/?#]|$)/i;
@@ -290,19 +300,10 @@ function posixSignalFromExitCode(code: number | null | undefined): NodeJS.Signal
 function formatEarlyExitMessage(
   code: number | null,
   signal: NodeJS.Signals | null,
-  diagnostics:
-    | string
-    | {
-        stdout: TunnelDiagnosticStream | TunnelDiagnosticBuffer;
-        stderr: TunnelDiagnosticStream | TunnelDiagnosticBuffer;
-      },
+  diagnostics: string,
   explicitExitCode?: number | null,
 ): string {
-  const redactedLogs =
-    typeof diagnostics === "string"
-      ? diagnostics
-      : redactTunnelStreamDiagnostics(diagnostics);
-  const outputSuffix = redactedLogs ? ` Output:\n${redactedLogs}` : "";
+  const outputSuffix = diagnostics ? ` Output:\n${diagnostics}` : "";
   if (signal) {
     const derivedCode = explicitExitCode ?? signalToPosixExitCode(signal);
     const codeSuffix = derivedCode !== null ? `, code=${derivedCode}` : "";
@@ -459,53 +460,75 @@ export interface SpawnWindowsJobOptions {
   termTimeoutMs?: number;
 }
 
-const GENERIC_HTTPS_URL_RE =
-  /https:\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9.-]+\.[a-z]{2,})(?::\d+)?(?:[/?][^\s"<>`\x00-\x1f\x7f#]*)?/i;
-const URL_AUTHORITY_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s"<>`\x00-\x1f\x7f/?#]*@/gi;
-// Redact incomplete/unterminated URL authorities containing userinfo (e.g. "https://user:pass" paused before "@host")
-// while leaving normal host:port and IPv6 literals intact.
-const INCOMPLETE_URL_CREDENTIALS_RE =
-  /([a-z][a-z0-9+.-]*:\/\/)(?!\[REDACTED:CREDENTIALS\])(?!\[[0-9a-f:.]+\](?::\d+)?(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#@:]*:(?!\d+(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#]*/gi;
-const SECRET_KEY_CORE =
-  "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
-const SECRET_KEY_SUFFIX_RE =
-  /(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)$/i;
-const KEY_WORD_CHAR_RE = /[A-Za-z0-9_-]/;
-const PEM_HEADER_CHAR_RE = /[A-Z0-9 -]/;
-const MAX_KEY_TAIL_CHARS = 32;
-const PEM_TAIL_CHARS = 16;
-const SECRET_KEY_ONLY_LINE_RE = new RegExp(
-  `(?<![A-Za-z0-9_-])(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*[:=][ \\t]*(?:#.*)?$`,
-  "i",
-);
-const QUOTED_SECRET_OPEN_RE = new RegExp(
-  `(?<![A-Za-z0-9_-])(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*[:=][ \\t]*(["'])`,
-  "gi",
-);
-const JSON_KEY_AT_RE = /"[A-Za-z0-9_.$@-]+"\s*:/y;
-const YAML_BLOCK_SCALAR_SECRET_RE = new RegExp(
-  `^(([ \\t]*(?:-[ \\t]+)?)(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*:[ \\t]*)(?:(?:![^\\s]*|&[^\\s]+)[ \\t]+)*[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?[ \\t]*(?:#.*)?$`,
-  "i",
-);
-const LEADING_INDENT_RE = /^([ \t]*)/;
-const LEADING_KEY_PREFIX_RE = /^([ \t]*(?:-[ \t]+)?)/;
-const BLANK_LINE_RE = /^[ \t]*$/;
-const COMMENT_ONLY_LINE_RE = /^[ \t]*#/;
-const YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE =
-  /^[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?[ \t]*(?:#.*)?$/;
-const YAML_BLOCK_SCALAR_AFTER_COLON_RE =
-  /^[ \t]*(?:(?:!<[^>\s]+>[ \t]*|(?:![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)[ \t]+){0,2})[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?[ \t]*(?:#.*)?$/;
-const YAML_PROPERTY_ONLY_AFTER_COLON_RE =
-  /^[ \t]*(?:(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)(?:[ \t]+(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+))?)?[ \t]*(?:#.*)?$/;
-const YAML_PROPERTY_ONLY_LINE_RE =
-  /^[ \t]*(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)(?:[ \t]+(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+))?[ \t]*(?:#.*)?$/;
-const YAML_EXPLICIT_Q_PREFIX_RE = /^([ \t]*(?:(?:-[ \t]+)|(?::[ \t]+))*|\{[ \t]*)\?(?=$|[ \t])/;
-const PRIVATE_KEY_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
-const PRIVATE_KEY_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+const TRAILING_ALWAYS_TRIM = new Set(['"', "`", "<", ">", "|", ",", ";", ".", "!", "?", ":"]);
+
+/**
+ * Strips unbalanced trailing punctuation/brackets from a raw URL token while preserving
+ * balanced interior/trailing parentheses, brackets, braces, and RFC 3986 sub-delimiters.
+ */
+export function trimTrailingUrlPunctuation(raw: string): string {
+  let parenBalance = 0;
+  let squareBalance = 0;
+  let curlyBalance = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 40 /* ( */) parenBalance += 1;
+    else if (ch === 41 /* ) */) parenBalance -= 1;
+    else if (ch === 91 /* [ */) squareBalance += 1;
+    else if (ch === 93 /* ] */) squareBalance -= 1;
+    else if (ch === 123 /* { */) curlyBalance += 1;
+    else if (ch === 125 /* } */) curlyBalance -= 1;
+  }
+
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1]!;
+    if (TRAILING_ALWAYS_TRIM.has(ch)) {
+      end -= 1;
+    } else if (ch === ")" && parenBalance < 0) {
+      parenBalance += 1;
+      end -= 1;
+    } else if (ch === "]" && squareBalance < 0) {
+      squareBalance += 1;
+      end -= 1;
+    } else if (ch === "}" && curlyBalance < 0) {
+      curlyBalance += 1;
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end === raw.length ? raw : raw.slice(0, end);
+}
+
+function assertValidLocalPort(port: number): void {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(
+      `Invalid localPort ${String(port)} for command tunnel: expected an integer in 1..65535`,
+    );
+  }
+}
+
+function assertAllowedLocalPort(
+  localPort: number,
+  constructorExpectedPort: number | undefined,
+  callExpectedPort: number | undefined,
+): void {
+  assertValidLocalPort(localPort);
+  if (constructorExpectedPort !== undefined && localPort !== constructorExpectedPort) {
+    throw new Error(
+      `Refusing to tunnel port ${localPort}: only the guest-only listener port ${constructorExpectedPort} may be exposed.`,
+    );
+  }
+  if (callExpectedPort !== undefined && localPort !== callExpectedPort) {
+    throw new Error(
+      `Refusing to tunnel port ${localPort}: only the guest-only listener port ${callExpectedPort} may be exposed.`,
+    );
+  }
+}
+
 const SINGLE_QUOTE_PREFIX_BOUNDARY_RE = /[=:(\[{,]$/;
 const MAX_PENDING_TOKEN_CHARS = 8_192;
-const MAX_DIAGNOSTIC_LOG_CHARS = 4_000;
-const MAX_PENDING_LOG_LINE_CHARS = 16_384;
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
 const MAX_STREAM_ID_LENGTH = 128;
 const WRAPPING_PAIRS: ReadonlyArray<readonly [string, string]> = [
@@ -521,1651 +544,55 @@ function isHardDelimiterChar(ch: string): boolean {
   return /\s/.test(ch);
 }
 
-function sanitizeDiagnosticLine(line: string): string {
-  const withoutFullCreds = line.replace(URL_AUTHORITY_CREDENTIALS_RE, "$1[REDACTED:CREDENTIALS]@");
-  const withoutIncompleteCreds = withoutFullCreds.replace(
-    INCOMPLETE_URL_CREDENTIALS_RE,
-    "$1[REDACTED:CREDENTIALS]",
-  );
-  const scrubbed = scrubSecretsAndPii(withoutIncompleteCreds, {
-    redactPii: true,
-    redactHighEntropy: true,
-    redactLocalPaths: true,
-  }).text;
-  const leading = scrubbed.match(/^[ \t]*/)?.[0] ?? "";
-  const trailing = scrubbed.match(/[ \t]*$/)?.[0] ?? "";
-  const redacted = redactTunnelDiagnosticOutput(scrubbed);
-  return redacted ? `${leading}${redacted}${trailing}` : "";
-}
-
-function measureIndent(prefix: string): number {
-  let cols = 0;
-  for (let i = 0; i < prefix.length; i += 1) {
-    cols += prefix[i] === "\t" ? 4 - (cols % 4) : 1;
-  }
-  return cols;
-}
-
-function isJsonKeyStartAt(line: string, index: number): boolean {
-  JSON_KEY_AT_RE.lastIndex = index;
-  return JSON_KEY_AT_RE.test(line);
-}
-
-function findUnescapedQuote(line: string, start: number, quote: '"' | "'"): number {
-  let i = start;
-  while (i < line.length) {
-    const ch = line[i]!;
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === quote) {
-      return i;
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-function findQuotedSecretOpenEndingAt(line: string, quoteIdx: number, quote: '"' | "'"): number {
-  QUOTED_SECRET_OPEN_RE.lastIndex = 0;
-  let match = QUOTED_SECRET_OPEN_RE.exec(line);
-  while (match) {
-    const openQuotePos = match.index + match[0].length - 1;
-    if (openQuotePos === quoteIdx && match[1] === quote) {
-      return match.index;
-    }
-    if (openQuotePos > quoteIdx) {
-      break;
-    }
-    match = QUOTED_SECRET_OPEN_RE.exec(line);
-  }
-  return -1;
-}
-
-const CLI_USER_QUOTED_OPEN_RE = /(?:^|[\s;|&])(?:-u|--user)(?:=|\s+)?(?:[^\s"'=]*)(["'])/gi;
-
-function detectUnterminatedQuotedSecret(line: string): '"' | "'" | null {
-  for (const re of [QUOTED_SECRET_OPEN_RE, CLI_USER_QUOTED_OPEN_RE]) {
-    re.lastIndex = 0;
-    let match = re.exec(line);
-    while (match) {
-      const quote = match[1] as '"' | "'";
-      const valueStart = match.index + match[0].length;
-      const closeIdx = findUnescapedQuote(line, valueStart, quote);
-      if (closeIdx === -1) {
-        return quote;
-      }
-      if (re === QUOTED_SECRET_OPEN_RE && quote === '"' && isJsonKeyStartAt(line, closeIdx)) {
-        re.lastIndex = closeIdx;
-      } else {
-        re.lastIndex = closeIdx + 1;
-      }
-      match = re.exec(line);
-    }
-  }
-  return null;
-}
-
-function isSecretKeyTail(tail: string, overflowed: boolean): boolean {
-  if (!tail) return false;
-  return SECRET_KEY_SUFFIX_RE.test(overflowed ? `x${tail}` : tail);
-}
-
-function isDiagnosticSecretKeyCharCode(code: number): boolean {
-  return (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    (code >= 48 && code <= 57) ||
-    code === 95 ||
-    code === 45
-  );
-}
-
-interface PendingFoldedKeyState {
-  decoded: string;
-  mode: "explicit" | "mapping";
-  indent: number;
-  isFlow: boolean;
-}
-
-function isDiagnosticSecretKeyName(decoded: string): boolean {
-  if (!decoded) return false;
-  return isSecretKeyTail(
-    decoded.length > MAX_KEY_TAIL_CHARS ? decoded.slice(-MAX_KEY_TAIL_CHARS) : decoded,
-    decoded.length > MAX_KEY_TAIL_CHARS,
-  );
-}
-
-function scanDiagnosticDoubleQuotedKeyFragment(
-  line: string,
-  start: number,
-  initialDecoded: string,
-):
-  | { status: "closed"; decoded: string; afterQuotePos: number }
-  | { status: "folded"; decoded: string }
-  | null {
-  let i = start;
-  let decoded = initialDecoded;
-  while (i < line.length) {
-    const c = line.charCodeAt(i);
-    if (c === 34) {
-      return { status: "closed", decoded, afterQuotePos: i + 1 };
-    }
-    if (c === 92) {
-      if (i + 1 === line.length) {
-        return { status: "folded", decoded };
-      }
-      const nextCode = line.charCodeAt(i + 1);
-      if (nextCode === 120 && i + 3 < line.length) {
-        const hex = line.slice(i + 2, i + 4);
-        if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
-        const cp = Number.parseInt(hex, 16);
-        if (!isDiagnosticSecretKeyCharCode(cp) || decoded.length >= 256) return null;
-        decoded += String.fromCodePoint(cp);
-        i += 4;
-        continue;
-      }
-      if (nextCode === 117 && i + 5 < line.length) {
-        const hex = line.slice(i + 2, i + 6);
-        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
-        const cp = Number.parseInt(hex, 16);
-        if ((cp >= 0xd800 && cp <= 0xdfff) || !isDiagnosticSecretKeyCharCode(cp) || decoded.length >= 256) {
-          return null;
-        }
-        decoded += String.fromCodePoint(cp);
-        i += 6;
-        continue;
-      }
-      if (nextCode === 85 && i + 9 < line.length) {
-        const hex = line.slice(i + 2, i + 10);
-        if (!/^[0-9a-fA-F]{8}$/.test(hex)) return null;
-        const cp = Number.parseInt(hex, 16);
-        if (
-          cp > 0x10ffff ||
-          (cp >= 0xd800 && cp <= 0xdfff) ||
-          !isDiagnosticSecretKeyCharCode(cp) ||
-          decoded.length >= 256
-        ) {
-          return null;
-        }
-        decoded += String.fromCodePoint(cp);
-        i += 10;
-        continue;
-      }
-      return null;
-    }
-    if (!isDiagnosticSecretKeyCharCode(c) || decoded.length >= 256) {
-      return null;
-    }
-    decoded += line[i]!;
-    i += 1;
-  }
-  return null;
-}
-
-function decodeDiagnosticDoubleQuotedSecretKey(
-  line: string,
-  openQuotePos: number,
-): { decoded: string; afterQuotePos: number } | null {
-  if (openQuotePos >= line.length || line.charCodeAt(openQuotePos) !== 34) {
-    return null;
-  }
-  const res = scanDiagnosticDoubleQuotedKeyFragment(line, openQuotePos + 1, "");
-  if (!res || res.status !== "closed" || !isDiagnosticSecretKeyName(res.decoded)) {
-    return null;
-  }
-  return { decoded: res.decoded, afterQuotePos: res.afterQuotePos };
-}
-
-function skipDiagnosticYamlProperties(line: string, start: number): number {
-  let pos = start;
-  for (let p = 0; p < 2 && pos < line.length; p += 1) {
-    if (line.startsWith("!<", pos)) {
-      const closeIdx = line.indexOf(">", pos + 2);
-      if (closeIdx === -1 || /[\s]/.test(line.slice(pos + 2, closeIdx))) {
-        break;
-      }
-      pos = closeIdx + 1;
-    } else if (line[pos] === "!" || line[pos] === "&") {
-      let end = pos + 1;
-      while (end < line.length && !/[\s,\[\]{}]/.test(line[end]!)) {
-        end += 1;
-      }
-      if (line[pos] === "&" && end === pos + 1) {
-        break;
-      }
-      pos = end;
-    } else {
-      break;
-    }
-    while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) {
-      pos += 1;
-    }
-  }
-  return pos;
-}
-
-function parseDiagnosticYamlSecretKeyAt(line: string, start: number): number {
-  const pos = skipDiagnosticYamlProperties(line, start);
-  if (pos >= line.length) return -1;
-  const ch = line[pos]!;
-  if (ch === '"') {
-    const decoded = decodeDiagnosticDoubleQuotedSecretKey(line, pos);
-    return decoded ? decoded.afterQuotePos : -1;
-  }
-  if (ch === "'") {
-    const closeIdx = line.indexOf("'", pos + 1);
-    if (closeIdx === -1) return -1;
-    const raw = line.slice(pos + 1, closeIdx);
-    if (!/^[A-Za-z0-9_-]{1,256}$/.test(raw)) return -1;
-    const isSecret = isSecretKeyTail(
-      raw.length > MAX_KEY_TAIL_CHARS ? raw.slice(-MAX_KEY_TAIL_CHARS) : raw,
-      raw.length > MAX_KEY_TAIL_CHARS,
-    );
-    return isSecret ? closeIdx + 1 : -1;
-  }
-  let end = pos;
-  while (end < line.length && isDiagnosticSecretKeyCharCode(line.charCodeAt(end))) {
-    end += 1;
-  }
-  if (end === pos) return -1;
-  const raw = line.slice(pos, end);
-  const isSecret = isSecretKeyTail(
-    raw.length > MAX_KEY_TAIL_CHARS ? raw.slice(-MAX_KEY_TAIL_CHARS) : raw,
-    raw.length > MAX_KEY_TAIL_CHARS,
-  );
-  return isSecret ? end : -1;
-}
-
-type ExplicitYamlKeyDetection =
-  | { kind: "secret_key" | "question_only"; indent: number; isFlow: boolean }
-  | { kind: "folded_key"; indent: number; isFlow: boolean; decoded: string };
-
-function classifyExplicitYamlKeyTail(
-  line: string,
-  afterQPos: number,
-  qIndent: number,
-  isFlow: boolean,
-): ExplicitYamlKeyDetection | null {
-  let pos = afterQPos;
-  while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) {
-    pos += 1;
-  }
-  if (pos >= line.length || line[pos] === "#") {
-    return { kind: "question_only", indent: qIndent, isFlow };
-  }
-  const afterProps = skipDiagnosticYamlProperties(line, pos);
-  if (afterProps >= line.length || line[afterProps] === "#") {
-    return { kind: "question_only", indent: qIndent, isFlow };
-  }
-  if (!isFlow && YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(line.slice(afterProps))) {
-    return { kind: "question_only", indent: qIndent, isFlow };
-  }
-  if (line[afterProps] === '"') {
-    const frag = scanDiagnosticDoubleQuotedKeyFragment(line, afterProps + 1, "");
-    if (frag?.status === "folded") {
-      return { kind: "folded_key", indent: qIndent, isFlow, decoded: frag.decoded };
-    }
-  }
-  const afterKey = parseDiagnosticYamlSecretKeyAt(line, pos);
-  if (afterKey === -1) {
-    return null;
-  }
-  const rest = line.slice(afterKey);
-  if (/^[ \t]*(?:#.*)?$/.test(rest)) {
-    return { kind: "secret_key", indent: qIndent, isFlow };
-  }
-  return null;
-}
-
-function advanceDiagnosticYamlFlowDepth(line: string, initialDepth: number): number {
-  let depth = initialDepth;
-  let quote: 0 | 34 | 39 = 0;
-  for (let i = 0; i < line.length; i += 1) {
-    const code = line.charCodeAt(i);
-    if (quote === 34) {
-      if (code === 92) {
-        i += 1;
-        continue;
-      }
-      if (code === 34) {
-        quote = 0;
-      }
-      continue;
-    }
-    if (quote === 39) {
-      if (code === 39) {
-        if (line.charCodeAt(i + 1) === 39) {
-          i += 1;
-          continue;
-        }
-        quote = 0;
-      }
-      continue;
-    }
-    if (code === 35 && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
-      break;
-    }
-    if (code === 34 || code === 39) {
-      quote = code;
-      continue;
-    }
-    if (code === 123) {
-      depth += 1;
-    } else if (code === 125 && depth > 0) {
-      depth -= 1;
-    }
-  }
-  return depth;
-}
-
-function detectExplicitYamlKeyLine(
-  line: string,
-  initialFlowDepth = 0,
-): ExplicitYamlKeyDetection | null {
-  const prefixMatch = YAML_EXPLICIT_Q_PREFIX_RE.exec(line);
-  if (prefixMatch) {
-    const prefix = prefixMatch[1]!;
-    const isFlow = prefix.startsWith("{") || initialFlowDepth > 0;
-    const qIndent = isFlow ? 0 : measureIndent(prefix);
-    const hit = classifyExplicitYamlKeyTail(line, prefixMatch[0].length, qIndent, isFlow);
-    if (hit) {
-      return hit;
-    }
-  }
-
-  // Also detect an explicit `?` key after another entry inside a YAML flow mapping,
-  // e.g. `{safe: yes, ? password` or `, ? "pass\`.
-  if (initialFlowDepth === 0 && !line.includes("{")) {
-    return null;
-  }
-  let depth = initialFlowDepth;
-  let atEntryStart = initialFlowDepth > 0;
-  let quote: 0 | 34 | 39 = 0;
-  for (let i = 0; i < line.length; i += 1) {
-    const code = line.charCodeAt(i);
-    if (quote === 34) {
-      if (code === 92) {
-        i += 1;
-        continue;
-      }
-      if (code === 34) {
-        quote = 0;
-      }
-      continue;
-    }
-    if (quote === 39) {
-      if (code === 39) {
-        if (line.charCodeAt(i + 1) === 39) {
-          i += 1;
-          continue;
-        }
-        quote = 0;
-      }
-      continue;
-    }
-    if (code === 35 && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
-      break;
-    }
-    if (code === 34 || code === 39) {
-      quote = code;
-      atEntryStart = false;
-      continue;
-    }
-    if (code === 123) {
-      depth += 1;
-      atEntryStart = true;
-      continue;
-    }
-    if (code === 125) {
-      if (depth > 0) depth -= 1;
-      atEntryStart = false;
-      continue;
-    }
-    if (code === 44 && depth > 0) {
-      atEntryStart = true;
-      continue;
-    }
-    if (code === 32 || code === 9) {
-      continue;
-    }
-    if (
-      code === 63 &&
-      depth > 0 &&
-      atEntryStart &&
-      (i + 1 >= line.length || line[i + 1] === " " || line[i + 1] === "\t")
-    ) {
-      const hit = classifyExplicitYamlKeyTail(line, i + 1, 0, true);
-      if (hit) {
-        return hit;
-      }
-      atEntryStart = false;
-      continue;
-    }
-    atEntryStart = false;
-  }
-  return null;
-}
-
-type DiagnosticYamlSecretMappingLine =
-  | { kind: "block_scalar"; indent: number; prefixEnd: number }
-  | { kind: "key_only"; indent: number }
-  | { kind: "folded_key"; indent: number; decoded: string }
-  | { kind: "unterminated_quote"; quote: '"' | "'" };
-
-function detectDiagnosticYamlSecretMappingLine(
-  line: string,
-): DiagnosticYamlSecretMappingLine | null {
-  const leadingMatch = LEADING_KEY_PREFIX_RE.exec(line);
-  const start = leadingMatch ? leadingMatch[0].length : 0;
-  const keyIndent = measureIndent(leadingMatch?.[0] ?? "");
-  const afterProps = skipDiagnosticYamlProperties(line, start);
-  if (afterProps < line.length && line[afterProps] === '"') {
-    const frag = scanDiagnosticDoubleQuotedKeyFragment(line, afterProps + 1, "");
-    if (frag?.status === "folded") {
-      return { kind: "folded_key", indent: keyIndent, decoded: frag.decoded };
-    }
-  }
-  const afterKey = parseDiagnosticYamlSecretKeyAt(line, start);
-  if (afterKey === -1) {
-    return null;
-  }
-  const sepMatch = /^([ \t]*[:=])(.*)$/.exec(line.slice(afterKey));
-  if (!sepMatch) {
-    return null;
-  }
-  const sep = sepMatch[1]!.trim();
-  const afterSep = sepMatch[2]!;
-  const prefixEnd = afterKey + sepMatch[1]!.length;
-  if (sep === ":" && YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterSep)) {
-    return { kind: "block_scalar", indent: keyIndent, prefixEnd };
-  }
-  if (YAML_PROPERTY_ONLY_AFTER_COLON_RE.test(afterSep)) {
-    return { kind: "key_only", indent: keyIndent };
-  }
-  let valPos = 0;
-  while (valPos < afterSep.length && (afterSep[valPos] === " " || afterSep[valPos] === "\t")) {
-    valPos += 1;
-  }
-  valPos = skipDiagnosticYamlProperties(afterSep, valPos);
-  if (valPos < afterSep.length && (afterSep[valPos] === '"' || afterSep[valPos] === "'")) {
-    const quote = afterSep[valPos] as '"' | "'";
-    if (findUnescapedQuote(afterSep, valPos + 1, quote) === -1) {
-      return { kind: "unterminated_quote", quote };
-    }
-  }
-  return null;
-}
-
-interface DiagnosticMultilineState {
-  inPrivateKeyBlock: boolean;
-  openQuotedSecretQuote: '"' | "'" | null;
-  yamlSecretBlockIndent: number | null;
-  pendingSecretKeyIndent: number | null;
-  pendingSecretKeyIsFlow: boolean;
-  pendingExplicitKeyIndent: number | null;
-  pendingExplicitKeyIsFlow: boolean;
-  pendingExplicitQuestionIndent: number | null;
-  pendingExplicitQuestionIsFlow: boolean;
-  pendingFoldedKey: PendingFoldedKeyState | null;
-  pendingSecretSeqIndent: number | null;
-  yamlFlowDepth: number;
-}
-
-/**
- * O(1)-memory streaming state tracker for oversized diagnostic lines (>16 KiB).
- * Continues tracking PEM private keys, multiline quoted secrets, YAML block scalars,
- * and secret-key-only lines across the discarded suffix so no multiline secret opened
- * past the buffer cap can leak on subsequent lines.
- */
-function createOverflowLineTracker(initial: DiagnosticMultilineState) {
-  let pemTail = "";
-  let pemHeaderKind: "begin" | "end" | null = null;
-  let openedPemOnThisLine = false;
-
-  let overflowOpenQuote: '"' | "'" | null = null;
-  let overflowEscaped = false;
-  let kvStage: "idle" | "in_key" | "after_key_ws" | "after_sep" = "idle";
-  let keyTail = "";
-  let keyOverflowed = false;
-  let tailKeyOnly: "none" | "after_sep" | "comment" = "none";
-
-  let inLeadingWs = true;
-  let leadingIndent = 0;
-  let dashIndent = 0;
-  let sawDashSpace = false;
-  let keyIndent = 0;
-  let lineStartStage:
-    | "leading_ws"
-    | "after_dash"
-    | "after_explicit_q"
-    | "in_explicit_key"
-    | "after_explicit_key_ws"
-    | "explicit_key_comment"
-    | "in_key"
-    | "after_key_ws"
-    | "after_sep"
-    | "yaml_tag_or_anchor"
-    | "yaml_block_header"
-    | "yaml_block_trailing_ws"
-    | "yaml_block_comment"
-    | "failed" = "leading_ws";
-  let lineKeyTail = "";
-  let lineKeyOverflowed = false;
-  let yamlSawSign = false;
-  let yamlSawDigit = false;
-  let sawListDash = false;
-  let isCommentLine = false;
-  let explicitQIndent = 0;
-  let sawExplicitSpace = false;
-
-  const advanceIndent = (cols: number, ch: string): number =>
-    ch === "\t" ? cols + (4 - (cols % 4)) : cols + 1;
-
-  const feedPemChar = (ch: string) => {
-    if (initial.inPrivateKeyBlock) {
-      return;
-    }
-    pemTail = pemTail.length >= PEM_TAIL_CHARS ? pemTail.slice(1) + ch : pemTail + ch;
-    if (pemHeaderKind !== null) {
-      if (pemTail.endsWith("PRIVATE KEY-----")) {
-        openedPemOnThisLine = pemHeaderKind === "begin";
-        pemHeaderKind = null;
-      } else if (!PEM_HEADER_CHAR_RE.test(ch)) {
-        pemHeaderKind = null;
-      }
-    }
-    if (pemTail.endsWith("-----BEGIN ")) {
-      pemHeaderKind = "begin";
-    } else if (pemTail.endsWith("-----END ")) {
-      pemHeaderKind = "end";
-    }
-  };
-
-  const feedLineStartChar = (ch: string) => {
-    if (
-      lineStartStage === "failed" ||
-      lineStartStage === "yaml_block_comment" ||
-      lineStartStage === "explicit_key_comment"
-    ) {
-      return;
-    }
-    if (lineStartStage === "leading_ws") {
-      if (ch === " " || ch === "\t") {
-        leadingIndent = advanceIndent(leadingIndent, ch);
-        return;
-      }
-      inLeadingWs = false;
-      keyIndent = leadingIndent;
-      if (ch === "#") {
-        isCommentLine = true;
-        lineStartStage = "failed";
-        return;
-      }
-      if (ch === "?") {
-        explicitQIndent = leadingIndent;
-        sawExplicitSpace = false;
-        lineStartStage = "after_explicit_q";
-        return;
-      }
-      if (ch === "-") {
-        dashIndent = leadingIndent + 1;
-        sawDashSpace = false;
-        lineStartStage = "after_dash";
-        return;
-      }
-      if (ch === '"' || ch === "'") {
-        lineKeyTail = "";
-        lineKeyOverflowed = false;
-        lineStartStage = "in_key";
-        return;
-      }
-      if (KEY_WORD_CHAR_RE.test(ch)) {
-        lineKeyTail = ch;
-        lineKeyOverflowed = false;
-        lineStartStage = "in_key";
-        return;
-      }
-      lineStartStage = "failed";
-      return;
-    }
-    if (lineStartStage === "after_explicit_q") {
-      if (ch === " " || ch === "\t") {
-        sawExplicitSpace = true;
-        return;
-      }
-      if (!sawExplicitSpace) {
-        lineStartStage = "failed";
-        return;
-      }
-      if (ch === '"' || ch === "'") {
-        lineKeyTail = "";
-        lineKeyOverflowed = false;
-        lineStartStage = "in_explicit_key";
-        return;
-      }
-      if (KEY_WORD_CHAR_RE.test(ch)) {
-        lineKeyTail = ch;
-        lineKeyOverflowed = false;
-        lineStartStage = "in_explicit_key";
-        return;
-      }
-      lineStartStage = "failed";
-      return;
-    }
-    if (lineStartStage === "in_explicit_key") {
-      if (KEY_WORD_CHAR_RE.test(ch)) {
-        if (lineKeyTail.length >= MAX_KEY_TAIL_CHARS) {
-          lineKeyTail = lineKeyTail.slice(1) + ch;
-          lineKeyOverflowed = true;
-        } else {
-          lineKeyTail += ch;
-        }
-        return;
-      }
-      if (!isSecretKeyTail(lineKeyTail, lineKeyOverflowed)) {
-        lineStartStage = "failed";
-        return;
-      }
-      if (ch === '"' || ch === "'" || ch === " " || ch === "\t") {
-        lineStartStage = "after_explicit_key_ws";
-        return;
-      }
-      lineStartStage = "failed";
-      return;
-    }
-    if (lineStartStage === "after_explicit_key_ws") {
-      if (ch === " " || ch === "\t") {
-        return;
-      }
-      if (ch === "#") {
-        lineStartStage = "explicit_key_comment";
-        return;
-      }
-      lineStartStage = "failed";
-      return;
-    }
-    if (lineStartStage === "after_dash") {
-      if (ch === " " || ch === "\t") {
-        dashIndent = advanceIndent(dashIndent, ch);
-        sawDashSpace = true;
-        sawListDash = true;
-        return;
-      }
-      if (!sawDashSpace) {
-        lineStartStage = "failed";
-        return;
-      }
-      sawListDash = true;
-      keyIndent = dashIndent;
-      if (ch === "?") {
-        explicitQIndent = dashIndent;
-        sawExplicitSpace = false;
-        lineStartStage = "after_explicit_q";
-        return;
-      }
-      if (ch === '"' || ch === "'") {
-        lineKeyTail = "";
-        lineKeyOverflowed = false;
-        lineStartStage = "in_key";
-        return;
-      }
-      if (KEY_WORD_CHAR_RE.test(ch)) {
-        lineKeyTail = ch;
-        lineKeyOverflowed = false;
-        lineStartStage = "in_key";
-        return;
-      }
-      lineStartStage = "failed";
-      return;
-    }
-    if (lineStartStage === "in_key") {
-      if (KEY_WORD_CHAR_RE.test(ch)) {
-        if (lineKeyTail.length >= MAX_KEY_TAIL_CHARS) {
-          lineKeyTail = lineKeyTail.slice(1) + ch;
-          lineKeyOverflowed = true;
-        } else {
-          lineKeyTail += ch;
-        }
-        return;
-      }
-      if (!isSecretKeyTail(lineKeyTail, lineKeyOverflowed)) {
-        lineStartStage = "failed";
-        return;
-      }
-      if (ch === '"' || ch === "'" || ch === " " || ch === "\t") {
-        lineStartStage = "after_key_ws";
-        return;
-      }
-      if (ch === ":") {
-        lineStartStage = "after_sep";
-        return;
-      }
-      lineStartStage = "failed";
-      return;
-    }
-    if (lineStartStage === "after_key_ws") {
-      if (ch === " " || ch === "\t") {
-        return;
-      }
-      if (ch === ":") {
-        lineStartStage = "after_sep";
-        return;
-      }
-      lineStartStage = "failed";
-      return;
-    }
-    if (lineStartStage === "after_sep") {
-      if (ch === " " || ch === "\t") {
-        return;
-      }
-      if (ch === "!" || ch === "&") {
-        lineStartStage = "yaml_tag_or_anchor";
-        return;
-      }
-      if (ch === "|" || ch === ">") {
-        yamlSawSign = false;
-        yamlSawDigit = false;
-        lineStartStage = "yaml_block_header";
-        return;
-      }
-      lineStartStage = "failed";
-      return;
-    }
-    if (lineStartStage === "yaml_tag_or_anchor") {
-      if (ch === " " || ch === "\t") {
-        lineStartStage = "after_sep";
-      }
-      return;
-    }
-    if (lineStartStage === "yaml_block_header") {
-      if ((ch === "+" || ch === "-") && !yamlSawSign) {
-        yamlSawSign = true;
-        return;
-      }
-      if (ch >= "1" && ch <= "9" && !yamlSawDigit) {
-        yamlSawDigit = true;
-        return;
-      }
-      if (ch === " " || ch === "\t") {
-        lineStartStage = "yaml_block_trailing_ws";
-        return;
-      }
-      if (ch === "#") {
-        lineStartStage = "yaml_block_comment";
-        return;
-      }
-      lineStartStage = "failed";
-      return;
-    }
-    if (lineStartStage === "yaml_block_trailing_ws") {
-      if (ch === " " || ch === "\t") {
-        return;
-      }
-      if (ch === "#") {
-        lineStartStage = "yaml_block_comment";
-        return;
-      }
-      lineStartStage = "failed";
-    }
-  };
-
-  const feedQuotedSecretChar = (ch: string, wasLeadingWs: boolean) => {
-    if (initial.openQuotedSecretQuote !== null) {
-      return;
-    }
-    // Indented quoted value on the line following a secret-key-only line (e.g. `password:\n  "secret...`).
-    if (
-      wasLeadingWs &&
-      ch !== " " &&
-      ch !== "\t" &&
-      initial.pendingSecretKeyIndent !== null &&
-      leadingIndent > initial.pendingSecretKeyIndent &&
-      (ch === '"' || ch === "'")
-    ) {
-      overflowOpenQuote = ch;
-      overflowEscaped = false;
-      kvStage = "idle";
-      tailKeyOnly = "none";
-      return;
-    }
-
-    if (overflowOpenQuote !== null) {
-      if (overflowEscaped) {
-        overflowEscaped = false;
-        return;
-      }
-      if (ch === "\\") {
-        overflowEscaped = true;
-        return;
-      }
-      if (ch === overflowOpenQuote) {
-        overflowOpenQuote = null;
-        kvStage = "idle";
-        tailKeyOnly = "none";
-      }
-      return;
-    }
-
-    if (tailKeyOnly === "after_sep") {
-      if (ch === "#") {
-        tailKeyOnly = "comment";
-      } else if (ch !== " " && ch !== "\t") {
-        tailKeyOnly = "none";
-      }
-    }
-
-    if (KEY_WORD_CHAR_RE.test(ch)) {
-      if (kvStage === "in_key") {
-        if (keyTail.length >= MAX_KEY_TAIL_CHARS) {
-          keyTail = keyTail.slice(1) + ch;
-          keyOverflowed = true;
-        } else {
-          keyTail += ch;
-        }
-      } else {
-        kvStage = "in_key";
-        keyTail = ch;
-        keyOverflowed = false;
-      }
-      return;
-    }
-
-    if (ch === '"' || ch === "'") {
-      if (kvStage === "after_sep") {
-        overflowOpenQuote = ch;
-        overflowEscaped = false;
-        kvStage = "idle";
-        tailKeyOnly = "none";
-        return;
-      }
-      if (kvStage === "in_key" && isSecretKeyTail(keyTail, keyOverflowed)) {
-        kvStage = "after_key_ws";
-        return;
-      }
-      kvStage = "idle";
-      return;
-    }
-
-    if (ch === ":" || ch === "=") {
-      if (
-        (kvStage === "in_key" && isSecretKeyTail(keyTail, keyOverflowed)) ||
-        kvStage === "after_key_ws"
-      ) {
-        kvStage = "after_sep";
-        tailKeyOnly = "after_sep";
-        return;
-      }
-      kvStage = "idle";
-      return;
-    }
-
-    if (ch === " " || ch === "\t") {
-      if (kvStage === "in_key") {
-        kvStage = isSecretKeyTail(keyTail, keyOverflowed) ? "after_key_ws" : "idle";
-      }
-      return;
-    }
-
-    kvStage = "idle";
-  };
-
-  const feedChar = (ch: string) => {
-    const wasLeadingWs = inLeadingWs;
-    feedPemChar(ch);
-    feedLineStartChar(ch);
-    feedQuotedSecretChar(ch, wasLeadingWs);
-  };
-
-  return {
-    feed(str: string) {
-      for (let i = 0; i < str.length; i += 1) {
-        feedChar(str[i]!);
-      }
-    },
-    feedChar,
-    finish(): DiagnosticMultilineState {
-      const next: DiagnosticMultilineState = { ...initial };
-
-      if (!next.inPrivateKeyBlock && openedPemOnThisLine) {
-        next.inPrivateKeyBlock = true;
-      }
-      if (next.openQuotedSecretQuote === null && overflowOpenQuote !== null) {
-        next.openQuotedSecretQuote = overflowOpenQuote;
-      }
-
-      if (next.yamlSecretBlockIndent !== null && !inLeadingWs && leadingIndent <= next.yamlSecretBlockIndent) {
-        next.yamlSecretBlockIndent = null;
-      }
-
-      if (
-        !initial.inPrivateKeyBlock &&
-        initial.openQuotedSecretQuote === null &&
-        next.yamlSecretBlockIndent === null
-      ) {
-        if (next.pendingSecretSeqIndent !== null) {
-          if (inLeadingWs || isCommentLine) {
-            return next;
-          }
-          if (
-            leadingIndent > next.pendingSecretSeqIndent ||
-            (leadingIndent === next.pendingSecretSeqIndent && sawListDash)
-          ) {
-            return next;
-          }
-          next.pendingSecretSeqIndent = null;
-        }
-
-        if (
-          next.pendingSecretKeyIndent !== null &&
-          !next.pendingSecretKeyIsFlow &&
-          !inLeadingWs &&
-          !isCommentLine &&
-          leadingIndent >= next.pendingSecretKeyIndent &&
-          sawListDash
-        ) {
-          next.pendingSecretSeqIndent = leadingIndent;
-          next.pendingSecretKeyIndent = null;
-          next.pendingSecretKeyIsFlow = false;
-          return next;
-        }
-
-        const isYamlBlock =
-          lineStartStage === "yaml_block_header" ||
-          lineStartStage === "yaml_block_trailing_ws" ||
-          lineStartStage === "yaml_block_comment";
-        const isExplicitSecretKey =
-          (lineStartStage === "in_explicit_key" &&
-            isSecretKeyTail(lineKeyTail, lineKeyOverflowed)) ||
-          lineStartStage === "after_explicit_key_ws" ||
-          lineStartStage === "explicit_key_comment";
-        const isSecretKeyOnly = tailKeyOnly === "after_sep" || tailKeyOnly === "comment";
-
-        if (next.inPrivateKeyBlock || next.openQuotedSecretQuote !== null) {
-          next.pendingSecretKeyIndent = null;
-          next.pendingSecretKeyIsFlow = false;
-          next.pendingExplicitKeyIndent = null;
-          next.pendingExplicitKeyIsFlow = false;
-          next.pendingExplicitQuestionIndent = null;
-          next.pendingExplicitQuestionIsFlow = false;
-          next.pendingFoldedKey = null;
-          next.pendingSecretSeqIndent = null;
-        } else if (isYamlBlock) {
-          next.yamlSecretBlockIndent = keyIndent;
-          next.pendingSecretKeyIndent = null;
-          next.pendingSecretKeyIsFlow = false;
-          next.pendingExplicitKeyIndent = null;
-          next.pendingExplicitKeyIsFlow = false;
-          next.pendingExplicitQuestionIndent = null;
-          next.pendingExplicitQuestionIsFlow = false;
-          next.pendingFoldedKey = null;
-          next.pendingSecretSeqIndent = null;
-        } else if (isExplicitSecretKey) {
-          next.pendingExplicitKeyIndent = explicitQIndent;
-          next.pendingExplicitKeyIsFlow = false;
-          next.pendingExplicitQuestionIndent = null;
-          next.pendingExplicitQuestionIsFlow = false;
-          next.pendingSecretKeyIndent = null;
-          next.pendingSecretKeyIsFlow = false;
-          next.pendingFoldedKey = null;
-          next.pendingSecretSeqIndent = null;
-        } else if (isSecretKeyOnly) {
-          next.pendingSecretKeyIndent = sawListDash ? keyIndent : leadingIndent;
-          next.pendingSecretKeyIsFlow = false;
-          next.pendingExplicitKeyIndent = null;
-          next.pendingExplicitKeyIsFlow = false;
-          next.pendingExplicitQuestionIndent = null;
-          next.pendingExplicitQuestionIsFlow = false;
-          next.pendingFoldedKey = null;
-          next.pendingSecretSeqIndent = null;
-        } else {
-          if (next.pendingSecretKeyIndent !== null) {
-            if (!inLeadingWs && !isCommentLine && leadingIndent <= next.pendingSecretKeyIndent) {
-              next.pendingSecretKeyIndent = null;
-              next.pendingSecretKeyIsFlow = false;
-            }
-          }
-          if (next.pendingExplicitKeyIndent !== null && !inLeadingWs && !isCommentLine) {
-            next.pendingExplicitKeyIndent = null;
-            next.pendingExplicitKeyIsFlow = false;
-          }
-          if (next.pendingExplicitQuestionIndent !== null && !inLeadingWs && !isCommentLine) {
-            next.pendingExplicitQuestionIndent = null;
-            next.pendingExplicitQuestionIsFlow = false;
-          }
-          if (next.pendingFoldedKey !== null && !inLeadingWs && !isCommentLine) {
-            next.pendingFoldedKey = null;
-          }
-        }
-      }
-
-      return next;
-    },
-  };
-}
-
-export function createDiagnosticLogBuffer() {
-  const sanitizedLines: string[] = [];
-  let sanitizedChars = 0;
-  let pendingLine = "";
-  let overflowTracker: ReturnType<typeof createOverflowLineTracker> | null = null;
-  let pendingCr = false;
-  let inPrivateKeyBlock = false;
-  let openQuotedSecretQuote: '"' | "'" | null = null;
-  let yamlSecretBlockIndent: number | null = null;
-  let pendingSecretKeyIndent: number | null = null;
-  let pendingSecretKeyIsFlow = false;
-  let pendingExplicitKeyIndent: number | null = null;
-  let pendingExplicitKeyIsFlow = false;
-  let pendingExplicitQuestionIndent: number | null = null;
-  let pendingExplicitQuestionIsFlow = false;
-  let pendingFoldedKey: PendingFoldedKeyState | null = null;
-  let pendingSecretSeqIndent: number | null = null;
-  let yamlFlowDepth = 0;
-
-  const clearPendingYamlKeyStates = (preserveSecretSeq = false) => {
-    pendingSecretKeyIndent = null;
-    pendingSecretKeyIsFlow = false;
-    pendingExplicitKeyIndent = null;
-    pendingExplicitKeyIsFlow = false;
-    pendingExplicitQuestionIndent = null;
-    pendingExplicitQuestionIsFlow = false;
-    pendingFoldedKey = null;
-    if (!preserveSecretSeq) {
-      pendingSecretSeqIndent = null;
-    }
-  };
-
-  const pushSanitizedLine = (cleanLine: string) => {
-    let entry = cleanLine;
-    if (entry.length > MAX_DIAGNOSTIC_LOG_CHARS) {
-      // Entry is already fully redacted; drop leading excess to stay within budget.
-      entry = entry.slice(-MAX_DIAGNOSTIC_LOG_CHARS);
-      sanitizedLines.length = 0;
-      sanitizedChars = 0;
-    }
-    sanitizedLines.push(entry);
-    sanitizedChars += entry.length + (sanitizedLines.length > 1 ? 1 : 0);
-    while (sanitizedChars > MAX_DIAGNOSTIC_LOG_CHARS && sanitizedLines.length > 1) {
-      const removed = sanitizedLines.shift()!;
-      sanitizedChars -= removed.length + 1;
-    }
-  };
-
-  const scrubExplicitColonValue = (
-    leadingPrefix: string,
-    afterColon: string,
-    lineIndent: number,
-    isFlow: boolean,
-  ): string => {
-    if (!isFlow && YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterColon)) {
-      yamlSecretBlockIndent = lineIndent;
-      return `${leadingPrefix}${sanitizeDiagnosticLine(afterColon)}`;
-    }
-    if (YAML_PROPERTY_ONLY_AFTER_COLON_RE.test(afterColon)) {
-      pendingSecretKeyIndent = lineIndent;
-      pendingSecretKeyIsFlow = isFlow;
-      return `${leadingPrefix}${afterColon ? sanitizeDiagnosticLine(afterColon) : ""}`;
-    }
-    const synthetic = isFlow ? `{password:${afterColon}` : `password:${afterColon}`;
-    const unterminatedQuote = detectUnterminatedQuotedSecret(synthetic);
-    if (unterminatedQuote !== null) {
-      openQuotedSecretQuote = unterminatedQuote;
-    } else if (!isFlow) {
-      pendingSecretKeyIndent = lineIndent;
-      pendingSecretKeyIsFlow = false;
-    }
-    const scrubbed = sanitizeDiagnosticLine(synthetic);
-    const syntheticPrefix = isFlow ? "{password:" : "password:";
-    if (scrubbed.startsWith(syntheticPrefix)) {
-      return `${leadingPrefix}${scrubbed.slice(syntheticPrefix.length)}`;
-    }
-    return `${leadingPrefix} [REDACTED:SECRET]`;
-  };
-
-  const processLine = (rawLine: string): string | null => {
-    let line = rawLine;
-    const prevFlowDepth = yamlFlowDepth;
-
-    if (inPrivateKeyBlock) {
-      const endMatch = PRIVATE_KEY_END_RE.exec(line);
-      if (!endMatch) {
-        return null;
-      }
-      inPrivateKeyBlock = false;
-      clearPendingYamlKeyStates(true);
-      line = line.slice(endMatch.index + endMatch[0].length);
-      if (!line) {
-        return null;
-      }
-    }
-
-    if (openQuotedSecretQuote !== null) {
-      const closeIdx = findUnescapedQuote(line, 0, openQuotedSecretQuote);
-      if (closeIdx === -1) {
-        return null;
-      }
-      const activeQuote = openQuotedSecretQuote;
-      openQuotedSecretQuote = null;
-      clearPendingYamlKeyStates(true);
-      if (activeQuote === '"' && isJsonKeyStartAt(line, closeIdx)) {
-        line = line.slice(closeIdx);
-      } else {
-        const kvStart = findQuotedSecretOpenEndingAt(line, closeIdx, activeQuote);
-        line = kvStart !== -1 ? line.slice(kvStart) : line.slice(closeIdx + 1);
-      }
-      if (!line) {
-        return null;
-      }
-    }
-
-    if (yamlSecretBlockIndent !== null) {
-      if (BLANK_LINE_RE.test(line)) {
-        return null;
-      }
-      const lineIndent = measureIndent(LEADING_INDENT_RE.exec(line)?.[1] ?? "");
-      if (lineIndent > yamlSecretBlockIndent) {
-        return null;
-      }
-      yamlSecretBlockIndent = null;
-    }
-
-    if (pendingFoldedKey !== null) {
-      const saved = pendingFoldedKey;
-      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
-      const frag = scanDiagnosticDoubleQuotedKeyFragment(line, leadingWs.length, saved.decoded);
-      if (frag?.status === "folded") {
-        pendingFoldedKey = { ...saved, decoded: frag.decoded };
-        return sanitizeDiagnosticLine(line);
-      }
-      pendingFoldedKey = null;
-      if (frag?.status === "closed") {
-        yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line.slice(frag.afterQuotePos), prevFlowDepth);
-        if (isDiagnosticSecretKeyName(frag.decoded)) {
-          const rest = line.slice(frag.afterQuotePos);
-          if (saved.mode === "explicit") {
-            if (/^[ \t]*(?:#.*)?$/.test(rest)) {
-              pendingExplicitKeyIndent = saved.indent;
-              pendingExplicitKeyIsFlow = saved.isFlow;
-              return sanitizeDiagnosticLine(line);
-            }
-            const inlineColon = /^([ \t]*:)(.*)$/.exec(rest);
-            if (inlineColon) {
-              return scrubExplicitColonValue(
-                sanitizeDiagnosticLine(line.slice(0, frag.afterQuotePos)) + inlineColon[1]!,
-                inlineColon[2]!,
-                saved.indent,
-                saved.isFlow,
-              );
-            }
-          } else {
-            const sepMatch = /^([ \t]*[:=])(.*)$/.exec(rest);
-            if (sepMatch) {
-              const sep = sepMatch[1]!.trim();
-              const afterSep = sepMatch[2]!;
-              const prefixText = sanitizeDiagnosticLine(line.slice(0, frag.afterQuotePos)) + sepMatch[1]!;
-              if (sep === ":" && YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterSep)) {
-                yamlSecretBlockIndent = saved.indent;
-                return `${prefixText} [REDACTED:SECRET]`;
-              }
-              return scrubExplicitColonValue(prefixText, afterSep, saved.indent, saved.isFlow);
-            }
-          }
-        }
-        return sanitizeDiagnosticLine(line);
-      }
-    }
-
-    // Handle an enclosing secret sequence (or the first `- ` sequence item under a pending
-    // block secret key) BEFORE nested block-scalar / PEM checks so a deeper nested block
-    // scalar (e.g. `password:\n- token: |\n    inner\n- DUMMY`) never clears
-    // `pendingSecretSeqIndent` and leaks subsequent same-indent items.
-    if (pendingSecretSeqIndent !== null) {
-      if (BLANK_LINE_RE.test(line)) {
-        return "";
-      }
-      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
-      const lineIndent = measureIndent(leadingWs);
-      const trimmed = line.slice(leadingWs.length);
-      if (lineIndent === 0 && /^(?:---|\.\.\.)(?:[ \t]|$)/.test(trimmed)) {
-        pendingSecretSeqIndent = null;
-      } else if (lineIndent > pendingSecretSeqIndent) {
-        const nestedBegin = PRIVATE_KEY_BEGIN_RE.exec(line);
-        if (
-          nestedBegin &&
-          !PRIVATE_KEY_END_RE.test(line.slice(nestedBegin.index + nestedBegin[0].length))
-        ) {
-          inPrivateKeyBlock = true;
-        }
-        return null;
-      } else if (COMMENT_ONLY_LINE_RE.test(line)) {
-        return sanitizeDiagnosticLine(line);
-      } else if (
-        lineIndent === pendingSecretSeqIndent &&
-        (trimmed === "-" || /^-[ \t]/.test(trimmed))
-      ) {
-        const itemBegin = PRIVATE_KEY_BEGIN_RE.exec(line);
-        if (
-          itemBegin &&
-          !PRIVATE_KEY_END_RE.test(line.slice(itemBegin.index + itemBegin[0].length))
-        ) {
-          inPrivateKeyBlock = true;
-        }
-        return `${leadingWs}- [REDACTED:SECRET]`;
-      } else {
-        pendingSecretSeqIndent = null;
-      }
-    }
-
-    if (
-      pendingSecretKeyIndent !== null &&
-      !pendingSecretKeyIsFlow &&
-      !BLANK_LINE_RE.test(line) &&
-      !COMMENT_ONLY_LINE_RE.test(line)
-    ) {
-      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
-      const lineIndent = measureIndent(leadingWs);
-      const trimmed = line.slice(leadingWs.length);
-      if (
-        lineIndent >= pendingSecretKeyIndent &&
-        (trimmed === "-" || /^-[ \t]/.test(trimmed))
-      ) {
-        const itemBegin = PRIVATE_KEY_BEGIN_RE.exec(line);
-        if (
-          itemBegin &&
-          !PRIVATE_KEY_END_RE.test(line.slice(itemBegin.index + itemBegin[0].length))
-        ) {
-          inPrivateKeyBlock = true;
-        }
-        pendingSecretSeqIndent = lineIndent;
-        pendingSecretKeyIndent = null;
-        pendingSecretKeyIsFlow = false;
-        return `${leadingWs}- [REDACTED:SECRET]`;
-      }
-    }
-
-    const beginMatch = PRIVATE_KEY_BEGIN_RE.exec(line);
-    if (beginMatch) {
-      const afterBegin = line.slice(beginMatch.index + beginMatch[0].length);
-      if (!PRIVATE_KEY_END_RE.test(afterBegin)) {
-        const prefix = line.slice(0, beginMatch.index);
-        const sanitizedPrefix = prefix ? sanitizeDiagnosticLine(prefix) : "";
-        inPrivateKeyBlock = true;
-        const unterminatedQuote = detectUnterminatedQuotedSecret(line);
-        if (unterminatedQuote !== null) {
-          openQuotedSecretQuote = unterminatedQuote;
-        }
-        clearPendingYamlKeyStates();
-        return `${sanitizedPrefix}[REDACTED:PRIVATE_KEY]`;
-      }
-    }
-
-    const yamlBlockMatch = YAML_BLOCK_SCALAR_SECRET_RE.exec(line);
-    if (yamlBlockMatch) {
-      clearPendingYamlKeyStates();
-      yamlSecretBlockIndent = measureIndent(yamlBlockMatch[2] ?? "");
-      const sanitizedPrefix = sanitizeDiagnosticLine(yamlBlockMatch[1]!);
-      return `${sanitizedPrefix}[REDACTED:SECRET]`;
-    }
-
-    const mappingLine = detectDiagnosticYamlSecretMappingLine(line);
-    if (mappingLine?.kind === "block_scalar") {
-      clearPendingYamlKeyStates();
-      yamlSecretBlockIndent = mappingLine.indent;
-      const sanitizedPrefix = sanitizeDiagnosticLine(line.slice(0, mappingLine.prefixEnd));
-      return `${sanitizedPrefix} [REDACTED:SECRET]`;
-    }
-
-    if (pendingExplicitQuestionIndent !== null) {
-      if (BLANK_LINE_RE.test(line)) {
-        return "";
-      }
-      if (COMMENT_ONLY_LINE_RE.test(line)) {
-        return sanitizeDiagnosticLine(line);
-      }
-      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
-      const lineIndent = measureIndent(leadingWs);
-      const trimmed = line.slice(leadingWs.length);
-      if (pendingExplicitQuestionIsFlow || lineIndent > pendingExplicitQuestionIndent) {
-        if (
-          YAML_PROPERTY_ONLY_LINE_RE.test(line) ||
-          (!pendingExplicitQuestionIsFlow && YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(trimmed))
-        ) {
-          yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
-          return sanitizeDiagnosticLine(line);
-        }
-        const afterProps = skipDiagnosticYamlProperties(line, leadingWs.length);
-        if (afterProps < line.length && line[afterProps] === '"') {
-          const frag = scanDiagnosticDoubleQuotedKeyFragment(line, afterProps + 1, "");
-          if (frag?.status === "folded") {
-            pendingFoldedKey = {
-              decoded: frag.decoded,
-              mode: "explicit",
-              indent: pendingExplicitQuestionIndent,
-              isFlow: pendingExplicitQuestionIsFlow,
-            };
-            pendingExplicitQuestionIndent = null;
-            pendingExplicitQuestionIsFlow = false;
-            return sanitizeDiagnosticLine(line);
-          }
-        }
-        const afterKey = parseDiagnosticYamlSecretKeyAt(line, leadingWs.length);
-        if (afterKey !== -1 && /^[ \t]*(?:#.*)?$/.test(line.slice(afterKey))) {
-          pendingExplicitKeyIndent = pendingExplicitQuestionIndent;
-          pendingExplicitKeyIsFlow = pendingExplicitQuestionIsFlow;
-          pendingExplicitQuestionIndent = null;
-          pendingExplicitQuestionIsFlow = false;
-          yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
-          return sanitizeDiagnosticLine(line);
-        }
-      }
-      pendingExplicitQuestionIndent = null;
-      pendingExplicitQuestionIsFlow = false;
-    }
-
-    if (pendingExplicitKeyIndent !== null) {
-      if (BLANK_LINE_RE.test(line)) {
-        return "";
-      }
-      if (COMMENT_ONLY_LINE_RE.test(line)) {
-        return sanitizeDiagnosticLine(line);
-      }
-      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
-      const lineIndent = measureIndent(leadingWs);
-      const trimmed = line.slice(leadingWs.length);
-      const isFlowExplicit = pendingExplicitKeyIsFlow;
-      const validColon = isFlowExplicit
-        ? trimmed.startsWith(":")
-        : lineIndent >= pendingExplicitKeyIndent && (trimmed === ":" || /^:[ \t]/.test(trimmed));
-      if (validColon) {
-        pendingExplicitKeyIndent = null;
-        pendingExplicitKeyIsFlow = false;
-        const afterColon = trimmed.slice(1);
-        const result = scrubExplicitColonValue(
-          `${leadingWs}:`,
-          afterColon,
-          lineIndent,
-          isFlowExplicit,
-        );
-        yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
-        if (isFlowExplicit && yamlFlowDepth > 0 && openQuotedSecretQuote === null) {
-          const trailingExplicit = detectExplicitYamlKeyLine(afterColon, prevFlowDepth);
-          if (trailingExplicit?.kind === "secret_key") {
-            pendingExplicitKeyIndent = trailingExplicit.indent;
-            pendingExplicitKeyIsFlow = true;
-          } else if (trailingExplicit?.kind === "question_only") {
-            pendingExplicitQuestionIndent = trailingExplicit.indent;
-            pendingExplicitQuestionIsFlow = true;
-          } else if (trailingExplicit?.kind === "folded_key") {
-            pendingFoldedKey = {
-              decoded: trailingExplicit.decoded,
-              mode: "explicit",
-              indent: trailingExplicit.indent,
-              isFlow: true,
-            };
-          }
-        }
-        return result;
-      }
-      pendingExplicitKeyIndent = null;
-      pendingExplicitKeyIsFlow = false;
-    }
-
-    if (pendingSecretKeyIndent !== null) {
-      if (BLANK_LINE_RE.test(line)) {
-        return "";
-      }
-      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
-      const lineIndent = measureIndent(leadingWs);
-      const trimmed = line.slice(leadingWs.length);
-      if (
-        !pendingSecretKeyIsFlow &&
-        lineIndent > pendingSecretKeyIndent &&
-        COMMENT_ONLY_LINE_RE.test(line)
-      ) {
-        return null;
-      }
-      if (COMMENT_ONLY_LINE_RE.test(line)) {
-        return sanitizeDiagnosticLine(line);
-      }
-      if (pendingSecretKeyIsFlow) {
-        pendingSecretKeyIndent = null;
-        pendingSecretKeyIsFlow = false;
-        yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
-        if (!/^[},\]]/.test(trimmed)) {
-          const synthetic = `{password: ${trimmed}`;
-          const scrubbed = sanitizeDiagnosticLine(synthetic);
-          if (scrubbed.startsWith("{password: ")) {
-            return `${leadingWs}${scrubbed.slice("{password: ".length)}`;
-          }
-          return `${leadingWs}[REDACTED:SECRET]`;
-        }
-      } else if (
-        lineIndent >= pendingSecretKeyIndent &&
-        (trimmed === "-" || /^-[ \t]/.test(trimmed))
-      ) {
-        pendingSecretSeqIndent = lineIndent;
-        pendingSecretKeyIndent = null;
-        pendingSecretKeyIsFlow = false;
-        return `${leadingWs}- [REDACTED:SECRET]`;
-      } else if (lineIndent > pendingSecretKeyIndent) {
-        if (YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(trimmed)) {
-          yamlSecretBlockIndent = pendingSecretKeyIndent;
-          pendingSecretKeyIndent = null;
-          pendingSecretKeyIsFlow = false;
-          return `${leadingWs}${sanitizeDiagnosticLine(trimmed)}`;
-        }
-        if (YAML_PROPERTY_ONLY_LINE_RE.test(line)) {
-          return sanitizeDiagnosticLine(line);
-        }
-        if (
-          (trimmed[0] === '"' || trimmed[0] === "'") &&
-          findUnescapedQuote(trimmed, 1, trimmed[0]) === -1
-        ) {
-          openQuotedSecretQuote = trimmed[0];
-          pendingSecretKeyIndent = null;
-          pendingSecretKeyIsFlow = false;
-        }
-        return `${leadingWs}[REDACTED:SECRET]`;
-      } else {
-        pendingSecretKeyIndent = null;
-        pendingSecretKeyIsFlow = false;
-      }
-    }
-
-    const sanitized = sanitizeDiagnosticLine(line);
-    const unterminatedQuote = detectUnterminatedQuotedSecret(line);
-    if (unterminatedQuote !== null) {
-      clearPendingYamlKeyStates();
-      openQuotedSecretQuote = unterminatedQuote;
-    } else if (mappingLine?.kind === "unterminated_quote") {
-      clearPendingYamlKeyStates();
-      openQuotedSecretQuote = mappingLine.quote;
-    } else if (mappingLine?.kind === "folded_key") {
-      clearPendingYamlKeyStates();
-      pendingFoldedKey = {
-        decoded: mappingLine.decoded,
-        mode: "mapping",
-        indent: mappingLine.indent,
-        isFlow: false,
-      };
-    } else if (SECRET_KEY_ONLY_LINE_RE.test(line) || mappingLine?.kind === "key_only") {
-      clearPendingYamlKeyStates();
-      pendingSecretKeyIndent =
-        mappingLine?.kind === "key_only"
-          ? mappingLine.indent
-          : measureIndent(LEADING_KEY_PREFIX_RE.exec(line)?.[1] ?? "");
-    } else {
-      const explicitKey = detectExplicitYamlKeyLine(line, prevFlowDepth);
-      if (explicitKey?.kind === "secret_key") {
-        clearPendingYamlKeyStates();
-        pendingExplicitKeyIndent = explicitKey.indent;
-        pendingExplicitKeyIsFlow = explicitKey.isFlow;
-      } else if (explicitKey?.kind === "question_only") {
-        clearPendingYamlKeyStates();
-        pendingExplicitQuestionIndent = explicitKey.indent;
-        pendingExplicitQuestionIsFlow = explicitKey.isFlow;
-      } else if (explicitKey?.kind === "folded_key") {
-        clearPendingYamlKeyStates();
-        pendingFoldedKey = {
-          decoded: explicitKey.decoded,
-          mode: "explicit",
-          indent: explicitKey.indent,
-          isFlow: explicitKey.isFlow,
-        };
-      }
-    }
-    yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
-    return sanitized;
-  };
-
-  const commitPendingLine = () => {
-    if (overflowTracker !== null) {
-      const nextState = overflowTracker.finish();
-      inPrivateKeyBlock = nextState.inPrivateKeyBlock;
-      openQuotedSecretQuote = nextState.openQuotedSecretQuote;
-      yamlSecretBlockIndent = nextState.yamlSecretBlockIndent;
-      pendingSecretKeyIndent = nextState.pendingSecretKeyIndent;
-      pendingSecretKeyIsFlow = nextState.pendingSecretKeyIsFlow;
-      pendingExplicitKeyIndent = nextState.pendingExplicitKeyIndent;
-      pendingExplicitKeyIsFlow = nextState.pendingExplicitKeyIsFlow;
-      pendingExplicitQuestionIndent = nextState.pendingExplicitQuestionIndent;
-      pendingExplicitQuestionIsFlow = nextState.pendingExplicitQuestionIsFlow;
-      pendingFoldedKey = nextState.pendingFoldedKey;
-      pendingSecretSeqIndent = nextState.pendingSecretSeqIndent;
-      yamlFlowDepth = nextState.yamlFlowDepth;
-      overflowTracker = null;
-      pendingLine = "";
-      return;
-    }
-    const line = pendingLine;
-    pendingLine = "";
-    const sanitized = processLine(line);
-    if (sanitized !== null) {
-      pushSanitizedLine(sanitized);
-    }
-  };
-
-  const handleOversizedPendingLine = () => {
-    const line = pendingLine;
-    pendingLine = "";
-    overflowTracker = createOverflowLineTracker({
-      inPrivateKeyBlock,
-      openQuotedSecretQuote,
-      yamlSecretBlockIndent,
-      pendingSecretKeyIndent,
-      pendingSecretKeyIsFlow,
-      pendingExplicitKeyIndent,
-      pendingExplicitKeyIsFlow,
-      pendingExplicitQuestionIndent,
-      pendingExplicitQuestionIsFlow,
-      pendingFoldedKey,
-      pendingSecretSeqIndent,
-      yamlFlowDepth,
-    });
-    overflowTracker.feed(line);
-  };
-
-  return {
-    append(text: string) {
-      for (let i = 0; i < text.length; i += 1) {
-        const ch = text[i]!;
-        if (pendingCr) {
-          pendingCr = false;
-          if (ch === "\n") {
-            continue;
-          }
-        }
-        if (ch === "\r" || ch === "\n") {
-          if (ch === "\r") {
-            pendingCr = true;
-          }
-          commitPendingLine();
-          continue;
-        }
-        if (overflowTracker !== null) {
-          overflowTracker.feedChar(ch);
-          continue;
-        }
-        pendingLine += ch;
-        if (pendingLine.length > MAX_PENDING_LOG_LINE_CHARS) {
-          // Drop the entire oversized unredacted line rather than slicing into a secret key or URL,
-          // while continuing to track multiline secret state across the discarded suffix.
-          handleOversizedPendingLine();
-        }
-      }
-    },
-    getSanitized(): string {
-      // Only return completed (newline-terminated) lines; never flush unfinished trailing lines
-      // that may have been cut off mid-credential or mid-JSON string.
-      return sanitizedLines.join("\n");
-    },
-    clear(): void {
-      sanitizedLines.length = 0;
-      sanitizedChars = 0;
-      pendingLine = "";
-      overflowTracker = null;
-      pendingCr = false;
-    },
-  };
-}
 
 function isSingleQuoteBoundaryPrefix(beforeQuote: string): boolean {
   return beforeQuote.length === 0 || SINGLE_QUOTE_PREFIX_BOUNDARY_RE.test(beforeQuote);
 }
 
-function stripMatchedWrappers(prefix: string, candidate: string): string {
-  let c = candidate;
-  const openers: string[] = [];
-  for (let i = prefix.length - 1; i >= 0; i -= 1) {
-    const ch = prefix[i]!;
-    if (ch === "'") {
-      if (isSingleQuoteBoundaryPrefix(prefix.slice(0, i))) {
-        openers.unshift(ch);
-        continue;
-      }
-      break;
-    }
-    if (WRAPPING_PAIRS.some(([o]) => o === ch)) {
-      openers.unshift(ch);
-      continue;
-    }
-    break;
-  }
-  for (const open of openers) {
-    if (c.length === 0) break;
-    const close = c[c.length - 1];
-    const matched =
-      (open === "'" && close === "'") ||
-      WRAPPING_PAIRS.some(([o, cl]) => o === open && cl === close);
-    if (!matched) break;
-    c = c.slice(0, -1);
-  }
-  return c;
-}
-
-function stripSurroundingDelimiters(prefix: string, candidate: string): string {
+function stripSurroundingDelimiters(
+  prefix: string,
+  candidate: string,
+  quotedByHardDelimiter = false,
+): string {
   if (prefix.endsWith("'") && isSingleQuoteBoundaryPrefix(prefix.slice(0, -1))) {
     const structuredFieldEnd = /'(?=[,;]+(?:[A-Za-z0-9_-]+=|'[A-Za-z0-9_-]+':))/.exec(candidate);
     if (structuredFieldEnd) {
       return candidate.slice(0, structuredFieldEnd.index);
     }
-    const closingQuoteMatch = /^([\s\S]*)'[,;.)\]}]*$/.exec(candidate);
+    const closingQuoteMatch = /^([\s\S]*)'[,;.!?:|)\]}]*$/.exec(candidate);
     if (closingQuoteMatch) {
       return closingQuoteMatch[1]!;
     }
   }
-  return stripMatchedWrappers(prefix, candidate);
+  if (quotedByHardDelimiter) {
+    return candidate;
+  }
+  const opener = prefix[prefix.length - 1];
+  const closer = candidate[candidate.length - 1];
+  if (WRAPPING_PAIRS.some(([open, close]) => open === opener && close === closer)) {
+    return candidate.slice(0, -1);
+  }
+  return trimTrailingUrlPunctuation(candidate);
 }
 
-function extractValidatedTunnelUrl(token: string, urlPattern: RegExp): string | undefined {
+function extractValidatedTunnelUrl(
+  token: string,
+  urlPattern: RegExp | undefined,
+  quotedByHardDelimiter = false,
+): string | undefined {
   const schemeMatch = /https?:\/\//i.exec(token);
   if (!schemeMatch) {
     return undefined;
   }
   const prefix = token.slice(0, schemeMatch.index);
-  const candidate = stripSurroundingDelimiters(prefix, token.slice(schemeMatch.index));
+  const candidate = stripSurroundingDelimiters(
+    prefix,
+    token.slice(schemeMatch.index),
+    quotedByHardDelimiter,
+  );
+  if (candidate.length > 4_096) {
+    return undefined;
+  }
 
   const schemeIdx = candidate.indexOf("://");
   if (schemeIdx === -1) {
@@ -2200,9 +627,14 @@ function extractValidatedTunnelUrl(token: string, urlPattern: RegExp): string | 
     return undefined;
   }
 
-  const nonGlobalPattern = new RegExp(urlPattern.source, urlPattern.flags.replace(/[gy]/g, ""));
-  const match = nonGlobalPattern.exec(candidate);
-  if (!match || match.index !== 0 || match[0] !== candidate) {
+  if (urlPattern) {
+    const nonGlobalPattern = new RegExp(urlPattern.source, urlPattern.flags.replace(/[gy]/g, ""));
+    const match = nonGlobalPattern.exec(candidate);
+    if (!match || match.index !== 0 || match[0] !== candidate) return undefined;
+  } else if (!isValidGenericHttpsUrl(candidate)) {
+    if (parsed.protocol === "https:" && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(parsed.hostname)) {
+      throw new Error("Tunnel URL must have a valid hostname");
+    }
     return undefined;
   }
 
@@ -2264,6 +696,19 @@ export interface CommandTunnelOptions {
   posixProcRoot?: string;
   /** Optional custom teardown implementation (for deterministic unit tests). */
   terminateImpl?: (child: ChildProcess, groupKnownGone: () => boolean) => Promise<void>;
+  /**
+   * When set, `start()` refuses any `localPort` other than this one. Pin it to the guest-only
+   * (L2) listener port so the never-tunneled host-control listener (L1) can't be exposed.
+   */
+  expectedLocalPort?: number;
+  /** Optional teardown overrides for deterministic unit tests. */
+  terminateOptions?: TerminateOptions;
+  /** Optional workspace root used for local path redaction in tunnel diagnostic logs. */
+  workspaceRoot?: string;
+  /** Optional literal-secret masker (e.g. workspace `.env` values) applied to tunnel diagnostics. */
+  literalSecretMasker?: TunnelLiteralSecretMasker;
+  /** Optional Windows Job Object spawner override for deterministic cross-platform tests. */
+  windowsJobSpawner?: WindowsJobSpawner;
 }
 
 const IS_WINDOWS = process.platform === "win32";
@@ -4056,9 +2501,10 @@ async function waitForGroupGone(
   pid: number,
   timeoutMs: number,
   killFn: ProcessKillFn = process.kill,
+  isGroupRetired: () => boolean = () => false,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (signalGroup(pid, 0, killFn)) {
+  while (!isGroupRetired() && signalGroup(pid, 0, killFn)) {
     if (Date.now() >= deadline) return false;
     await sleep(POLL_MS);
   }
@@ -4150,7 +2596,7 @@ function destroyStdio(
 export interface TerminateOptions {
   isWindows?: boolean;
   /** Retained Windows Job Object handle used for race-free tree teardown without numeric PIDs. */
-  windowsJob?: WindowsJobController;
+  windowsJob?: WindowsJobController | WindowsJobHandle;
   /** Pinned POSIX supervisor controller used for race-free, zombie-safe process-group teardown. */
   posixSupervisor?: PosixSupervisorController;
   /** @internal Optional synthetic `/proc` root override for deterministic POSIX zombie/group tests. */
@@ -4159,6 +2605,8 @@ export interface TerminateOptions {
   taskkill?: (pid: number) => Promise<TaskkillResult>;
   /** Custom kill implementation for POSIX process-group signaling (defaults to `process.kill`). */
   killImpl?: ProcessKillFn;
+  /** Alias for `killImpl` retained for compatibility with unit tests. */
+  processKill?: ProcessKillFn;
   /** Override SIGTERM grace window in ms (defaults to 2000ms). */
   termGraceMs?: number;
   /** Override post-SIGKILL reap/probe window in ms (defaults to 1000ms). */
@@ -4176,6 +2624,10 @@ export interface TerminateOptions {
    * pinned POSIX supervisor can escalate to SIGKILL immediately once cooperative children exit.
    */
   waitForDescendantsGone?: (timeoutMs: number) => Promise<void>;
+  /** Internal supervisor coordination hook used when POSIX group-leader supervisor holds PGID. */
+  supervisorHold?: {
+    waitForGraceExit: (timeoutMs: number) => Promise<void>;
+  };
   /**
    * True (default) when `child` is a shell wrapper (`shell: true`) that may have spawned
    * descendant processes.
@@ -4187,6 +2639,8 @@ export interface TerminateOptions {
    * relying on a potentially recycled shell PID.
    */
   windowsTree?: WindowsProcessTreeHandle;
+  /** Windows Job Object process-tree handle tracking the spawned tunnel tree from birth. */
+  windowsJob?: WindowsJobHandle;
 }
 
 /** Tears down the tunnel process tree. Rejects with TunnelTerminationError if teardown could not be confirmed. */
@@ -4197,12 +2651,17 @@ export async function terminate(
 ): Promise<void> {
   const isWindows = opts.isWindows ?? IS_WINDOWS;
   const killProcess = opts.processKillImpl ?? process.kill;
-  const killFn: ProcessKillFn = opts.killImpl ?? opts.processKillImpl ?? process.kill;
+  const taskkill = opts.taskkill ?? runTaskkill;
+  const killFn: ProcessKillFn = opts.killImpl ?? opts.processKill ?? killProcess;
   const termGraceMs = opts.termGraceMs ?? TERM_GRACE_MS;
   const killWaitMs = opts.killWaitMs ?? KILL_WAIT_MS;
-  const pinnedPosixSupervisor = opts.pinnedPosixSupervisor ?? false;
+  const pinnedPosixSupervisor =
+    opts.pinnedPosixSupervisor ?? Boolean(opts.supervisorHold);
+  const waitForDescendantsGone =
+    opts.waitForDescendantsGone ?? opts.supervisorHold?.waitForGraceExit;
   const shellWrapped = opts.shellWrapped ?? true;
   const windowsTree = opts.windowsTree;
+  const windowsJob = opts.windowsJob;
   const pid = child.pid;
   // Require pid > 1 so POSIX kill(-pid, ...) can never target -1 (all user processes).
   const canSignalPid = pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
@@ -4252,19 +2711,22 @@ export async function terminate(
 
   try {
     if (isWindows && opts.windowsJob) {
-      if (isGroupRetired() || windowsConfirmedTrees.has(child)) {
+      const legacyJob = "isTreeGone" in opts.windowsJob;
+      if ((!legacyJob && isGroupRetired()) || confirmedWindowsJobs.has(opts.windowsJob)) {
         confirmedTerminated = true;
         return;
       }
-      if (opts.windowsJob.isJobGone?.()) {
-        windowsConfirmedTrees.add(child);
+      if ("isTreeGone" in opts.windowsJob ? opts.windowsJob.isTreeGone() : opts.windowsJob.isJobGone?.()) {
+        confirmedWindowsJobs.add(opts.windowsJob);
         markGroupGone();
         confirmedTerminated = true;
         return;
       }
-      const res = await opts.windowsJob.terminateJob();
+      const res = "terminateTree" in opts.windowsJob
+        ? await opts.windowsJob.terminateTree().then(() => ({ terminated: true, error: undefined }))
+        : await opts.windowsJob.terminateJob();
       if (res.terminated) {
-        windowsConfirmedTrees.add(child);
+        confirmedWindowsJobs.add(opts.windowsJob);
         markGroupGone();
         confirmedTerminated = true;
         return;
@@ -4289,26 +2751,26 @@ export async function terminate(
       }
       confirmedTerminated = true;
       return;
-    } else if (isWindows && opts.taskkill && pid !== undefined) {
+    } else if (isWindows && canSignalPid) {
       if (leaderGoneAtStart) {
         // Windows can reuse a PID immediately after the leader exits, so never call taskkill
         // on an already-exited PID (it could terminate an unrelated process tree).
         if (shellWrapped && !isGroupRetired()) {
           throw new TunnelTerminationError(
-            "Failed to confirm tunnel process tree termination (shell leader already exited before tree kill; refusing to run taskkill on a potentially recycled PID)",
+            "Failed to confirm tunnel process tree termination (shell leader already exited on Windows before tree kill; refusing to run taskkill on a potentially recycled PID)",
           );
         }
         confirmedTerminated = true;
         return;
       }
-      const res = await opts.taskkill(pid);
+      const res = await taskkill(pid);
       if (res.code !== 0) {
         const taskkillDetail = res.error ? `error: ${res.error.message}` : `exit code ${res.code}`;
         // Re-read leader state: it may have exited while taskkill was running.
         const leaderGone = hasChildExited();
         if (!leaderGone) {
           throw new TunnelTerminationError(
-            `Failed to terminate tunnel process tree (taskkill ${taskkillDetail}); preserving live leader for retry`,
+            `Failed to terminate tunnel process tree (taskkill ${taskkillDetail}); leaving shell leader alive for retry`,
             res.error ? { cause: res.error } : undefined,
           );
         } else if (res.code !== TASKKILL_NOT_FOUND || (shellWrapped && !isGroupRetired())) {
@@ -4356,13 +2818,19 @@ export async function terminate(
       );
     } else if (!isWindows && pinnedPosixSupervisor && canSignalPid) {
       if (leaderGoneAtStart) {
-        if (isGroupRetired() || !signalGroup(pid, 0, killFn)) {
-          markGroupGone();
-          confirmedTerminated = true;
-          return;
+        let probeError: unknown;
+        try {
+          if (isGroupRetired() || !signalGroup(pid, 0, killFn)) {
+            markGroupGone();
+            confirmedTerminated = true;
+            return;
+          }
+        } catch (error) {
+          probeError = error;
         }
         throw new TunnelTerminationError(
-          "Failed to confirm tunnel process group termination (process group leader already exited before teardown; refusing to signal a potentially reused PGID)",
+          `Failed to confirm tunnel process group termination (process group leader already exited on POSIX (leader already exited before teardown); refusing to signal a potentially reused PGID)${probeError instanceof Error ? `: ${probeError.message}` : ""}`,
+          { cause: probeError },
         );
       }
       // The supervisor leader is alive (pinning PGID === pid) and ignores SIGTERM so PGID
@@ -4389,7 +2857,7 @@ export async function terminate(
           return;
         }
         throw new TunnelTerminationError(
-          "Failed to confirm tunnel process group termination (process group leader exited during teardown; refusing to send SIGKILL to a potentially reused PGID)",
+          "Failed to confirm tunnel process group termination (process group leader exited during teardown on POSIX; refusing to send SIGKILL to a potentially reused PGID)",
         );
       }
 
@@ -4408,13 +2876,19 @@ export async function terminate(
       opts.posixProcRoot === undefined
     ) {
       if (leaderGoneAtStart) {
-        if (isGroupRetired() || !signalGroup(pid, 0, killFn)) {
-          markGroupGone();
-          confirmedTerminated = true;
-          return;
+        let probeError: unknown;
+        try {
+          if (isGroupRetired() || !signalGroup(pid, 0, killFn)) {
+            markGroupGone();
+            confirmedTerminated = true;
+            return;
+          }
+        } catch (error) {
+          probeError = error;
         }
         throw new TunnelTerminationError(
-          "Failed to confirm tunnel process group termination (process group leader already exited before teardown; refusing to signal a potentially reused PGID)",
+          `Failed to confirm tunnel process group termination (process group leader already exited on POSIX (leader already exited before teardown); refusing to signal a potentially reused PGID)${probeError instanceof Error ? `: ${probeError.message}` : ""}`,
+          { cause: probeError },
         );
       }
       const termSignaled = signalGroup(pid, "SIGTERM", killFn);
@@ -4424,7 +2898,7 @@ export async function terminate(
         confirmedTerminated = true;
         return;
       }
-      if (!(await waitForGroupGone(pid, termGraceMs, killFn))) {
+      if (!(await waitForGroupGone(pid, termGraceMs, killFn, isGroupRetired))) {
         if (hasChildExited()) {
           if (!signalGroup(pid, 0, killFn)) {
             markGroupGone();
@@ -4432,7 +2906,7 @@ export async function terminate(
             return;
           }
           throw new TunnelTerminationError(
-            "Failed to confirm tunnel process group termination (process group leader exited during teardown; refusing to send SIGKILL to a potentially reused PGID)",
+            "Failed to confirm tunnel process group termination (process group leader exited during teardown on POSIX; refusing to send SIGKILL to a potentially reused PGID)",
           );
         }
         const killSignaled = signalGroup(pid, "SIGKILL", killFn);
@@ -4482,8 +2956,8 @@ export async function terminate(
         }
         throw new TunnelTerminationError(
           phase === "before"
-            ? `Failed to confirm tunnel process group termination (pgid=${pid}; process group leader already exited before teardown; refusing to signal a potentially reused PGID)`
-            : `Failed to confirm tunnel process group termination (pgid=${pid}; process group leader exited during teardown; refusing to send SIGKILL to a potentially reused PGID)`,
+            ? `Failed to confirm tunnel process group termination (pgid=${pid}; process group leader already exited on POSIX (leader already exited before teardown); refusing to signal a potentially reused PGID)`
+            : `Failed to confirm tunnel process group termination (pgid=${pid}; process group leader exited during teardown on POSIX; refusing to send SIGKILL to a potentially reused PGID)`,
           priorError ? { cause: priorError } : undefined,
         );
       };
@@ -4545,35 +3019,33 @@ export async function terminate(
         }
       }
     } else if (!hasChildExited()) {
-      // No usable pid (e.g. injected spawn stub): fall back to signalling the child directly.
-      const exited = waitForExit(child, termGraceMs);
-      let signalError: unknown;
-      try {
-        child.kill("SIGTERM");
-      } catch (err) {
-        if (!isErrnoCode(err, "ESRCH")) {
-          signalError = err;
-        }
-      }
-      await exited;
-      if (!hasChildExited()) {
+      for (const [signal, timeout] of [
+        ["SIGTERM", termGraceMs],
+        ["SIGKILL", killWaitMs],
+      ] as const) {
         try {
-          child.kill("SIGKILL");
-        } catch (err) {
-          if (!isErrnoCode(err, "ESRCH")) {
-            signalError ??= err;
+          const signaled = child.kill(signal);
+          if (!signaled && !hasChildExited()) {
+            throw new Error("the child rejected the signal");
           }
+        } catch (err) {
+          if (isErrnoCode(err, "ESRCH")) {
+            markGroupGone();
+            confirmedTerminated = true;
+            return;
+          }
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new TunnelTerminationError(`Failed to send ${signal} to tunnel process: ${detail}`, {
+            cause: err,
+          });
         }
-        await waitForExit(child, killWaitMs);
-        if (!hasChildExited()) {
-          throw new TunnelTerminationError(
-            signalError
-              ? `Failed to terminate tunnel process: ${signalError instanceof Error ? signalError.message : String(signalError)}`
-              : "Failed to terminate tunnel process: child did not exit after SIGKILL",
-            signalError ? { cause: signalError } : undefined,
-          );
+        await waitForExit(child, timeout);
+        if (hasChildExited()) {
+          confirmedTerminated = true;
+          return;
         }
       }
+      throw new TunnelTerminationError("Failed to terminate tunnel process: child did not exit after SIGKILL");
     }
     confirmedTerminated = true;
   } finally {
@@ -4587,7 +3059,7 @@ export async function terminate(
       !confirmedTerminated &&
       !isGroupRetired() &&
       ((isWindows &&
-        ((Boolean(opts.windowsJob) && !windowsConfirmedTrees.has(child)) ||
+        ((Boolean(opts.windowsJob && !confirmedWindowsJobs.has(opts.windowsJob))) ||
           !hasChildExited())) ||
         (!isWindows &&
           (opts.posixSupervisor
@@ -4601,6 +3073,7 @@ export async function terminate(
 
 const stopping = new WeakMap<ChildProcess, Promise<void>>();
 const windowsConfirmedTrees = new WeakSet<ChildProcess>();
+const confirmedWindowsJobs = new WeakSet<WindowsJobController | WindowsJobHandle>();
 
 /**
  * Shared teardown: concurrent callers get the exact same in-flight promise, and once teardown
@@ -4632,24 +3105,12 @@ function stopProcess(
   return p;
 }
 
-function closesOuterUrlWrapper(pending: string, ch: string): boolean {
+function closesUrlWrapper(pending: string, ch: string): boolean {
   if (ch !== "]" && ch !== ")" && ch !== "}") return false;
   const schemeMatch = /https?:\/\//i.exec(pending);
   if (!schemeMatch || schemeMatch.index === 0) return false;
-  const opener = ch === "]" ? "[" : ch === ")" ? "(" : "{";
-  const prefix = pending.slice(0, schemeMatch.index);
-  let hasOuterOpener = false;
-  for (let i = prefix.length - 1; i >= 0; i -= 1) {
-    const p = prefix[i]!;
-    if (p === opener) {
-      hasOuterOpener = true;
-      break;
-    }
-    if (p !== "[" && p !== "(" && p !== "{" && p !== "'") {
-      break;
-    }
-  }
-  if (!hasOuterOpener) return false;
+  const opener = pending[schemeMatch.index - 1];
+  if (!WRAPPING_PAIRS.some(([open, close]) => open === opener && close === ch)) return false;
   let depth = 0;
   for (let i = schemeMatch.index + schemeMatch[0].length; i < pending.length - 1; i += 1) {
     const c = pending[i]!;
@@ -4677,16 +3138,16 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
   async start(params: {
     localPort: number;
     streamId: string;
+    expectedLocalPort?: number;
     signal?: AbortSignal;
+    onSpawnedCleanup?: (cleanup: () => Promise<void>) => void | Promise<void>;
     onPendingHandle?: (handle: PendingTransportHandle) => void | Promise<void>;
   }): Promise<TransportHandle> {
-    if (
-      !Number.isInteger(params.localPort) ||
-      params.localPort < 1 ||
-      params.localPort > 65535
-    ) {
-      throw new Error("Invalid localPort for command tunnel: expected an integer in 1..65535");
-    }
+    assertAllowedLocalPort(
+      params.localPort,
+      this.options.expectedLocalPort,
+      params.expectedLocalPort,
+    );
     if (
       typeof params.streamId !== "string" ||
       params.streamId.length === 0 ||
@@ -4697,23 +3158,40 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         `Invalid streamId for command tunnel: must be 1..${MAX_STREAM_ID_LENGTH} characters matching /^[A-Za-z0-9._][A-Za-z0-9._-]*$/ (cannot start with '-')`,
       );
     }
+    const makeAbortError = (reason?: unknown): Error => {
+      const msg =
+        reason instanceof Error
+          ? reason.message
+          : typeof reason === "string" && reason.length > 0
+            ? reason
+            : "Tunnel command startup aborted";
+      const err = new Error(msg === "Tunnel command startup aborted" ? msg : `Tunnel command startup aborted: ${msg}`);
+      err.name = "AbortError";
+      return err;
+    };
     if (params.signal?.aborted) {
-      throw new Error("Tunnel command startup aborted");
+      throw makeAbortError(params.signal.reason);
     }
 
     const command = this.options.commandTemplate
       .replaceAll("{port}", String(params.localPort))
       .replaceAll("{streamId}", params.streamId);
-    const hasCustomUrlPattern = this.options.urlPattern !== undefined;
-    const urlPattern = this.options.urlPattern ?? GENERIC_HTTPS_URL_RE;
+    const urlPattern = this.options.urlPattern;
+    // A non-global custom matcher may define a complete URL without a stream delimiter.
+    const acceptsUndelimitedPattern = urlPattern !== undefined && !urlPattern.global;
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
     const spawnFn = this.options.spawnImpl ?? spawn;
-    const killProcess = this.options.processKillImpl ?? process.kill;
-    const killFn: ProcessKillFn = this.options.killImpl ?? this.options.processKillImpl ?? process.kill;
-    const effectiveIsWindows = this.options.isWindows ?? IS_WINDOWS;
+    const terminateOptions = this.options.terminateOptions;
+    const killProcess = this.options.processKillImpl ?? terminateOptions?.processKillImpl ?? process.kill;
+    const customKill = this.options.killImpl ?? terminateOptions?.killImpl ?? terminateOptions?.processKill;
+    const killFn = customKill ?? killProcess;
+    const effectiveTermGraceMs = this.options.termGraceMs ?? terminateOptions?.termGraceMs;
+    const effectiveKillWaitMs = this.options.killWaitMs ?? terminateOptions?.killWaitMs;
+    const effectiveIsWindows = this.options.isWindows ?? terminateOptions?.isWindows ?? IS_WINDOWS;
+    const useCustomWindowsJobSpawner = effectiveIsWindows && Boolean(this.options.windowsJobSpawner);
     const useWindowsJobSpawnImpl = effectiveIsWindows && Boolean(this.options.windowsJobSpawnImpl);
     const useWindowsJobSupervisor =
-      !useWindowsJobSpawnImpl &&
+      !useCustomWindowsJobSpawner && !useWindowsJobSpawnImpl &&
       (this.options.useWindowsJobSupervisor ??
         (effectiveIsWindows && !this.options.spawnImpl && !this.options.createWindowsTreeHandle));
     const usePosixSupervisor = !effectiveIsWindows && !this.options.spawnImpl;
@@ -4726,13 +3204,25 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       childExitCode: null,
     };
 
+    let customWindowsJobProc: WindowsJobProcess | undefined;
     let child: ChildProcess;
-    let windowsJob: WindowsJobController | undefined;
+    let windowsJob: WindowsJobController | WindowsJobHandle | undefined;
     let childStdout: NodeJS.ReadableStream | null | undefined;
     let childStderr: NodeJS.ReadableStream | null | undefined;
     const extraStreams: Array<NodeJS.ReadableStream | null | undefined> = [];
 
-    if (useWindowsJobSpawnImpl) {
+    if (useCustomWindowsJobSpawner) {
+      customWindowsJobProc = await this.options.windowsJobSpawner!({
+        command,
+        spawnImpl: spawnFn,
+        signal: params.signal,
+        terminateTimeoutMs: effectiveKillWaitMs,
+      });
+      child = customWindowsJobProc.child;
+      windowsJob = customWindowsJobProc.job;
+      childStdout = child.stdout;
+      childStderr = child.stderr;
+    } else if (useWindowsJobSpawnImpl) {
       const spawned = this.options.windowsJobSpawnImpl!(command);
       child = spawned.child;
       windowsJob = spawned.job;
@@ -4794,7 +3284,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       : useWindowsJobSupervisor
         ? createWindowsJobSupervisorHandle(
             child,
-            this.options.killWaitMs ?? KILL_WAIT_MS,
+            effectiveKillWaitMs ?? KILL_WAIT_MS,
             windowsSupervisorState,
           )
         : undefined;
@@ -4882,7 +3372,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       child.once("exit", () => {
         childExited = true;
         if (!effectiveIsWindows && canSignalPid && !groupGone) {
-          if (this.options.killImpl !== undefined && this.options.processKillImpl === undefined) {
+          if (customKill !== undefined && this.options.processKillImpl === undefined && terminateOptions?.processKillImpl === undefined) {
             try {
               if (!signalGroup(pid, 0, killFn)) {
                 groupGone = true;
@@ -4933,31 +3423,34 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
     const effectiveTerminateImpl =
       this.options.terminateImpl ??
-      ((targetChild: ChildProcess, knownGone: () => boolean) => {
+      (async (targetChild: ChildProcess, knownGone: () => boolean) => {
         if (!usePosixSupervisor) {
-          return terminate(targetChild, knownGone, {
+          await terminate(targetChild, knownGone, {
+            ...this.options.terminateOptions,
             isWindows: effectiveIsWindows,
-            windowsJob,
+            windowsJob: windowsJob ?? terminateOptions?.windowsJob,
             windowsTree,
-            taskkill: this.options.taskkillImpl,
-            processKillImpl: this.options.processKillImpl,
-            killImpl: this.options.killImpl,
+            taskkill: this.options.taskkillImpl ?? terminateOptions?.taskkill,
+            processKillImpl: this.options.processKillImpl ?? terminateOptions?.processKillImpl,
+            killImpl: customKill,
             posixProcRoot: this.options.posixProcRoot,
-            termGraceMs: this.options.termGraceMs,
-            killWaitMs: this.options.killWaitMs,
+            termGraceMs: effectiveTermGraceMs,
+            killWaitMs: effectiveKillWaitMs,
             hasExited: () => childExited,
             markGroupGone,
             extraStreams,
           });
+          customWindowsJobProc?.dispose?.();
+          return;
         }
         const pipeAlreadyClosed = descendantPipeClosed;
         const innerAlreadyExited = innerExited;
         return terminate(targetChild, knownGone, {
-          processKillImpl: this.options.processKillImpl,
+          processKillImpl: this.options.processKillImpl ?? terminateOptions?.processKillImpl,
           killImpl: killFn,
           posixProcRoot: this.options.posixProcRoot,
-          termGraceMs: this.options.termGraceMs,
-          killWaitMs: this.options.killWaitMs,
+          termGraceMs: effectiveTermGraceMs,
+          killWaitMs: effectiveKillWaitMs,
           markGroupGone,
           extraStreams,
           pinnedPosixSupervisor: true,
@@ -4988,14 +3481,19 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
               await waitForConditionsOrExit(
                 () => innerExited,
                 [innerExitWaiters],
-                Math.min(this.options.killWaitMs ?? KILL_WAIT_MS, 250),
+                Math.min(effectiveKillWaitMs ?? KILL_WAIT_MS, 250),
               );
             }
           },
         });
       });
 
-    const closeTransport = () => stopProcess(child, groupKnownGone, effectiveTerminateImpl);
+    const closeTransport = () => stopProcess(child, groupKnownGone, async (target, knownGone) => {
+      await effectiveTerminateImpl(target, knownGone);
+      if (target.pid !== undefined) {
+        await waitForExit(target, effectiveKillWaitMs ?? KILL_WAIT_MS);
+      }
+    });
     const pendingHandle: PendingTransportHandle = { close: closeTransport };
 
     const toError = (err: unknown): Error =>
@@ -5015,6 +3513,12 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       });
     };
 
+    const diagnostics = new TunnelDiagnosticLog({
+      workspaceRoot: this.options.workspaceRoot,
+      literalSecretMasker: this.options.literalSecretMasker,
+      continueAfterOversizedLine: true,
+    });
+
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let startupDetached = false;
@@ -5025,21 +3529,38 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       let earlyExitTimer: ReturnType<typeof setTimeout> | undefined;
       let pendingInnerExitCode: number | null | undefined;
       let pendingWinExitCode: number | null | undefined;
+      let customWinCmdExited = false;
+      let customWinCmdExitCode: number | null = null;
+      let unsubCustomWinCmdExit: (() => void) | undefined;
       let forwardWinStderrText: ((text: string) => void) | undefined;
       let forwardWinStderrEnd: (() => void) | undefined;
       let onWindowsControlUpdate: (() => void) | undefined;
 
       const createStreamScanner = () => {
         const decoder = new StringDecoder("utf8");
-        const diagnosticLogs = createDiagnosticLogBuffer();
+        const streamDiag = diagnostics.createStreamCollector();
         let pending = "";
         let discardUntilDelimiter = false;
+        let openingHardQuote: string | undefined;
+        let skipTrailingClosingRun = false;
 
-        const emitPendingToken = (): boolean => {
-          if (!pending) return false;
+        const emitPendingToken = (closingDelimiter?: string): boolean => {
+          if (!pending) {
+            openingHardQuote = undefined;
+            return false;
+          }
           const token = pending;
+          const quotedByHardDelimiter =
+            openingHardQuote !== undefined && closingDelimiter === openingHardQuote;
           pending = "";
-          const validUrl = extractValidatedTunnelUrl(token, urlPattern);
+          openingHardQuote = undefined;
+          let validUrl: string | undefined;
+          try {
+            validUrl = extractValidatedTunnelUrl(token, urlPattern, quotedByHardDelimiter);
+          } catch (error) {
+            finish(toError(error));
+            return true;
+          }
           if (validUrl) {
             finish(null, validUrl);
             return true;
@@ -5050,9 +3571,12 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         const consumeText = (text: string, flushRemaining: boolean) => {
           if (settled || startupDetached) return;
           if (text) {
-            diagnosticLogs.append(text);
+            streamDiag.push(text);
           }
           if (pendingResolvedUrl !== undefined) {
+            if (flushRemaining) {
+              streamDiag.flush();
+            }
             return;
           }
 
@@ -5061,11 +3585,18 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             const ch = text[i]!;
 
             if (isHardDelimiterChar(ch)) {
+              skipTrailingClosingRun = false;
               if (discardUntilDelimiter) {
                 discardUntilDelimiter = false;
                 pending = "";
-              } else if (emitPendingToken()) {
+                openingHardQuote = undefined;
+              } else if (emitPendingToken(ch)) {
                 return;
+              }
+              if (ch === '"' || ch === "`" || ch === "<") {
+                openingHardQuote = ch === "<" ? ">" : ch;
+              } else {
+                openingHardQuote = undefined;
               }
               continue;
             }
@@ -5073,9 +3604,20 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             if (discardUntilDelimiter) {
               continue;
             }
+            if (skipTrailingClosingRun) {
+              if (ch === ")" || ch === "]" || ch === "}" || TRAILING_ALWAYS_TRIM.has(ch)) {
+                continue;
+              }
+              // Non-punctuation resumed after an oversized closing-bracket run: discard token.
+              skipTrailingClosingRun = false;
+              discardUntilDelimiter = true;
+              pending = "";
+              openingHardQuote = undefined;
+              continue;
+            }
 
             pending += ch;
-            if (closesOuterUrlWrapper(pending, ch)) {
+            if (closesUrlWrapper(pending, ch)) {
               if (emitPendingToken()) {
                 return;
               }
@@ -5087,39 +3629,49 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
                 const keepFrom = Math.max(0, schemeMatch.index - 8);
                 const urlTail = pending.slice(keepFrom);
                 if (urlTail.length > MAX_PENDING_TOKEN_CHARS) {
-                  discardUntilDelimiter = true;
-                  pending = "";
+                  const trimmedTail = trimTrailingUrlPunctuation(urlTail);
+                  if (
+                    trimmedTail.length < urlTail.length &&
+                    trimmedTail.length <= MAX_PENDING_TOKEN_CHARS
+                  ) {
+                    pending = trimmedTail;
+                    skipTrailingClosingRun = true;
+                  } else {
+                    discardUntilDelimiter = true;
+                    pending = "";
+                    openingHardQuote = undefined;
+                  }
                 } else {
                   pending = urlTail;
                 }
               } else {
                 // Keep enough tail to preserve any partial scheme prefix and quote/wrapper prefix.
                 pending = pending.slice(-16);
+                openingHardQuote = undefined;
               }
             }
           }
 
-          if (
-            !settled &&
-            !startupDetached &&
-            pendingResolvedUrl === undefined &&
-            !discardUntilDelimiter &&
-            pending
-          ) {
-            if (flushRemaining) {
-              // Never flush unfinished (non-newline-terminated) diagnostic lines on stream EOF.
+          if (flushRemaining && !settled && !startupDetached && pendingResolvedUrl === undefined) {
+            // Never flush unfinished (non-newline-terminated) diagnostic lines on stream EOF.
+            streamDiag.flush();
+            skipTrailingClosingRun = false;
+            if (discardUntilDelimiter) {
+              discardUntilDelimiter = false;
+              pending = "";
+              openingHardQuote = undefined;
+            } else {
               emitPendingToken();
-            } else if (hasCustomUrlPattern) {
-              const validUrl = extractValidatedTunnelUrl(pending, urlPattern);
-              if (validUrl) {
-                pending = "";
-                finish(null, validUrl);
-                return;
-              }
             }
-          } else if (flushRemaining && discardUntilDelimiter) {
-            discardUntilDelimiter = false;
-            pending = "";
+          } else if (
+            acceptsUndelimitedPattern && !settled && !startupDetached &&
+            pendingResolvedUrl === undefined && !discardUntilDelimiter && pending
+          ) {
+            const validUrl = extractValidatedTunnelUrl(pending, urlPattern);
+            if (validUrl) {
+              pending = "";
+              finish(null, validUrl);
+            }
           }
         };
 
@@ -5133,34 +3685,23 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             consumeText(remaining, true);
           },
           consumeText,
-          getSanitizedLogs: () => diagnosticLogs.getSanitized(),
           clear: () => {
             pending = "";
-            diagnosticLogs.clear();
           },
         };
       };
 
       const stdoutScanner = createStreamScanner();
       const stderrScanner = createStreamScanner();
-      const getDiagnosticOutput = () =>
-        [stdoutScanner.getSanitizedLogs(), stderrScanner.getSanitizedLogs()]
-          .filter((part) => part.length > 0)
-          .join("\n");
+      const getDiagnosticOutput = () => diagnostics.format();
 
       const reportEarlyExit = (code: number | null, signal: NodeJS.Signals | null = null) => {
-        const derivedSignal =
-          signal ?? (!effectiveIsWindows ? posixSignalFromExitCode(code) : null);
-        finish(
-          new Error(
-            formatEarlyExitMessage(
-              code,
-              derivedSignal,
-              getDiagnosticOutput(),
-              derivedSignal ? code : undefined,
-            ),
-          ),
-        );
+        const derivedSignal = signal ?? (!effectiveIsWindows ? posixSignalFromExitCode(code) : null);
+        const message =
+          pendingResolvedUrl !== undefined
+            ? `Tunnel command exited during startup cleanup registration (code=${code ?? "null"}) (exited early). Output:\n${getDiagnosticOutput()}`
+            : formatEarlyExitMessage(code, derivedSignal, getDiagnosticOutput(), derivedSignal ? code : undefined);
+        finish(new Error(message));
       };
 
       const maybeFinishPendingInnerExit = () => {
@@ -5208,7 +3749,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const onAbort = () => {
-        finish(new Error("Tunnel command startup aborted"));
+        finish(makeAbortError(params.signal?.reason));
       };
 
       const onChildError = (err: Error) => {
@@ -5216,6 +3757,20 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (customWindowsJobProc?.onCommandExit && !customWinCmdExited && pendingResolvedUrl === undefined) {
+          pendingInnerExitCode = code;
+          if (!earlyExitTimer) {
+            earlyExitTimer = setTimeout(() => {
+              earlyExitTimer = undefined;
+              if (!settled && !startupDetached && pendingInnerExitCode !== undefined) {
+                const fallbackCode = pendingInnerExitCode;
+                pendingInnerExitCode = undefined;
+                reportEarlyExit(customWinCmdExited ? customWinCmdExitCode : fallbackCode);
+              }
+            }, EARLY_EXIT_DRAIN_MS);
+          }
+          return;
+        }
         if (useWindowsJobSupervisor) {
           if (
             windowsSupervisorState.childExitCode !== null ||
@@ -5249,6 +3804,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         }
         onInnerEarlyExit = undefined;
         onWindowsControlUpdate = undefined;
+        unsubCustomWinCmdExit?.();
+        unsubCustomWinCmdExit = undefined;
         forwardWinStderrText = undefined;
         forwardWinStderrEnd = undefined;
         stdoutScanner.clear();
@@ -5324,51 +3881,84 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       child.once("error", onChildError);
       child.once("exit", onChildExit);
 
-      if (params.onPendingHandle) {
-        let regResult: unknown;
-        try {
-          regResult = params.onPendingHandle(pendingHandle);
-        } catch (regErr) {
-          finish(toError(regErr));
-          return;
+      const registrationPromises: Array<Promise<unknown>> = [];
+      const isThenable = (v: unknown): v is PromiseLike<unknown> =>
+        v !== null &&
+        (typeof v === "object" || typeof v === "function") &&
+        typeof (v as PromiseLike<unknown>).then === "function";
+      try {
+        if (params.onSpawnedCleanup) {
+          const spawnedRes: unknown = params.onSpawnedCleanup(closeTransport);
+          if (isThenable(spawnedRes)) {
+            registrationPromises.push(Promise.resolve(spawnedRes));
+          }
         }
-        if (
-          regResult !== null &&
-          (typeof regResult === "object" || typeof regResult === "function") &&
-          typeof (regResult as PromiseLike<unknown>).then === "function"
-        ) {
-          registrationPending = true;
-          Promise.resolve(regResult).then(
-            () => {
-              registrationPending = false;
-              if (settled) return;
-              if (params.signal?.aborted) {
-                onAbort();
-                return;
-              }
-              if (child.exitCode !== null || child.signalCode !== null) {
-                reportEarlyExit(
-                  useWindowsJobSupervisor
-                    ? (windowsSupervisorState.childExitCode ?? child.exitCode)
-                    : child.exitCode,
-                  child.signalCode,
-                );
-                return;
-              }
-              if (usePosixSupervisor && (innerExited || pendingInnerExitCode !== undefined)) {
-                reportEarlyExit(pendingInnerExitCode ?? innerExitCode);
-                return;
-              }
-              if (pendingResolvedUrl !== undefined) {
-                completeSuccess(pendingResolvedUrl);
-              }
-            },
-            (regErr) => {
-              registrationPending = false;
-              finish(toError(regErr));
-            },
-          );
+        if (params.onPendingHandle) {
+          const pendingRes: unknown = params.onPendingHandle(pendingHandle);
+          if (isThenable(pendingRes)) {
+            registrationPromises.push(Promise.resolve(pendingRes));
+          }
         }
+      } catch (regErr) {
+        finish(toError(regErr));
+        return;
+      }
+      if (registrationPromises.length > 0) {
+        registrationPending = true;
+        Promise.all(registrationPromises).then(
+          () => {
+            registrationPending = false;
+            if (settled) return;
+            if (params.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            if (child.exitCode !== null || child.signalCode !== null) {
+              reportEarlyExit(
+                useWindowsJobSupervisor
+                  ? (windowsSupervisorState.childExitCode ?? child.exitCode)
+                  : child.exitCode,
+                child.signalCode,
+              );
+              return;
+            }
+            if (usePosixSupervisor && (innerExited || pendingInnerExitCode !== undefined)) {
+              reportEarlyExit(pendingInnerExitCode ?? innerExitCode);
+              return;
+            }
+            if (customWinCmdExited) {
+              reportEarlyExit(customWinCmdExitCode);
+              return;
+            }
+            if (pendingResolvedUrl !== undefined) {
+              completeSuccess(pendingResolvedUrl);
+            }
+          },
+          (regErr) => {
+            registrationPending = false;
+            finish(toError(regErr));
+          },
+        );
+      }
+
+      if (customWindowsJobProc?.onCommandExit) {
+        unsubCustomWinCmdExit = customWindowsJobProc.onCommandExit((code) => {
+          customWinCmdExited = true;
+          customWinCmdExitCode = code;
+          if (settled || startupDetached) return;
+          if (stdoutEnded && stderrEnded) {
+            reportEarlyExit(code);
+            return;
+          }
+          pendingInnerExitCode = code;
+          earlyExitTimer = setTimeout(() => {
+            if (!settled && !startupDetached && pendingInnerExitCode !== undefined) {
+              const exitCode = pendingInnerExitCode;
+              pendingInnerExitCode = undefined;
+              reportEarlyExit(exitCode);
+            }
+          }, EARLY_EXIT_DRAIN_MS);
+        });
       }
 
       if (usePosixSupervisor) {

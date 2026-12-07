@@ -132,9 +132,17 @@ export class HostTerminalTui {
     if (this.stopping) {
       return;
     }
+    const selfCoordinated = Boolean(
+      (this.onStop as unknown as Record<symbol, unknown>)[
+        Symbol.for("peekfeed.selfCoordinatedShutdownTrigger")
+      ],
+    );
     this.stopping = true;
     try {
       await this.onStop();
+      if (selfCoordinated) {
+        this.stopping = false;
+      }
     } catch (err) {
       this.stopping = false;
       this.statusNotice = this.formatErrorNotice(err, "停止に失敗しました");
@@ -166,36 +174,45 @@ export class HostTerminalTui {
       });
     };
 
-    const stop = () => {
+    const cleanup = (swallowErrors: boolean) => {
       if (this.timer) {
         clearInterval(this.timer);
         this.timer = undefined;
       }
+      let firstError: unknown;
+      const runStep = (fn: () => void) => {
+        try {
+          fn();
+        } catch (err) {
+          if (!swallowErrors && firstError === undefined) {
+            firstError = err;
+          }
+        }
+      };
       if (listenerAttached) {
         listenerAttached = false;
-        try {
+        runStep(() => {
           process.stdin.off("data", onKey);
-        } catch {
-          // ignore cleanup errors
-        }
+        });
       }
       if (rawModeEnabled) {
         rawModeEnabled = false;
-        if (process.stdin.isTTY) {
-          try {
+        if (process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
+          runStep(() => {
             process.stdin.setRawMode(false);
-          } catch {
-            // ignore cleanup errors
-          }
+          });
         }
       }
       if (resumed) {
         resumed = false;
-        try {
-          process.stdin.pause();
-        } catch {
-          // ignore cleanup errors
+        if (typeof process.stdin.pause === "function") {
+          runStep(() => {
+            process.stdin.pause();
+          });
         }
+      }
+      if (firstError !== undefined) {
+        throw firstError;
       }
     };
 
@@ -211,11 +228,11 @@ export class HostTerminalTui {
       this.render();
       this.timer = setInterval(() => this.render(), 1000);
     } catch (err) {
-      stop();
+      cleanup(true);
       throw err;
     }
 
-    return stop;
+    return () => cleanup(false);
   }
 
   private async handleKey(chunk: string): Promise<void> {
