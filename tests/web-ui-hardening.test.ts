@@ -9376,98 +9376,98 @@ describe("Web UI Hardening regressions", () => {
     }
   });
 
-  test("Astra R16-1: 403 terminal poll response with stalling /api/info (headers or body) is bounded by deadline, releases pollInFlight, settles stopped state, and aborts on teardown", async () => {
+  test("Astra R16-1: 403 terminal poll response with stalling /api/info (headers or body) releases pollInFlight immediately, bounds /api/info by deadline, settles stopped state, and aborts on teardown", async () => {
     // Part A: /api/stream/events returns 403 ("Approved guest token required") and /api/info stalls on headers or body.
-    // Both the info deadline (10000ms) and the active poll deadline (30000ms) abort /api/info, settle stopped state, and release pollInFlight.
+    // The poll releases pollInFlight and cleans up its 30000ms timer immediately, while /api/info stays bounded by the 10000ms info deadline.
     for (const stallMode of ["hanging_headers", "hanging_body"] as const) {
-      for (const triggerTimer of ["info_deadline", "poll_deadline"] as const) {
-        const label = `${stallMode}:${triggerTimer}`;
-        let infoSignal: AbortSignal | undefined;
-        let infoCalls = 0;
+      const label = `${stallMode}:info_deadline`;
+      let infoSignal: AbortSignal | undefined;
+      let infoCalls = 0;
 
-        const h = createGuestHarness({
-          fetchImpl: async (url, init) => {
-            if (url === "/api/stream/status") {
-              return {
-                ok: true,
-                status: 200,
-                json: async () => ({
-                  state: "active",
-                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
-                  disclosureRevision: 1,
-                  allowedGuestViews: ["all", "chat_only", "activity_only"],
-                  activeFiles: [],
-                }),
-              };
-            }
-            if (url === "/api/info") {
-              infoCalls += 1;
-              infoSignal = init?.signal ?? undefined;
-              if (stallMode === "hanging_headers") {
-                return await new Promise(() => {});
-              }
-              return {
-                ok: true,
-                status: 200,
-                json: () => new Promise(() => {}),
-              };
-            }
-            if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
-              return {
-                ok: false,
-                status: 403,
-                json: async () => ({ error: "Approved guest token required" }),
-              };
-            }
+      const h = createGuestHarness({
+        fetchImpl: async (url, init) => {
+          if (url === "/api/stream/status") {
             return {
               ok: true,
               status: 200,
               json: async () => ({
-                events: [],
-                nextCursor: 0,
-                disclosureLevel: "activity_plus_chat",
+                state: "active",
                 disclosure: { level: "activity_plus_chat", includeRawStdout: false },
                 disclosureRevision: 1,
                 allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
               }),
             };
-          },
-        });
+          }
+          if (url === "/api/info") {
+            infoCalls += 1;
+            infoSignal = init?.signal ?? undefined;
+            if (stallMode === "hanging_headers") {
+              return await new Promise(() => {});
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: () => new Promise(() => {}),
+            };
+          }
+          if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+            return {
+              ok: false,
+              status: 403,
+              json: async () => ({ error: "Approved guest token required" }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: 0,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        },
+      });
 
-        h.api.setGuestAuth("g_r16_term", "tok_r16_term");
-        h.api.enterLive();
-        await new Promise((r) => setTimeout(r, 15));
-        h.api.setSseErrored(true);
-        h.scheduledTimeouts.length = 0;
+      h.api.setGuestAuth("g_r16_term", "tok_r16_term");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 15));
+      h.api.setSseErrored(true);
+      h.scheduledTimeouts.length = 0;
 
-        const pollInterval = h.scheduledIntervals.find((iv) => iv.ms === 1000 && !iv.cleared);
-        expect(pollInterval, label).toBeDefined();
+      const pollInterval = h.scheduledIntervals.find((iv) => iv.ms === 1000 && !iv.cleared);
+      expect(pollInterval, label).toBeDefined();
 
-        pollInterval!.fn();
-        for (let i = 0; i < 20 && infoCalls < 1; i += 1) {
-          await new Promise((r) => setTimeout(r, 5));
-        }
-        expect(infoCalls, label).toBe(1);
-        expect(h.api.getState().pollInFlight, label).toBe(true);
-        expect(infoSignal, label).toBeDefined();
-        expect(infoSignal!.aborted, label).toBe(false);
-
-        const targetMs = triggerTimer === "info_deadline" ? 10000 : 30000;
-        const deadlineTimers = h.scheduledTimeouts.filter((t) => t.ms === targetMs && !t.cleared);
-        expect(deadlineTimers, label).toHaveLength(1);
-        deadlineTimers[0]!.cleared = true;
-        deadlineTimers[0]!.fn();
-        await new Promise((r) => setTimeout(r, 15));
-
-        expect(infoSignal!.aborted, label).toBe(true);
-        expect(h.api.getState().streamState, label).toBe("stopped");
-        expect(h.getEl("g-wait").textContent, label).toBe("切断されました");
-        expect(h.api.getState().pollInFlight, label).toBe(false);
-        expect(h.scheduledTimeouts.filter((t) => (t.ms === 10000 || t.ms === 30000) && !t.cleared), label).toHaveLength(0);
+      pollInterval!.fn();
+      for (let i = 0; i < 20 && infoCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
       }
+      expect(infoCalls, label).toBe(1);
+      expect(h.api.getState().pollInFlight, label).toBe(false);
+      expect(h.api.getState().streamState, label).toBe("stopped");
+      expect(h.getEl("g-status-text").textContent, label).toBe("STOPPED");
+      expect(infoSignal, label).toBeDefined();
+      expect(infoSignal!.aborted, label).toBe(false);
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared), label).toHaveLength(0);
+
+      const deadlineTimers = h.scheduledTimeouts.filter((t) => t.ms === 10000 && !t.cleared);
+      expect(deadlineTimers, label).toHaveLength(1);
+      deadlineTimers[0]!.cleared = true;
+      deadlineTimers[0]!.fn();
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(infoSignal!.aborted, label).toBe(true);
+      expect(h.api.getState().streamState, label).toBe("stopped");
+      expect(h.getEl("g-wait").textContent, label).toBe("切断されました");
+      expect(h.api.getState().pollInFlight, label).toBe(false);
+      expect(h.scheduledTimeouts.filter((t) => (t.ms === 10000 || t.ms === 30000) && !t.cleared), label).toHaveLength(0);
     }
 
-    // Part B: Page teardown (pagehide and beforeunload) aborts an in-flight terminal /api/info lookup and releases pollInFlight
+    // Part B: Page teardown (pagehide and beforeunload) aborts an in-flight terminal /api/info lookup while pollInFlight is already false
     for (const teardownEvent of ["pagehide", "beforeunload"] as const) {
       let infoSignal: AbortSignal | undefined;
       let infoCalls = 0;
@@ -9526,7 +9526,7 @@ describe("Web UI Hardening regressions", () => {
       for (let i = 0; i < 20 && infoCalls < 1; i += 1) {
         await new Promise((r) => setTimeout(r, 5));
       }
-      expect(h.api.getState().pollInFlight, teardownEvent).toBe(true);
+      expect(h.api.getState().pollInFlight, teardownEvent).toBe(false);
       expect(infoSignal!.aborted, teardownEvent).toBe(false);
 
       h.dispatchWinEvent(teardownEvent);
@@ -10064,7 +10064,8 @@ describe("Web UI Hardening regressions", () => {
     expect(infoSignal).toBeDefined();
     expect(infoSignal!.aborted).toBe(false);
 
-    // CRITICAL: BEFORE /api/info resolves or times out, viewer is ALREADY stopped (not LIVE)
+    // CRITICAL: BEFORE /api/info resolves or times out, viewer is ALREADY stopped (not LIVE) AND pollInFlight is ALREADY false
+    expect(h.api.getState().pollInFlight).toBe(false);
     expect(h.api.getState().streamState).toBe("stopped");
     expect(h.getEl("g-status-text").textContent).toBe("STOPPED");
     expect(h.getEl("g-dot").className).toBe("dot stopped");
@@ -10182,5 +10183,394 @@ describe("Web UI Hardening regressions", () => {
     expect(hB.api.getState().streamState).toBe("expired");
     expect(hB.getEl("g-status-text").textContent).toBe("EXPIRED");
     expect(hB.getEl("g-wait").textContent).toBe("共有期限が終了しました");
+  });
+
+  test("Astra R18-1: unclassified 403 during pollIncrementalEvents releases pollInFlight immediately while /api/info is held open and still refines state when /api/info settles", async () => {
+    let resolveInfo!: (res: unknown) => void;
+    let infoCalls = 0;
+    let infoSignal: AbortSignal | undefined;
+
+    const h = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url === "/api/info") {
+          infoCalls += 1;
+          infoSignal = init?.signal ?? undefined;
+          return await new Promise((resolve) => {
+            resolveInfo = resolve;
+          });
+        }
+        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ error: "Approved guest token required" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: [],
+            nextCursor: 0,
+            disclosureLevel: "activity_plus_chat",
+            disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+            disclosureRevision: 1,
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      },
+    });
+
+    h.api.setGuestAuth("g_r18_poll", "tok_r18_poll");
+    h.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    h.api.setSseErrored(true);
+    h.scheduledTimeouts.length = 0;
+
+    // Awaiting pollIncrementalEvents MUST settle immediately even while /api/info is held open
+    await h.api.pollIncrementalEvents({ waitMs: 20000 });
+
+    expect(infoCalls).toBe(1);
+    expect(infoSignal).toBeDefined();
+    expect(infoSignal!.aborted).toBe(false);
+    expect(h.api.getState().pollInFlight).toBe(false);
+    expect(h.api.getState().streamState).toBe("stopped");
+    expect(h.getEl("g-status-text").textContent).toBe("STOPPED");
+    expect(h.getEl("g-wait").textContent).toBe("切断されました");
+    expect(h.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared)).toHaveLength(0);
+    expect(h.scheduledTimeouts.filter((t) => t.ms === 10000 && !t.cleared)).toHaveLength(1);
+
+    // Resolving /api/info later still refines STOPPED -> EXPIRED and cleans up its 10s timer
+    resolveInfo({
+      ok: true,
+      status: 200,
+      json: async () => ({ state: "expired", remainingMs: 0 }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(h.api.getState().streamState).toBe("expired");
+    expect(h.getEl("g-status-text").textContent).toBe("EXPIRED");
+    expect(h.getEl("g-wait").textContent).toBe("共有期限が終了しました");
+    expect(h.api.getState().pollInFlight).toBe(false);
+    expect(h.scheduledTimeouts.filter((t) => (t.ms === 10000 || t.ms === 30000) && !t.cleared)).toHaveLength(0);
+  });
+
+  test("Astra R18-2: empty-string projected fields (speaker.name '', attachment.name '', toolName '', filePath '', subagent ids/title '') never stall guest polling or disclosure resync", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat", attachmentPolicy: "summary_only" },
+    });
+    const guest = session.knock({ guestName: "EmptyFieldGuest" });
+    const now = Date.now();
+
+    // Project real events across ALL 5 kinds with empty strings wherever projection allows them
+    session.ingest({ id: "r18_g_empty", ts: now, kind: "goal_update", goal: "" });
+    session.ingest({
+      id: "r18_chat_empty_speaker",
+      ts: now + 1,
+      kind: "message",
+      role: "assistant",
+      speaker: { kind: "agent", name: "" },
+      text: "Hello from empty-name agent",
+      attachments: [
+        {
+          id: "raw_att_empty",
+          name: "",
+          mimeType: "",
+          kind: "file",
+          summary: "",
+        },
+      ],
+    });
+    session.ingest({
+      id: "r18_act_empty",
+      ts: now + 2,
+      kind: "tool_call",
+      toolName: "",
+      summary: "",
+    });
+    session.ingest({
+      id: "r18_fc_empty",
+      ts: now + 3,
+      kind: "file_change",
+      filePath: "",
+      changeType: "modify",
+    });
+    session.ingest({
+      id: "r18_sub_empty",
+      ts: now + 4,
+      kind: "subagent_event",
+      parentEventId: "",
+      childId: "",
+      title: "",
+      status: "done",
+      touchedFiles: [""],
+    });
+    session.ingest({
+      id: "r18_chat_page2",
+      ts: now + 5,
+      kind: "message",
+      role: "assistant",
+      speaker: { kind: "agent", name: "Helper" },
+      text: "Second page after empty fields",
+    });
+
+    const page1Events = session.getRecentEventsForGuest(guest.guestId, {
+      afterSeq: 0,
+      limit: 5,
+      direction: "forward",
+    });
+    const page2Events = session.getRecentEventsForGuest(guest.guestId, {
+      afterSeq: 5,
+      limit: 10,
+      direction: "forward",
+    });
+
+    expect(page1Events.map((e) => e.kind)).toEqual([
+      "goal_update",
+      "chat",
+      "activity",
+      "file_change",
+      "subagent_summary",
+    ]);
+    expect((page1Events[1]!.payload as { speaker: { name: string }; attachments?: Array<{ name: string; mimeType: string }> }).speaker.name).toBe("");
+    expect((page1Events[1]!.payload as { attachments?: Array<{ name: string; mimeType: string }> }).attachments?.[0]?.name).toBe("");
+    expect((page1Events[2]!.payload as { toolName: string }).toolName).toBe("");
+    expect((page1Events[3]!.payload as { filePath: string }).filePath).toBe("");
+    expect((page1Events[4]!.payload as { parentEventId: string; childId: string; title: string }).parentEventId).toBe("");
+    expect((page1Events[4]!.payload as { childId: string }).childId).toBe("");
+    expect((page1Events[4]!.payload as { title: string }).title).toBe("");
+    expect(page2Events.map((e) => e.kind)).toEqual(["chat"]);
+
+    const pollRequestedCursors: number[] = [];
+    const hPoll = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              currentGoal: "",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          const m = /afterSeq=(\d+)/.exec(url);
+          const afterSeq = m ? Number(m[1]) : 0;
+          pollRequestedCursors.push(afterSeq);
+          if (afterSeq === 0) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page1Events,
+                nextCursor: 5,
+                hasMore: true,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          if (afterSeq === 5) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page2Events,
+                nextCursor: 6,
+                hasMore: false,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: afterSeq,
+              hasMore: false,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    // Every real SharedStreamSession projected event MUST pass validation
+    for (const ev of page1Events) {
+      expect(hPoll.api.isValidWireEventPayload(ev), `valid:${ev.kind}`).toBe(true);
+    }
+    expect(hPoll.api.isValidStreamEventsPage({ events: page1Events, nextCursor: 5 }, 0)).toBe(true);
+
+    // Non-string types and invalid enums MUST still be rejected
+    expect(
+      hPoll.api.isValidWireEventPayload({
+        id: "bad_speaker_name_type",
+        seq: 1,
+        ts: now,
+        kind: "chat",
+        payload: { role: "assistant", speaker: { kind: "agent", name: null }, text: "x" },
+      }),
+    ).toBe(false);
+    expect(
+      hPoll.api.isValidWireEventPayload({
+        id: "bad_speaker_kind",
+        seq: 1,
+        ts: now,
+        kind: "chat",
+        payload: { role: "assistant", speaker: { kind: "invalid", name: "" }, text: "x" },
+      }),
+    ).toBe(false);
+    expect(
+      hPoll.api.isValidWireAttachment({
+        id: "att_1",
+        name: 123,
+        mimeType: "application/octet-stream",
+        kind: "file",
+        shared: false,
+      }),
+    ).toBe(false);
+    expect(
+      hPoll.api.isValidWireEventPayload({
+        id: "bad_tool_name_type",
+        seq: 1,
+        ts: now,
+        kind: "activity",
+        payload: { toolName: undefined, summary: "", suppressedFields: [] },
+      }),
+    ).toBe(false);
+    expect(
+      hPoll.api.isValidWireEventPayload({
+        id: "bad_file_path_type",
+        seq: 1,
+        ts: now,
+        kind: "file_change",
+        payload: { filePath: null, changeType: "modify", suppressedFields: [] },
+      }),
+    ).toBe(false);
+    expect(
+      hPoll.api.isValidWireEventPayload({
+        id: "bad_sub_title_type",
+        seq: 1,
+        ts: now,
+        kind: "subagent_summary",
+        payload: {
+          parentEventId: "",
+          childId: "",
+          title: 42,
+          status: "done",
+          touchedFiles: [],
+          logsHidden: true,
+        },
+      }),
+    ).toBe(false);
+
+    // Part A: Guest polling advances cleanly across page 1 (all empty-string fields) and page 2
+    hPoll.api.setGuestAuth("g_r18_empty", "tok_r18_empty");
+    hPoll.api.setDisclosureLevel("activity_plus_chat");
+    hPoll.api.setSseErrored(true);
+
+    await hPoll.api.pollIncrementalEvents();
+    expect(hPoll.api.getState().maxSeenSeq).toBe(5);
+    expect(hPoll.getEl("g-feed").innerHTML).toContain("Hello from empty-name agent");
+    expect(hPoll.getEl("g-feed").innerHTML).toContain("Assistant");
+
+    await hPoll.api.pollIncrementalEvents();
+    expect(pollRequestedCursors).toEqual([0, 5]);
+    expect(hPoll.api.getState().maxSeenSeq).toBe(6);
+    expect(hPoll.getEl("g-feed").innerHTML).toContain("Hello from empty-name agent");
+    expect(hPoll.getEl("g-feed").innerHTML).toContain("Second page after empty fields");
+
+    // Part B: Disclosure resync rebuilds cleanly over the empty-string projected page
+    const hResync = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              currentGoal: "",
+              latestSeq: 5,
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 2,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          const m = /afterSeq=(\d+)/.exec(url);
+          const afterSeq = m ? Number(m[1]) : 0;
+          if (afterSeq === 0) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page1Events,
+                nextCursor: 5,
+                hasMore: false,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: afterSeq,
+              hasMore: false,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 2,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    hResync.api.setGuestAuth("g_r18_resync", "tok_r18_resync");
+    hResync.api.setDisclosureLevel("activity_plus_chat");
+
+    await hResync.api.resyncAfterDisclosureChange();
+    expect(hResync.api.getState().disclosureResyncPending).toBe(false);
+    expect(hResync.api.getState().maxSeenSeq).toBe(5);
+    expect(hResync.getEl("g-feed").innerHTML).toContain("Hello from empty-name agent");
   });
 });

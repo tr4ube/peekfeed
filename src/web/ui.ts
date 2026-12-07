@@ -929,9 +929,6 @@ const SHARED_VIEWER_JS = String.raw`
         Object.prototype.toString.call(value) === "[object Object]"
       );
     }
-    function isNonEmptyString(value) {
-      return typeof value === "string" && value.trim().length > 0;
-    }
     function isOptionalString(value) {
       return value === undefined || typeof value === "string";
     }
@@ -971,8 +968,8 @@ const SHARED_VIEWER_JS = String.raw`
       if (!isPlainRecordObject(att)) return false;
       if (!isValidAttachmentId(att.id)) return false;
       if (
-        !isNonEmptyString(att.name) ||
-        !isNonEmptyString(att.mimeType) ||
+        typeof att.name !== "string" ||
+        typeof att.mimeType !== "string" ||
         (att.kind !== "image" && att.kind !== "file") ||
         !isOptionalString(att.summary) ||
         typeof att.shared !== "boolean" ||
@@ -1005,7 +1002,7 @@ const SHARED_VIEWER_JS = String.raw`
         if (typeof p.text !== "string") return false;
         if (
           !isPlainRecordObject(p.speaker) ||
-          !isNonEmptyString(p.speaker.name) ||
+          typeof p.speaker.name !== "string" ||
           typeof p.speaker.kind !== "string" ||
           !VALID_WIRE_SPEAKER_KINDS.has(p.speaker.kind) ||
           !isOptionalString(p.speaker.id)
@@ -1021,7 +1018,7 @@ const SHARED_VIEWER_JS = String.raw`
         return true;
       }
       if (ev.kind === "activity") {
-        if (!isNonEmptyString(p.toolName) || typeof p.summary !== "string") return false;
+        if (typeof p.toolName !== "string" || typeof p.summary !== "string") return false;
         return (
           isEnumStringArray(p.suppressedFields, VALID_WIRE_ACTIVITY_SUPPRESSED_FIELDS) &&
           isOptionalString(p.filePath) &&
@@ -1034,7 +1031,7 @@ const SHARED_VIEWER_JS = String.raw`
         );
       }
       if (ev.kind === "file_change") {
-        if (!isNonEmptyString(p.filePath)) return false;
+        if (typeof p.filePath !== "string") return false;
         if (typeof p.changeType !== "string" || !VALID_WIRE_FILE_CHANGE_TYPES.has(p.changeType)) {
           return false;
         }
@@ -1048,9 +1045,9 @@ const SHARED_VIEWER_JS = String.raw`
       }
       if (ev.kind === "subagent_summary") {
         if (
-          !isNonEmptyString(p.parentEventId) ||
-          !isNonEmptyString(p.childId) ||
-          !isNonEmptyString(p.title) ||
+          typeof p.parentEventId !== "string" ||
+          typeof p.childId !== "string" ||
+          typeof p.title !== "string" ||
           typeof p.status !== "string" ||
           !VALID_WIRE_SUBAGENT_STATUSES.has(p.status) ||
           !isStringArray(p.touchedFiles) ||
@@ -3284,9 +3281,9 @@ ${SHARED_VIEWER_JS}
       }
     }
 
-    function abortActivePoll(preserveController) {
+    function abortActivePoll() {
       clearPollRearmTimer();
-      if (activePollAbortController && activePollAbortController !== preserveController) {
+      if (activePollAbortController) {
         const ctrl = activePollAbortController;
         activePollAbortController = null;
         try { ctrl.abort(); } catch {}
@@ -3619,16 +3616,12 @@ ${SHARED_VIEWER_JS}
       }
       return false;
     }
-    function stopLiveBackgroundTasks(opts) {
-      const preservePollController =
-        opts && typeof opts === "object" && opts.preservePollController
-          ? opts.preservePollController
-          : null;
+    function stopLiveBackgroundTasks() {
       clearDisclosureResyncRetry();
       clearSseReconnectTimer();
       abortActiveResync();
       abortActiveTerminalInfoLookups(true);
-      abortActivePoll(preservePollController);
+      abortActivePoll();
       if (fallbackPollTimer !== null) {
         clearInterval(fallbackPollTimer);
         fallbackPollTimer = null;
@@ -3663,7 +3656,7 @@ ${SHARED_VIEWER_JS}
       void resyncAfterDisclosureChange(nextEpoch, 0);
     });
 
-    function setHeaderState(state, opts) {
+    function setHeaderState(state) {
       streamState = state || "stopped";
       const isActive = streamState === "active";
       document.getElementById("g-dot").className = isActive ? "dot pulse" : "dot stopped";
@@ -3674,7 +3667,7 @@ ${SHARED_VIEWER_JS}
       if (copyAgentBtn) copyAgentBtn.disabled = !isActive;
       if (!isActive) {
         syncEpoch += 1;
-        stopLiveBackgroundTasks(opts);
+        stopLiveBackgroundTasks();
       }
     }
 
@@ -4075,13 +4068,12 @@ ${SHARED_VIEWER_JS}
 
       const options = opts && typeof opts === "object" ? opts : {};
       const externalSignal = options.signal;
-      const preservePollController = options.preservePollController || null;
       const timeoutMs =
         typeof options.timeoutMs === "number" && options.timeoutMs > 0
           ? options.timeoutMs
           : DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS;
 
-      setHeaderState("stopped", preservePollController ? { preservePollController } : undefined);
+      setHeaderState("stopped");
       const waitEl = document.getElementById("g-wait");
       if (waitEl) waitEl.textContent = "切断されました";
       const stoppedEpoch = syncEpoch;
@@ -6021,6 +6013,16 @@ ${SHARED_VIEWER_JS}
         pollController ? pollController.signal : undefined,
       );
       pollInFlight = true;
+      let pollReleased = false;
+      const releasePoll = () => {
+        if (pollReleased) return;
+        pollReleased = true;
+        pollTimeout.cleanup();
+        if (activePollAbortController === pollController) {
+          activePollAbortController = null;
+        }
+        pollInFlight = false;
+      };
       let pollSucceeded = false;
       const activeEpoch = syncEpoch;
       try {
@@ -6040,11 +6042,10 @@ ${SHARED_VIEWER_JS}
           let errBody = null;
           try { errBody = await pollTimeout.race(res.json()); } catch {}
           if (activeEpoch !== syncEpoch || streamState !== "active" || (pollController && pollController.signal.aborted)) return;
-          await applyTerminalStreamStatus(res.status, errBody, activeEpoch, {
-            signal: pollTimeout.signal,
+          releasePoll();
+          void applyTerminalStreamStatus(res.status, errBody, activeEpoch, {
             timeoutMs: DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
-            preservePollController: pollController,
-          });
+          }).catch(() => {});
           return;
         }
         if (!res.ok) return;
@@ -6152,11 +6153,7 @@ ${SHARED_VIEWER_JS}
           scheduleRefreshStatus(200);
         }
       } catch {} finally {
-        pollTimeout.cleanup();
-        if (activePollAbortController === pollController) {
-          activePollAbortController = null;
-        }
-        pollInFlight = false;
+        releasePoll();
         if (
           pollSucceeded &&
           waitMs > 0 &&
