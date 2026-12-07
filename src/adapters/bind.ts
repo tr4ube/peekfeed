@@ -395,7 +395,8 @@ function hasExplicitErrorField(obj: JsonObject): boolean {
     isFailedToolStatus(obj.status) ||
     obj.error === true ||
     (typeof obj.error === "string" && obj.error.trim().length > 0) ||
-    asObject(obj.error) !== undefined
+    asObject(obj.error) !== undefined ||
+    (Array.isArray(obj.error) && obj.error.length > 0)
   ) {
     return true;
   }
@@ -408,7 +409,8 @@ function hasExplicitErrorField(obj: JsonObject): boolean {
       isFailedToolStatus(meta.status) ||
       meta.error === true ||
       (typeof meta.error === "string" && meta.error.trim().length > 0) ||
-      asObject(meta.error) !== undefined
+      asObject(meta.error) !== undefined ||
+      (Array.isArray(meta.error) && meta.error.length > 0)
     );
   }
   return false;
@@ -493,6 +495,36 @@ const ANTIGRAVITY_NESTED_RESPONSE_KEYS = [
   "tool_result",
 ] as const;
 
+const ANTIGRAVITY_RESPONSE_TYPES = new Set([
+  "tool_response",
+  "tool_result",
+  "tool_output",
+  "function_response",
+  "toolresponse",
+  "functionresponse",
+]);
+
+function pushAntigravityResponseOrNested(
+  obj: JsonObject,
+  ancestors: readonly JsonObject[],
+  out: AntigravityResponseCandidate[],
+  depth = 0,
+): void {
+  if (depth < 4) {
+    const childAncestors = [...ancestors, obj];
+    let hadNested = false;
+    for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
+      const nested = asObject(obj[key]);
+      if (nested) {
+        hadNested = true;
+        pushAntigravityResponseOrNested(nested, childAncestors, out, depth + 1);
+      }
+    }
+    if (hadNested) return;
+  }
+  out.push({ resp: obj, ancestors });
+}
+
 function pushAntigravityPartResponses(
   items: readonly unknown[],
   baseAncestors: readonly JsonObject[],
@@ -502,13 +534,17 @@ function pushAntigravityPartResponses(
     const obj = asObject(item);
     if (!obj) continue;
     const itemAncestors = [...baseAncestors, obj];
+    let hadNested = false;
     for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
       const nested = asObject(obj[key]);
-      if (nested) out.push({ resp: nested, ancestors: itemAncestors });
+      if (nested) {
+        hadNested = true;
+        pushAntigravityResponseOrNested(nested, itemAncestors, out);
+      }
     }
-    if (typeof obj.type === "string") {
+    if (!hadNested && typeof obj.type === "string") {
       const itemType = obj.type.trim().toLowerCase();
-      if (itemType === "tool_result" || itemType === "tool_response" || itemType === "function_response") {
+      if (ANTIGRAVITY_RESPONSE_TYPES.has(itemType)) {
         out.push({ resp: obj, ancestors: baseAncestors });
       }
     }
@@ -517,20 +553,9 @@ function pushAntigravityPartResponses(
 
 function extractAntigravityResponseObjects(record: JsonObject): AntigravityResponseCandidate[] {
   const out: AntigravityResponseCandidate[] = [];
-  const typeLower = typeof record.type === "string" ? record.type.trim().toLowerCase() : "";
-  if (
-    typeLower === "tool_response" ||
-    typeLower === "tool_result" ||
-    typeLower === "tool_output" ||
-    typeLower === "function_response" ||
-    typeLower === "toolresponse" ||
-    typeLower === "functionresponse"
-  ) {
-    out.push({ resp: record, ancestors: [] });
-  }
   for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
     const nested = asObject(record[key]);
-    if (nested) out.push({ resp: nested, ancestors: [record] });
+    if (nested) pushAntigravityResponseOrNested(nested, [record], out);
   }
   for (const key of [
     "toolResponses",
@@ -544,7 +569,7 @@ function extractAntigravityResponseObjects(record: JsonObject): AntigravityRespo
     if (Array.isArray(arr)) {
       for (const item of arr) {
         const obj = asObject(item);
-        if (obj) out.push({ resp: obj, ancestors: [record] });
+        if (obj) pushAntigravityResponseOrNested(obj, [record], out);
       }
     }
   }
@@ -557,6 +582,15 @@ function extractAntigravityResponseObjects(record: JsonObject): AntigravityRespo
   const contentObj = asObject(record.content);
   if (contentObj && Array.isArray(contentObj.parts)) {
     pushAntigravityPartResponses(contentObj.parts, [record, contentObj], out);
+  }
+  // Emit the enclosing envelope on its own only when it has no nested response child objects;
+  // otherwise evaluate each nested response together with its ancestors as a single candidate
+  // so a completed outer envelope can never independently confirm a pending/denied child.
+  if (out.length === 0) {
+    const typeLower = typeof record.type === "string" ? record.type.trim().toLowerCase() : "";
+    if (ANTIGRAVITY_RESPONSE_TYPES.has(typeLower)) {
+      out.push({ resp: record, ancestors: [] });
+    }
   }
   return out;
 }
@@ -663,55 +697,104 @@ function evaluateAntigravityToolResponse(
   return { callId, verdict: "none" };
 }
 
+const CODEX_STDERR_FIELDS = ["stderr", "rawStderr"] as const;
+const CODEX_OUTPUT_FIELDS = [
+  "aggregated_output",
+  "formatted_output",
+  "stdout",
+  "rawStdout",
+  "output",
+  "result",
+] as const;
+
+function tryParseJsonObject(value: unknown): JsonObject | undefined {
+  const direct = asObject(value);
+  if (direct) return direct;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        return asObject(JSON.parse(trimmed));
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function textHasCodexFailureBanner(text: string): boolean {
+  return CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text);
+}
+
+function collectCodexContainers(record: JsonObject | undefined, payload: JsonObject): JsonObject[] {
+  const containers: JsonObject[] = [];
+  const seen = new Set<JsonObject>();
+  const add = (obj: JsonObject | undefined) => {
+    if (!obj || seen.has(obj)) return;
+    seen.add(obj);
+    containers.push(obj);
+  };
+  add(record);
+  add(payload);
+  for (const base of [record, payload]) {
+    if (!base) continue;
+    for (const field of ["output", "result"] as const) {
+      add(tryParseJsonObject(base[field]));
+    }
+  }
+  return containers;
+}
+
+function codexContainersHaveFailure(containers: readonly JsonObject[]): boolean {
+  for (const container of containers) {
+    if (hasExplicitErrorField(container) || inspectExitCode(container) === "nonzero") {
+      return true;
+    }
+    const meta = asObject(container.metadata);
+    for (const target of meta ? [container, meta] : [container]) {
+      for (const field of CODEX_STDERR_FIELDS) {
+        const text = extractTextContent(target[field]);
+        if (text !== undefined && text.trim().length > 0 && textHasCodexFailureBanner(text)) {
+          return true;
+        }
+      }
+    }
+    for (const field of CODEX_OUTPUT_FIELDS) {
+      const raw = container[field];
+      // When output/result is a JSON-encoded object, its parsed object is already in `containers`
+      // and inspected structurally (avoiding false positives on benign keys like `"denied":false`).
+      if ((field === "output" || field === "result") && tryParseJsonObject(raw) !== undefined) {
+        continue;
+      }
+      const text = extractTextContent(raw);
+      if (text !== undefined && text.trim().length > 0 && textHasCodexFailureBanner(text)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function evaluateCodexCallOutput(
   payload: JsonObject,
   nonce: string,
   record?: JsonObject,
 ): "confirmed" | "denied" | "none" {
   const rawOutput = payload.output;
-  let parsedObj: JsonObject | undefined = asObject(rawOutput);
-  if (!parsedObj && typeof rawOutput === "string") {
-    const trimmed = rawOutput.trim();
-    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-      try {
-        parsedObj = asObject(JSON.parse(trimmed));
-      } catch {
-        parsedObj = undefined;
-      }
-    }
+  const parsedObj = tryParseJsonObject(rawOutput);
+  const containers = collectCodexContainers(record, payload);
+
+  if (codexContainersHaveFailure(containers)) {
+    return "denied";
   }
 
-  const containers: JsonObject[] = [];
-  if (record) containers.push(record);
-  containers.push(payload);
-  if (parsedObj) containers.push(parsedObj);
-
-  for (const container of containers) {
-    if (hasExplicitErrorField(container) || inspectExitCode(container) === "nonzero") {
-      return "denied";
-    }
-    for (const field of ["stderr", "rawStderr"]) {
-      const stderrText = container[field];
-      if (
-        typeof stderrText === "string" &&
-        stderrText.trim().length > 0 &&
-        (CODEX_NON_ZERO_EXIT_BANNER_RE.test(stderrText) || CODEX_DENIAL_TEXT_RE.test(stderrText))
-      ) {
-        return "denied";
-      }
-    }
+  if (containers.some((container) => hasNonCompletedStatus(container))) {
+    return "none";
   }
 
   let outputText: string | undefined;
   if (parsedObj) {
-    for (const candidate of [parsedObj.output, parsedObj.stdout]) {
-      if (
-        typeof candidate === "string" &&
-        (CODEX_NON_ZERO_EXIT_BANNER_RE.test(candidate) || CODEX_DENIAL_TEXT_RE.test(candidate))
-      ) {
-        return "denied";
-      }
-    }
     outputText =
       typeof parsedObj.output === "string"
         ? parsedObj.output
@@ -720,17 +803,46 @@ function evaluateCodexCallOutput(
           : "";
   } else if (typeof rawOutput === "string") {
     outputText = rawOutput;
-    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(outputText) || CODEX_DENIAL_TEXT_RE.test(outputText)) {
-      return "denied";
-    }
-  }
-
-  if (containers.some((container) => hasNonCompletedStatus(container))) {
-    return "none";
   }
 
   if (outputText !== undefined && outputContainsStandaloneNonceLine(outputText, nonce)) {
     return "confirmed";
+  }
+  return "none";
+}
+
+function evaluateCodexExecCommandEnd(
+  payload: JsonObject,
+  nonce: string,
+  record?: JsonObject,
+): "confirmed" | "denied" | "none" {
+  const containers = collectCodexContainers(record, payload);
+  if (codexContainersHaveFailure(containers)) {
+    return "denied";
+  }
+  if (containers.some((container) => hasNonCompletedStatus(container))) {
+    return "none";
+  }
+  const outputContainers: JsonObject[] = [payload];
+  for (const field of ["output", "result"] as const) {
+    const parsed = tryParseJsonObject(payload[field]);
+    if (parsed) outputContainers.push(parsed);
+  }
+  for (const container of outputContainers) {
+    for (const field of CODEX_OUTPUT_FIELDS) {
+      const raw = container[field];
+      if (
+        container === payload &&
+        (field === "output" || field === "result") &&
+        tryParseJsonObject(raw) !== undefined
+      ) {
+        continue;
+      }
+      const text = extractTextContent(raw);
+      if (text !== undefined && outputContainsStandaloneNonceLine(text, nonce)) {
+        return "confirmed";
+      }
+    }
   }
   return "none";
 }
@@ -867,14 +979,22 @@ export function transcriptLinesHaveBindExecution(
       if (!record) continue;
 
       if (record.type === "assistant") {
-        const content = asObject(record.message)?.content;
+        const message = asObject(record.message);
+        const content = message?.content;
         if (!Array.isArray(content)) continue;
         for (const block of content) {
           const b = asObject(block);
           if (b?.type !== "tool_use") continue;
           const id = nonEmptyTrimmedString(b.id);
           if (!id) continue;
-          if (b.is_error === true || isFailedToolStatus(b.status)) {
+          if (
+            hasExplicitErrorField(record) ||
+            hasExplicitErrorField(message!) ||
+            hasExplicitErrorField(b) ||
+            inspectExitCode(record) === "nonzero" ||
+            inspectExitCode(message!) === "nonzero" ||
+            inspectExitCode(b) === "nonzero"
+          ) {
             deniedIds.add(id);
             continue;
           }
@@ -889,20 +1009,32 @@ export function transcriptLinesHaveBindExecution(
       }
 
       if (record.type === "user") {
-        const content = asObject(record.message)?.content;
+        const message = asObject(record.message);
+        const content = message?.content;
         if (!Array.isArray(content)) continue;
         for (const block of content) {
           const b = asObject(block);
           if (b?.type !== "tool_result") continue;
           const toolUseId = nonEmptyTrimmedString(b.tool_use_id);
           if (!toolUseId) continue;
-          if (b.is_error === true || b.isError === true || isFailedToolStatus(b.status)) {
+          const containers: JsonObject[] = [record, message!, b];
+          if (
+            containers.some(
+              (container) => hasExplicitErrorField(container) || inspectExitCode(container) === "nonzero",
+            )
+          ) {
             deniedIds.add(toolUseId);
             continue;
           }
           const text = extractTextContent(b.content);
-          if (text !== undefined && CODEX_DENIAL_TEXT_RE.test(text)) {
+          if (text !== undefined && textHasCodexFailureBanner(text)) {
             deniedIds.add(toolUseId);
+            continue;
+          }
+          // When status (or metadata.status) is explicitly present on the tool_result or its
+          // enclosing record/message, require an affirmative completed status while preserving
+          // ordinary status-less Claude tool_result blocks.
+          if (containers.some((container) => hasNonCompletedStatus(container))) {
             continue;
           }
           if (!requestedBindIds.has(toolUseId)) continue;
@@ -1028,37 +1160,10 @@ export function transcriptLinesHaveBindExecution(
         if (payload.type === "exec_command_end") {
           const callId = nonEmptyTrimmedString(payload.call_id);
           if (!callId) continue;
-          const failed =
-            hasExplicitErrorField(record) ||
-            hasExplicitErrorField(payload) ||
-            inspectExitCode(record) === "nonzero" ||
-            inspectExitCode(payload) === "nonzero";
-          if (failed) {
+          const verdict = evaluateCodexExecCommandEnd(payload, nonce, record);
+          if (verdict === "denied") {
             deniedCallIds.add(callId);
-            continue;
-          }
-          const output =
-            (typeof payload.aggregated_output === "string" && payload.aggregated_output) ||
-            (typeof payload.formatted_output === "string" && payload.formatted_output) ||
-            (typeof payload.stdout === "string" && payload.stdout) ||
-            "";
-          const stderrOutput =
-            (typeof payload.stderr === "string" && payload.stderr) ||
-            (typeof payload.rawStderr === "string" && payload.rawStderr) ||
-            "";
-          if (
-            (output && (CODEX_NON_ZERO_EXIT_BANNER_RE.test(output) || CODEX_DENIAL_TEXT_RE.test(output))) ||
-            (stderrOutput &&
-              (CODEX_NON_ZERO_EXIT_BANNER_RE.test(stderrOutput) || CODEX_DENIAL_TEXT_RE.test(stderrOutput)))
-          ) {
-            deniedCallIds.add(callId);
-            continue;
-          }
-          if (hasNonCompletedStatus(record) || hasNonCompletedStatus(payload)) {
-            continue;
-          }
-          if (!requestedBindCallIds.has(callId)) continue;
-          if (output && outputContainsStandaloneNonceLine(output, nonce)) {
+          } else if (verdict === "confirmed" && requestedBindCallIds.has(callId)) {
             confirmedCallIds.add(callId);
           }
         }
@@ -1113,12 +1218,21 @@ export function transcriptLinesHaveBindExecution(
       }
 
       const responses = extractAntigravityResponseObjects(record);
+      const recordVerdicts = new Map<string, Set<"confirmed" | "denied" | "none">>();
       for (const { resp, ancestors } of responses) {
         const { callId, verdict } = evaluateAntigravityToolResponse(resp, nonce, ancestors);
         if (!callId) continue;
-        if (verdict === "denied") {
+        let verdicts = recordVerdicts.get(callId);
+        if (!verdicts) {
+          verdicts = new Set();
+          recordVerdicts.set(callId, verdicts);
+        }
+        verdicts.add(verdict);
+      }
+      for (const [callId, verdicts] of recordVerdicts) {
+        if (verdicts.has("denied")) {
           deniedIds.add(callId);
-        } else if (verdict === "confirmed" && requestedBindIds.has(callId)) {
+        } else if (verdicts.has("confirmed") && !verdicts.has("none") && requestedBindIds.has(callId)) {
           confirmedBindIds.add(callId);
         }
       }

@@ -741,8 +741,84 @@ describe("bind.ts hardening", () => {
         transcriptLinesHaveBindExecution([noIdReq, claudeResult("tu-1", `${nonce}\n`, false)], "claude", nonce),
       ).toBe(false);
 
-      // Matching non-error tool_result (string or text-block array) containing ONLY clean nonce output
-      // (with optional benign surrounding whitespace / blank lines) BINDS.
+      // Explicit non-final status (e.g. running, pending, in_progress, queued, empty, null) on the
+      // tool_result block, its metadata, message, or enclosing user record MUST NOT bind even with clean nonce text.
+      for (const nonFinalStatus of ["running", "pending", "in_progress", "queued", "", null]) {
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              req,
+              line({
+                type: "user",
+                message: {
+                  content: [
+                    { type: "tool_result", tool_use_id: "tu-1", status: nonFinalStatus, content: `${nonce}\n` },
+                  ],
+                },
+              }),
+            ],
+            "claude",
+            nonce,
+          ),
+        ).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              req,
+              line({
+                type: "user",
+                message: {
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "tu-1",
+                      metadata: { status: nonFinalStatus },
+                      content: `${nonce}\n`,
+                    },
+                  ],
+                },
+              }),
+            ],
+            "claude",
+            nonce,
+          ),
+        ).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              req,
+              line({
+                type: "user",
+                status: nonFinalStatus,
+                message: {
+                  content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+                },
+              }),
+            ],
+            "claude",
+            nonce,
+          ),
+        ).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              req,
+              line({
+                type: "user",
+                message: {
+                  status: nonFinalStatus,
+                  content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+                },
+              }),
+            ],
+            "claude",
+            nonce,
+          ),
+        ).toBe(false);
+      }
+
+      // Matching non-error tool_result (ordinary status-less, or explicit completed status, string or text-block array)
+      // containing ONLY clean nonce output (with optional benign surrounding whitespace / blank lines) BINDS.
       expect(
         transcriptLinesHaveBindExecution([req, claudeResult("tu-1", `${nonce}\n`)], "claude", nonce),
       ).toBe(true);
@@ -756,8 +832,44 @@ describe("bind.ts hardening", () => {
           nonce,
         ),
       ).toBe(true);
+      for (const completedStatus of ["completed", "done", "succeeded", "ok"]) {
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              req,
+              line({
+                type: "user",
+                message: {
+                  content: [
+                    { type: "tool_result", tool_use_id: "tu-1", status: completedStatus, content: `${nonce}\n` },
+                  ],
+                },
+              }),
+            ],
+            "claude",
+            nonce,
+          ),
+        ).toBe(true);
+      }
+      // A running tool_result followed by a final status-less tool_result for the same id BINDS.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            req,
+            line({
+              type: "user",
+              message: {
+                content: [{ type: "tool_result", tool_use_id: "tu-1", status: "running", content: `${nonce}\n` }],
+              },
+            }),
+            claudeResult("tu-1", `${nonce}\n`),
+          ],
+          "claude",
+          nonce,
+        ),
+      ).toBe(true);
 
-      // Later is_error: true or denial text for the same id invalidates binding (fail closed).
+      // Later is_error: true, denial text, or enclosing error/nonzero-exit for the same id invalidates binding (fail closed).
       expect(
         transcriptLinesHaveBindExecution(
           [req, claudeResult("tu-1", `${nonce}\n`, false), claudeResult("tu-1", "denied", true)],
@@ -768,6 +880,29 @@ describe("bind.ts hardening", () => {
       expect(
         transcriptLinesHaveBindExecution(
           [req, claudeResult("tu-1", `${nonce}\n`, false), claudeResult("tu-1", "Permission denied")],
+          "claude",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            req,
+            claudeResult("tu-1", `${nonce}\n`, false),
+            line({
+              type: "user",
+              message: {
+                content: [
+                  {
+                    type: "tool_result",
+                    tool_use_id: "tu-1",
+                    metadata: { status: "denied" },
+                    content: `${nonce}\n`,
+                  },
+                ],
+              },
+            }),
+          ],
           "claude",
           nonce,
         ),
@@ -1001,17 +1136,115 @@ describe("bind.ts hardening", () => {
         expect(transcriptLinesHaveBindExecution([agRequest("ag-1"), pendingEnvelope], "antigravity", nonce)).toBe(false);
       }
 
-      // Outer completed envelope MUST NOT fabricate completion for an empty nested response.
+      // Outer completed / exit_code: 0 Antigravity envelope MUST NOT independently confirm when a nested
+      // run_command response is pending/running/empty/denied (no outer+inner duplicate candidate bypass).
+      for (const completedOuterWithPendingOrEmptyNested of [
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          status: "completed",
+          exit_code: 0,
+          functionResponse: {
+            id: "ag-1",
+            name: "run_command",
+            status: "pending",
+            response: { output: `${nonce}\n` },
+          },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          status: "completed",
+          exit_code: 0,
+          toolResponse: {
+            id: "ag-1",
+            name: "run_command",
+            status: "pending",
+            output: `${nonce}\n`,
+          },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          status: "completed",
+          exit_code: 0,
+          functionResponse: {
+            id: "ag-1",
+            name: "run_command",
+            response: { status: "running", output: `${nonce}\n` },
+          },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          status: "completed",
+          exit_code: 0,
+          toolResponse: { id: "ag-1", name: "run_command" },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          status: "completed",
+          exit_code: 0,
+          parts: [
+            {
+              type: "tool_response",
+              tool_call_id: "ag-1",
+              status: "completed",
+              exit_code: 0,
+              functionResponse: {
+                id: "ag-1",
+                name: "run_command",
+                status: "pending",
+                response: { output: `${nonce}\n` },
+              },
+            },
+          ],
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          status: "completed",
+          exit_code: 0,
+          toolResponses: [
+            { id: "ag-1", name: "run_command", status: "in_progress", output: `${nonce}\n` },
+          ],
+        }),
+        line({
+          type: "USER_INPUT",
+          status: "completed",
+          exit_code: 0,
+          toolResponse: { id: "ag-1", name: "run_command" },
+        }),
+      ]) {
+        expect(
+          transcriptLinesHaveBindExecution([agRequest("ag-1"), completedOuterWithPendingOrEmptyNested], "antigravity", nonce),
+        ).toBe(false);
+      }
+
+      // Outer completed / exit_code: 0 envelope wrapping a denied nested response MUST NOT bind AND
+      // MUST invalidate an earlier confirmation for the same call ID.
+      const completedOuterWithDeniedNested = line({
+        type: "TOOL_RESPONSE",
+        tool_call_id: "ag-1",
+        status: "completed",
+        exit_code: 0,
+        functionResponse: {
+          id: "ag-1",
+          name: "run_command",
+          status: "denied",
+          response: { output: `${nonce}\n` },
+        },
+      });
+      expect(
+        transcriptLinesHaveBindExecution([agRequest("ag-1"), completedOuterWithDeniedNested], "antigravity", nonce),
+      ).toBe(false);
       expect(
         transcriptLinesHaveBindExecution(
           [
             agRequest("ag-1"),
-            line({
-              type: "USER_INPUT",
-              status: "completed",
-              exit_code: 0,
-              toolResponse: { id: "ag-1", name: "run_command" },
-            }),
+            line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", name: "run_command", output: `${nonce}\n` }),
+            completedOuterWithDeniedNested,
           ],
           "antigravity",
           nonce,
@@ -1714,6 +1947,118 @@ describe("bind.ts hardening", () => {
                 exit_code: 0,
                 stdout: `Command rejected by user\n${nonce}\n`,
               },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // exec_command_end MUST inspect EVERY supported output and stderr field on BOTH record and payload
+      // (including record.stderr and secondary output/stderr fields) for denial/failure banners before
+      // accepting nonce evidence, and any denial/error MUST invalidate an earlier confirmation for call_id.
+      const confirmedExecEnd = line({
+        type: "event_msg",
+        payload: { type: "exec_command_end", call_id: "call-begin-1", exit_code: 0, stdout: `${nonce}\n` },
+      });
+      for (const deniedExecEnd of [
+        // Matching nonce in payload.stdout + denial in record.stderr / record.rawStderr
+        line({
+          type: "event_msg",
+          stderr: "permission denied",
+          payload: { type: "exec_command_end", call_id: "call-begin-1", exit_code: 0, stdout: `${nonce}\n` },
+        }),
+        line({
+          type: "event_msg",
+          rawStderr: "Command rejected by user",
+          payload: { type: "exec_command_end", call_id: "call-begin-1", exit_code: 0, stdout: `${nonce}\n` },
+        }),
+        // Matching nonce in first nonempty output field (aggregated_output), denial in later output/stderr fields
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            aggregated_output: `${nonce}\n`,
+            formatted_output: "Command rejected by user",
+          },
+        }),
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            aggregated_output: `${nonce}\n`,
+            stdout: "Process exited with code 1\n",
+          },
+        }),
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            stdout: `${nonce}\n`,
+            output: "permission denied",
+          },
+        }),
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            stdout: `${nonce}\n`,
+            result: "not approved",
+          },
+        }),
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            stdout: `${nonce}\n`,
+            stderr: "benign warning",
+            rawStderr: "permission denied",
+          },
+        }),
+        // Denial on outer record output / error fields
+        line({
+          type: "event_msg",
+          output: "permission denied",
+          payload: { type: "exec_command_end", call_id: "call-begin-1", exit_code: 0, stdout: `${nonce}\n` },
+        }),
+        line({
+          type: "event_msg",
+          stdout: "Process exited with code 1\n",
+          payload: { type: "exec_command_end", call_id: "call-begin-1", exit_code: 0, stdout: `${nonce}\n` },
+        }),
+        line({
+          type: "event_msg",
+          error: "blocked by policy",
+          payload: { type: "exec_command_end", call_id: "call-begin-1", exit_code: 0, stdout: `${nonce}\n` },
+        }),
+      ]) {
+        expect(transcriptLinesHaveBindExecution([execBegin, deniedExecEnd], "codex", nonce)).toBe(false);
+        // A later denied exec_command_end MUST invalidate an earlier confirmed exec_command_end for the same call_id.
+        expect(
+          transcriptLinesHaveBindExecution([execBegin, confirmedExecEnd, deniedExecEnd], "codex", nonce),
+        ).toBe(false);
+      }
+
+      // Later denied exec_command_end (even without nonce) MUST also invalidate an earlier confirmed function_call_output.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            fnCall,
+            priorOkOutput,
+            line({
+              type: "event_msg",
+              stderr: "permission denied",
+              payload: { type: "exec_command_end", call_id: "call-1", exit_code: 0 },
             }),
           ],
           "codex",
