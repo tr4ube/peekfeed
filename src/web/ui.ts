@@ -4515,13 +4515,27 @@ ${SHARED_VIEWER_JS}
             return { aborted: true, complete: false, totalAdded, overflowed: true };
           }
 
-          const isEmptyStub =
-            !payload ||
-            typeof payload !== "object" ||
-            (!Array.isArray(payload.events) && typeof payload.nextCursor !== "number");
-          if (isEmptyStub) {
-            reachedEnd = true;
-            break;
+          const isPlainObject =
+            Boolean(payload) &&
+            typeof payload === "object" &&
+            !Array.isArray(payload) &&
+            Object.prototype.toString.call(payload) === "[object Object]";
+          const hasValidHistoryPage =
+            isPlainObject &&
+            Object.prototype.hasOwnProperty.call(payload, "events") &&
+            Array.isArray(payload.events) &&
+            Object.prototype.hasOwnProperty.call(payload, "nextCursor") &&
+            typeof payload.nextCursor === "number" &&
+            Number.isInteger(payload.nextCursor) &&
+            payload.nextCursor >= 0;
+          if (!hasValidHistoryPage) {
+            return {
+              aborted: !rebuildSnapshot,
+              complete: false,
+              failed: true,
+              invalidPage: true,
+              totalAdded,
+            };
           }
 
           pagesFetched += 1;

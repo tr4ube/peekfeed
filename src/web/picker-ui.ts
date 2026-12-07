@@ -1223,6 +1223,7 @@ const PICKER_SCRIPT = `
 
     // Closure-only bearer token (held strictly in JS memory)
     const BEARER_REFRESH_TIMEOUT_MS = 5000;
+    const NONCE_POLL_TIMEOUT_MS = 5000;
     let sessionBearer = "";
     let bearerExpiresAt = 0;
     let bearerGeneration = 0;
@@ -1274,6 +1275,7 @@ const PICKER_SCRIPT = `
     let activeNonceCommand = "";
     let noncePollTimer = null;
     let noncePollInFlightGen = null;
+    let noncePollAbort = null;
     let bindGeneration = 0;
     let nonceStatusText = "";
     let copyButtonTimer = null;
@@ -1481,10 +1483,12 @@ const PICKER_SCRIPT = `
       }
     }
 
-    function createBearerRefreshTimeout(timeoutMs) {
+    function createRequestTimeout(timeoutMs, label) {
       const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const prefix = label || "Request";
       let timerId = null;
       let timedOut = false;
+      let aborted = false;
       let rejectAbort = null;
       const abortPromise = new Promise((_, reject) => {
         rejectAbort = reject;
@@ -1492,6 +1496,7 @@ const PICKER_SCRIPT = `
       abortPromise.catch(() => {});
 
       const triggerAbort = (reason) => {
+        aborted = true;
         if (controller && !controller.signal.aborted) {
           try {
             controller.abort(reason);
@@ -1510,7 +1515,7 @@ const PICKER_SCRIPT = `
         timerId = setTimeout(() => {
           timerId = null;
           timedOut = true;
-          triggerAbort(new Error("Bearer refresh timed out"));
+          triggerAbort(new Error(prefix + " timed out"));
         }, timeoutMs);
       }
 
@@ -1522,10 +1527,13 @@ const PICKER_SCRIPT = `
           return Promise.race([p, abortPromise]);
         },
         abort(reason) {
-          triggerAbort(reason || new Error("Bearer refresh aborted"));
+          triggerAbort(reason || new Error(prefix + " aborted"));
         },
         isTimedOut() {
           return timedOut;
+        },
+        isAborted() {
+          return aborted;
         },
         cleanup() {
           if (timerId !== null) {
@@ -1534,6 +1542,10 @@ const PICKER_SCRIPT = `
           }
         },
       };
+    }
+
+    function createBearerRefreshTimeout(timeoutMs) {
+      return createRequestTimeout(timeoutMs, "Bearer refresh");
     }
 
     function enterReauthState() {
@@ -1563,6 +1575,9 @@ const PICKER_SCRIPT = `
         while (bearerRefreshPromise) {
           try { await bearerRefreshPromise; } catch {}
         }
+        if (init && init.signal && init.signal.aborted) {
+          throw (init.signal.reason || new Error("Request aborted"));
+        }
         if (authState !== "ready") return null;
         const sentBearer = sessionBearer;
         const sentGen = bearerGeneration;
@@ -1570,6 +1585,9 @@ const PICKER_SCRIPT = `
           headers: Object.assign({}, (init && init.headers) || {}, authHeaders(Boolean(withJson))),
         });
         const res = await fetch(url, reqInit);
+        if (init && init.signal && init.signal.aborted) {
+          throw (init.signal.reason || new Error("Request aborted"));
+        }
         if (bootstrapMode && res && res.status === 401) {
           if (bearerRefreshPromise) {
             try { await bearerRefreshPromise; } catch {}
@@ -1598,6 +1616,12 @@ const PICKER_SCRIPT = `
         if (typeof clearTimeout === "function") clearTimeout(noncePollTimer);
         if (typeof clearInterval === "function") clearInterval(noncePollTimer);
         noncePollTimer = null;
+      }
+      if (noncePollAbort) {
+        const activeAbort = noncePollAbort;
+        noncePollAbort = null;
+        try { activeAbort.abort(new Error("Bind polling stopped")); } catch {}
+        activeAbort.cleanup();
       }
       noncePollInFlightGen = null;
       activeNonce = null;
@@ -2892,10 +2916,16 @@ const PICKER_SCRIPT = `
       }
       const nonce = activeNonce;
       const pollGen = bindGeneration;
+      const pollTimeout = createRequestTimeout(NONCE_POLL_TIMEOUT_MS, "Bind poll");
       noncePollInFlightGen = pollGen;
+      noncePollAbort = pollTimeout;
       let shouldReschedule = false;
       try {
-        const res = await authenticatedFetch("/api/launcher/bind/" + encodeURIComponent(nonce), {}, false);
+        const fetchOpts = pollTimeout.signal ? { signal: pollTimeout.signal } : {};
+        const res = await pollTimeout.race(
+          authenticatedFetch("/api/launcher/bind/" + encodeURIComponent(nonce), fetchOpts, false),
+        );
+        if (bindGeneration !== pollGen || activeNonce !== nonce || pollTimeout.isAborted()) return;
         if (!res) {
           if (authState !== "ready") {
             stopNoncePolling();
@@ -2904,10 +2934,6 @@ const PICKER_SCRIPT = `
           }
           return;
         }
-        if (bindGeneration !== pollGen || activeNonce !== nonce) return;
-        let data = null;
-        try { data = await res.json(); } catch {}
-        if (bindGeneration !== pollGen || activeNonce !== nonce) return;
         if (res.status === 409) {
           stopNoncePolling();
           nonceStatusText = "複数セッションで一致しました。一覧から手動で選択してください。";
@@ -2924,6 +2950,15 @@ const PICKER_SCRIPT = `
           shouldReschedule = true;
           return;
         }
+        let data = null;
+        try {
+          data = await pollTimeout.race(res.json());
+        } catch (err) {
+          if (pollTimeout.isTimedOut() || pollTimeout.isAborted()) {
+            throw err;
+          }
+        }
+        if (bindGeneration !== pollGen || activeNonce !== nonce || pollTimeout.isAborted()) return;
         if (data && (data.matched || data.status === "matched")) {
           const matchedPin = typeof data.pin === "string" ? data.pin : "";
           // Require a non-empty identityHash returned directly by the bind endpoint when adopting a rotated pin.
@@ -2951,9 +2986,15 @@ const PICKER_SCRIPT = `
         }
         shouldReschedule = true;
       } catch {
-        // Keep waiting until next poll
-        shouldReschedule = true;
+        // Keep waiting until next poll if this nonce/generation is still active
+        if (bindGeneration === pollGen && activeNonce === nonce && authState === "ready") {
+          shouldReschedule = true;
+        }
       } finally {
+        pollTimeout.cleanup();
+        if (noncePollAbort === pollTimeout) {
+          noncePollAbort = null;
+        }
         if (noncePollInFlightGen === pollGen) {
           noncePollInFlightGen = null;
         }

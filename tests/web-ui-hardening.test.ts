@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SubagentStatus } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { SubagentTracker } from "../src/core/subagent.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
@@ -1579,6 +1580,11 @@ describe("Web UI Hardening regressions", () => {
               json: async () => ({ events: page2Sanitized, nextCursor: 504, disclosureLevel: "activity_plus_chat" }),
             };
           }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ events: [], nextCursor: 504, disclosureLevel: "activity_plus_chat" }),
+          };
         }
         return { ok: true, status: 200, json: async () => ({}) };
       },
@@ -2189,6 +2195,18 @@ describe("Web UI Hardening regressions", () => {
               }),
             };
           }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: 501,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: rawStdoutEnabled, redactPii: false },
+              disclosureRevision: rev,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
         }
         return { ok: true, status: 200, json: async () => ({}) };
       },
@@ -5348,7 +5366,7 @@ describe("Web UI Hardening regressions", () => {
       childId: string,
       parentChildId: string | undefined,
       title: string,
-      status: "running" | "completed" = "running",
+      status: SubagentStatus = "running",
     ) => ({
       id: `sub-ev-${seq}`,
       seq,
@@ -5371,7 +5389,7 @@ describe("Web UI Hardening regressions", () => {
       const tracker = new SubagentTracker();
       tracker.applyProjectedEvent(makeSubagentEv(1, 200, "node-a", "node-b", "Cycle A", "running"));
       tracker.applyProjectedEvent(makeSubagentEv(2, 300, "node-b", "node-a", "Cycle B", "running"));
-      tracker.applyProjectedEvent(makeSubagentEv(3, 100, "node-c", "node-b", "Descendant C", "completed"));
+      tracker.applyProjectedEvent(makeSubagentEv(3, 100, "node-c", "node-b", "Descendant C", "done"));
 
       const tree = tracker.getTree();
       expect(tree).toHaveLength(1);
@@ -5412,7 +5430,7 @@ describe("Web UI Hardening regressions", () => {
             `chain-${i}`,
             i === 0 ? undefined : `chain-${i - 1}`,
             `Step ${i}`,
-            "completed",
+            "done",
           ),
         );
       }
@@ -6077,6 +6095,364 @@ describe("Web UI Hardening regressions", () => {
       expect(h2.api.getState().feedGapNotice?.missingCount).toBe(3);
       expect(h2.api.getState().feedGapNotice?.fromSeq).toBe(1002);
       expect(h2.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("3");
+    }
+  });
+
+  test("Astra R9-1: pollNonceBind bounds stalled headers and body reads with a deadline, recovers without overlapping requests, and ignores stale completions", async () => {
+    const html = renderLauncherPickerHtml({
+      launcherToken: "legacy-tok",
+      workspaceName: "peekfeed",
+      tunnelAvailable: false,
+    });
+
+    // Case 1A: Headers resolve 200 OK, body json() stalls past deadline -> timeout aborts, schedules retry,
+    // ignores late stale body resolution, and next poll matches cleanly without overlapping requests.
+    {
+      let bindPollCount = 0;
+      let capturedPoll1Signal: AbortSignal | undefined;
+      let resolveStalePoll1Body!: (v: unknown) => void;
+      const stalePoll1Body = new Promise<unknown>((r) => {
+        resolveStalePoll1Body = r;
+      });
+      let releasePoll2!: () => void;
+      const poll2Hold = new Promise<void>((r) => {
+        releasePoll2 = r;
+      });
+
+      const h = createPickerHarness({
+        html,
+        useFakeTimeouts: true,
+        fetchImpl: async (url, init) => {
+          if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+          if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [], suggestions: [] }) };
+          if (url === "/api/launcher/sessions") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ambiguous: true,
+                snapshotId: "snap_stall_body",
+                ambiguousPins: ["pin_a", "pin_b"],
+                sessions: [
+                  { id: "sess_a", pin: "pin_a", identityHash: "ident_a", agent: "claude", title: "Alpha", updatedAt: Date.now() - 1000, matchesWorkspace: true },
+                  { id: "sess_b", pin: "pin_b", identityHash: "ident_b", agent: "codex", title: "Beta", updatedAt: Date.now() - 2000, matchesWorkspace: true },
+                ],
+              }),
+            };
+          }
+          if (url === "/api/launcher/bind") {
+            return { ok: true, status: 200, json: async () => ({ nonce: "pf-bind-stall", command: "echo pf-bind-stall" }) };
+          }
+          if (url === "/api/launcher/bind/pf-bind-stall") {
+            bindPollCount += 1;
+            if (bindPollCount === 1) {
+              capturedPoll1Signal = init?.signal ?? undefined;
+              return {
+                ok: true,
+                status: 200,
+                json: () => stalePoll1Body,
+              };
+            }
+            await poll2Hold;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ matched: true, status: "matched", pin: "pin_b", identityHash: "ident_b" }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 25));
+      h.getEl("btn-nonce-bind").click();
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(h.api.getState().activeNonce).toBe("pf-bind-stall");
+      const initialPollTimers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 1500);
+      expect(initialPollTimers).toHaveLength(1);
+
+      // Start poll #1 -> headers arrive immediately, res.json() stalls
+      const [pollTimer1Id, pollTimer1] = initialPollTimers[0]!;
+      h.timeoutCallbacks.delete(pollTimer1Id);
+      pollTimer1.fn();
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(bindPollCount).toBe(1);
+      expect(capturedPoll1Signal).toBeDefined();
+      expect(capturedPoll1Signal!.aborted).toBe(false);
+      expect(h.api.getState().noncePollInFlightGen).toBe(h.api.getState().bindGeneration);
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(0);
+      const deadlineTimers1 = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 5000);
+      expect(deadlineTimers1).toHaveLength(1);
+
+      // Calling pollNonceBind() again while poll #1 body is stalled MUST NOT overlap requests
+      await h.api.pollNonceBind();
+      expect(bindPollCount).toBe(1);
+
+      // Fire the 5000ms deadline timer -> aborts signal, clears in-flight state, schedules single 1500ms retry
+      const [deadlineId1, deadline1] = deadlineTimers1[0]!;
+      h.timeoutCallbacks.delete(deadlineId1);
+      deadline1.fn();
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(capturedPoll1Signal!.aborted).toBe(true);
+      expect(h.api.getState().noncePollInFlightGen).toBeNull();
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 5000)).toHaveLength(0);
+      const retryTimers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 1500);
+      expect(retryTimers).toHaveLength(1);
+      expect(h.getEl("nonce-wait-badge").classList.contains("hidden")).toBe(false);
+
+      // Late resolution of the timed-out poll #1 body MUST be ignored (no stale match, no duplicate timer)
+      resolveStalePoll1Body({ matched: true, status: "matched", pin: "pin_a", identityHash: "ident_a" });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(h.api.getState().explicitlySelectedKey).toBe("");
+      expect(h.api.getState().activeNonce).toBe("pf-bind-stall");
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(1);
+
+      // Fire the 1500ms retry timer -> starts poll #2; while in flight, no overlap allowed
+      const [retryTimerId, retryTimer] = retryTimers[0]!;
+      h.timeoutCallbacks.delete(retryTimerId);
+      retryTimer.fn();
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(bindPollCount).toBe(2);
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(0);
+      await h.api.pollNonceBind();
+      expect(bindPollCount).toBe(2);
+
+      // Poll #2 succeeds -> adopts pin_b, clears nonce and all poll/deadline timers
+      releasePoll2();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(h.api.getState().explicitlySelectedKey).toBe("pin_b");
+      expect(h.api.getState().pinnedSessionKey).toBe("pin_b");
+      expect(h.api.getState().activeNonce).toBeNull();
+      expect(h.api.getState().noncePollInFlightGen).toBeNull();
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(0);
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 5000)).toHaveLength(0);
+    }
+
+    // Case 1B: Headers stall -> nonce/generation changes (new bind nonce or explicit selection) ->
+    // aborts old request immediately, clears old deadline timer, and ignores stale completion without duplicating timers.
+    {
+      let bindIssueCount = 0;
+      let capturedGen1Signal: AbortSignal | undefined;
+      let resolveGen1Headers!: (res: { ok: boolean; status: number; json: () => Promise<unknown> }) => void;
+      const gen1HeadersHold = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>((r) => {
+        resolveGen1Headers = r;
+      });
+
+      const h = createPickerHarness({
+        html,
+        useFakeTimeouts: true,
+        fetchImpl: async (url, init) => {
+          if (url === "/api/launcher/active") return { ok: true, status: 200, json: async () => ({ active: false }) };
+          if (url === "/api/launcher/consents") return { ok: true, status: 200, json: async () => ({ consents: [], suggestions: [] }) };
+          if (url === "/api/launcher/sessions") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ambiguous: true,
+                snapshotId: "snap_stall_gen",
+                ambiguousPins: ["pin_a", "pin_b"],
+                sessions: [
+                  { id: "sess_a", pin: "pin_a", identityHash: "ident_a", agent: "claude", title: "Alpha", updatedAt: Date.now() - 1000, matchesWorkspace: true },
+                  { id: "sess_b", pin: "pin_b", identityHash: "ident_b", agent: "codex", title: "Beta", updatedAt: Date.now() - 2000, matchesWorkspace: true },
+                ],
+              }),
+            };
+          }
+          if (url === "/api/launcher/bind") {
+            bindIssueCount += 1;
+            const n = `pf-bind-gen-${bindIssueCount}`;
+            return { ok: true, status: 200, json: async () => ({ nonce: n, command: `echo ${n}` }) };
+          }
+          if (url === "/api/launcher/bind/pf-bind-gen-1") {
+            capturedGen1Signal = init?.signal ?? undefined;
+            return await gen1HeadersHold;
+          }
+          if (url === "/api/launcher/bind/pf-bind-gen-2") {
+            return { ok: true, status: 200, json: async () => ({ matched: false, status: "pending" }) };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 25));
+      h.getEl("btn-nonce-bind").click();
+      await new Promise((r) => setTimeout(r, 25));
+      expect(h.api.getState().activeNonce).toBe("pf-bind-gen-1");
+      const gen1 = h.api.getState().bindGeneration;
+
+      const t1 = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 1500);
+      expect(t1).toHaveLength(1);
+      h.timeoutCallbacks.delete(t1[0]![0]);
+      t1[0]![1].fn();
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(capturedGen1Signal).toBeDefined();
+      expect(capturedGen1Signal!.aborted).toBe(false);
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 5000)).toHaveLength(1);
+
+      // Re-issue a new bind nonce while gen-1 headers are stalled
+      h.getEl("btn-nonce-bind").click();
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(capturedGen1Signal!.aborted).toBe(true);
+      expect(h.api.getState().activeNonce).toBe("pf-bind-gen-2");
+      expect(h.api.getState().bindGeneration).toBeGreaterThan(gen1);
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 5000)).toHaveLength(0);
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(1);
+
+      // Stale gen-1 headers resolve late with a match -> MUST be ignored; gen-2 state and single timer intact
+      resolveGen1Headers({
+        ok: true,
+        status: 200,
+        json: async () => ({ matched: true, status: "matched", pin: "pin_b", identityHash: "ident_b" }),
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(h.api.getState().activeNonce).toBe("pf-bind-gen-2");
+      expect(h.api.getState().explicitlySelectedKey).toBe("");
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(1);
+      h.api.stopNoncePolling();
+    }
+  });
+
+  test("Astra R9-2: fetchAuthorizedBacklog rejects malformed/empty 200 history pages instead of committing partial disclosure resync", async () => {
+    const page1Events = Array.from({ length: 500 }, (_, i) => ({
+      id: `p1_inv_${i + 1}`,
+      seq: i + 1,
+      kind: "activity",
+      ts: 10_000 + i + 1,
+      payload: { toolName: "bash", summary: `Page 1 step ${i + 1}` },
+      redactions: { count: 0, categories: [] },
+    }));
+    const page2Events = [501, 502, 503, 504].map((seq) => ({
+      id: `p2_inv_${seq}`,
+      seq,
+      kind: "activity",
+      ts: 10_000 + seq,
+      payload: { toolName: "bash", summary: `Page 2 step ${seq}` },
+      redactions: { count: 0, categories: [] },
+    }));
+
+    const invalidPage2Payloads: Array<{ label: string; body: unknown }> = [
+      { label: "empty object {}", body: {} },
+      { label: "non-array events", body: { events: "not-an-array", nextCursor: 504, disclosureLevel: "activity_plus_chat" } },
+      { label: "missing nextCursor", body: { events: [], disclosureLevel: "activity_plus_chat" } },
+      { label: "null nextCursor", body: { events: [], nextCursor: null, disclosureLevel: "activity_plus_chat" } },
+      { label: "string nextCursor", body: { events: [], nextCursor: "504", disclosureLevel: "activity_plus_chat" } },
+      { label: "negative nextCursor", body: { events: [], nextCursor: -1, disclosureLevel: "activity_plus_chat" } },
+      { label: "array root payload", body: [] },
+      { label: "null root payload", body: null },
+    ];
+
+    for (const tc of invalidPage2Payloads) {
+      let serveInvalidPage2 = true;
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (url.includes("afterSeq=0")) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: page1Events,
+                  nextCursor: 500,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 2,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            if (url.includes("afterSeq=500")) {
+              if (serveInvalidPage2) {
+                return {
+                  ok: true,
+                  status: 200,
+                  json: async () => tc.body,
+                };
+              }
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: page2Events,
+                  nextCursor: 504,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 2,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [],
+                nextCursor: 504,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_inv_page", "tok_inv_page");
+      h.api.setDisclosureLevel("activity_plus_chat");
+      h.scheduledTimeouts.length = 0;
+
+      // Direct fetchAuthorizedBacklog in snapshot mode MUST reject malformed page 2 as failed, not reachedEnd
+      const snapRes = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch, {
+        rebuildSnapshot: true,
+        replaceSameSeq: true,
+      });
+      expect(snapRes.complete, tc.label).toBe(false);
+      expect(snapRes.failed, tc.label).toBe(true);
+      expect(snapRes.aborted, tc.label).toBe(false);
+      expect(h.api.getState().received.length, tc.label).toBe(0);
+
+      // Direct fetchAuthorizedBacklog in non-snapshot mode MUST also reject as failed/aborted
+      const initRes = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch);
+      expect(initRes.complete, tc.label).toBe(false);
+      expect(initRes.failed, tc.label).toBe(true);
+      expect(initRes.aborted, tc.label).toBe(true);
+
+      // End-to-end resyncAfterDisclosureChange MUST NOT commit partial page 1 and MUST schedule retry
+      h.scheduledTimeouts.length = 0;
+      await h.api.resyncAfterDisclosureChange();
+      expect(h.api.getState().received.length, tc.label).toBe(0);
+      expect(h.api.getState().disclosureResyncPending, tc.label).toBe(true);
+      const retryTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 300);
+      expect(retryTimer, tc.label).toBeDefined();
+
+      // Once page 2 recovers with valid server shape, retry commits the full 504-event snapshot
+      serveInvalidPage2 = false;
+      retryTimer!.fn();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(h.api.getState().disclosureResyncPending, tc.label).toBe(false);
+      expect(h.api.getState().received.length, tc.label).toBe(504);
+      expect(h.api.getState().received.some((e) => e.id === "p2_inv_504"), tc.label).toBe(true);
     }
   });
 });
