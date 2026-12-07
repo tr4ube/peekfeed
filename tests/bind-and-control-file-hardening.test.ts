@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -44,6 +45,7 @@ import {
   type ControlFileFsDeps,
   type LauncherControlRecord,
 } from "../src/server/control-file.ts";
+import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 
 describe("bind.ts hardening", () => {
   const nonce = "pf-bind-01234567";
@@ -3126,6 +3128,376 @@ describe("bind.ts hardening", () => {
         rmSync(bindRoot, { recursive: true, force: true });
       }
     });
+
+    test("unreadable or identity-changed candidates withhold unique bind in findSessionByBindNonce and scanCandidatesForBindNonce", async () => {
+      const bindRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-unreadable-")));
+      try {
+        const ws = join(bindRoot, "repo");
+        const claudeDir = join(bindRoot, "claude");
+        mkdirSync(ws, { recursive: true });
+        mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+        const bindNonce = generateBindNonce();
+        const makeExecRecords = (idPrefix: string) => [
+          {
+            type: "assistant",
+            uuid: `${idPrefix}-a`,
+            cwd: ws,
+            message: {
+              content: [{ type: "tool_use", id: `${idPrefix}-tu`, name: "Bash", input: { command: formatBindCommand(bindNonce) } }],
+            },
+          },
+          {
+            type: "user",
+            uuid: `${idPrefix}-u`,
+            cwd: ws,
+            message: {
+              content: [{ type: "tool_result", tool_use_id: `${idPrefix}-tu`, content: `${bindNonce}\n` }],
+            },
+          },
+        ];
+        const writeSession = (name: string, mtimeMs: number, records: unknown[]) => {
+          const p = join(claudeDir, "proj", name);
+          writeFileSync(p, records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+          utimesSync(p, mtimeMs / 1000, mtimeMs / 1000);
+          return realpathSync(p);
+        };
+
+        const sessionA = writeSession("session-a.jsonl", 10_000, makeExecRecords("a"));
+        const sessionB = writeSession("session-b.jsonl", 20_000, makeExecRecords("b"));
+        const searchOpts = {
+          workspaceDir: ws,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+        };
+
+        // Control: when both files are readable and match, ambiguity is detected.
+        await expect(findSessionByBindNonce(bindNonce, searchOpts)).rejects.toBeInstanceOf(AmbiguousBindNonceError);
+
+        // 1. Identity swap between discovery and scanning on sessionB MUST withhold unique bind to sessionA.
+        let swapCalls = 0;
+        try {
+          await findSessionByBindNonce(bindNonce, {
+            ...searchOpts,
+            onCandidatesDiscovered: () => {
+              swapCalls += 1;
+              const replacement = `${sessionB}.replacement`;
+              writeFileSync(replacement, makeExecRecords("b-replaced").map((r) => JSON.stringify(r)).join("\n") + "\n");
+              expect(lstatSync(replacement).ino).not.toBe(lstatSync(sessionB).ino);
+              renameSync(replacement, sessionB);
+            },
+          });
+          throw new Error("Expected IncompleteBindScanError when second candidate changed identity");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          const scanErr = err as IncompleteBindScanError;
+          expect(scanErr.scannedCandidates).toBe(2);
+          expect(scanErr.unreadableCandidates).toBe(1);
+        }
+        expect(swapCalls).toBe(1);
+
+        // 2. I/O failure on sessionB in findSessionByBindNonce & waitForBindNonce MUST fail closed immediately.
+        const failOnSessionBOps = {
+          openSync: ((p: Parameters<typeof openSync>[0], flags: Parameters<typeof openSync>[1], mode?: Parameters<typeof openSync>[2]) => {
+            if (String(p) === sessionB) {
+              const ioErr = new Error("EIO: synthetic read failure") as NodeJS.ErrnoException;
+              ioErr.code = "EIO";
+              throw ioErr;
+            }
+            return openSync(p, flags, mode);
+          }) as typeof openSync,
+        };
+        try {
+          await findSessionByBindNonce(bindNonce, { ...searchOpts, fsOps: failOnSessionBOps });
+          throw new Error("Expected IncompleteBindScanError on candidate I/O error");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          expect((err as IncompleteBindScanError).unreadableCandidates).toBe(1);
+        }
+
+        const started = Date.now();
+        await expect(
+          waitForBindNonce(bindNonce, {
+            ...searchOpts,
+            fsOps: failOnSessionBOps,
+            pollIntervalMs: 20,
+            timeoutMs: 30_000,
+          }),
+        ).rejects.toBeInstanceOf(IncompleteBindScanError);
+        expect(Date.now() - started).toBeLessThan(2_000);
+
+        // 3. scanCandidatesForBindNonce also fails closed when one candidate matches and another has mismatched identity or I/O failure.
+        const statA = lstatSync(sessionA);
+        const statB = lstatSync(sessionB);
+        expect(() =>
+          scanCandidatesForBindNonce(bindNonce, [
+            { sourceLocation: sessionA, agent: "claude", dev: statA.dev, ino: statA.ino },
+            { sourceLocation: sessionB, agent: "claude", dev: statB.dev, ino: statB.ino + 1 },
+          ]),
+        ).toThrow(IncompleteBindScanError);
+
+        expect(() =>
+          scanCandidatesForBindNonce(
+            bindNonce,
+            [
+              { sourceLocation: sessionA, agent: "claude", dev: statA.dev, ino: statA.ino },
+              { sourceLocation: sessionB, agent: "claude", dev: statB.dev, ino: statB.ino },
+            ],
+            undefined,
+            failOnSessionBOps,
+          ),
+        ).toThrow(IncompleteBindScanError);
+
+        // 4. If two candidates already match AND a third is unreadable, AmbiguousBindNonceError still wins.
+        const missingPath = join(claudeDir, "proj", "missing.jsonl");
+        expect(() =>
+          scanCandidatesForBindNonce(bindNonce, [
+            { sourceLocation: sessionA, agent: "claude", dev: statA.dev, ino: statA.ino },
+            { sourceLocation: sessionB, agent: "claude", dev: statB.dev, ino: statB.ino },
+            { sourceLocation: missingPath, agent: "claude" },
+          ]),
+        ).toThrow(AmbiguousBindNonceError);
+
+        // 5. If NO candidate matches and one is unreadable, bind still returns undefined.
+        const unmatchedNonce = generateBindNonce();
+        expect(
+          scanCandidatesForBindNonce(unmatchedNonce, [
+            { sourceLocation: sessionA, agent: "claude", dev: statA.dev, ino: statA.ino },
+            { sourceLocation: missingPath, agent: "claude" },
+          ]),
+        ).toBeUndefined();
+      } finally {
+        rmSync(bindRoot, { recursive: true, force: true });
+      }
+    });
+
+    test("tail reader preserves a complete bind request starting right after a newline (including UTF-8, CRLF, and duplicate detection)", async () => {
+      const bindRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-boundary-")));
+      try {
+        const ws = join(bindRoot, "repo");
+        const claudeDir = join(bindRoot, "claude");
+        mkdirSync(ws, { recursive: true });
+        mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+        const bindNonce = generateBindNonce();
+        const prefixLine = JSON.stringify({
+          type: "assistant",
+          uuid: "p0",
+          cwd: ws,
+          message: { content: "日本語プレフィックス🚀" + "x".repeat(80) },
+        });
+        const execLine = JSON.stringify({
+          type: "assistant",
+          uuid: "e1",
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_use", id: "tu-b1", name: "Bash", input: { command: formatBindCommand(bindNonce) } }],
+          },
+        });
+        const resultLine = JSON.stringify({
+          type: "user",
+          uuid: "r1",
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-b1", content: `${bindNonce}\n` }],
+          },
+        });
+
+        const tailPayload = `${execLine}\n${resultLine}\n`;
+        const exactTailBytes = Buffer.byteLength(tailPayload, "utf8");
+        const boundaryFile = join(claudeDir, "proj", "boundary.jsonl");
+        writeFileSync(boundaryFile, `${prefixLine}\n${tailPayload}`);
+        utimesSync(boundaryFile, 10, 10);
+        const boundaryReal = realpathSync(boundaryFile);
+
+        const searchOpts = {
+          workspaceDir: ws,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+        };
+
+        // Window starting immediately after `\n` (start > 0, preceding byte === 0x0a) MUST keep execLine intact.
+        expect(
+          (await findSessionByBindNonce(bindNonce, { ...searchOpts, maxScanBytes: exactTailBytes }))?.sourceLocation,
+        ).toBe(boundaryReal);
+        expect(
+          scanCandidatesForBindNonce(bindNonce, [{ sourceLocation: boundaryReal, agent: "claude" }], exactTailBytes)
+            ?.sourceLocation,
+        ).toBe(boundaryReal);
+
+        // Window starting directly on the `\n` before execLine (exactTailBytes + 1) also matches cleanly.
+        expect(
+          scanCandidatesForBindNonce(bindNonce, [{ sourceLocation: boundaryReal, agent: "claude" }], exactTailBytes + 1)
+            ?.sourceLocation,
+        ).toBe(boundaryReal);
+
+        // Window cutting 1 byte into execLine (exactTailBytes - 1, preceding byte === '{') MUST discard the partial line.
+        expect(
+          await findSessionByBindNonce(bindNonce, { ...searchOpts, maxScanBytes: exactTailBytes - 1 }),
+        ).toBeUndefined();
+        expect(
+          scanCandidatesForBindNonce(bindNonce, [{ sourceLocation: boundaryReal, agent: "claude" }], exactTailBytes - 1),
+        ).toBeUndefined();
+
+        // CRLF line endings: byte immediately before execLine is still 0x0a.
+        const crlfTail = `${execLine}\r\n${resultLine}\r\n`;
+        const crlfFile = join(claudeDir, "proj", "crlf-only.jsonl");
+        writeFileSync(crlfFile, `${prefixLine}\r\n${crlfTail}`);
+        const crlfReal = realpathSync(crlfFile);
+        expect(
+          scanCandidatesForBindNonce(
+            bindNonce,
+            [{ sourceLocation: crlfReal, agent: "claude" }],
+            Buffer.byteLength(crlfTail, "utf8"),
+          )?.sourceLocation,
+        ).toBe(crlfReal);
+        rmSync(crlfFile);
+
+        // Two-session duplicate detection: session2 fits entirely inside exactTailBytes while boundaryFile has
+        // execLine right at the start > 0 newline boundary -> MUST detect ambiguity instead of false unique bind!
+        const shortFile = join(claudeDir, "proj", "short.jsonl");
+        writeFileSync(shortFile, tailPayload);
+        utimesSync(shortFile, 20, 20);
+        const shortReal = realpathSync(shortFile);
+
+        await expect(
+          findSessionByBindNonce(bindNonce, { ...searchOpts, maxScanBytes: exactTailBytes }),
+        ).rejects.toBeInstanceOf(AmbiguousBindNonceError);
+        expect(() =>
+          scanCandidatesForBindNonce(
+            bindNonce,
+            [
+              { sourceLocation: shortReal, agent: "claude" },
+              { sourceLocation: boundaryReal, agent: "claude" },
+            ],
+            exactTailBytes,
+          ),
+        ).toThrow(AmbiguousBindNonceError);
+      } finally {
+        rmSync(bindRoot, { recursive: true, force: true });
+      }
+    });
+
+    test("tail reader loops across short readSync chunks and fails closed on premature EOF", async () => {
+      const bindRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-shortread-")));
+      try {
+        const ws = join(bindRoot, "repo");
+        const claudeDir = join(bindRoot, "claude");
+        mkdirSync(ws, { recursive: true });
+        mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+        const bindNonce = generateBindNonce();
+        const prefixLine = JSON.stringify({
+          type: "assistant",
+          uuid: "sr-p0",
+          cwd: ws,
+          message: { content: "short-read-prefix-" + "z".repeat(120) },
+        });
+        const execLine = JSON.stringify({
+          type: "assistant",
+          uuid: "sr-e1",
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_use", id: "tu-sr1", name: "Bash", input: { command: formatBindCommand(bindNonce) } }],
+          },
+        });
+        const resultLine = JSON.stringify({
+          type: "user",
+          uuid: "sr-r1",
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-sr1", content: `${bindNonce}\n` }],
+          },
+        });
+        const tailPayload = `${execLine}\n${resultLine}\n`;
+        const exactTailBytes = Buffer.byteLength(tailPayload, "utf8");
+
+        const session1 = join(claudeDir, "proj", "short-read-1.jsonl");
+        writeFileSync(session1, `${prefixLine}\n${tailPayload}`);
+        utimesSync(session1, 10, 10);
+        const session1Real = realpathSync(session1);
+
+        // Short-read wrapper returning at most 17 bytes per readSync call.
+        let readCalls = 0;
+        const shortReadOps = {
+          readSync: ((fd: number, buf: NodeJS.ArrayBufferView, offset: number, length: number, position: number | null) => {
+            readCalls += 1;
+            const capped = Math.min(length, 17);
+            return readSync(fd, buf, offset, capped, position);
+          }) as typeof readSync,
+        };
+
+        // Full-file scan (start === 0) across many short reads succeeds.
+        expect(
+          scanCandidatesForBindNonce(bindNonce, [{ sourceLocation: session1Real, agent: "claude" }], 64 * 1024, shortReadOps)
+            ?.sourceLocation,
+        ).toBe(session1Real);
+        expect(readCalls).toBeGreaterThan(10);
+
+        // Tail-window scan at exact newline boundary (start > 0) across many short reads succeeds.
+        readCalls = 0;
+        expect(
+          (
+            await findSessionByBindNonce(bindNonce, {
+              workspaceDir: ws,
+              claudeProjectsDir: claudeDir,
+              includeDefaultAgentDirs: false,
+              maxScanBytes: exactTailBytes,
+              fsOps: shortReadOps,
+            })
+          )?.sourceLocation,
+        ).toBe(session1Real);
+        expect(readCalls).toBeGreaterThan(10);
+
+        // Premature EOF (readSync returning 0 before planned length) on a second candidate must mark it unreadable
+        // and withhold unique bind to session1 via IncompleteBindScanError.
+        const session2 = join(claudeDir, "proj", "short-read-2.jsonl");
+        writeFileSync(session2, tailPayload);
+        utimesSync(session2, 20, 20);
+        const session2Real = realpathSync(session2);
+        const session2FdSet = new Set<number>();
+        const seenReadsForSession2 = new Map<number, number>();
+        const prematureEofOps = {
+          openSync: ((p: Parameters<typeof openSync>[0], flags: Parameters<typeof openSync>[1], mode?: Parameters<typeof openSync>[2]) => {
+            const fd = openSync(p, flags, mode);
+            if (String(p) === session2Real) session2FdSet.add(fd);
+            return fd;
+          }) as typeof openSync,
+          readSync: ((fd: number, buf: NodeJS.ArrayBufferView, offset: number, length: number, position: number | null) => {
+            if (session2FdSet.has(fd)) {
+              const count = seenReadsForSession2.get(fd) ?? 0;
+              seenReadsForSession2.set(fd, count + 1);
+              if (count === 0) return readSync(fd, buf, offset, Math.min(length, 16), position);
+              return 0; // Simulate concurrent truncation / premature EOF before planned length.
+            }
+            return readSync(fd, buf, offset, length, position);
+          }) as typeof readSync,
+          closeSync: ((fd: number) => {
+            session2FdSet.delete(fd);
+            seenReadsForSession2.delete(fd);
+            closeSync(fd);
+          }) as typeof closeSync,
+        };
+
+        try {
+          scanCandidatesForBindNonce(
+            bindNonce,
+            [
+              { sourceLocation: session1Real, agent: "claude" },
+              { sourceLocation: session2Real, agent: "claude" },
+            ],
+            64 * 1024,
+            prematureEofOps,
+          );
+          throw new Error("Expected IncompleteBindScanError on premature EOF");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          expect((err as IncompleteBindScanError).unreadableCandidates).toBe(1);
+        }
+      } finally {
+        rmSync(bindRoot, { recursive: true, force: true });
+      }
+    });
   });
 });
 
@@ -5184,5 +5556,91 @@ describe("control-file.ts hardening", () => {
       expect(enforceTools.has("C:\\Windows\\System32\\icacls.exe")).toBe(true);
       expect(enforceTools.has("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")).toBe(true);
     });
+  });
+
+  test("same-process second writer or PeekfeedLauncherServer cannot clobber a live control record", async () => {
+    // Part A: Direct writeLauncherControlFile rejects a second same-PID writer without modifying the live file.
+    const directDir = join(root, "same-pid-direct");
+    const directCtlPath = join(directDir, "launcher.json");
+    const firstRecord = makeRecord({
+      pid: process.pid,
+      port: 43301,
+      localUrl: "http://127.0.0.1:43301",
+      controlSecret: "a".repeat(48),
+    });
+    const secondRecord = makeRecord({
+      pid: process.pid,
+      port: 43302,
+      localUrl: "http://127.0.0.1:43302",
+      controlSecret: "b".repeat(48),
+    });
+
+    const releaseFirst = writeLauncherControlFile(directCtlPath, firstRecord);
+    try {
+      const beforeStat = lstatSync(directCtlPath);
+      expect(() => writeLauncherControlFile(directCtlPath, secondRecord)).toThrow(/already owns/i);
+
+      const afterStat = lstatSync(directCtlPath);
+      expect(afterStat.dev).toBe(beforeStat.dev);
+      expect(afterStat.ino).toBe(beforeStat.ino);
+      expect(readLauncherControlFile(directCtlPath)).toEqual(firstRecord);
+      expect(readdirSync(directDir)).toEqual(["launcher.json"]);
+    } finally {
+      releaseFirst();
+    }
+    expect(existsSync(directCtlPath)).toBe(false);
+
+    // Once released cleanly, a new writer in the same process can claim the path.
+    const releaseSecond = writeLauncherControlFile(directCtlPath, secondRecord);
+    try {
+      expect(readLauncherControlFile(directCtlPath)).toEqual(secondRecord);
+    } finally {
+      releaseSecond();
+    }
+
+    // Part B: Two PeekfeedLauncherServer instances in the same process sharing one controlFilePath.
+    const wsDir = join(root, "same-pid-workspace");
+    const ctlPath = join(root, "same-pid-runtime", "launcher.json");
+    const consentDir = join(root, "same-pid-consents");
+    mkdirSync(wsDir, { recursive: true });
+
+    const launcher1 = new PeekfeedLauncherServer({
+      workspaceDir: wsDir,
+      controlFilePath: ctlPath,
+      consentConfigDir: consentDir,
+      discoverOptions: { includeDefaultAgentDirs: false },
+      renderHtml: () => "<h1>launcher1</h1>",
+      tunnelBinaryPath: join(root, "absent-cloudflared"),
+    });
+    const launcher2 = new PeekfeedLauncherServer({
+      workspaceDir: wsDir,
+      controlFilePath: ctlPath,
+      consentConfigDir: consentDir,
+      discoverOptions: { includeDefaultAgentDirs: false },
+      renderHtml: () => "<h1>launcher2</h1>",
+      tunnelBinaryPath: join(root, "absent-cloudflared"),
+    });
+
+    try {
+      const addr1 = await launcher1.start();
+      const recordBefore = readLauncherControlFile(ctlPath);
+      expect(recordBefore).toBeDefined();
+      expect(recordBefore?.pid).toBe(process.pid);
+      expect(recordBefore?.port).toBe(addr1.port);
+      expect(recordBefore?.localUrl).toBe(addr1.localUrl);
+      const statBefore = lstatSync(ctlPath);
+
+      await expect(launcher2.start()).rejects.toThrow(/already owns/i);
+
+      const statAfter = lstatSync(ctlPath);
+      expect(statAfter.dev).toBe(statBefore.dev);
+      expect(statAfter.ino).toBe(statBefore.ino);
+      expect(readLauncherControlFile(ctlPath)).toEqual(recordBefore);
+      expect(readdirSync(dirname(ctlPath))).toEqual(["launcher.json"]);
+    } finally {
+      await launcher2.close();
+      await launcher1.close();
+    }
+    expect(existsSync(ctlPath)).toBe(false);
   });
 });

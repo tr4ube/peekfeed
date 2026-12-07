@@ -1398,11 +1398,7 @@ function acquirePerInodeReclaimLock(
     if (!currentTarget || currentTarget.stat.dev !== deadDev || currentTarget.stat.ino !== deadIno) {
       throw new Error(`Control file changed during reclamation: ${absPath}`);
     }
-    if (
-      currentTarget.record &&
-      isProcessAlive(currentTarget.record.pid) &&
-      currentTarget.record.pid !== process.pid
-    ) {
+    if (currentTarget.record && isProcessAlive(currentTarget.record.pid)) {
       throw new Error(`Another peekfeed launcher (pid ${currentTarget.record.pid}) already owns ${absPath}`);
     }
 
@@ -1584,7 +1580,7 @@ export function writeLauncherControlFile(
         assertReadyToLink();
         fsLink(stagingPath, absPath);
       } else {
-        if (existing.record && isProcessAlive(existing.record.pid) && existing.record.pid !== process.pid) {
+        if (existing.record && isProcessAlive(existing.record.pid)) {
           throw new Error(`Another peekfeed launcher (pid ${existing.record.pid}) already owns ${absPath}`);
         }
         const releaseLock = acquirePerInodeReclaimLock(
@@ -1604,7 +1600,7 @@ export function writeLauncherControlFile(
             if (current.stat.dev !== existing.stat.dev || current.stat.ino !== existing.stat.ino) {
               throw new Error(`Control file changed during reclamation: ${absPath}`);
             }
-            if (current.record && isProcessAlive(current.record.pid) && current.record.pid !== process.pid) {
+            if (current.record && isProcessAlive(current.record.pid)) {
               throw new Error(`Another peekfeed launcher (pid ${current.record.pid}) already owns ${absPath}`);
             }
             ops?.onPublicationStage?.("before-reclaim-unlink", { dir, targetPath: absPath, stagingPath });

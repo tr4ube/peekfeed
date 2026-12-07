@@ -79,19 +79,23 @@ export class AmbiguousBindNonceError extends Error {
 
 /**
  * Thrown when a bind-nonce scan matched a session but omitted additional eligible candidates
- * (due to `maxCandidates` or discovery `limit`), so uniqueness across all eligible sessions
- * cannot be proven.
+ * (due to `maxCandidates` or discovery `limit`) or could not inspect one or more candidates
+ * (due to identity changes or I/O errors), so uniqueness across all eligible sessions cannot
+ * be proven.
  */
 export class IncompleteBindScanError extends Error {
   readonly scannedCandidates: number;
   readonly omittedCandidates: number;
   readonly discoveryTruncated: boolean;
+  readonly unreadableCandidates: number;
 
   constructor(details: {
     scannedCandidates: number;
     omittedCandidates: number;
     discoveryTruncated: boolean;
+    unreadableCandidates?: number;
   }) {
+    const unreadableCandidates = details.unreadableCandidates ?? 0;
     const reasons: string[] = [];
     if (details.omittedCandidates > 0) {
       reasons.push(
@@ -101,6 +105,9 @@ export class IncompleteBindScanError extends Error {
     if (details.discoveryTruncated) {
       reasons.push("session discovery was truncated by limit");
     }
+    if (unreadableCandidates > 0) {
+      reasons.push(`${unreadableCandidates} candidate(s) could not be read or changed identity during scan`);
+    }
     super(
       `Incomplete bind nonce scan: cannot prove uniqueness (${reasons.join("; ") || "eligible candidates omitted"})`,
     );
@@ -108,7 +115,16 @@ export class IncompleteBindScanError extends Error {
     this.scannedCandidates = details.scannedCandidates;
     this.omittedCandidates = details.omittedCandidates;
     this.discoveryTruncated = details.discoveryTruncated;
+    this.unreadableCandidates = unreadableCandidates;
   }
+}
+
+export interface BindScanFsOps {
+  realpathSync?: typeof realpathSync;
+  openSync?: typeof openSync;
+  fstatSync?: typeof fstatSync;
+  readSync?: typeof readSync;
+  closeSync?: typeof closeSync;
 }
 
 export interface BindSearchOptions extends DiscoverSessionsOptions {
@@ -127,6 +143,10 @@ export interface BindSearchOptions extends DiscoverSessionsOptions {
    * is scanned, so tests can swap a file and prove the pinned identity is enforced.
    */
   onCandidatesDiscovered?: (candidates: readonly DiscoveredSession[]) => void | Promise<void>;
+  /**
+   * Test seam: override filesystem operations used when scanning candidate file tails.
+   */
+  fsOps?: BindScanFsOps;
 }
 
 export interface BindWaitOptions extends BindSearchOptions {
@@ -1798,39 +1818,70 @@ export function transcriptLinesHaveBindExecution(
   return false;
 }
 
-/** True when the last `maxScanBytes` of a regular, non-symlinked file hold a bind execution record. */
-function fileTailHasBindExecution(
+type TailBindScanResult = "match" | "no_match" | "unreadable";
+
+/**
+ * Inspect the last `maxScanBytes` of a regular, non-symlinked candidate file for a bind execution record.
+ * Returns `"unreadable"` whenever identity verification fails or an I/O / premature-EOF error prevents
+ * inspecting the planned window, so callers never mistake an unreadable candidate for a proven non-match.
+ */
+function scanFileTailForBindExecution(
   sourceLocation: string,
   agent: DiscoveredAgentKind,
   nonce: string,
   maxScanBytes: number,
   expectedIdentity?: { dev?: number; ino?: number },
-): boolean {
+  fsOps?: BindScanFsOps,
+): TailBindScanResult {
+  const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
+  const fsOpenSync = fsOps?.openSync ?? openSync;
+  const fsFstatSync = fsOps?.fstatSync ?? fstatSync;
+  const fsReadSync = fsOps?.readSync ?? readSync;
+  const fsCloseSync = fsOps?.closeSync ?? closeSync;
   let fd: number | undefined;
   try {
     // discoverSessions already canonicalises sourceLocation; refuse anything that no longer is.
-    if (realpathSync(sourceLocation) !== sourceLocation) return false;
-    fd = openSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size === 0 || stat.nlink === 0) return false;
-    if (expectedIdentity?.dev !== undefined && stat.dev !== expectedIdentity.dev) return false;
-    if (expectedIdentity?.ino !== undefined && stat.ino !== expectedIdentity.ino) return false;
+    if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+    fd = fsOpenSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    const stat = fsFstatSync(fd);
+    if (!stat.isFile() || stat.nlink === 0 || !Number.isFinite(stat.size) || stat.size < 0) return "unreadable";
+    if (expectedIdentity?.dev !== undefined && stat.dev !== expectedIdentity.dev) return "unreadable";
+    if (expectedIdentity?.ino !== undefined && stat.ino !== expectedIdentity.ino) return "unreadable";
+    if (stat.size === 0) return "no_match";
+
     const length = Math.min(stat.size, maxScanBytes);
     const start = stat.size - length;
-    const buffer = Buffer.alloc(length);
-    const bytesRead = readSync(fd, buffer, 0, length, start);
-    const haystack = buffer.subarray(0, bytesRead);
-    if (haystack.indexOf(nonce) === -1) return false;
+    const hasPrecedingByte = start > 0;
+    const readStart = hasPrecedingByte ? start - 1 : 0;
+    const readLength = length + (hasPrecedingByte ? 1 : 0);
+    const buffer = Buffer.alloc(readLength);
+
+    let totalRead = 0;
+    while (totalRead < readLength) {
+      const remaining = readLength - totalRead;
+      const bytesRead = fsReadSync(fd, buffer, totalRead, remaining, readStart + totalRead);
+      if (bytesRead <= 0 || bytesRead > remaining) return "unreadable";
+      totalRead += bytesRead;
+    }
+
+    const startsAtLineBoundary = !hasPrecedingByte || buffer[0] === 0x0a;
+    let haystack = hasPrecedingByte ? buffer.subarray(1, readLength) : buffer.subarray(0, readLength);
+    if (!startsAtLineBoundary) {
+      // Window starts mid-line; discard only the incomplete leading line fragment.
+      const firstNewline = haystack.indexOf(0x0a);
+      if (firstNewline === -1) return "no_match";
+      haystack = haystack.subarray(firstNewline + 1);
+    }
+
+    if (haystack.indexOf(nonce) === -1) return "no_match";
     const lines = haystack.toString("utf8").split("\n");
-    // A window that starts mid-file begins with a partial record; never trust it.
-    if (start > 0) lines.shift();
-    return transcriptLinesHaveBindExecution(lines, agent, nonce);
+    return transcriptLinesHaveBindExecution(lines, agent, nonce) ? "match" : "no_match";
   } catch {
-    return false;
+    return "unreadable";
   } finally {
     if (fd !== undefined) {
       try {
-        closeSync(fd);
+        fsCloseSync(fd);
       } catch {
         // ignore
       }
@@ -1840,8 +1891,9 @@ function fileTailHasBindExecution(
 
 /**
  * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
- * Returns the single matching candidate, `undefined` when none match, or throws
- * {@link AmbiguousBindNonceError} when more than one candidate matched.
+ * Returns the single matching candidate, `undefined` when none match, throws
+ * {@link AmbiguousBindNonceError} when more than one candidate matched, and throws
+ * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate.
  */
 export function scanCandidatesForBindNonce<
   T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
@@ -1849,21 +1901,39 @@ export function scanCandidatesForBindNonce<
   nonce: string,
   candidates: readonly T[],
   maxScanBytes?: number,
+  fsOps?: BindScanFsOps,
 ): T | undefined {
   assertBindNonce(nonce);
   const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
   const matches = new Map<string, T>();
+  let unreadableCandidates = 0;
   for (const candidate of candidates) {
-    if (
-      fileTailHasBindExecution(candidate.sourceLocation, candidate.agent, nonce, scanBytes, {
+    const outcome = scanFileTailForBindExecution(
+      candidate.sourceLocation,
+      candidate.agent,
+      nonce,
+      scanBytes,
+      {
         dev: candidate.dev,
         ino: candidate.ino,
-      })
-    ) {
+      },
+      fsOps,
+    );
+    if (outcome === "match") {
       matches.set(candidate.sourceLocation, candidate);
+    } else if (outcome === "unreadable") {
+      unreadableCandidates += 1;
     }
   }
   if (matches.size > 1) throw new AmbiguousBindNonceError();
+  if (matches.size === 1 && unreadableCandidates > 0) {
+    throw new IncompleteBindScanError({
+      scannedCandidates: candidates.length,
+      omittedCandidates: 0,
+      discoveryTruncated: false,
+      unreadableCandidates,
+    });
+  }
   const [match] = matches.values();
   return match;
 }
@@ -1872,14 +1942,16 @@ export function scanCandidatesForBindNonce<
  * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did,
  * throws {@link AmbiguousBindNonceError} when several did, and throws
  * {@link IncompleteBindScanError} when a match is found but eligible candidates were omitted
- * (by `maxCandidates` or discovery `limit`) so uniqueness cannot be proven (fail closed — never guess).
+ * (by `maxCandidates` or discovery `limit`) or unreadable/changed identity so uniqueness cannot
+ * be proven (fail closed — never guess).
  */
 export async function findSessionByBindNonce(
   nonce: string,
   options: BindSearchOptions = {},
 ): Promise<DiscoveredSession | undefined> {
   assertBindNonce(nonce);
-  const { allowAnyWorkspace = false, maxScanBytes, maxCandidates, onCandidatesDiscovered, ...discoverOptions } = options;
+  const { allowAnyWorkspace = false, maxScanBytes, maxCandidates, onCandidatesDiscovered, fsOps, ...discoverOptions } =
+    options;
   const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
   const candidateCap = positiveInt(maxCandidates, DEFAULT_MAX_CANDIDATES);
   const requestedLimit =
@@ -1922,24 +1994,34 @@ export async function findSessionByBindNonce(
 
   await onCandidatesDiscovered?.(candidates);
 
-  // Scan every candidate (no early return) so a second match is detected and binding fails closed.
+  // Scan every candidate (no early return) so a second match or unreadable candidate is detected and binding fails closed.
   const matches = new Map<string, DiscoveredSession>();
+  let unreadableCandidates = 0;
   for (const session of candidates) {
-    if (
-      fileTailHasBindExecution(session.sourceLocation, session.agent, nonce, scanBytes, {
+    const outcome = scanFileTailForBindExecution(
+      session.sourceLocation,
+      session.agent,
+      nonce,
+      scanBytes,
+      {
         dev: session.dev,
         ino: session.ino,
-      })
-    ) {
+      },
+      fsOps,
+    );
+    if (outcome === "match") {
       matches.set(session.sourceLocation, session);
+    } else if (outcome === "unreadable") {
+      unreadableCandidates += 1;
     }
   }
   if (matches.size > 1) throw new AmbiguousBindNonceError();
-  if (matches.size === 1 && (omittedCandidates > 0 || discoveryTruncated)) {
+  if (matches.size === 1 && (omittedCandidates > 0 || discoveryTruncated || unreadableCandidates > 0)) {
     throw new IncompleteBindScanError({
       scannedCandidates: candidates.length,
       omittedCandidates,
       discoveryTruncated,
+      unreadableCandidates,
     });
   }
   const [match] = matches.values();
