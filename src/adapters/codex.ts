@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
@@ -766,6 +767,7 @@ interface CodexHistoryHandoff {
   offset: number;
   dev: bigint;
   ino: bigint;
+  prefixSha256: string;
   parser: CodexSessionParser;
 }
 
@@ -861,11 +863,13 @@ export class CodexCliAdapter implements PublisherAdapter {
       events.push(...recordEvents);
     });
 
+    const prefixSha256 = createHash("sha256").update(content.subarray(0, handoffOffset)).digest("hex");
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
       dev,
       ino,
+      prefixSha256,
       parser,
     });
     return events;
@@ -903,6 +907,7 @@ export class CodexCliAdapter implements PublisherAdapter {
     let primedDev: bigint | undefined;
     let primedIno: bigint | undefined;
     let primedOffset: number | undefined;
+    let primedPrefixSha256: string | undefined;
     let deferredMissing = false;
     if (!handoff && canonicalWorkspaceRoot !== undefined) {
       const explicitMaxBytes =
@@ -910,7 +915,7 @@ export class CodexCliAdapter implements PublisherAdapter {
           ? (session.startOffset < 0 ? 0 : session.startOffset)
           : undefined;
       try {
-        const { handoffOffset, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+        const { handoffOffset, prefixSha256, dev, ino } = streamPinnedJsonlPrefixForHandoff(
           session.sourceLocation,
           {
             pinnedDev: session.pinnedDev,
@@ -922,6 +927,7 @@ export class CodexCliAdapter implements PublisherAdapter {
           },
         );
         primedOffset = handoffOffset;
+        primedPrefixSha256 = prefixSha256;
         primedDev = dev;
         primedIno = ino;
       } catch (err) {
@@ -954,6 +960,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       pinnedDev: session.pinnedDev ?? handoff?.dev ?? primedDev,
       pinnedIno: session.pinnedIno ?? handoff?.ino ?? primedIno,
       startOffset: primedOffset ?? handoff?.offset ?? session.startOffset,
+      expectedPrefixSha256: primedPrefixSha256 ?? handoff?.prefixSha256,
     });
     let stopped = false;
     let starting = true;

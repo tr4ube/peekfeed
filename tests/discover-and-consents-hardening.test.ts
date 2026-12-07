@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync,
+  appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -22,6 +22,7 @@ import {
   analyzeDiscoveredSessions, discoverSessions, discoverSessionsWithMeta, isDiscoveryTruncated,
   pickBestWorkspaceSession, resolveExplicitSourcePath, type DiscoveredSession,
 } from "../src/adapters/discover.ts";
+import { JsonlFileTailer } from "../src/adapters/jsonl-tailer.ts";
 import { resolveAutoDetectedShareSession } from "../src/cli.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 
@@ -5840,7 +5841,7 @@ describe("consents.ts hardening", () => {
       expect(sessionsRes.status).toBe(200);
       const snapshot = (await sessionsRes.json()) as {
         snapshotId: string;
-        sessions: Array<{ agent: string; pin: string }>;
+        sessions: Array<{ agent: string; pin: string; title: string }>;
         ambiguous: boolean;
         ambiguousPins: string[];
         truncated: boolean;
@@ -5849,9 +5850,9 @@ describe("consents.ts hardening", () => {
       expect(snapshot.ambiguous).toBe(true);
       expect(snapshot.ambiguousPins).toHaveLength(2);
       expect(snapshot.sessions.every((s) => s.agent === "antigravity")).toBe(true);
-      const cachedPin = snapshot.sessions[0]!.pin;
+      const cachedPin = snapshot.sessions.find((s) => s.title.includes("conv-a"))!.pin;
 
-      // Positive control before revocation: preview and bind creation succeed.
+      // Positive control before revocation: preview, bind creation, AND starting a live share succeed.
       const prePreviewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
         method: "POST",
         headers: postHeaders,
@@ -5868,8 +5869,116 @@ describe("consents.ts hardening", () => {
       expect(preBindRes.status).toBe(200);
       const { nonce } = (await preBindRes.json()) as { nonce: string };
 
-      // Revoke via a second DirectoryConsentStore instance so launcher's local pin/bind caches stay populated.
-      expect(storeB.revoke(grant.id)?.id).toBe(grant.id);
+      const liveStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: cachedPin },
+          admissionMode: "auto",
+          online: false,
+          shareAll: false,
+          level: "activity_plus_chat",
+        }),
+      });
+      expect(liveStartRes.status).toBe(200);
+      const runningShare = (await liveStartRes.json()) as { shareId: string; localUrl: string };
+
+      const knockRes = await fetch(`${runningShare.localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "LiveGuest" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+      // Open a guest SSE stream and verify live delivery works BEFORE revocation.
+      const sseRes = await fetch(`${runningShare.localUrl}/api/stream/sse`, {
+        headers: { Authorization: `Bearer ${guestToken}` },
+      });
+      expect(sseRes.status).toBe(200);
+      const sseReader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = "";
+      const readSseUntil = async (predicate: (text: string) => boolean, timeoutMs = 3000): Promise<boolean> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate(sseBuffer)) return true;
+          const remaining = Math.max(10, deadline - Date.now());
+          const chunk = await Promise.race([
+            sseReader.read(),
+            Bun.sleep(remaining).then(() => ({ done: false as const, value: undefined })),
+          ]);
+          if (chunk.value) {
+            sseBuffer += decoder.decode(chunk.value, { stream: true });
+          }
+          if (chunk.done) {
+            return predicate(sseBuffer);
+          }
+        }
+        return predicate(sseBuffer);
+      };
+
+      appendFileSync(
+        ag1Path,
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 2,
+          content: "Live event before external revoke",
+          tool_calls: [{ args: { Cwd: workspaceDir, Path: wsFile } }],
+        }) + "\n",
+      );
+      expect(await readSseUntil((text) => text.includes("Live event before external revoke"))).toBe(true);
+
+      // Revoke via a second DirectoryConsentStore instance so launcher's local pin/bind caches stay populated
+      // and the running Antigravity share's live tailer must detect revocation on the next live batch.
+      const tailerStopSpy = spyOn(JsonlFileTailer.prototype, "stop");
+      try {
+        expect(storeB.revoke(grant.id)?.id).toBe(grant.id);
+
+        // Immediately append a new record to the already-running share's transcript.
+        appendFileSync(
+          ag1Path,
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            step_index: 3,
+            content: "SENSITIVE_AFTER_EXTERNAL_REVOKE",
+            tool_calls: [{ args: { Cwd: workspaceDir, Path: wsFile } }],
+          }) + "\n",
+        );
+
+        // Drain the SSE stream to EOF (terminated with consent_revoked) without publishing the appended event.
+        const drainDeadline = Date.now() + 3000;
+        while (Date.now() < drainDeadline) {
+          const remaining = Math.max(10, drainDeadline - Date.now());
+          const chunk = await Promise.race([
+            sseReader.read(),
+            Bun.sleep(remaining).then(() => ({ done: false as const, value: undefined })),
+          ]);
+          if (chunk.value) {
+            sseBuffer += decoder.decode(chunk.value, { stream: true });
+          }
+          if (chunk.done) break;
+        }
+        expect(sseBuffer).not.toContain("SENSITIVE_AFTER_EXTERNAL_REVOKE");
+        expect(sseBuffer).toContain("consent_revoked");
+        expect(tailerStopSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+
+        // Active share must be closed cleanly.
+        let activeState: { active: boolean } = { active: true };
+        const activeDeadline = Date.now() + 2000;
+        while (Date.now() < activeDeadline) {
+          const activeRes = await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders });
+          expect(activeRes.status).toBe(200);
+          activeState = (await activeRes.json()) as { active: boolean };
+          if (!activeState.active) break;
+          await Bun.sleep(25);
+        }
+        expect(activeState.active).toBe(false);
+      } finally {
+        tailerStopSpy.mockRestore();
+        await sseReader.cancel().catch(() => undefined);
+      }
 
       // 1. Preview with cached pin must reject with 409 consent_revoked.
       const postPreviewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {

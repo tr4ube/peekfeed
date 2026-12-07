@@ -3549,6 +3549,507 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
       stopWatch();
     }
   });
+
+  test("rejects same-inode in-place Codex transcript rewrites with unchanged file length on both CodexCliAdapter.watch() and launcher handoff", async () => {
+    const dir = createTempDir("peekfeed-codex-inplace-rewrite-");
+    const wsGood = join(dir, "ws-good");
+    const wsEvil = join(dir, "ws-evil");
+    const codexSessionsDir = join(dir, "codex-sessions");
+    const rolloutPath = join(codexSessionsDir, "2026", "12", "07", "rollout-rewrite.jsonl");
+    const syntheticHome = join(dir, "home");
+    const configDir = join(dir, "config", "peekfeed");
+    mkdirSync(join(wsGood, ".git"), { recursive: true });
+    mkdirSync(join(wsEvil, ".git"), { recursive: true });
+    mkdirSync(dirname(rolloutPath), { recursive: true });
+    mkdirSync(syntheticHome, { recursive: true });
+
+    const makePrefix = (cwd: string) =>
+      JSON.stringify({
+        timestamp: "2026-12-07T14:00:00.000Z",
+        type: "session_meta",
+        payload: { id: "sess-rewrite", cwd },
+      }) +
+      "\n" +
+      JSON.stringify({
+        timestamp: "2026-12-07T14:00:01.000Z",
+        type: "turn_context",
+        payload: { cwd },
+      }) +
+      "\n" +
+      JSON.stringify({
+        timestamp: "2026-12-07T14:00:02.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "initial-safe-message" }],
+        },
+      }) +
+      "\n";
+
+    const goodPrefix = makePrefix(wsGood);
+    const evilPrefix = makePrefix(wsEvil);
+    expect(Buffer.byteLength(evilPrefix, "utf8")).toBe(Buffer.byteLength(goodPrefix, "utf8"));
+
+    const rewriteInPlace = (filePath: string, content: string) => {
+      const buf = Buffer.from(content, "utf8");
+      const fd = fs.openSync(filePath, "r+");
+      try {
+        let written = 0;
+        while (written < buf.length) {
+          written += fs.writeSync(fd, buf, written, buf.length - written, written);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
+
+    // Part A: CodexCliAdapter.readHistory() -> CodexCliAdapter.watch() rejects same-inode, same-length rewrite.
+    writeFileSync(rolloutPath, goodPrefix, "utf8");
+    const statBefore = statSync(rolloutPath, { bigint: true });
+    const adapter = new CodexCliAdapter({ sessionsDir: codexSessionsDir, pollIntervalMs: 15 });
+    const descriptor = {
+      ...CodexCliAdapter.descriptorForFile(rolloutPath),
+      workspaceRoot: wsGood,
+    };
+    const history = await adapter.readHistory(descriptor);
+    expect(history).toHaveLength(1);
+
+    rewriteInPlace(rolloutPath, evilPrefix);
+    const statAfter = statSync(rolloutPath, { bigint: true });
+    expect(statAfter.dev).toBe(statBefore.dev);
+    expect(statAfter.ino).toBe(statBefore.ino);
+    expect(statAfter.size).toBe(statBefore.size);
+
+    const leakedEvents: RawAgentEvent[] = [];
+    await expect(
+      adapter.watch(descriptor, (ev) => leakedEvents.push(ev)),
+    ).rejects.toThrow(SourceLostError);
+    expect(leakedEvents).toEqual([]);
+
+    // Also reject same-inode rewrite that reaches and exceeds the old offset with a new message.
+    rewriteInPlace(rolloutPath, goodPrefix);
+    const descriptor2 = {
+      ...CodexCliAdapter.descriptorForFile(rolloutPath),
+      workspaceRoot: wsGood,
+    };
+    expect(await adapter.readHistory(descriptor2)).toHaveLength(1);
+    rewriteInPlace(rolloutPath, evilPrefix);
+    appendFileSync(
+      rolloutPath,
+      JSON.stringify({
+        timestamp: "2026-12-07T14:00:03.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "SHOULD_NEVER_DELIVER_UNDER_STALE_CONTEXT" }],
+        },
+      }) + "\n",
+    );
+    await expect(
+      adapter.watch(descriptor2, (ev) => leakedEvents.push(ev)),
+    ).rejects.toThrow(SourceLostError);
+    expect(leakedEvents).toEqual([]);
+
+    // Part B: PeekfeedLauncherServer handoff rejects same-inode, same-length rewrite AFTER openFd verification
+    // for BOTH shareAll (preview-bound) and from_now (Codex priming).
+    writeFileSync(rolloutPath, goodPrefix, "utf8");
+    const targetStat = statSync(rolloutPath, { bigint: true });
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: wsGood,
+      consentConfigDir: configDir,
+      discoverOptions: {
+        workspaceDir: wsGood,
+        homeDir: syntheticHome,
+        claudeProjectsDir: join(dir, "claude-absent"),
+        codexSessionsDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+      controlFilePath: join(dir, "runtime", "launcher.json"),
+      renderHtml: () => "",
+      tunnelBinaryPath: join(dir, "absent-cloudflared"),
+    });
+
+    try {
+      const started = await launcher.start();
+      const bsRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bsRes.status).toBe(200);
+      const { sessionBearer } = (await bsRes.json()) as { sessionBearer: string };
+      const getHeaders = { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" };
+      const postHeaders = {
+        ...getHeaders,
+        "Content-Type": "application/json",
+        Origin: started.localUrl,
+      };
+
+      const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessionsRes.status).toBe(200);
+      const { sessions } = (await sessionsRes.json()) as {
+        sessions: Array<{ agent: string; pin: string; matchesWorkspace: boolean }>;
+      };
+      const codexPin = sessions.find((s) => s.agent === "codex" && s.matchesWorkspace)!.pin;
+
+      const previewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ pin: codexPin, disclosure: "activity_plus_chat" }),
+      });
+      expect(previewRes.status).toBe(200);
+      const { previewId } = (await previewRes.json()) as { previewId: string };
+
+      const runWithRewriteOnOpenFdClose = async (payload: Record<string, unknown>) => {
+        let rewriteTriggered = false;
+        const realCloseSync = fs.closeSync;
+        const closeSpy = spyOn(fs, "closeSync").mockImplementation((fd) => {
+          let isTargetFd = false;
+          if (!rewriteTriggered) {
+            try {
+              const st = fs.fstatSync(fd, { bigint: true });
+              isTargetFd = st.dev === targetStat.dev && st.ino === targetStat.ino;
+            } catch {
+              isTargetFd = false;
+            }
+          }
+          const result = realCloseSync(fd);
+          if (isTargetFd && !rewriteTriggered) {
+            rewriteTriggered = true;
+            rewriteInPlace(rolloutPath, evilPrefix);
+          }
+          return result;
+        });
+        try {
+          const res = await fetch(`${started.localUrl}/api/launcher/start`, {
+            method: "POST",
+            headers: postHeaders,
+            body: JSON.stringify(payload),
+          });
+          return { res, rewriteTriggered };
+        } finally {
+          closeSpy.mockRestore();
+        }
+      };
+
+      // Subcase B1: shareAll with valid previewId — rewrite happens right after openFd verified preview digest.
+      const shareAllAttempt = await runWithRewriteOnOpenFdClose({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexPin },
+        shareAll: true,
+        previewId,
+        online: false,
+      });
+      expect(shareAllAttempt.rewriteTriggered).toBe(true);
+      expect(shareAllAttempt.res.status).toBe(409);
+      expect(await shareAllAttempt.res.json()).toMatchObject({ code: "source_changed" });
+      expect(
+        await (await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })).json(),
+      ).toEqual({ active: false });
+
+      // Subcase B2: from_now Codex priming — restore goodPrefix in-place, then rewrite right after priming fd closes.
+      rewriteInPlace(rolloutPath, goodPrefix);
+      const fromNowAttempt = await runWithRewriteOnOpenFdClose({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexPin },
+        shareAll: false,
+        online: false,
+      });
+      expect(fromNowAttempt.rewriteTriggered).toBe(true);
+      expect(fromNowAttempt.res.status).toBe(409);
+      expect(await fromNowAttempt.res.json()).toMatchObject({ code: "source_changed" });
+      expect(
+        await (await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })).json(),
+      ).toEqual({ active: false });
+    } finally {
+      await launcher.close();
+    }
+  });
+
+  test("readPinnedJsonlFile rejects a short positive read followed by premature EOF with SourceLostError", () => {
+    const dir = createTempDir("peekfeed-readpinned-short-eof-");
+    const filePath = join(dir, "history.jsonl");
+    const payload =
+      JSON.stringify({ id: "m1", ts: 1, kind: "message", role: "assistant", text: "first line" }) +
+      "\n" +
+      JSON.stringify({ id: "m2", ts: 2, kind: "message", role: "assistant", text: "second line" }) +
+      "\n";
+    writeFileSync(filePath, payload, "utf8");
+    const targetStat = statSync(filePath, { bigint: true });
+    const fullLength = Buffer.byteLength(payload, "utf8");
+    expect(fullLength).toBeGreaterThan(40);
+
+    const realReadSync = fs.readSync;
+    const observedReturns: number[] = [];
+    let callIndex = 0;
+    const shortEofSpy = spyOn(fs, "readSync").mockImplementation(
+      (fd, buffer, offset, length, position) => {
+        let isTarget = false;
+        try {
+          const st = fs.fstatSync(fd, { bigint: true });
+          isTarget = st.dev === targetStat.dev && st.ino === targetStat.ino;
+        } catch {
+          isTarget = false;
+        }
+        if (isTarget) {
+          callIndex += 1;
+          if (callIndex === 1) {
+            const n = realReadSync(fd, buffer, offset, Math.min(12, length), position);
+            observedReturns.push(n);
+            return n;
+          }
+          observedReturns.push(0);
+          return 0;
+        }
+        return realReadSync(fd, buffer, offset, length, position);
+      },
+    );
+    try {
+      expect(() => readPinnedJsonlFile(filePath)).toThrow(SourceLostError);
+      expect(observedReturns).toEqual([12, 0]);
+    } finally {
+      shortEofSpy.mockRestore();
+    }
+
+    // Positive control: short positive reads that complete the full captured size succeed.
+    let positiveCalls = 0;
+    const shortCompleteSpy = spyOn(fs, "readSync").mockImplementation(
+      (fd, buffer, offset, length, position) => {
+        let isTarget = false;
+        try {
+          const st = fs.fstatSync(fd, { bigint: true });
+          isTarget = st.dev === targetStat.dev && st.ino === targetStat.ino;
+        } catch {
+          isTarget = false;
+        }
+        if (isTarget) {
+          positiveCalls += 1;
+          const cap = positiveCalls === 1 ? Math.min(12, length) : length;
+          return realReadSync(fd, buffer, offset, cap, position);
+        }
+        return realReadSync(fd, buffer, offset, length, position);
+      },
+    );
+    try {
+      const result = readPinnedJsonlFile(filePath);
+      expect(positiveCalls).toBeGreaterThanOrEqual(2);
+      expect(result.bytesRead).toBe(fullLength);
+      expect(result.content.toString("utf8")).toBe(payload);
+    } finally {
+      shortCompleteSpy.mockRestore();
+    }
+  });
+
+  test("unpinned JsonlFileTailer leaves no stale fd open on failed validation and only defers ENOENT", async () => {
+    const dir = createTempDir("peekfeed-tailer-unpinned-fd-");
+    const existingPath = join(dir, "short.jsonl");
+    const deferredFailPath = join(dir, "deferred-fail.jsonl");
+    const deferredOkPath = join(dir, "deferred-ok.jsonl");
+    const sentinelPath = join(dir, "sentinel.txt");
+    writeFileSync(existingPath, "12345\n", "utf8");
+    writeFileSync(sentinelPath, "keep-open\n", "utf8");
+
+    // Case 1: unpinned constructor with startOffset > EOF throws SourceLostError immediately and closes fd cleanly.
+    const realOpenSync = fs.openSync;
+    const realCloseSync = fs.closeSync;
+    const openedTargetFds: number[] = [];
+    const closedFds: number[] = [];
+    const openSpy = spyOn(fs, "openSync").mockImplementation((path, ...rest) => {
+      const fd = realOpenSync(path, ...(rest as [fs.OpenMode, fs.Mode?]));
+      if (String(path) === existingPath) {
+        openedTargetFds.push(fd);
+      }
+      return fd;
+    });
+    const closeSpy = spyOn(fs, "closeSync").mockImplementation((fd) => {
+      closedFds.push(fd);
+      return realCloseSync(fd);
+    });
+    try {
+      expect(() => new JsonlFileTailer(existingPath, { startOffset: 500 })).toThrow(SourceLostError);
+      expect(openedTargetFds).toHaveLength(1);
+      expect(closedFds).toContain(openedTargetFds[0]!);
+    } finally {
+      openSpy.mockRestore();
+      closeSpy.mockRestore();
+    }
+
+    // Case 2: unpinned constructor defers ENOENT, then fails closed in start() without leaving a stale fd
+    // that could collide with a newly opened sentinel descriptor.
+    const deferredFailTailer = new JsonlFileTailer(deferredFailPath, {
+      startOffset: 100,
+      pollIntervalMs: 10,
+    });
+    writeFileSync(deferredFailPath, "tiny\n", "utf8");
+    expect(() => deferredFailTailer.start(() => {})).toThrow(SourceLostError);
+    const sentinelFd = fs.openSync(sentinelPath, "r");
+    try {
+      // Calling stop() after failed open must never close an unrelated descriptor reused by the OS.
+      deferredFailTailer.stop();
+      expect(fs.fstatSync(sentinelFd).isFile()).toBe(true);
+    } finally {
+      fs.closeSync(sentinelFd);
+    }
+
+    // Case 3: positive control — unpinned ENOENT defers cleanly and tails once file is created.
+    const deferredOkTailer = new JsonlFileTailer(deferredOkPath, {
+      startFrom: "start",
+      pollIntervalMs: 10,
+    });
+    const received: string[] = [];
+    const stopOk = deferredOkTailer.start((line) => received.push(line));
+    try {
+      writeFileSync(deferredOkPath, '{"ok":true}\n', "utf8");
+      await waitFor(() => received.length === 1);
+      expect(received).toEqual(['{"ok":true}']);
+    } finally {
+      stopOk();
+    }
+  });
+
+  test("attachTranscriptShareSource awaits stop() and releases watcher resources if onEvent throws during history or buffered live delivery", async () => {
+    const dir = createTempDir("peekfeed-attach-startup-throw-");
+    const ws = join(dir, "repo");
+    mkdirSync(join(ws, ".git"), { recursive: true });
+    const transcriptPath = join(ws, "stream.jsonl");
+
+    // Case 1: onEvent throws while delivering history events.
+    writeFileSync(
+      transcriptPath,
+      JSON.stringify({ id: "h1", ts: 1, kind: "message", role: "assistant", text: "history-1" }) +
+        "\n" +
+        JSON.stringify({ id: "h2", ts: 2, kind: "message", role: "assistant", text: "history-2" }) +
+        "\n",
+      "utf8",
+    );
+
+    const realWatch = GenericJsonlAdapter.prototype.watch;
+    let historyStopStarted = false;
+    let historyStopFinished = false;
+    let historyOnEventCalls = 0;
+    const historyTailerStopSpy = spyOn(JsonlFileTailer.prototype, "stop");
+    const historyWatchSpy = spyOn(GenericJsonlAdapter.prototype, "watch").mockImplementation(
+      async function (this: GenericJsonlAdapter, session, onEvent, onError) {
+        const realStop = await realWatch.call(this, session, onEvent, onError);
+        return async () => {
+          historyStopStarted = true;
+          await Bun.sleep(25);
+          await realStop();
+          historyStopFinished = true;
+        };
+      },
+    );
+
+    try {
+      await expect(
+        attachTranscriptShareSource(
+          {
+            agent: "generic",
+            sessionPath: transcriptPath,
+            workspaceRoot: ws,
+            pollIntervalMs: 10,
+          },
+          {
+            shareAll: true,
+            onEvent: () => {
+              historyOnEventCalls += 1;
+              throw new Error("synthetic-history-delivery-error");
+            },
+          },
+        ),
+      ).rejects.toThrow("synthetic-history-delivery-error");
+
+      expect(historyStopStarted).toBe(true);
+      expect(historyStopFinished).toBe(true);
+      expect(historyTailerStopSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+
+      const callsAtReject = historyOnEventCalls;
+      appendFileSync(
+        transcriptPath,
+        JSON.stringify({ id: "h3", ts: 3, kind: "message", role: "assistant", text: "after-history-throw" }) + "\n",
+      );
+      await Bun.sleep(60);
+      expect(historyOnEventCalls).toBe(callsAtReject);
+    } finally {
+      historyWatchSpy.mockRestore();
+      historyTailerStopSpy.mockRestore();
+    }
+
+    // Case 2: onEvent throws while delivering buffered live events arrived during adapter.watch().
+    writeFileSync(
+      transcriptPath,
+      JSON.stringify({ id: "b0", ts: 10, kind: "message", role: "assistant", text: "history-ok" }) + "\n",
+      "utf8",
+    );
+
+    let bufferedStopStarted = false;
+    let bufferedStopFinished = false;
+    let bufferedOnEventCalls = 0;
+    const bufferedTailerStopSpy = spyOn(JsonlFileTailer.prototype, "stop");
+    const bufferedWatchSpy = spyOn(GenericJsonlAdapter.prototype, "watch").mockImplementation(
+      async function (this: GenericJsonlAdapter, session, onEvent, onError) {
+        const realStop = await realWatch.call(this, session, onEvent, onError);
+        // Simulate a live event arriving during watch() startup before watch() resolves (bufferedLive).
+        onEvent({
+          id: "b1",
+          ts: 11,
+          kind: "message",
+          role: "assistant",
+          text: "buffered-live-trigger",
+        });
+        return async () => {
+          bufferedStopStarted = true;
+          await Bun.sleep(25);
+          await realStop();
+          bufferedStopFinished = true;
+        };
+      },
+    );
+
+    try {
+      await expect(
+        attachTranscriptShareSource(
+          {
+            agent: "generic",
+            sessionPath: transcriptPath,
+            workspaceRoot: ws,
+            pollIntervalMs: 10,
+          },
+          {
+            shareAll: true,
+            onEvent: (ev) => {
+              bufferedOnEventCalls += 1;
+              if (ev.id === "b1") {
+                throw new Error("synthetic-buffered-live-delivery-error");
+              }
+            },
+          },
+        ),
+      ).rejects.toThrow("synthetic-buffered-live-delivery-error");
+
+      expect(bufferedStopStarted).toBe(true);
+      expect(bufferedStopFinished).toBe(true);
+      expect(bufferedTailerStopSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+
+      const callsAtReject = bufferedOnEventCalls;
+      appendFileSync(
+        transcriptPath,
+        JSON.stringify({ id: "b2", ts: 12, kind: "message", role: "assistant", text: "after-buffered-throw" }) + "\n",
+      );
+      await Bun.sleep(60);
+      expect(bufferedOnEventCalls).toBe(callsAtReject);
+    } finally {
+      bufferedWatchSpy.mockRestore();
+      bufferedTailerStopSpy.mockRestore();
+    }
+  });
 });
 
 describe("Astra re-review regressions (round 3): workspace_live symlink repointing and Antigravity nested Cwd + relative Path", () => {

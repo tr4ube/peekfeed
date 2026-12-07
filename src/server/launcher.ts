@@ -53,7 +53,7 @@ import {
   JsonlFileTailer,
   parseJsonlBufferForHandoff,
   SourceLostError,
-  streamJsonlFdPrefixForHandoff,
+  streamJsonlFdPrefixWithDigest,
 } from "../adapters/jsonl-tailer.ts";
 import { parseExactStatSize, sameStatId } from "../adapters/stat-id.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
@@ -842,7 +842,13 @@ export class PeekfeedLauncherServer {
         }
 
         this.lifecycleTimer = setInterval(() => {
-          if (this.active && this.active.sidecar.session.getState() !== "active") {
+          if (
+            this.active &&
+            (this.active.sidecar.session.getState() !== "active" ||
+              (this.active.agent === "antigravity" &&
+                this.active.sourceLocation &&
+                !this.isAntigravitySourceAuthorized(this.active.sourceLocation)))
+          ) {
             void this.runExclusive(() => this.stopInactiveShare());
           }
         }, 1000);
@@ -1240,11 +1246,11 @@ export class PeekfeedLauncherServer {
     return workspaceMatchesPin(share.canonicalWorkspaceRoot, share.wsDev, share.wsIno);
   }
 
-  private async stopActiveShare(): Promise<void> {
+  private async stopActiveShare(terminateReason = "stream_stopped"): Promise<void> {
     const share = this.active;
     if (!share) return;
     this.active = undefined;
-    await disposeShare(share, { removeHostMeta: true, terminateReason: "stream_stopped" });
+    await disposeShare(share, { removeHostMeta: true, terminateReason });
     try {
       this.options.onShareStopped?.();
     } catch {
@@ -1253,8 +1259,17 @@ export class PeekfeedLauncherServer {
   }
 
   private async stopInactiveShare(): Promise<void> {
-    if (this.active && this.active.sidecar.session.getState() !== "active") {
+    if (!this.active) return;
+    if (this.active.sidecar.session.getState() !== "active") {
       await this.stopActiveShare();
+      return;
+    }
+    if (
+      this.active.agent === "antigravity" &&
+      this.active.sourceLocation &&
+      !this.isAntigravitySourceAuthorized(this.active.sourceLocation)
+    ) {
+      await this.stopActiveShare("consent_revoked");
     }
   }
 
@@ -1469,10 +1484,12 @@ export class PeekfeedLauncherServer {
       pauseReason: null,
     };
 
+    let liveConsentRevoked = false;
     try {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
         let handoffParser: LauncherRecordParser | undefined;
+        let handoffPrefixSha256: string | undefined;
         try {
           if (shareAll && boundPreview) {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
@@ -1512,6 +1529,10 @@ export class PeekfeedLauncherServer {
               // Continue scanning all remaining records in the bounded history buffer
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
             });
+            handoffPrefixSha256 =
+              initialOffset === buffer.length
+                ? sha256
+                : createHash("sha256").update(buffer.subarray(0, initialOffset)).digest("hex");
             if (!prepared.paused) {
               const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
               if (!ctxCheck.allowed) {
@@ -1521,9 +1542,11 @@ export class PeekfeedLauncherServer {
             }
           } else if (discovered.agent === "codex" && initialOffset > 0) {
             const recordParser = createRecordParser(discovered.agent);
-            initialOffset = streamJsonlFdPrefixForHandoff(openFd, initialOffset, (trimmed) => {
+            const streamed = streamJsonlFdPrefixWithDigest(openFd, initialOffset, (trimmed) => {
               recordParser.parseLine(trimmed);
             });
+            initialOffset = streamed.handoffOffset;
+            handoffPrefixSha256 = streamed.prefixSha256;
             const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
             if (!ctxCheck.allowed) {
               prepared.paused = true;
@@ -1545,10 +1568,27 @@ export class PeekfeedLauncherServer {
             pinnedDev: verifiedInfo.dev,
             pinnedIno: verifiedInfo.ino,
             startOffset: initialOffset,
+            expectedPrefixSha256: handoffPrefixSha256,
           });
           const stopTailer = tailer.start(
             (line) => {
               if (prepared.paused) return;
+              if (
+                discovered.agent === "antigravity" &&
+                !this.isAntigravitySourceAuthorized(discovered.sourceLocation)
+              ) {
+                liveConsentRevoked = true;
+                prepared.paused = true;
+                prepared.pauseReason = "source_lost";
+                tailer.stop();
+                prepared.sidecar.stopAndTerminate("consent_revoked");
+                void this.runExclusive(async () => {
+                  if (this.active === prepared) {
+                    await this.stopActiveShare("consent_revoked");
+                  }
+                });
+                return;
+              }
               if (!workspaceMatchesPin(redactionWorkspace, verifiedInfo.wsDev, verifiedInfo.wsIno)) {
                 prepared.paused = true;
                 prepared.pauseReason = "source_lost";
@@ -1693,6 +1733,7 @@ export class PeekfeedLauncherServer {
         // H4: Revalidate Antigravity consent inside runExclusive before touching active share A.
         if (
           inFlightMeta.cancelledByRevoke ||
+          liveConsentRevoked ||
           (discovered?.agent === "antigravity" && !this.isAntigravitySourceAuthorized(discovered.sourceLocation))
         ) {
           throw new HttpError(409, "consent_revoked", "consent_revoked");
@@ -1952,6 +1993,21 @@ export class PeekfeedLauncherServer {
   private ingestEventsWithDriftGate(share: RunningShare, events: readonly RawAgentEvent[]) {
     if (share.paused) {
       throw new HttpError(409, "share_paused", share.pauseReason ?? "source_lost");
+    }
+    if (
+      share.agent === "antigravity" &&
+      share.sourceLocation &&
+      !this.isAntigravitySourceAuthorized(share.sourceLocation)
+    ) {
+      share.paused = true;
+      share.pauseReason = "source_lost";
+      share.sidecar.stopAndTerminate("consent_revoked");
+      void this.runExclusive(async () => {
+        if (this.active === share) {
+          await this.stopActiveShare("consent_revoked");
+        }
+      });
+      throw new HttpError(409, "consent_revoked", "consent_revoked");
     }
     if (!this.shareWorkspaceMatchesPin(share)) {
       share.paused = true;

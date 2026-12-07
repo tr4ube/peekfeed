@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -48,8 +49,12 @@ export interface StreamPinnedJsonlPrefixOptions
   maxBytes?: number;
 }
 
-export interface StreamPinnedJsonlPrefixResult {
+export interface StreamJsonlFdPrefixResult {
   handoffOffset: number;
+  prefixSha256: string;
+}
+
+export interface StreamPinnedJsonlPrefixResult extends StreamJsonlFdPrefixResult {
   fileSize: number;
   dev: bigint;
   ino: bigint;
@@ -57,6 +62,44 @@ export interface StreamPinnedJsonlPrefixResult {
 
 const DEFAULT_STREAM_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024;
+
+function parseExpectedSha256Hex(hex: string): Buffer | undefined {
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
+    return undefined;
+  }
+  const buf = Buffer.from(hex, "hex");
+  return buf.length === 32 ? buf : undefined;
+}
+
+function verifyOpenFdPrefixSha256(fd: number, byteLength: number, expectedDigest: Buffer): void {
+  const hash = createHash("sha256");
+  if (byteLength > 0) {
+    const chunkSize = Math.min(DEFAULT_STREAM_CHUNK_BYTES, byteLength);
+    const buf = Buffer.allocUnsafe(chunkSize);
+    let pos = 0;
+    while (pos < byteLength) {
+      const toRead = Math.min(chunkSize, byteLength - pos);
+      let n: number;
+      try {
+        n = readSync(fd, buf, 0, toRead, pos);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
+          continue;
+        }
+        throw err;
+      }
+      if (n <= 0) {
+        throw new SourceLostError("Source file shrunk during checkpoint verification");
+      }
+      hash.update(buf.subarray(0, n));
+      pos += n;
+    }
+  }
+  const actual = hash.digest();
+  if (actual.length !== expectedDigest.length || !timingSafeEqual(actual, expectedDigest)) {
+    throw new SourceLostError("Source file checkpoint digest mismatch; file was rewritten in place");
+  }
+}
 
 /**
  * Safely reads a regular JSONL file from an open descriptor opened with
@@ -143,18 +186,21 @@ export function readPinnedJsonlFile(
         throw err;
       }
       if (n <= 0) {
-        break;
+        throw new SourceLostError("Source file shrunk during history read");
       }
       chunks.push(buf.subarray(0, n));
       bytesRead += n;
     }
 
     const postFdStat = fstatSync(fd, { bigint: true });
+    const postSize = parseExactStatSize(postFdStat.size);
     if (
       !postFdStat.isFile() ||
       postFdStat.nlink === 0n ||
       postFdStat.dev !== st.dev ||
-      postFdStat.ino !== st.ino
+      postFdStat.ino !== st.ino ||
+      postSize === undefined ||
+      postSize < fileSize
     ) {
       throw new SourceLostError("Source file was unlinked or changed during history read");
     }
@@ -238,20 +284,22 @@ export function parseJsonlBufferForHandoff(
 /**
  * Streams `[0, targetBytes)` from an already-open file descriptor in bounded chunks,
  * invoking `onLine` for each non-empty complete JSONL line without buffering the full file.
- * Parses a trailing unterminated line only if it is valid JSON; otherwise returns the exact
- * byte offset where that incomplete line starts so live tailing parses it whole once completed.
+ * Parses a trailing unterminated line only if it is valid JSON; otherwise rewinds to the
+ * exact byte offset where that incomplete line starts. Returns both `handoffOffset` and the
+ * SHA-256 hex digest of the exact `[0, handoffOffset)` prefix bytes that established parser state.
  */
-export function streamJsonlFdPrefixForHandoff(
+export function streamJsonlFdPrefixWithDigest(
   fd: number,
   targetBytes: number,
   onLine: (trimmedLine: string) => void,
   options: StreamJsonlPrefixOptions = {},
-): number {
+): StreamJsonlFdPrefixResult {
   if (!Number.isSafeInteger(targetBytes) || targetBytes < 0) {
     throw new SourceLostError("Invalid prefix byte length");
   }
+  const hash = createHash("sha256");
   if (targetBytes === 0) {
-    return 0;
+    return { handoffOffset: 0, prefixSha256: hash.digest("hex") };
   }
 
   const chunkSize = Math.max(1, Math.min(options.chunkSize ?? DEFAULT_STREAM_CHUNK_BYTES, targetBytes));
@@ -290,6 +338,13 @@ export function streamJsonlFdPrefixForHandoff(
       if (totalLineBytes > maxLineBytes) {
         throw new SourceLostError("JSONL line exceeds maximum buffered size");
       }
+
+      if (partialChunks.length > 0) {
+        for (const p of partialChunks) {
+          hash.update(p);
+        }
+      }
+      hash.update(chunk.subarray(cursor, nlIdx + 1));
 
       let lineBuf: Buffer;
       if (partialChunks.length > 0) {
@@ -342,7 +397,7 @@ export function streamJsonlFdPrefixForHandoff(
     }
     const trimmed = trailingBuf.subarray(0, lineEnd).toString("utf8").trim();
     if (!trimmed) {
-      return lineStartOffset;
+      return { handoffOffset: lineStartOffset, prefixSha256: hash.digest("hex") };
     }
     let isValidJson = false;
     try {
@@ -352,13 +407,31 @@ export function streamJsonlFdPrefixForHandoff(
       isValidJson = false;
     }
     if (isValidJson) {
+      for (const p of partialChunks) {
+        hash.update(p);
+      }
       onLine(trimmed);
-      return fileOffset;
+      return { handoffOffset: fileOffset, prefixSha256: hash.digest("hex") };
     }
-    return lineStartOffset;
+    return { handoffOffset: lineStartOffset, prefixSha256: hash.digest("hex") };
   }
 
-  return fileOffset;
+  return { handoffOffset: fileOffset, prefixSha256: hash.digest("hex") };
+}
+
+/**
+ * Streams `[0, targetBytes)` from an already-open file descriptor in bounded chunks,
+ * invoking `onLine` for each non-empty complete JSONL line without buffering the full file.
+ * Parses a trailing unterminated line only if it is valid JSON; otherwise returns the exact
+ * byte offset where that incomplete line starts so live tailing parses it whole once completed.
+ */
+export function streamJsonlFdPrefixForHandoff(
+  fd: number,
+  targetBytes: number,
+  onLine: (trimmedLine: string) => void,
+  options: StreamJsonlPrefixOptions = {},
+): number {
+  return streamJsonlFdPrefixWithDigest(fd, targetBytes, onLine, options).handoffOffset;
 }
 
 /**
@@ -437,17 +510,20 @@ export function streamPinnedJsonlPrefixForHandoff(
     }
 
     const targetBytes = options.maxBytes ?? fileSize;
-    const handoffOffset = streamJsonlFdPrefixForHandoff(fd, targetBytes, onLine, {
+    const { handoffOffset, prefixSha256 } = streamJsonlFdPrefixWithDigest(fd, targetBytes, onLine, {
       chunkSize: options.chunkSize,
       maxLineBytes: options.maxLineBytes,
     });
 
     const postFdStat = fstatSync(fd, { bigint: true });
+    const postSize = parseExactStatSize(postFdStat.size);
     if (
       !postFdStat.isFile() ||
       postFdStat.nlink === 0n ||
       postFdStat.dev !== st.dev ||
-      postFdStat.ino !== st.ino
+      postFdStat.ino !== st.ino ||
+      postSize === undefined ||
+      postSize < targetBytes
     ) {
       throw new SourceLostError("Source file was unlinked or changed during prefix scan");
     }
@@ -471,6 +547,7 @@ export function streamPinnedJsonlPrefixForHandoff(
 
     return {
       handoffOffset,
+      prefixSha256,
       fileSize,
       dev: st.dev,
       ino: st.ino,
@@ -491,6 +568,8 @@ export interface JsonlTailerOptions {
   pinnedIno?: FileStatId;
   /** Explicit starting byte offset (overrides startFrom when provided). */
   startOffset?: number;
+  /** Expected hex SHA-256 digest of bytes `[0, startOffset)` verified on the live fd before tailing. */
+  expectedPrefixSha256?: string;
   /** Stop with SourceLostError if file shrinks below current offset (default: true). */
   failOnShrink?: boolean;
 }
@@ -505,6 +584,7 @@ export class JsonlFileTailer {
   private readonly pollIntervalMs: number;
   private readonly startFrom: "start" | "end";
   private readonly explicitStartOffset?: number;
+  private readonly expectedPrefixDigest?: Buffer;
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
   private offset = 0;
@@ -539,16 +619,27 @@ export class JsonlFileTailer {
       }
       this.pinnedIno = parsedIno;
     }
+    if (options.expectedPrefixSha256 !== undefined) {
+      const parsedDigest = parseExpectedSha256Hex(options.expectedPrefixSha256);
+      if (parsedDigest === undefined) {
+        throw new SourceLostError("Source file checkpoint digest is invalid");
+      }
+      this.expectedPrefixDigest = parsedDigest;
+    }
 
     try {
       this.openPinnedFd();
     } catch (err) {
+      this.fd = undefined;
       if (this.strictPin) {
         throw err;
       }
-      // Allow deferred open when tailing a not-yet-created file without an explicit pin.
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        // Leave fd undefined so start() reports on first drain.
+      // Allow deferred open ONLY when tailing a not-yet-created file without an explicit pin.
+      const isDeferredMissing =
+        !(err instanceof SourceLostError) &&
+        (err as NodeJS.ErrnoException)?.code === "ENOENT";
+      if (!isDeferredMissing) {
+        throw err;
       }
     }
   }
@@ -608,18 +699,56 @@ export class JsonlFileTailer {
       if (fileSize === undefined) {
         throw new SourceLostError("Source file size exceeds supported range");
       }
-      this.pinnedDev = fdStat.dev;
-      this.pinnedIno = fdStat.ino;
-      this.fd = fd;
+      let startOffset: number;
       if (this.explicitStartOffset !== undefined) {
+        if (!Number.isSafeInteger(this.explicitStartOffset)) {
+          throw new SourceLostError("Source file start offset is invalid");
+        }
         if (this.explicitStartOffset > fileSize) {
           throw new SourceLostError("Source file shrunk before live tailing started");
         }
-        this.offset = Math.max(0, this.explicitStartOffset);
+        startOffset = Math.max(0, this.explicitStartOffset);
       } else {
-        this.offset = this.startFrom === "start" ? 0 : fileSize;
+        startOffset = this.startFrom === "start" ? 0 : fileSize;
       }
+      if (this.expectedPrefixDigest !== undefined) {
+        verifyOpenFdPrefixSha256(fd, startOffset, this.expectedPrefixDigest);
+        const postFdStat = fstatSync(fd, { bigint: true });
+        const postSize = parseExactStatSize(postFdStat.size);
+        if (
+          !postFdStat.isFile() ||
+          postFdStat.nlink === 0n ||
+          postFdStat.dev !== fdStat.dev ||
+          postFdStat.ino !== fdStat.ino ||
+          postSize === undefined ||
+          postSize < startOffset
+        ) {
+          throw new SourceLostError("Source file changed during checkpoint verification");
+        }
+        let postPathStat: BigIntStats;
+        try {
+          postPathStat = lstatSync(this.filePath, { bigint: true });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            throw new SourceLostError("Source file disappeared during checkpoint verification");
+          }
+          throw err;
+        }
+        if (
+          postPathStat.isSymbolicLink() ||
+          !postPathStat.isFile() ||
+          postPathStat.dev !== fdStat.dev ||
+          postPathStat.ino !== fdStat.ino
+        ) {
+          throw new SourceLostError("Source file rotated during checkpoint verification");
+        }
+      }
+      this.pinnedDev = fdStat.dev;
+      this.pinnedIno = fdStat.ino;
+      this.offset = startOffset;
+      this.fd = fd;
     } catch (err) {
+      this.fd = undefined;
       try {
         closeSync(fd);
       } catch {

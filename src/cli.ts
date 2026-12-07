@@ -602,45 +602,40 @@ export async function attachTranscriptShareSource(
   } catch (err) {
     throw startupError ?? err;
   }
-  if (startupError) {
+  const abortStartup = async (): Promise<void> => {
     stopped = true;
     try {
-      await stop();
+      await stop?.();
     } catch {
       // Ignore cleanup errors while aborting failed startup.
     }
-    throw startupError;
-  }
+  };
+
   try {
+    if (startupError) {
+      throw startupError;
+    }
     ensureWorkspaceIdentity();
-  } catch (err) {
-    stopped = true;
-    try {
-      await stop();
-    } catch {
-      // Ignore cleanup errors while aborting failed startup.
-    }
-    throw err;
-  }
-  if (canonicalWorkspaceRoot !== undefined && bufferedLive.length > 0) {
-    const bufferedCheck = checkRecordBatchContainment(bufferedLive, canonicalWorkspaceRoot);
-    if (!bufferedCheck.allowed) {
-      stopped = true;
-      try {
-        await stop();
-      } catch {
-        // Ignore cleanup errors while aborting failed startup.
+    if (canonicalWorkspaceRoot !== undefined && bufferedLive.length > 0) {
+      const bufferedCheck = checkRecordBatchContainment(bufferedLive, canonicalWorkspaceRoot);
+      if (!bufferedCheck.allowed) {
+        throw new WorkspaceDriftError(bufferedCheck.offendingPath);
       }
-      throw new WorkspaceDriftError(bufferedCheck.offendingPath);
     }
-  }
-  for (const ev of history) {
-    if (stopped) break;
-    options.onEvent(ev);
-  }
-  for (const ev of bufferedLive) {
-    if (stopped) break;
-    options.onEvent(ev);
+    for (const ev of history) {
+      if (stopped) break;
+      options.onEvent(ev);
+    }
+    for (const ev of bufferedLive) {
+      if (stopped) break;
+      options.onEvent(ev);
+    }
+    if (startupError) {
+      throw startupError;
+    }
+  } catch (err) {
+    await abortStartup();
+    throw err;
   }
   ready = true;
   return () => {
