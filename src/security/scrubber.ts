@@ -2449,7 +2449,136 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   return { text: out, count };
 }
 
-const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+function isEmailLocalChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 46 || // .
+    code === 95 || // _
+    code === 37 || // %
+    code === 43 || // +
+    code === 45 // -
+  );
+}
+
+function isEmailDomainChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 46 || // .
+    code === 45 // -
+  );
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isWordChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 95 // _
+  );
+}
+
+// Linear-time `@`-anchored email scanner equivalent to
+// `/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g`.
+// Anchoring on `@` eliminates quadratic backtracking on long dotted identifiers without `@`
+// as well as repeated dotted domain segments.
+function scrubEmails(input: string): { text: string; count: number } {
+  let at = input.indexOf("@");
+  if (at === -1) {
+    return { text: input, count: 0 };
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  let count = 0;
+  const len = input.length;
+
+  while (at !== -1) {
+    // 1. Scan backward within [cursor, at) for the maximal local-part run.
+    let runStart = at;
+    while (runStart > cursor && isEmailLocalChar(input.charCodeAt(runStart - 1))) {
+      runStart -= 1;
+    }
+
+    // 2. Find the leftmost index in [runStart, at) where a word boundary `\b` holds.
+    let start = -1;
+    if (runStart < at) {
+      const prevIsWord = runStart > 0 && isWordChar(input.charCodeAt(runStart - 1));
+      if (prevIsWord) {
+        if (!isWordChar(input.charCodeAt(runStart))) {
+          start = runStart;
+        } else {
+          for (let i = runStart + 1; i < at; i += 1) {
+            if (!isWordChar(input.charCodeAt(i))) {
+              start = i;
+              break;
+            }
+          }
+        }
+      } else {
+        for (let i = runStart; i < at; i += 1) {
+          if (isWordChar(input.charCodeAt(i))) {
+            start = i;
+            break;
+          }
+        }
+      }
+    }
+
+    if (start === -1) {
+      at = input.indexOf("@", at + 1);
+      continue;
+    }
+
+    // 3. Scan forward from `at + 1` for the maximal domain run `[A-Za-z0-9.-]`.
+    let runEnd = at + 1;
+    while (runEnd < len && isEmailDomainChar(input.charCodeAt(runEnd))) {
+      runEnd += 1;
+    }
+
+    // 4. Find the longest prefix [at + 1, matchEnd) matching `[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`.
+    let matchEnd = -1;
+    let end = runEnd;
+    while (end > at + 2) {
+      const prevCode = input.charCodeAt(end - 1);
+      if (isAsciiLetter(prevCode) && (end === len || !isWordChar(input.charCodeAt(end)))) {
+        let k = end - 1;
+        while (k > at + 1 && isAsciiLetter(input.charCodeAt(k - 1))) {
+          k -= 1;
+        }
+        if (end - k >= 2 && k - 1 >= at + 2 && input.charCodeAt(k - 1) === 46 /* '.' */) {
+          matchEnd = end;
+          break;
+        }
+        end = k;
+      } else {
+        end -= 1;
+      }
+    }
+
+    if (matchEnd !== -1) {
+      parts.push(input.slice(cursor, start), "[REDACTED:EMAIL]");
+      count += 1;
+      cursor = matchEnd;
+      at = input.indexOf("@", cursor);
+    } else {
+      at = input.indexOf("@", at + 1);
+    }
+  }
+
+  if (count === 0) {
+    return { text: input, count: 0 };
+  }
+  parts.push(input.slice(cursor));
+  return { text: parts.join(""), count };
+}
 
 // Matches international/JP/US phone numbers while avoiding ISO dates (YYYY-MM-DD) and plain numbers.
 const PHONE_RE =
@@ -3008,6 +3137,35 @@ function isLikelySecretHighEntropy(token: string, trailingText = "", precededByD
   return shannonEntropy(token) >= minEntropy;
 }
 
+export function scrubPii(input: string): ScrubResult {
+  if (!input) {
+    return { text: input, count: 0, categories: [] };
+  }
+
+  let text = input;
+  let count = 0;
+  const categories = new Set<RedactionCategory>();
+
+  const emailResult = scrubEmails(text);
+  if (emailResult.count > 0) {
+    text = emailResult.text;
+    count += emailResult.count;
+    categories.add("pii_email");
+  }
+
+  text = text.replace(PHONE_RE, () => {
+    count += 1;
+    categories.add("pii_phone");
+    return "[REDACTED:PHONE]";
+  });
+
+  return {
+    text,
+    count,
+    categories: Array.from(categories),
+  };
+}
+
 export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): ScrubResult {
   if (!input) {
     return { text: input, count: 0, categories: [] };
@@ -3081,15 +3239,14 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
   }
 
   if (redactPii) {
-    text = text.replace(EMAIL_RE, () => {
-      record("pii_email");
-      return "[REDACTED:EMAIL]";
-    });
-
-    text = text.replace(PHONE_RE, () => {
-      record("pii_phone");
-      return "[REDACTED:PHONE]";
-    });
+    const pii = scrubPii(text);
+    text = pii.text;
+    if (pii.count > 0) {
+      count += pii.count;
+      for (const category of pii.categories) {
+        categories.add(category);
+      }
+    }
   }
 
   if (redactHighEntropy) {

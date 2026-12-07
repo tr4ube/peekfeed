@@ -594,7 +594,6 @@ export class RedactionPipeline {
           disclosure,
           acc,
         );
-
         const isTrackExpanded =
           disclosure.includeSubagentLogs ||
           (ctx.expandedSubagentIds?.has(rawChildId) ?? false) ||

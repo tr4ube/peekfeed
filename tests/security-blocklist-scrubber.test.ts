@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
-import { scrubSecretsAndPii } from "../src/security/scrubber.ts";
+import { scrubPii, scrubSecretsAndPii } from "../src/security/scrubber.ts";
 
 describe("Security regression: blocklist bare denied directories", () => {
   const blocklist = new PathSourceBlocklist({
@@ -318,6 +318,73 @@ describe("Security regression: scrubber connection strings, quoted KV values, an
         count: 0,
         categories: [],
       });
+    }
+  });
+
+  test("scrubPii handles email boundaries equivalently and runs in linear time on long dotted identifiers", () => {
+    const referenceEmailRe = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+    const edgeCases = [
+      "Contact synthetic.user+tag@sub.example.test today.",
+      ".leading.dot@example.test",
+      "-leading-hyphen@example.test",
+      "a@b.com.c@d.com",
+      "a@b.com,c@d.com;e@f.org",
+      "trailing.dot@example.com.",
+      "trailing.dash@example.com-foo",
+      "invalid.tld@example.com1",
+      "invalid.underscore@example.co_m",
+      "empty.label@.com",
+      "double.dot@..com",
+      "dots.only...@example.com",
+      "alpha@beta.co.uk and call +1-555-010-2000",
+      "plain.dotted.identifier.without.at.sign",
+      "foo@bar",
+      "@@@",
+      "x@a.b",
+      "x@a.bc",
+    ];
+    for (const sample of edgeCases) {
+      const expectedEmailOnly = sample.replace(referenceEmailRe, "[REDACTED:EMAIL]");
+      const res = scrubPii(sample);
+      if (!sample.includes("+1-555-010-2000")) {
+        expect(res.text).toBe(expectedEmailOnly);
+      } else {
+        expect(res.text).toContain("[REDACTED:EMAIL]");
+        expect(res.text).toContain("[REDACTED:PHONE]");
+        expect(res.categories.sort()).toEqual(["pii_email", "pii_phone"]);
+      }
+    }
+
+    // Long dotted identifier without `@` (previously O(n^2) via `\b` backtracking) must complete fast.
+    const longDotted = `${"a.".repeat(100_000)}z`;
+    const t0 = performance.now();
+    const resNoAt = scrubPii(longDotted);
+    const elapsedNoAtMs = performance.now() - t0;
+    expect(resNoAt).toEqual({ text: longDotted, count: 0, categories: [] });
+    expect(elapsedNoAtMs).toBeLessThan(250);
+
+    // Long dotted identifier followed by a real synthetic email must also run in linear time.
+    const longDottedWithEmail = `${"a.".repeat(100_000)} synthetic.user@example.test`;
+    const t1 = performance.now();
+    const resWithEmail = scrubPii(longDottedWithEmail);
+    const elapsedWithEmailMs = performance.now() - t1;
+    expect(resWithEmail.count).toBe(1);
+    expect(resWithEmail.categories).toEqual(["pii_email"]);
+    expect(resWithEmail.text.endsWith(" [REDACTED:EMAIL]")).toBe(true);
+    expect(elapsedWithEmailMs).toBeLessThan(250);
+
+    // Adversarial `@` cases: long dotted local part with invalid domain, long dotted invalid domain, many `@`s.
+    const adversarialInputs = [
+      `${"a.".repeat(100_000)}@invalid`,
+      `user@${"a.".repeat(100_000)}`,
+      "@".repeat(50_000),
+    ];
+    for (const input of adversarialInputs) {
+      const start = performance.now();
+      const res = scrubPii(input);
+      const elapsedMs = performance.now() - start;
+      expect(res).toEqual({ text: input, count: 0, categories: [] });
+      expect(elapsedMs).toBeLessThan(250);
     }
   });
 });

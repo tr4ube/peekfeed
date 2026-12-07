@@ -17,6 +17,8 @@ import {
   type ProjectedStreamEvent,
   type RawAgentEvent,
   type ProjectedAttachment,
+  type RedactionCategory,
+  type RedactionReport,
   type SharedStream,
   type StreamFreshness,
   type StreamLifecycleState,
@@ -33,6 +35,7 @@ import {
   type ProjectedIdentifierKind,
   type ProjectionResult,
 } from "../security/projection.ts";
+import * as scrubber from "../security/scrubber.ts";
 
 export class AccessDeniedError extends Error {
   readonly code: "GUEST_NOT_APPROVED" | "STREAM_EXPIRED" | "STREAM_STOPPED";
@@ -142,12 +145,127 @@ export function isProjectedEventVisibleForDisclosure(
   }
 }
 
+function applyPiiRedactionToProjectedEvent(event: ProjectedStreamEvent): ProjectedStreamEvent {
+  let addedCount = 0;
+  const addedCategories = new Set<RedactionCategory>();
+
+  const clean = (value: string): string => {
+    const res = scrubber.scrubPii(value);
+    if (res.count > 0) {
+      addedCount += res.count;
+      for (const cat of res.categories) {
+        addedCategories.add(cat);
+      }
+    }
+    return res.text;
+  };
+  const cleanOpt = (value: string | undefined): string | undefined =>
+    value === undefined ? undefined : clean(value);
+
+  const id = clean(event.id);
+  let nextPayload: ProjectedStreamEvent["payload"];
+  switch (event.kind) {
+    case "goal_update": {
+      const goal = clean(event.payload.goal);
+      nextPayload = { ...event.payload, goal };
+      break;
+    }
+    case "chat": {
+      const text = clean(event.payload.text);
+      const speakerName = clean(event.payload.speaker.name);
+      const speakerId = cleanOpt(event.payload.speaker.id);
+      const attachments = event.payload.attachments?.map((att) => ({
+        ...att,
+        name: clean(att.name),
+        mimeType: clean(att.mimeType),
+        summary: cleanOpt(att.summary),
+      }));
+      nextPayload = {
+        ...event.payload,
+        text,
+        speaker: {
+          ...event.payload.speaker,
+          name: speakerName,
+          ...(speakerId !== undefined ? { id: speakerId } : {}),
+        },
+        ...(attachments !== undefined ? { attachments } : {}),
+      };
+      break;
+    }
+    case "activity": {
+      nextPayload = {
+        ...event.payload,
+        toolName: clean(event.payload.toolName),
+        summary: clean(event.payload.summary),
+        filePath: cleanOpt(event.payload.filePath),
+        command: cleanOpt(event.payload.command),
+        diffSummary: cleanOpt(event.payload.diffSummary),
+        diffPatch: cleanOpt(event.payload.diffPatch),
+        rawStdout: cleanOpt(event.payload.rawStdout),
+        rawFileContent: cleanOpt(event.payload.rawFileContent),
+      };
+      break;
+    }
+    case "file_change": {
+      nextPayload = {
+        ...event.payload,
+        filePath: clean(event.payload.filePath),
+        diffSummary: cleanOpt(event.payload.diffSummary),
+        diffPatch: cleanOpt(event.payload.diffPatch),
+        rawFileContent: cleanOpt(event.payload.rawFileContent),
+      };
+      break;
+    }
+    case "subagent_summary": {
+      nextPayload = {
+        ...event.payload,
+        parentEventId: clean(event.payload.parentEventId),
+        parentChildId: cleanOpt(event.payload.parentChildId),
+        childId: clean(event.payload.childId),
+        title: clean(event.payload.title),
+        touchedFiles: event.payload.touchedFiles.map(clean),
+        summary: cleanOpt(event.payload.summary),
+        transcript: cleanOpt(event.payload.transcript),
+        toolLog: cleanOpt(event.payload.toolLog),
+      };
+      break;
+    }
+  }
+
+  if (addedCount === 0) {
+    return event;
+  }
+
+  const mergedCategories = Array.from(
+    new Set([...event.redactions.categories, ...addedCategories]),
+  );
+  return {
+    ...event,
+    id,
+    payload: nextPayload,
+    redactions: {
+      count: event.redactions.count + addedCount,
+      categories: mergedCategories,
+    },
+  } as ProjectedStreamEvent;
+}
+
+export interface SanitizeProjectedEventOptions {
+  /**
+   * Set to true when the caller guarantees `event` has already been PII-scrubbed
+   * (e.g. retained events in SharedStreamSession projected/rescrubbed under `redactPii: true`).
+   */
+  alreadyPiiScrubbed?: boolean;
+}
+
 export function sanitizeProjectedEventForDisclosure(
   event: ProjectedStreamEvent,
   disclosure: DisclosureConfig | DisclosureLevel,
   expandedSubagentIds?: ReadonlySet<string>,
+  options?: SanitizeProjectedEventOptions,
 ): ProjectedStreamEvent {
   const level = typeof disclosure === "string" ? disclosure : disclosure.level;
+  let result: ProjectedStreamEvent = event;
   if (typeof disclosure !== "string" && event.kind === "activity") {
     const payload = { ...event.payload, suppressedFields: [...event.payload.suppressedFields] };
     for (const field of ["rawStdout", "rawFileContent"] as const) {
@@ -157,36 +275,101 @@ export function sanitizeProjectedEventForDisclosure(
         delete payload[field];
       }
     }
-    return { ...event, payload };
-  }
-  if (typeof disclosure !== "string" && event.kind === "file_change" && !disclosure.includeRawFileContent) {
+    result = { ...event, payload };
+  } else if (typeof disclosure !== "string" && event.kind === "file_change" && !disclosure.includeRawFileContent) {
     const { rawFileContent, ...payload } = event.payload;
     if (rawFileContent !== undefined) payload.suppressedFields = [...payload.suppressedFields, "rawFileContent"];
-    return { ...event, payload };
-  }
-  if (event.kind === "subagent_summary") {
-    if (
-      typeof disclosure !== "string" &&
-      !(disclosure.includeSubagentLogs || expandedSubagentIds?.has(event.payload.childId))
-    ) {
-      const { transcript: _omittedTranscript, toolLog: _omittedToolLog, ...restPayload } = event.payload;
-      return {
-        ...event,
-        payload: {
-          ...restPayload,
-          logsHidden: true,
-        },
-      };
-    }
-    if (level === "activity_only" && event.payload.transcript !== undefined) {
+    result = { ...event, payload };
+  } else if (event.kind === "subagent_summary") {
+    const subagentLogsAuthorized =
+      typeof disclosure === "string"
+        ? !event.payload.logsHidden
+        : disclosure.includeSubagentLogs || (expandedSubagentIds?.has(event.payload.childId) ?? false);
+    if (!subagentLogsAuthorized) {
+      if (
+        event.payload.transcript !== undefined ||
+        event.payload.toolLog !== undefined ||
+        event.payload.logsHidden !== true
+      ) {
+        const {
+          transcript: _omittedTranscript,
+          toolLog: _omittedToolLog,
+          ...restPayload
+        } = event.payload;
+        result = {
+          ...event,
+          payload: {
+            ...restPayload,
+            logsHidden: true,
+          },
+        };
+      }
+    } else if (level === "activity_only" && event.payload.transcript !== undefined) {
       const { transcript: _omitted, ...restPayload } = event.payload;
-      return {
+      result = {
         ...event,
         payload: restPayload,
       };
     }
   }
-  return event;
+  if (typeof disclosure !== "string" && disclosure.redactPii && !options?.alreadyPiiScrubbed) {
+    return applyPiiRedactionToProjectedEvent(result);
+  }
+  return result;
+}
+
+function cloneProjectedStreamEvent(event: ProjectedStreamEvent): ProjectedStreamEvent {
+  const redactions: RedactionReport = {
+    count: event.redactions.count,
+    categories: [...event.redactions.categories],
+  };
+  switch (event.kind) {
+    case "goal_update":
+      return {
+        ...event,
+        payload: { ...event.payload },
+        redactions,
+      };
+    case "activity":
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          suppressedFields: [...event.payload.suppressedFields],
+        },
+        redactions,
+      };
+    case "file_change":
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          suppressedFields: [...event.payload.suppressedFields],
+        },
+        redactions,
+      };
+    case "chat":
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          speaker: { ...event.payload.speaker },
+          ...(event.payload.attachments !== undefined
+            ? { attachments: event.payload.attachments.map((att) => ({ ...att })) }
+            : {}),
+        },
+        redactions,
+      };
+    case "subagent_summary":
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          touchedFiles: [...event.payload.touchedFiles],
+        },
+        redactions,
+      };
+  }
 }
 
 export interface StoredAttachment {
@@ -207,6 +390,9 @@ export class SharedStreamSession {
   private readonly admission: AdmissionController;
   private readonly subagents = new SubagentTracker();
   private readonly events: ProjectedStreamEvent[] = [];
+  private readonly piiScrubbedEvents = new WeakSet<ProjectedStreamEvent>();
+  private sanitizedEventCacheRevision = -1;
+  private sanitizedEventCache = new WeakMap<ProjectedStreamEvent, ProjectedStreamEvent>();
   private readonly fileSummaries = new Map<string, DiffFileSummary>();
   private readonly guestListeners = new Map<string, Set<GuestEventListener>>();
   private readonly disclosureListeners = new Set<(level: DisclosureLevel, disclosureRevision: number) => void>();
@@ -310,6 +496,10 @@ export class SharedStreamSession {
     return { ...this.stream.freshness };
   }
 
+  getDisclosureRevision(): number {
+    return this.disclosureRevision;
+  }
+
   setDisclosure(patch: Partial<DisclosureConfig>): DisclosureConfig {
     const prevRedactPii = this.stream.disclosure.redactPii;
     this.stream.disclosure = {
@@ -349,7 +539,7 @@ export class SharedStreamSession {
       this.expandedSubagentIds.add(resolvedId);
       this.notifyDisclosureListeners();
     }
-    return Array.from(this.expandedSubagentIds);
+    return this.getExpandedSubagentIds();
   }
 
   collapseSubagent(childId: string): string[] {
@@ -365,15 +555,11 @@ export class SharedStreamSession {
       }
       this.notifyDisclosureListeners();
     }
-    return Array.from(this.expandedSubagentIds);
+    return this.getExpandedSubagentIds();
   }
 
   getExpandedSubagentIds(): string[] {
     return Array.from(this.expandedSubagentIds);
-  }
-
-  getDisclosureRevision(): number {
-    return this.disclosureRevision;
   }
 
   approveAttachment(attachmentId: string): boolean {
@@ -383,13 +569,14 @@ export class SharedStreamSession {
     }
     if (!this.storedAttachments.has(attachmentId)) return false;
     const wasShared = this.isAttachmentShared(attachmentId);
-    this.revokedAttachmentIds.delete(attachmentId);
+    const wasRevoked = this.revokedAttachmentIds.delete(attachmentId);
+    const wasApproved = this.approvedAttachmentIds.has(attachmentId);
     this.approvedAttachmentIds.add(attachmentId);
     if (this.stream.disclosure.attachmentPolicy === "summary_only") {
       this.setAttachmentPolicy("per_item_approve");
     } else {
       this.syncAttachmentFlags();
-      if (!wasShared) {
+      if (!wasShared || wasRevoked || !wasApproved) {
         this.notifyDisclosureListeners();
       }
     }
@@ -397,13 +584,14 @@ export class SharedStreamSession {
   }
 
   revokeAttachment(attachmentId: string): void {
+    this.syncLifecycle();
     const wasShared = this.isAttachmentShared(attachmentId);
-    this.approvedAttachmentIds.delete(attachmentId);
+    const removedApproval = this.approvedAttachmentIds.delete(attachmentId);
     if (this.storedAttachments.has(attachmentId)) {
       this.revokedAttachmentIds.add(attachmentId);
     }
     this.syncAttachmentFlags();
-    if (wasShared) {
+    if (wasShared || removedApproval) {
       this.notifyDisclosureListeners();
     }
   }
@@ -413,11 +601,14 @@ export class SharedStreamSession {
     if (this.stream.state !== "active" || this.revokedAttachmentIds.has(attachmentId)) {
       return false;
     }
+    if (!this.storedAttachments.has(attachmentId)) {
+      return false;
+    }
     if (this.stream.disclosure.attachmentPolicy === "auto_share") {
-      return this.storedAttachments.has(attachmentId);
+      return true;
     }
     if (this.stream.disclosure.attachmentPolicy === "per_item_approve") {
-      return this.approvedAttachmentIds.has(attachmentId) && this.storedAttachments.has(attachmentId);
+      return this.approvedAttachmentIds.has(attachmentId);
     }
     return false;
   }
@@ -625,10 +816,11 @@ export class SharedStreamSession {
       return { status: "dropped", reason: scopeResult.reason! };
     }
 
+    const projectionDisclosure = this.stream.disclosure;
     const projection = this.pipeline.project(
       rawEvent,
       this.nextSeq,
-      this.stream.disclosure,
+      projectionDisclosure,
       {
         expandedSubagentIds: this.expandedSubagentIds,
         onAttachment: (attachment, bytes) => this.storeAttachment(attachment, bytes),
@@ -639,6 +831,9 @@ export class SharedStreamSession {
     }
 
     const event = projection.event;
+    if (projectionDisclosure.redactPii) {
+      this.piiScrubbedEvents.add(event);
+    }
     this.registerEventId(rawEvent.id, event.id);
     if (
       rawEvent.kind === "message" &&
@@ -687,7 +882,7 @@ export class SharedStreamSession {
         if (!this.guestListeners.get(guestId)?.has(listener)) {
           continue;
         }
-        let deliverable: ProjectedStreamEvent | undefined = event;
+        let deliverable: ProjectedStreamEvent | undefined;
         if (this.disclosureRevision !== projectedRevision) {
           const retained = this.findRetainedEventBySeq(event.seq);
           if (
@@ -696,12 +891,10 @@ export class SharedStreamSession {
           ) {
             deliverable = undefined;
           } else {
-            deliverable = sanitizeProjectedEventForDisclosure(
-              retained,
-              this.stream.disclosure,
-              this.expandedSubagentIds,
-            );
+            deliverable = this.sanitizeRetainedEvent(retained);
           }
+        } else {
+          deliverable = cloneProjectedStreamEvent(event);
         }
         if (!deliverable) {
           continue;
@@ -717,7 +910,7 @@ export class SharedStreamSession {
       }
     }
 
-    return { status: "emitted", event, deliveredTo };
+    return { status: "emitted", event: cloneProjectedStreamEvent(event), deliveredTo };
   }
 
   /**
@@ -878,24 +1071,54 @@ export class SharedStreamSession {
       options.afterSeq !== undefined && Number.isFinite(options.afterSeq);
     const afterSeq = hasExplicitAfterSeq ? Math.max(0, Math.floor(options.afterSeq!)) : 0;
     const { level } = this.stream.disclosure;
-    const filtered = this.events
-      .filter((event) => event.seq > afterSeq && isProjectedEventVisibleForDisclosure(event, level))
-      .map((event) =>
-        sanitizeProjectedEventForDisclosure(event, this.stream.disclosure, this.expandedSubagentIds),
-      );
-    if (options.limit !== undefined && Number.isFinite(options.limit) && options.limit >= 0) {
-      const limit = Math.floor(options.limit);
-      if (limit === 0) {
-        return [];
-      }
-      // Explicit afterSeq cursor paging (including afterSeq: 0) returns the earliest N matches so
-      // callers never skip events. Requests that omit afterSeq (without explicit forward direction)
-      // keep latest-N semantics.
-      const useForward =
-        options.direction === "forward" || (options.direction === undefined && hasExplicitAfterSeq);
-      return useForward ? filtered.slice(0, limit) : filtered.slice(-limit);
+    const hasLimit =
+      options.limit !== undefined && Number.isFinite(options.limit) && options.limit >= 0;
+    const limit = hasLimit ? Math.floor(options.limit!) : undefined;
+    if (limit === 0) {
+      return [];
     }
-    return filtered;
+
+    // Explicit afterSeq cursor paging (including afterSeq: 0) returns the earliest N matches so
+    // callers never skip events. Requests that omit afterSeq (without explicit forward direction)
+    // keep latest-N semantics.
+    const useForward =
+      options.direction === "forward" || (options.direction === undefined && hasExplicitAfterSeq);
+
+    const selected: ProjectedStreamEvent[] = [];
+    if (limit !== undefined && !useForward) {
+      for (let i = this.events.length - 1; i >= 0 && selected.length < limit; i -= 1) {
+        const event = this.events[i]!;
+        if (event.seq <= afterSeq) {
+          break;
+        }
+        if (isProjectedEventVisibleForDisclosure(event, level)) {
+          selected.push(event);
+        }
+      }
+      selected.reverse();
+    } else {
+      let left = 0;
+      let right = this.events.length;
+      while (left < right) {
+        const mid = (left + right) >>> 1;
+        if (this.events[mid]!.seq <= afterSeq) {
+          left = mid + 1;
+        } else {
+          right = mid;
+        }
+      }
+      for (let i = left; i < this.events.length; i += 1) {
+        const event = this.events[i]!;
+        if (isProjectedEventVisibleForDisclosure(event, level)) {
+          selected.push(event);
+          if (limit !== undefined && selected.length >= limit) {
+            break;
+          }
+        }
+      }
+    }
+
+    return selected.map((event) => this.sanitizeRetainedEvent(event));
   }
 
   getHostPreviewDiffSummary(): DiffFileSummary[] {
@@ -918,19 +1141,38 @@ export class SharedStreamSession {
       if (!isProjectedEventVisibleForDisclosure(event, level)) {
         continue;
       }
-      const sanitized = sanitizeProjectedEventForDisclosure(
-        event,
-        this.stream.disclosure,
-        this.expandedSubagentIds,
-      );
-      if (JSON.stringify(sanitized.payload).toLowerCase().includes(needle)) {
-        matches.push(sanitized);
+      const cached = this.getCachedSanitizedRetainedEvent(event);
+      if (JSON.stringify(cached.payload).toLowerCase().includes(needle)) {
+        matches.push(cloneProjectedStreamEvent(cached));
       }
     }
     return matches;
   }
 
   // --- Internal helpers ---
+
+  private getCachedSanitizedRetainedEvent(event: ProjectedStreamEvent): ProjectedStreamEvent {
+    if (this.sanitizedEventCacheRevision !== this.disclosureRevision) {
+      this.sanitizedEventCache = new WeakMap();
+      this.sanitizedEventCacheRevision = this.disclosureRevision;
+    }
+    const cached = this.sanitizedEventCache.get(event);
+    if (cached) {
+      return cached;
+    }
+    const sanitized = sanitizeProjectedEventForDisclosure(
+      event,
+      this.stream.disclosure,
+      this.expandedSubagentIds,
+      { alreadyPiiScrubbed: this.piiScrubbedEvents.has(event) },
+    );
+    this.sanitizedEventCache.set(event, sanitized);
+    return sanitized;
+  }
+
+  private sanitizeRetainedEvent(event: ProjectedStreamEvent): ProjectedStreamEvent {
+    return cloneProjectedStreamEvent(this.getCachedSanitizedRetainedEvent(event));
+  }
 
   private findRetainedEventBySeq(seq: number): ProjectedStreamEvent | undefined {
     for (let i = this.events.length - 1; i >= 0; i -= 1) {
@@ -1120,6 +1362,9 @@ export class SharedStreamSession {
       const scrubbed = this.pipeline.redactProjectedEvent(prev, disclosure, {
         resolveRawIdentifier,
       });
+      if (disclosure.redactPii) {
+        this.piiScrubbedEvents.add(scrubbed);
+      }
       this.events[i] = scrubbed;
       this.registerEventId(prev.id, scrubbed.id);
       if (
@@ -1216,7 +1461,6 @@ export class SharedStreamSession {
       listener(this.stream.disclosure.level, this.disclosureRevision);
     }
   }
-
   private syncLifecycle(): void {
     if (this.stream.state === "active" && this.clock() >= this.stream.expiresAt) {
       this.stream.state = "expired";
@@ -1233,6 +1477,7 @@ export class SharedStreamSession {
       return;
     }
     const { id, name, mimeType, kind } = projected;
+    this.revokedAttachmentIds.delete(id);
     this.storedAttachments.set(id, { projected, stored: { id, name, mimeType, kind, bytes } });
     this.storedAttachmentBytes += bytes.length;
     // Map iteration follows insertion order, including within a single message.
@@ -1252,6 +1497,7 @@ export class SharedStreamSession {
     this.revokedAttachmentIds.delete(id);
     entry.projected.shared = false;
     delete entry.projected.url;
+    this.sanitizedEventCacheRevision = -1;
   }
 
   private syncAttachmentFlags(): void {

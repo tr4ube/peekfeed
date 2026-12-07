@@ -1,5 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  type BigIntStats,
+  type Stats,
+} from "node:fs";
 import {
   discoverSessions,
   type DiscoveredAgentKind,
@@ -7,10 +17,8 @@ import {
   type DiscoverSessionsOptions,
 } from "./discover.ts";
 import {
-  fileIdentityEqual,
   isUnlinkedStat,
   normalizeFileIdentityId,
-  statSizeToSafeNumber,
   type FileIdentityId,
 } from "./jsonl-tailer.ts";
 
@@ -35,6 +43,7 @@ const DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
 const DEFAULT_MAX_CANDIDATES = 40;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 400;
+const DEFAULT_MAX_BIND_SCAN_RETRIES = 2;
 
 type CommandValueKind = "string" | "argv" | "string-or-argv";
 
@@ -1826,13 +1835,83 @@ export function transcriptLinesHaveBindExecution(
   return false;
 }
 
-type TailBindScanResult = "match" | "no_match" | "unreadable";
+interface CandidateVersionStamp {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint | undefined;
+  readonly ctimeNs: bigint | undefined;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+}
+
+type TailBindScanOutcome =
+  | { status: "match"; stamp: CandidateVersionStamp }
+  | { status: "no_match"; stamp: CandidateVersionStamp }
+  | { status: "changed" }
+  | { status: "unreadable" };
+
+function nsToMs(ns: bigint): number {
+  return Number(ns / 1_000_000_000n) * 1000 + Number(ns % 1_000_000_000n) / 1_000_000;
+}
+
+function extractVersionStamp(stat: Stats | BigIntStats): CandidateVersionStamp | undefined {
+  if (!stat.isFile() || isUnlinkedStat(stat)) return undefined;
+  const nlink = normalizeFileIdentityId(stat.nlink);
+  if (nlink === null || nlink <= 0n) return undefined;
+  const dev = normalizeFileIdentityId(stat.dev);
+  const ino = normalizeFileIdentityId(stat.ino);
+  const size = normalizeFileIdentityId(stat.size);
+  if (dev === null || ino === null || size === null) return undefined;
+  if (size > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+
+  const big = stat as Partial<BigIntStats>;
+  const mtimeNs = typeof big.mtimeNs === "bigint" ? big.mtimeNs : undefined;
+  const ctimeNs = typeof big.ctimeNs === "bigint" ? big.ctimeNs : undefined;
+  const mtimeMs = mtimeNs !== undefined ? nsToMs(mtimeNs) : Number(stat.mtimeMs);
+  const ctimeMs = ctimeNs !== undefined ? nsToMs(ctimeNs) : Number(stat.ctimeMs);
+  if (!Number.isFinite(mtimeMs) || !Number.isFinite(ctimeMs)) return undefined;
+
+  return { dev, ino, size, mtimeNs, ctimeNs, mtimeMs, ctimeMs };
+}
+
+function versionStampsEqual(a: CandidateVersionStamp, b: CandidateVersionStamp): boolean {
+  if (a.dev !== b.dev || a.ino !== b.ino || a.size !== b.size) return false;
+  if (a.mtimeNs !== undefined && b.mtimeNs !== undefined) {
+    if (a.mtimeNs !== b.mtimeNs) return false;
+  } else if (a.mtimeMs !== b.mtimeMs) {
+    return false;
+  }
+  if (a.ctimeNs !== undefined && b.ctimeNs !== undefined) {
+    if (a.ctimeNs !== b.ctimeNs) return false;
+  } else if (a.ctimeMs !== b.ctimeMs) {
+    return false;
+  }
+  return true;
+}
+
+function matchesExpectedIdentity(
+  stamp: CandidateVersionStamp,
+  expectedIdentity?: { dev?: FileIdentityId; ino?: FileIdentityId },
+): boolean {
+  if (expectedIdentity?.dev !== undefined) {
+    const expectedDev = normalizeFileIdentityId(expectedIdentity.dev);
+    if (expectedDev === null || stamp.dev !== expectedDev) return false;
+  }
+  if (expectedIdentity?.ino !== undefined) {
+    const expectedIno = normalizeFileIdentityId(expectedIdentity.ino);
+    if (expectedIno === null || stamp.ino !== expectedIno) return false;
+  }
+  return true;
+}
 
 /**
  * Inspect the last `maxScanBytes` of a regular, non-symlinked candidate file for a bind execution record.
- * Returns `"unreadable"` whenever pre-read or post-read path/inode identity verification fails or an I/O /
- * premature-EOF error prevents inspecting the planned window, so callers never mistake an unreadable or
- * replaced candidate for a proven match or non-match.
+ * Captures a BigInt content-version stamp (`dev`, `ino`, `size`, `mtimeNs`, `ctimeNs`) from the open fd
+ * at read time and verifies path/inode identity and stamp stability before returning.
+ * Returns `{ status: "changed" }` when a candidate's content-version stamp mutated mid-read while its
+ * `(dev, ino)` identity stayed intact, and `{ status: "unreadable" }` whenever identity verification fails
+ * or an I/O / premature-EOF error prevents inspecting the planned window.
  */
 function scanFileTailForBindExecution(
   sourceLocation: string,
@@ -1841,42 +1920,51 @@ function scanFileTailForBindExecution(
   maxScanBytes: number,
   expectedIdentity?: { dev?: FileIdentityId; ino?: FileIdentityId },
   fsOps?: BindScanFsOps,
-): TailBindScanResult {
+): TailBindScanOutcome {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
-  const fsLstatSync = fsOps?.lstatSync ?? ((p: string) => lstatSync(p, { bigint: true }));
+  const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
   const fsOpenSync = fsOps?.openSync ?? openSync;
-  const fsFstatSync = fsOps?.fstatSync ?? ((fd: number) => fstatSync(fd, { bigint: true }));
+  const fsFstatSync = fsOps?.fstatSync ?? fstatSync;
   const fsReadSync = fsOps?.readSync ?? readSync;
   const fsCloseSync = fsOps?.closeSync ?? closeSync;
   let fd: number | undefined;
   try {
     // discoverSessions already canonicalises sourceLocation; refuse anything that no longer is.
-    if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+    if (fsRealpathSync(sourceLocation) !== sourceLocation) return { status: "unreadable" };
     fd = fsOpenSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    const stat = fsFstatSync(fd);
-    const statDev = normalizeFileIdentityId(stat.dev);
-    const statIno = normalizeFileIdentityId(stat.ino);
-    if (!stat.isFile() || isUnlinkedStat(stat) || statDev === null || statIno === null) return "unreadable";
-    const statSize = statSizeToSafeNumber(stat);
-    if (expectedIdentity?.dev !== undefined && !fileIdentityEqual(statDev, expectedIdentity.dev)) return "unreadable";
-    if (expectedIdentity?.ino !== undefined && !fileIdentityEqual(statIno, expectedIdentity.ino)) return "unreadable";
-
-    const verifyPostReadPathIdentity = (): boolean => {
-      const pathStat = fsLstatSync(sourceLocation);
-      if (pathStat.isSymbolicLink() || !pathStat.isFile() || isUnlinkedStat(pathStat)) return false;
-      if (!fileIdentityEqual(pathStat.dev, statDev) || !fileIdentityEqual(pathStat.ino, statIno)) return false;
-      if (expectedIdentity?.dev !== undefined && !fileIdentityEqual(pathStat.dev, expectedIdentity.dev)) return false;
-      if (expectedIdentity?.ino !== undefined && !fileIdentityEqual(pathStat.ino, expectedIdentity.ino)) return false;
-      if (fsRealpathSync(sourceLocation) !== sourceLocation) return false;
-      return true;
-    };
-
-    if (statSize === 0) {
-      return verifyPostReadPathIdentity() ? "no_match" : "unreadable";
+    const stat = fsFstatSync(fd, { bigint: true } as Parameters<typeof fstatSync>[1]);
+    const preStamp = extractVersionStamp(stat);
+    if (!preStamp || !matchesExpectedIdentity(preStamp, expectedIdentity)) {
+      return { status: "unreadable" };
     }
 
-    const length = Math.min(statSize, maxScanBytes);
-    const start = statSize - length;
+    const verifyPostReadPathAndStamp = (): "ok" | "changed" | "unreadable" => {
+      const pathStat = fsLstatSync(sourceLocation, { bigint: true } as Parameters<typeof lstatSync>[1]);
+      if (pathStat.isSymbolicLink()) return "unreadable";
+      const postPathStamp = extractVersionStamp(pathStat);
+      if (!postPathStamp) return "unreadable";
+      if (postPathStamp.dev !== preStamp.dev || postPathStamp.ino !== preStamp.ino) return "unreadable";
+      if (!matchesExpectedIdentity(postPathStamp, expectedIdentity)) return "unreadable";
+      if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+      if (!versionStampsEqual(preStamp, postPathStamp)) return "changed";
+      const postFdStat = fsFstatSync(fd!, { bigint: true } as Parameters<typeof fstatSync>[1]);
+      const postFdStamp = extractVersionStamp(postFdStat);
+      if (!postFdStamp || postFdStamp.dev !== preStamp.dev || postFdStamp.ino !== preStamp.ino) {
+        return "unreadable";
+      }
+      if (!versionStampsEqual(preStamp, postFdStamp)) return "changed";
+      return "ok";
+    };
+
+    const fileSize = Number(preStamp.size);
+    if (fileSize === 0) {
+      const postStatus = verifyPostReadPathAndStamp();
+      if (postStatus === "ok") return { status: "no_match", stamp: preStamp };
+      return { status: postStatus };
+    }
+
+    const length = Math.min(fileSize, maxScanBytes);
+    const start = fileSize - length;
     const hasPrecedingByte = start > 0;
     const readStart = hasPrecedingByte ? start - 1 : 0;
     const readLength = length + (hasPrecedingByte ? 1 : 0);
@@ -1886,28 +1974,31 @@ function scanFileTailForBindExecution(
     while (totalRead < readLength) {
       const remaining = readLength - totalRead;
       const bytesRead = fsReadSync(fd, buffer, totalRead, remaining, readStart + totalRead);
-      if (bytesRead <= 0 || bytesRead > remaining) return "unreadable";
+      if (bytesRead <= 0 || bytesRead > remaining) return { status: "unreadable" };
       totalRead += bytesRead;
     }
 
-    // Recheck candidate pathname identity while fd is still open so an unlinked, symlink-swapped,
-    // or replaced transcript mid-read is never accepted as either `"match"` or `"no_match"`.
-    if (!verifyPostReadPathIdentity()) return "unreadable";
+    // Recheck candidate pathname identity and content-version stamp while fd is still open so an
+    // unlinked, symlink-swapped, replaced, or concurrently appended transcript is never accepted stale.
+    const postStatus = verifyPostReadPathAndStamp();
+    if (postStatus !== "ok") return { status: postStatus };
 
     const startsAtLineBoundary = !hasPrecedingByte || buffer[0] === 0x0a;
     let haystack = hasPrecedingByte ? buffer.subarray(1, readLength) : buffer.subarray(0, readLength);
     if (!startsAtLineBoundary) {
       // Window starts mid-line; discard only the incomplete leading line fragment.
       const firstNewline = haystack.indexOf(0x0a);
-      if (firstNewline === -1) return "no_match";
+      if (firstNewline === -1) return { status: "no_match", stamp: preStamp };
       haystack = haystack.subarray(firstNewline + 1);
     }
 
-    if (haystack.indexOf(nonce) === -1) return "no_match";
+    if (haystack.indexOf(nonce) === -1) return { status: "no_match", stamp: preStamp };
     const lines = haystack.toString("utf8").split("\n");
-    return transcriptLinesHaveBindExecution(lines, agent, nonce) ? "match" : "no_match";
+    return transcriptLinesHaveBindExecution(lines, agent, nonce)
+      ? { status: "match", stamp: preStamp }
+      : { status: "no_match", stamp: preStamp };
   } catch {
-    return "unreadable";
+    return { status: "unreadable" };
   } finally {
     if (fd !== undefined) {
       try {
@@ -1919,11 +2010,144 @@ function scanFileTailForBindExecution(
   }
 }
 
+function verifyPostPassCandidateStamp(
+  sourceLocation: string,
+  recordedStamp: CandidateVersionStamp,
+  expectedIdentity?: { dev?: FileIdentityId; ino?: FileIdentityId },
+  fsOps?: BindScanFsOps,
+): "ok" | "changed" | "unreadable" {
+  const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
+  const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
+  try {
+    if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+    const pathStat = fsLstatSync(sourceLocation, { bigint: true } as Parameters<typeof lstatSync>[1]);
+    if (pathStat.isSymbolicLink()) return "unreadable";
+    const currentStamp = extractVersionStamp(pathStat);
+    if (!currentStamp) return "unreadable";
+    if (currentStamp.dev !== recordedStamp.dev || currentStamp.ino !== recordedStamp.ino) {
+      return "unreadable";
+    }
+    if (!matchesExpectedIdentity(currentStamp, expectedIdentity)) return "unreadable";
+    if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+    if (!versionStampsEqual(recordedStamp, currentStamp)) return "changed";
+    return "ok";
+  } catch {
+    return "unreadable";
+  }
+}
+
+export interface BindCandidateScanReport<T> {
+  match: T | undefined;
+  scannedCandidates: number;
+  unreadableCandidates: number;
+}
+
+export interface ScanCandidatesForBindNonceOptions {
+  /**
+   * When true, throw {@link IncompleteBindScanError} if ANY candidate was unreadable,
+   * even when no candidate matched in the scanned tail (e.g. revalidating a cached bind match).
+   */
+  failOnUnreadable?: boolean;
+}
+
+/**
+ * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`, returning both the
+ * unique match (if any) and the unreadable/unstable candidate count. Captures a content-version
+ * stamp (`dev`, `ino`, `size`, `mtimeNs`, `ctimeNs`) for every candidate when its tail is read and
+ * re-stats every scanned candidate after the pass finishes, retrying up to
+ * {@link DEFAULT_MAX_BIND_SCAN_RETRIES} times if any candidate changed concurrently so a concurrent
+ * append to an earlier candidate during sequential scanning can never yield a stale unique match.
+ * Throws {@link AmbiguousBindNonceError} when more than one candidate matched.
+ */
+export function scanCandidatesForBindNonceReport<
+  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: FileIdentityId; ino?: FileIdentityId },
+>(
+  nonce: string,
+  candidates: readonly T[],
+  maxScanBytes?: number,
+  fsOps?: BindScanFsOps,
+): BindCandidateScanReport<T> {
+  assertBindNonce(nonce);
+  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+
+  for (let attempt = 0; attempt <= DEFAULT_MAX_BIND_SCAN_RETRIES; attempt += 1) {
+    const matches = new Map<string, T>();
+    const scannedStamps: Array<{ candidate: T; stamp: CandidateVersionStamp }> = [];
+    let unreadableCandidates = 0;
+    let changedDuringPass = 0;
+
+    for (const candidate of candidates) {
+      const outcome = scanFileTailForBindExecution(
+        candidate.sourceLocation,
+        candidate.agent,
+        nonce,
+        scanBytes,
+        {
+          dev: candidate.dev,
+          ino: candidate.ino,
+        },
+        fsOps,
+      );
+      if (outcome.status === "match") {
+        matches.set(candidate.sourceLocation, candidate);
+        scannedStamps.push({ candidate, stamp: outcome.stamp });
+      } else if (outcome.status === "no_match") {
+        scannedStamps.push({ candidate, stamp: outcome.stamp });
+      } else if (outcome.status === "changed") {
+        changedDuringPass += 1;
+      } else {
+        unreadableCandidates += 1;
+      }
+    }
+
+    if (matches.size > 1) throw new AmbiguousBindNonceError();
+
+    let postPassUnstable = 0;
+    for (const { candidate, stamp } of scannedStamps) {
+      const postStatus = verifyPostPassCandidateStamp(
+        candidate.sourceLocation,
+        stamp,
+        { dev: candidate.dev, ino: candidate.ino },
+        fsOps,
+      );
+      if (postStatus !== "ok") {
+        postPassUnstable += 1;
+      }
+    }
+
+    const totalUnstable = changedDuringPass + postPassUnstable;
+    if (totalUnstable === 0) {
+      const [match] = matches.values();
+      return {
+        match,
+        scannedCandidates: candidates.length,
+        unreadableCandidates,
+      };
+    }
+
+    if (attempt === DEFAULT_MAX_BIND_SCAN_RETRIES) {
+      const [match] = matches.values();
+      return {
+        match,
+        scannedCandidates: candidates.length,
+        unreadableCandidates: unreadableCandidates + totalUnstable,
+      };
+    }
+  }
+
+  return {
+    match: undefined,
+    scannedCandidates: candidates.length,
+    unreadableCandidates: candidates.length,
+  };
+}
+
 /**
  * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
  * Returns the single matching candidate, `undefined` when none match, throws
  * {@link AmbiguousBindNonceError} when more than one candidate matched, and throws
- * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate.
+ * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate
+ * (or whenever `options.failOnUnreadable` is true and any candidate is unreadable).
  */
 export function scanCandidatesForBindNonce<
   T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: FileIdentityId; ino?: FileIdentityId },
@@ -1932,40 +2156,18 @@ export function scanCandidatesForBindNonce<
   candidates: readonly T[],
   maxScanBytes?: number,
   fsOps?: BindScanFsOps,
+  options?: ScanCandidatesForBindNonceOptions,
 ): T | undefined {
-  assertBindNonce(nonce);
-  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
-  const matches = new Map<string, T>();
-  let unreadableCandidates = 0;
-  for (const candidate of candidates) {
-    const outcome = scanFileTailForBindExecution(
-      candidate.sourceLocation,
-      candidate.agent,
-      nonce,
-      scanBytes,
-      {
-        dev: candidate.dev,
-        ino: candidate.ino,
-      },
-      fsOps,
-    );
-    if (outcome === "match") {
-      matches.set(candidate.sourceLocation, candidate);
-    } else if (outcome === "unreadable") {
-      unreadableCandidates += 1;
-    }
-  }
-  if (matches.size > 1) throw new AmbiguousBindNonceError();
-  if (matches.size === 1 && unreadableCandidates > 0) {
+  const report = scanCandidatesForBindNonceReport(nonce, candidates, maxScanBytes, fsOps);
+  if (report.unreadableCandidates > 0 && (report.match !== undefined || options?.failOnUnreadable)) {
     throw new IncompleteBindScanError({
-      scannedCandidates: candidates.length,
+      scannedCandidates: report.scannedCandidates,
       omittedCandidates: 0,
       discoveryTruncated: false,
-      unreadableCandidates,
+      unreadableCandidates: report.unreadableCandidates,
     });
   }
-  const [match] = matches.values();
-  return match;
+  return report.match;
 }
 
 /**
@@ -2024,38 +2226,21 @@ export async function findSessionByBindNonce(
 
   await onCandidatesDiscovered?.(candidates);
 
-  // Scan every candidate (no early return) so a second match or unreadable candidate is detected and binding fails closed.
-  const matches = new Map<string, DiscoveredSession>();
-  let unreadableCandidates = 0;
-  for (const session of candidates) {
-    const outcome = scanFileTailForBindExecution(
-      session.sourceLocation,
-      session.agent,
-      nonce,
-      scanBytes,
-      {
-        dev: session.dev,
-        ino: session.ino,
-      },
-      fsOps,
-    );
-    if (outcome === "match") {
-      matches.set(session.sourceLocation, session);
-    } else if (outcome === "unreadable") {
-      unreadableCandidates += 1;
-    }
-  }
-  if (matches.size > 1) throw new AmbiguousBindNonceError();
-  if (matches.size === 1 && (omittedCandidates > 0 || discoveryTruncated || unreadableCandidates > 0)) {
+  // Scan every candidate (no early return) with content-version stamp validation so a concurrent
+  // append, second match, or unreadable candidate is detected and binding fails closed.
+  const report = scanCandidatesForBindNonceReport(nonce, candidates, scanBytes, fsOps);
+  if (
+    report.match !== undefined &&
+    (omittedCandidates > 0 || discoveryTruncated || report.unreadableCandidates > 0)
+  ) {
     throw new IncompleteBindScanError({
       scannedCandidates: candidates.length,
       omittedCandidates,
       discoveryTruncated,
-      unreadableCandidates,
+      unreadableCandidates: report.unreadableCandidates,
     });
   }
-  const [match] = matches.values();
-  return match;
+  return report.match;
 }
 
 function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
