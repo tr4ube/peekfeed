@@ -1,31 +1,69 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+  type BigIntStats,
+} from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AntigravitySessionParser } from "../adapters/antigravity.ts";
+import {
+  AntigravitySessionParser,
+  extractAntigravityRawLinePathEvidence,
+} from "../adapters/antigravity.ts";
 import {
   AmbiguousBindNonceError,
-  IncompleteBindScanError,
+  BindConsentRevokedError,
+  captureCandidateBaseline,
   formatBindCommand,
   generateBindNonce,
+  IncompleteBindScanError,
   scanCandidatesForBindNonceReport,
+  type BindCandidateBaseline,
   type BindScanFsOps,
 } from "../adapters/bind.ts";
-import { ClaudeSessionParser } from "../adapters/claude.ts";
-import { CodexSessionParser } from "../adapters/codex.ts";
+import {
+  ClaudeSessionParser,
+  extractClaudeRawLineWorkspacePaths,
+} from "../adapters/claude.ts";
+import {
+  CodexSessionParser,
+  extractCodexRawLinePathEvidence,
+} from "../adapters/codex.ts";
 import { DirectoryConsentStore } from "../adapters/consents.ts";
 import {
   analyzeDiscoveredSessions,
-  discoverSessions,
+  discoverSessionsWithMeta,
   resolveExplicitSourcePath,
   type DiscoveredAgentKind,
   type DiscoveredSession,
   type DiscoverSessionsOptions,
 } from "../adapters/discover.ts";
-import { isWithin, verifyEventWorkspaceContainment } from "../adapters/drift-guard.ts";
+import {
+  canonicalizeWorkspaceRoot,
+  checkRecordBatchContainment,
+  isWithin,
+  OVERFLOW_OFFENDING_PATH,
+  verifyContextWorkspaceContainment,
+  verifyEventWorkspaceContainment,
+  verifyPathsWorkspaceContainment,
+  type DriftCheckResult,
+} from "../adapters/drift-guard.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
-import { JsonlFileTailer, SourceLostError } from "../adapters/jsonl-tailer.ts";
+import {
+  DEFAULT_MAX_PREFIX_VERIFY_BYTES,
+  JsonlFileTailer,
+  parseJsonlBufferForHandoff,
+  SourceLostError,
+  streamJsonlFdPrefixWithDigestAsync,
+} from "../adapters/jsonl-tailer.ts";
+import { parseExactStatSize, sameStatId, type FileStatId } from "../adapters/stat-id.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
 import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
@@ -119,6 +157,10 @@ export interface LauncherServerOptions {
   maxPreviewBytes?: number;
   /** @internal Optional host metadata publication options (e.g., synthetic Darwin ACL test hooks). */
   hostMetaOptions?: PublishHostMetadataOptions;
+  /** Optional override for workspace_live sensor debounce interval in ms. */
+  workspaceSensorDebounceMs?: number;
+  /** Optional override for workspace_live sensor reconciliation interval in ms. */
+  workspaceSensorReconcileIntervalMs?: number;
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
@@ -188,6 +230,7 @@ interface SnapshotGeneration {
   createdAt: number;
   entries: Map<string, PinnedCandidate>;
   ambiguousPins: string[];
+  truncated: boolean;
 }
 
 interface StoredPreview {
@@ -205,6 +248,7 @@ interface ActiveBindRecord {
   nonce: string;
   command: string;
   candidates: PinnedCandidate[];
+  baselines: Map<string, BindCandidateBaseline>;
   expiresAt: number;
   matched?: PinnedCandidate;
 }
@@ -217,6 +261,9 @@ interface RunningShare {
   agent: string;
   sourceLocation?: string;
   canonicalWorkspaceRoot: string;
+  configuredWorkspacePath?: string;
+  wsDev?: bigint;
+  wsIno?: bigint;
   transport?: TransportHandle;
   stopAdapter?: () => void | Promise<void>;
   removeHostMetadata?: () => Promise<void> | void;
@@ -429,61 +476,207 @@ function parseStartBody(body: Record<string, unknown>): StartRequest {
   };
 }
 
-function createRecordParser(agent: DiscoveredAgentKind): (line: string) => RawAgentEvent[] {
+interface LauncherRecordParser {
+  parseLine: (line: string) => RawAgentEvent[];
+  checkRecordContainment: (
+    rawLine: string,
+    recordEvents: readonly RawAgentEvent[],
+    canonicalWorkspaceRoot: string,
+  ) => DriftCheckResult;
+  checkActiveContext: (canonicalWorkspaceRoot: string) => DriftCheckResult;
+  markPreShareCutoff?: () => void;
+}
+
+function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
   if (agent === "claude") {
     const parser = new ClaudeSessionParser();
-    return (line: string) => parser.parseLine(line);
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
+        const rawPaths = extractClaudeRawLineWorkspacePaths(rawLine);
+        if (rawPaths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          if (!rawCheck.allowed) return rawCheck;
+        }
+        return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+      },
+      checkActiveContext: () => ({ allowed: true }),
+    };
   }
   if (agent === "codex") {
     const parser = new CodexSessionParser();
-    return (line: string) => parser.parseLine(line);
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
+        const ctxCheck = verifyContextWorkspaceContainment(
+          parser.currentContext,
+          canonicalWorkspaceRoot,
+        );
+        if (!ctxCheck.allowed) return ctxCheck;
+        const rawEvidence = extractCodexRawLinePathEvidence(
+          rawLine,
+          parser.activeSessionDirs,
+        );
+        if (rawEvidence.overflowed) {
+          return {
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: OVERFLOW_OFFENDING_PATH,
+          };
+        }
+        if (rawEvidence.paths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(
+            rawEvidence.paths,
+            canonicalWorkspaceRoot,
+          );
+          if (!rawCheck.allowed) return rawCheck;
+        }
+        return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+      },
+      checkActiveContext: (canonicalWorkspaceRoot) =>
+        verifyContextWorkspaceContainment(parser.currentContext, canonicalWorkspaceRoot),
+      markPreShareCutoff: () => parser.markPreShareCutoff(),
+    };
   }
   if (agent === "antigravity") {
     const parser = new AntigravitySessionParser();
-    return (line: string) => parser.parseLine(line);
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
+        if (parser.lastRecordOverflowed) {
+          return {
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: OVERFLOW_OFFENDING_PATH,
+          };
+        }
+        const rawEvidence = extractAntigravityRawLinePathEvidence(rawLine);
+        if (rawEvidence.overflowed) {
+          return {
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: OVERFLOW_OFFENDING_PATH,
+          };
+        }
+        if (rawEvidence.paths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawEvidence.paths, canonicalWorkspaceRoot);
+          if (!rawCheck.allowed) return rawCheck;
+        }
+        return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+      },
+      checkActiveContext: () => ({ allowed: true }),
+    };
   }
   let seq = 0;
-  return (line: string) => {
-    seq += 1;
-    const ev = parseGenericEventLine(line, seq);
-    return ev ? [ev] : [];
+  return {
+    parseLine: (line: string) => {
+      seq += 1;
+      const ev = parseGenericEventLine(line, seq);
+      return ev ? [ev] : [];
+    },
+    checkRecordContainment: (_rawLine, recordEvents, canonicalWorkspaceRoot) =>
+      checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot),
+    checkActiveContext: () => ({ allowed: true }),
   };
 }
 
-function checkRecordBatchContainment(
-  events: readonly RawAgentEvent[],
+function workspaceMatchesPin(
   canonicalWorkspaceRoot: string,
-): { allowed: true } | { allowed: false; offendingPath: string } {
-  for (const ev of events) {
-    const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot);
-    if (!check.allowed) {
-      return { allowed: false, offendingPath: check.offendingPath };
-    }
+  expectedDev: bigint,
+  expectedIno: bigint,
+): boolean {
+  try {
+    const real = realpathSync.native(canonicalWorkspaceRoot);
+    if (real !== canonicalWorkspaceRoot) return false;
+    const lstat = lstatSync(canonicalWorkspaceRoot, { bigint: true });
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) return false;
+    const st = statSync(real, { bigint: true });
+    return (
+      st.isDirectory() &&
+      lstat.dev === st.dev &&
+      lstat.ino === st.ino &&
+      st.dev === expectedDev &&
+      st.ino === expectedIno
+    );
+  } catch {
+    return false;
   }
-  return { allowed: true };
 }
 
-function readBoundedFromOpenFd(
+function configuredWorkspaceMatchesPin(
+  configuredWorkspacePath: string,
+  canonicalWorkspaceRoot: string,
+  expectedDev: bigint,
+  expectedIno: bigint,
+): boolean {
+  try {
+    const resolvedConfigured = realpathSync.native(configuredWorkspacePath);
+    if (resolvedConfigured !== canonicalWorkspaceRoot) return false;
+    if (!workspaceMatchesPin(canonicalWorkspaceRoot, expectedDev, expectedIno)) return false;
+    return realpathSync.native(configuredWorkspacePath) === canonicalWorkspaceRoot;
+  } catch {
+    return false;
+  }
+}
+
+export function readBoundedFromOpenFd(
   fd: number,
   maxBytes: number,
-): { raw: string; bytesRead: number; sha256: string } {
-  if (maxBytes <= 0) {
-    return { raw: "", bytesRead: 0, sha256: createHash("sha256").update(Buffer.alloc(0)).digest("hex") };
+  options?: { exactBytes?: boolean },
+): { buffer: Buffer; bytesRead: number; sha256: string } {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new SourceLostError("Source file read length is invalid");
+  }
+  const preStat = fstatSync(fd, { bigint: true });
+  const preSize = parseExactStatSize(preStat.size);
+  if (!preStat.isFile() || preStat.nlink === 0n || preSize === undefined) {
+    throw new SourceLostError("Source file is no longer accessible");
+  }
+  if (options?.exactBytes && preSize < maxBytes) {
+    throw new SourceLostError("Source file shrunk before read completed");
+  }
+  const expectedBytes = Math.min(preSize, maxBytes);
+  if (expectedBytes <= 0) {
+    const empty = Buffer.alloc(0);
+    return { buffer: empty, bytesRead: 0, sha256: createHash("sha256").update(empty).digest("hex") };
   }
   const chunks: Buffer[] = [];
   let total = 0;
-  const chunkSize = Math.min(64 * 1024, maxBytes);
-  while (total < maxBytes) {
-    const toRead = Math.min(chunkSize, maxBytes - total);
-    const buf = Buffer.alloc(toRead);
-    const n = readSync(fd, buf, 0, toRead, total);
-    if (n <= 0) break;
+  const chunkSize = Math.min(64 * 1024, expectedBytes);
+  while (total < expectedBytes) {
+    const toRead = Math.min(chunkSize, expectedBytes - total);
+    const buf = Buffer.allocUnsafe(toRead);
+    let n: number;
+    try {
+      n = readSync(fd, buf, 0, toRead, total);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
+        continue;
+      }
+      throw err;
+    }
+    if (n <= 0) {
+      throw new SourceLostError("Source file shrunk or reached premature EOF during read");
+    }
     chunks.push(n === toRead ? buf : buf.subarray(0, n));
     total += n;
   }
+  const postStat = fstatSync(fd, { bigint: true });
+  const postSize = parseExactStatSize(postStat.size);
+  if (
+    !postStat.isFile() ||
+    postStat.nlink === 0n ||
+    postStat.dev !== preStat.dev ||
+    postStat.ino !== preStat.ino ||
+    postSize === undefined ||
+    postSize < preSize ||
+    (options?.exactBytes && postSize < maxBytes)
+  ) {
+    throw new SourceLostError("Source file shrunk or changed during read");
+  }
   const all = Buffer.concat(chunks, total);
   return {
-    raw: all.toString("utf8"),
+    buffer: all,
     bytesRead: total,
     sha256: createHash("sha256").update(all).digest("hex"),
   };
@@ -651,6 +844,8 @@ export class PeekfeedLauncherServer {
   readonly controlSecret: string;
   private readonly workspaceDir: string;
   private readonly canonicalWorkspaceDir: string;
+  private readonly workspaceDev?: bigint;
+  private readonly workspaceIno?: bigint;
   private readonly options: LauncherServerOptions;
   private readonly consentStore: DirectoryConsentStore;
   private readonly pinSecret: Buffer;
@@ -713,8 +908,30 @@ export class PeekfeedLauncherServer {
     this.options = options;
     this.workspaceDir = resolve(options.workspaceDir);
     this.canonicalWorkspaceDir = canonicalDir(this.workspaceDir);
+    try {
+      const wsReal = realpathSync.native(this.workspaceDir);
+      const wsLstat = lstatSync(wsReal, { bigint: true });
+      const wsStat = statSync(wsReal, { bigint: true });
+      if (
+        wsReal === this.canonicalWorkspaceDir &&
+        !wsLstat.isSymbolicLink() &&
+        wsLstat.isDirectory() &&
+        wsStat.isDirectory() &&
+        wsLstat.dev === wsStat.dev &&
+        wsLstat.ino === wsStat.ino
+      ) {
+        this.workspaceDev = wsStat.dev;
+        this.workspaceIno = wsStat.ino;
+      }
+    } catch {
+      // Deferred validation occurs when starting a workspace-scoped share.
+    }
     this.consentStore =
-      options.consentStore ?? new DirectoryConsentStore({ configDir: options.consentConfigDir });
+      options.consentStore ??
+      new DirectoryConsentStore({
+        configDir: options.consentConfigDir,
+        homeDir: options.discoverOptions?.homeDir,
+      });
     this.controlSecret = randomBytes(32).toString("hex");
     this.pinSecret = randomBytes(32);
     this.bootstrapTtlMs = options.bootstrapTtlMs ?? BOOTSTRAP_TTL_MS;
@@ -803,7 +1020,13 @@ export class PeekfeedLauncherServer {
         }
 
         this.lifecycleTimer = setInterval(() => {
-          if (this.active && this.active.sidecar.session.getState() !== "active") {
+          if (
+            this.active &&
+            (this.active.sidecar.session.getState() !== "active" ||
+              (this.active.agent === "antigravity" &&
+                this.active.sourceLocation &&
+                !this.isAntigravitySourceAuthorized(this.active.sourceLocation)))
+          ) {
             void this.runExclusive(() => this.stopInactiveShare()).catch(() => undefined);
           }
         }, 1000);
@@ -916,7 +1139,7 @@ export class PeekfeedLauncherServer {
       let stopError: unknown;
       try {
         await this.runExclusive(() =>
-          this.stopActiveShare(previouslyPending, previouslyPendingHostMeta),
+          this.stopActiveShare({ previouslyPending, previouslyPendingHostMeta }),
         );
       } catch (err) {
         stopError = err;
@@ -1020,6 +1243,10 @@ export class PeekfeedLauncherServer {
       scrubSecretsAndPii(value.replaceAll(session.sourceLocation, "[REDACTED:PATH]"), {
         workspaceRoot: this.workspaceDir,
       }).text;
+    const resolvable =
+      session.resolvable !== false &&
+      Boolean(session.resolvedWorkspaceDir) &&
+      (session.agent !== "antigravity" || session.matchesWorkspace);
     return {
       id: session.id,
       pin,
@@ -1029,7 +1256,7 @@ export class PeekfeedLauncherServer {
       title: scrub(session.title),
       updatedAt: session.updatedAt,
       matchesWorkspace: session.matchesWorkspace,
-      resolvable: session.resolvable ?? Boolean(session.resolvedWorkspaceDir),
+      resolvable,
       branch: session.branch === undefined ? undefined : scrub(session.branch),
       workspaceHint: session.workspaceHint === undefined ? undefined : scrub(session.workspaceHint),
     };
@@ -1037,12 +1264,23 @@ export class PeekfeedLauncherServer {
 
   private async refreshSessionsSnapshot() {
     this.pruneExpiredState();
-    const rawSessions = await (this.options.discoverSessionsFn ?? discoverSessions)({
-      ...this.options.discoverOptions,
-      workspaceDir: this.workspaceDir,
-      consentStore: this.consentStore,
+    const discovery = this.options.discoverSessionsFn
+      ? {
+          sessions: await this.options.discoverSessionsFn({
+            ...this.options.discoverOptions,
+            workspaceDir: this.workspaceDir,
+            consentStore: this.consentStore,
+          }),
+          truncated: false,
+        }
+      : await discoverSessionsWithMeta({
+          ...this.options.discoverOptions,
+          workspaceDir: this.workspaceDir,
+          consentStore: this.consentStore,
+        });
+    const analyzed = analyzeDiscoveredSessions(discovery.sessions, undefined, {
+      truncated: discovery.truncated,
     });
-    const analyzed = analyzeDiscoveredSessions(rawSessions);
     const now = this.now();
 
     const identities = analyzed.sessions.map((s) => this.computeIdentityHash(s));
@@ -1051,6 +1289,7 @@ export class PeekfeedLauncherServer {
       ambiguous: analyzed.ambiguous,
       ambiguousIds: [...analyzed.ambiguousIds].sort(),
       focusId: analyzed.focusId,
+      truncated: discovery.truncated,
     });
 
     const latest = this.snapshotGenerations[this.snapshotGenerations.length - 1];
@@ -1071,14 +1310,19 @@ export class PeekfeedLauncherServer {
       return this.sanitizeSessionForClient(session, pin, identityHash);
     });
 
-    const ambiguousPins = analyzed.ambiguousIds
+    const rawAmbiguousPins = analyzed.ambiguousIds
       .map((id) => idToPin.get(id))
       .filter((pin): pin is string => Boolean(pin));
-    const focus = analyzed.focusId ? (idToPin.get(analyzed.focusId) ?? null) : null;
+    const ambiguous = analyzed.ambiguous && rawAmbiguousPins.length >= 2;
+    const ambiguousPins = ambiguous ? rawAmbiguousPins : [];
+    const focus = analyzed.truncated || ambiguous
+      ? null
+      : (analyzed.focusId ? (idToPin.get(analyzed.focusId) ?? null) : null);
 
     if (reuseLatest) {
       latest.entries = entries;
       latest.ambiguousPins = ambiguousPins;
+      latest.truncated = analyzed.truncated;
     } else {
       this.snapshotGenerations.push({
         snapshotId,
@@ -1086,6 +1330,7 @@ export class PeekfeedLauncherServer {
         createdAt: now,
         entries,
         ambiguousPins,
+        truncated: analyzed.truncated,
       });
       if (this.snapshotGenerations.length > MAX_PIN_GENERATIONS) {
         this.snapshotGenerations = this.snapshotGenerations.slice(-MAX_PIN_GENERATIONS);
@@ -1095,9 +1340,10 @@ export class PeekfeedLauncherServer {
     return {
       snapshotId,
       sessions: clientSessions,
-      ambiguous: analyzed.ambiguous,
+      ambiguous,
       ambiguousPins,
       focus,
+      truncated: analyzed.truncated,
     };
   }
 
@@ -1226,25 +1472,41 @@ export class PeekfeedLauncherServer {
       typeof scanCandidatesForBindNonceReport<{
         sourceLocation: string;
         agent: DiscoveredAgentKind;
-        dev?: number;
-        ino?: number;
+        dev?: FileStatId;
+        ino?: FileStatId;
+        baseline?: BindCandidateBaseline;
         candidate: PinnedCandidate;
       }>
     >;
     try {
       postRefreshScan = scanCandidatesForBindNonceReport(
         nonce,
-        record.candidates.map((c) => ({
-          sourceLocation: c.session.sourceLocation,
-          agent: c.session.agent,
-          dev: c.session.dev,
-          ino: c.session.ino,
-          candidate: c,
-        })),
+        record.candidates.map((c) => {
+          const baseline = record.baselines.get(c.session.sourceLocation);
+          return {
+            sourceLocation: c.session.sourceLocation,
+            agent: c.session.agent,
+            dev: baseline?.dev ?? c.session.dev,
+            ino: baseline?.ino ?? c.session.ino,
+            baseline,
+            candidate: c,
+          };
+        }),
         undefined,
         this.options.bindScanFsOps,
+        {
+          consentStore: this.consentStore,
+          onRevokedConsent: "throw",
+          ...(record.matched === target
+            ? { ignoreUnverifiedSourceLocation: target.session.sourceLocation }
+            : {}),
+        },
       );
     } catch (err) {
+      if (err instanceof BindConsentRevokedError) {
+        evictRecord();
+        return { status: "consent_revoked" };
+      }
       if (err instanceof AmbiguousBindNonceError) {
         evictRecord();
         return { status: "ambiguous" };
@@ -1265,7 +1527,7 @@ export class PeekfeedLauncherServer {
       evictRecord();
       return { status: "ambiguous" };
     }
-    if (postRefreshScan.unreadableCandidates > 0) {
+    if (postRefreshScan.unreadableCandidates > 0 || (postRefreshScan.unverifiedCandidates ?? 0) > 0) {
       evictRecord();
       return { status: "incomplete_scan" };
     }
@@ -1315,18 +1577,17 @@ export class PeekfeedLauncherServer {
   }
 
   private isAntigravitySourceAuthorized(sourceLocation: string): boolean {
-    const explicitBrainDir = this.options.discoverOptions?.antigravityBrainDir;
-    if (explicitBrainDir) {
-      const canonicalBrain = canonicalDir(explicitBrainDir);
-      if (isWithin(canonicalBrain, sourceLocation)) return true;
+    try {
+      const snapshot = this.consentStore.snapshot();
+      return snapshot.grants.some(
+        (grant) =>
+          grant.agent === "antigravity" &&
+          isWithin(grant.realpath, sourceLocation) &&
+          snapshot.hasValidConsent("antigravity", grant.realpath),
+      );
+    } catch {
+      return false;
     }
-    const grants = this.consentStore.list();
-    return grants.some(
-      (grant) =>
-        grant.agent === "antigravity" &&
-        isWithin(grant.realpath, sourceLocation) &&
-        this.consentStore.hasValidConsent("antigravity", grant.realpath),
-    );
   }
 
   /**
@@ -1336,12 +1597,18 @@ export class PeekfeedLauncherServer {
   private openVerifiedPinnedCandidate(candidate: PinnedCandidate): {
     fd: number;
     size: number;
-    dev: number;
-    ino: number;
+    dev: bigint;
+    ino: bigint;
     canonicalWorkspaceRoot: string;
+    wsDev: bigint;
+    wsIno: bigint;
   } {
     const { session } = candidate;
-    if (session.resolvable === false || !session.resolvedWorkspaceDir) {
+    if (
+      session.resolvable === false ||
+      !session.resolvedWorkspaceDir ||
+      (session.agent === "antigravity" && !session.matchesWorkspace)
+    ) {
       throw new HttpError(
         422,
         "Cannot verify workspace boundary for this session; launch peekfeed from its workspace or resolve a verified session",
@@ -1373,35 +1640,45 @@ export class PeekfeedLauncherServer {
     }
 
     try {
-      const st = fstatSync(fd);
-      if (!st.isFile() || st.nlink === 0) {
+      const st = fstatSync(fd, { bigint: true });
+      const fileSize = parseExactStatSize(st.size);
+      if (!st.isFile() || st.nlink === 0n || fileSize === undefined) {
         throw new HttpError(409, "stale_selection", "source_invalid");
       }
-      if (session.dev !== undefined && st.dev !== session.dev) {
+      if (session.dev !== undefined && !sameStatId(session.dev, st.dev)) {
         throw new HttpError(409, "stale_selection", "source_changed");
       }
-      if (session.ino !== undefined && st.ino !== session.ino) {
+      if (session.ino !== undefined && !sameStatId(session.ino, st.ino)) {
         throw new HttpError(409, "stale_selection", "source_changed");
       }
 
       const wsReal = realpathSync.native(session.resolvedWorkspaceDir);
-      const wsStat = statSync(wsReal);
+      const wsStat = statSync(wsReal, { bigint: true });
       if (!wsStat.isDirectory()) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (session.wsDev !== undefined && wsStat.dev !== session.wsDev) {
+      if (session.wsDev !== undefined && !sameStatId(session.wsDev, wsStat.dev)) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (session.wsIno !== undefined && wsStat.ino !== session.wsIno) {
+      if (session.wsIno !== undefined && !sameStatId(session.wsIno, wsStat.ino)) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
+      }
+      if (session.agent === "antigravity" && !isWithin(this.canonicalWorkspaceDir, wsReal)) {
+        throw new HttpError(
+          422,
+          "Cannot verify workspace boundary for this session; launch peekfeed from its workspace or resolve a verified session",
+          "unresolvable_workspace",
+        );
       }
 
       return {
         fd,
-        size: st.size,
+        size: fileSize,
         dev: st.dev,
         ino: st.ino,
         canonicalWorkspaceRoot: wsReal,
+        wsDev: wsStat.dev,
+        wsIno: wsStat.ino,
       };
     } catch (err) {
       try {
@@ -1411,6 +1688,68 @@ export class PeekfeedLauncherServer {
       }
       throw err;
     }
+  }
+
+  private verifyPinnedLauncherWorkspace(): {
+    canonicalWorkspaceRoot: string;
+    wsDev: bigint;
+    wsIno: bigint;
+  } {
+    if (this.workspaceDev === undefined || this.workspaceIno === undefined) {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    let resolvedConfigured: string;
+    let resolvedLstat: BigIntStats;
+    let resolvedStat: BigIntStats;
+    try {
+      resolvedConfigured = canonicalizeWorkspaceRoot(this.workspaceDir);
+      resolvedLstat = lstatSync(resolvedConfigured, { bigint: true });
+      resolvedStat = statSync(resolvedConfigured, { bigint: true });
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (
+      resolvedLstat.isSymbolicLink() ||
+      !resolvedLstat.isDirectory() ||
+      !resolvedStat.isDirectory() ||
+      resolvedLstat.dev !== resolvedStat.dev ||
+      resolvedLstat.ino !== resolvedStat.ino
+    ) {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (
+      resolvedConfigured !== this.canonicalWorkspaceDir ||
+      resolvedStat.dev !== this.workspaceDev ||
+      resolvedStat.ino !== this.workspaceIno ||
+      !configuredWorkspaceMatchesPin(
+        this.workspaceDir,
+        resolvedConfigured,
+        this.workspaceDev,
+        this.workspaceIno,
+      )
+    ) {
+      throw new SourceLostError("Selected workspace directory changed");
+    }
+    return {
+      canonicalWorkspaceRoot: resolvedConfigured,
+      wsDev: resolvedStat.dev,
+      wsIno: resolvedStat.ino,
+    };
+  }
+
+  private shareWorkspaceMatchesPin(share: RunningShare): boolean {
+    if (share.wsDev === undefined || share.wsIno === undefined) {
+      return true;
+    }
+    if (share.configuredWorkspacePath !== undefined) {
+      return configuredWorkspaceMatchesPin(
+        share.configuredWorkspacePath,
+        share.canonicalWorkspaceRoot,
+        share.wsDev,
+        share.wsIno,
+      );
+    }
+    return workspaceMatchesPin(share.canonicalWorkspaceRoot, share.wsDev, share.wsIno);
   }
 
   /**
@@ -1431,18 +1770,18 @@ export class PeekfeedLauncherServer {
         session.sourceLocation,
         constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
       );
-      const st = fstatSync(fd);
-      if (!st.isFile() || st.nlink === 0) {
+      const st = fstatSync(fd, { bigint: true });
+      if (!st.isFile() || st.nlink === 0n) {
         return false;
       }
-      if (session.dev !== undefined && st.dev !== session.dev) {
+      if (session.dev !== undefined && !sameStatId(session.dev, st.dev)) {
         return false;
       }
-      if (session.ino !== undefined && st.ino !== session.ino) {
+      if (session.ino !== undefined && !sameStatId(session.ino, st.ino)) {
         return false;
       }
-      const pathStat = lstatSync(session.sourceLocation);
-      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0) {
+      const pathStat = lstatSync(session.sourceLocation, { bigint: true });
+      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0n) {
         return false;
       }
       if (pathStat.dev !== st.dev || pathStat.ino !== st.ino) {
@@ -1453,14 +1792,14 @@ export class PeekfeedLauncherServer {
       }
       if (session.resolvedWorkspaceDir) {
         const wsReal = realpathSync.native(session.resolvedWorkspaceDir);
-        const wsStat = statSync(wsReal);
+        const wsStat = statSync(wsReal, { bigint: true });
         if (!wsStat.isDirectory()) {
           return false;
         }
-        if (session.wsDev !== undefined && wsStat.dev !== session.wsDev) {
+        if (session.wsDev !== undefined && !sameStatId(session.wsDev, wsStat.dev)) {
           return false;
         }
-        if (session.wsIno !== undefined && wsStat.ino !== session.wsIno) {
+        if (session.wsIno !== undefined && !sameStatId(session.wsIno, wsStat.ino)) {
           return false;
         }
       }
@@ -1585,20 +1924,31 @@ export class PeekfeedLauncherServer {
   }
 
   private async stopActiveShare(
-    previouslyPending: readonly PendingTransportTeardown[] = Array.from(
-      this.pendingTransportClosures,
-    ),
-    previouslyPendingHostMeta: readonly PendingHostMetadataCleanup[] = Array.from(
-      this.pendingHostMetadataCleanups,
-    ),
+    options?:
+      | string
+      | {
+          terminateReason?: string;
+          previouslyPending?: readonly PendingTransportTeardown[];
+          previouslyPendingHostMeta?: readonly PendingHostMetadataCleanup[];
+        },
   ): Promise<void> {
+    const terminateReason =
+      typeof options === "string" ? options : (options?.terminateReason ?? "stream_stopped");
+    const previouslyPending =
+      typeof options === "object" && options?.previouslyPending
+        ? options.previouslyPending
+        : Array.from(this.pendingTransportClosures);
+    const previouslyPendingHostMeta =
+      typeof options === "object" && options?.previouslyPendingHostMeta
+        ? options.previouslyPendingHostMeta
+        : Array.from(this.pendingHostMetadataCleanups);
     const share = this.active;
     let teardownError: TunnelTerminationError | HostMetadataCleanupError | undefined;
     if (share) {
       this.active = undefined;
       teardownError = await this.disposeAndTrackTransport(share, {
         removeHostMeta: true,
-        terminateReason: "stream_stopped",
+        terminateReason,
         notifyOnStop: true,
       });
     }
@@ -1613,8 +1963,17 @@ export class PeekfeedLauncherServer {
   }
 
   private async stopInactiveShare(): Promise<void> {
-    if (this.active && this.active.sidecar.session.getState() !== "active") {
+    if (!this.active) return;
+    if (this.active.sidecar.session.getState() !== "active") {
       await this.stopActiveShare();
+      return;
+    }
+    if (
+      this.active.agent === "antigravity" &&
+      this.active.sourceLocation &&
+      !this.isAntigravitySourceAuthorized(this.active.sourceLocation)
+    ) {
+      await this.stopActiveShare("consent_revoked");
     }
   }
 
@@ -1739,7 +2098,14 @@ export class PeekfeedLauncherServer {
 
     let pinnedCandidate: PinnedCandidate | undefined;
     let verifiedInfo:
-      | { size: number; dev: number; ino: number; canonicalWorkspaceRoot: string }
+      | {
+          size: number;
+          dev: bigint;
+          ino: bigint;
+          canonicalWorkspaceRoot: string;
+          wsDev: bigint;
+          wsIno: bigint;
+        }
       | undefined;
     let openFd: number | undefined;
     const closeOpenFd = () => {
@@ -1780,7 +2146,23 @@ export class PeekfeedLauncherServer {
         dev: opened.dev,
         ino: opened.ino,
         canonicalWorkspaceRoot: opened.canonicalWorkspaceRoot,
+        wsDev: opened.wsDev,
+        wsIno: opened.wsIno,
       };
+    }
+
+    let verifiedWorkspaceLive:
+      | { canonicalWorkspaceRoot: string; wsDev: bigint; wsIno: bigint }
+      | undefined;
+    if (target.kind === "workspace_live") {
+      try {
+        verifiedWorkspaceLive = this.verifyPinnedLauncherWorkspace();
+      } catch (err) {
+        if (err instanceof SourceLostError) {
+          throw new HttpError(409, "source_lost", "source_lost");
+        }
+        throw err;
+      }
     }
 
     const useCustomTunnelFactory = typeof this.options.tunnelFactory === "function";
@@ -1808,7 +2190,10 @@ export class PeekfeedLauncherServer {
           : "Peekfeed demo");
     const kind = agent === "claude" || agent === "codex" ? agent : "custom";
     const hostToken = randomBytes(24).toString("hex");
-    const redactionWorkspace = verifiedInfo?.canonicalWorkspaceRoot ?? this.canonicalWorkspaceDir;
+    const redactionWorkspace =
+      verifiedInfo?.canonicalWorkspaceRoot ??
+      verifiedWorkspaceLive?.canonicalWorkspaceRoot ??
+      this.canonicalWorkspaceDir;
     const freshness: StreamFreshness =
       target.kind === "discovered"
         ? {
@@ -1843,7 +2228,7 @@ export class PeekfeedLauncherServer {
 
     const envLiteralSet = new Set<string>([
       ...loadEnvLiteralsFromDirectory(redactionWorkspace),
-      ...loadEnvLiteralsFromDirectory(this.workspaceDir),
+      ...(target.kind === "workspace_live" ? [] : loadEnvLiteralsFromDirectory(this.workspaceDir)),
       this.controlSecret,
       hostToken,
     ]);
@@ -1878,39 +2263,55 @@ export class PeekfeedLauncherServer {
       agent,
       sourceLocation: discovered?.sourceLocation,
       canonicalWorkspaceRoot: redactionWorkspace,
+      configuredWorkspacePath: target.kind === "workspace_live" ? this.workspaceDir : undefined,
+      wsDev: verifiedInfo?.wsDev ?? verifiedWorkspaceLive?.wsDev,
+      wsIno: verifiedInfo?.wsIno ?? verifiedWorkspaceLive?.wsIno,
       paused: false,
       pauseReason: null,
     };
 
+    let liveConsentRevoked = false;
     try {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
+        let fromNowCutoffOffset: number | undefined;
+        let handoffParser: LauncherRecordParser | undefined;
+        let handoffPrefixSha256: string | undefined;
         try {
           if (shareAll && boundPreview) {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
               throw new HttpError(409, "stale_selection", "source_shrunk");
             }
-            const { raw, bytesRead, sha256 } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
+            const { buffer, bytesRead, sha256 } = readBoundedFromOpenFd(
+              openFd,
+              boundPreview.maxByteOffset,
+              { exactBytes: true },
+            );
             // Bind to previewed CONTENT, not just offset/inode: same-length in-place rewrites must fail
             // BEFORE any event is ingested.
             if (bytesRead !== boundPreview.maxByteOffset || !sha256HexEqual(sha256, boundPreview.contentSha256)) {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
-            initialOffset = bytesRead;
-            const parseLine = createRecordParser(discovered.agent);
+            const recordParser = createRecordParser(discovered.agent);
+            handoffParser = recordParser;
             let ingested = 0;
-            for (const rawLine of raw.split(/\r?\n/)) {
-              const trimmed = rawLine.trim();
-              if (!trimmed) continue;
-              const recordEvents = parseLine(trimmed);
-              if (recordEvents.length === 0) continue;
+            // Preserve the exact complete-line handoff offset so a trailing partial record
+            // (e.g. a mid-line Codex turn_context) is re-read whole by the live tailer once completed.
+            initialOffset = parseJsonlBufferForHandoff(buffer, (trimmed) => {
+              if (prepared.paused) return;
+              const recordEvents = recordParser.parseLine(trimmed);
               // Record-level drift guard BEFORE emitting any event from this record (H3).
-              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+              const batchCheck = recordParser.checkRecordContainment(
+                trimmed,
+                recordEvents,
+                redactionWorkspace,
+              );
               if (!batchCheck.allowed) {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
-                break;
+                return;
               }
+              if (recordEvents.length === 0) return;
               for (const ev of recordEvents) {
                 if (ingested >= boundPreview.maxEventCount) break;
                 session.ingest(ev);
@@ -1918,6 +2319,45 @@ export class PeekfeedLauncherServer {
               }
               // Continue scanning all remaining records in the bounded history buffer
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
+            });
+            handoffPrefixSha256 =
+              initialOffset === buffer.length
+                ? sha256
+                : createHash("sha256").update(buffer.subarray(0, initialOffset)).digest("hex");
+            if (!prepared.paused) {
+              const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
+              if (!ctxCheck.allowed) {
+                prepared.paused = true;
+                prepared.pauseReason = "workspace_drift";
+              }
+            }
+          } else if (discovered.agent === "codex" && initialOffset > 0) {
+            if (initialOffset > DEFAULT_MAX_PREFIX_VERIFY_BYTES) {
+              throw new HttpError(
+                413,
+                `Codex transcript exceeds maximum verifiable size (${DEFAULT_MAX_PREFIX_VERIFY_BYTES} bytes); start a new Codex session to share`,
+                "transcript_too_large",
+              );
+            }
+            fromNowCutoffOffset = initialOffset;
+            const recordParser = createRecordParser(discovered.agent);
+            const streamed = await streamJsonlFdPrefixWithDigestAsync(
+              openFd,
+              initialOffset,
+              (trimmed) => {
+                recordParser.parseLine(trimmed);
+              },
+              { maxFileBytes: DEFAULT_MAX_PREFIX_VERIFY_BYTES },
+            );
+            recordParser.markPreShareCutoff?.();
+            initialOffset = streamed.handoffOffset;
+            handoffPrefixSha256 = streamed.prefixSha256;
+            const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
+            if (!ctxCheck.allowed) {
+              prepared.paused = true;
+              prepared.pauseReason = "workspace_drift";
+            } else {
+              handoffParser = recordParser;
             }
           }
         } finally {
@@ -1926,27 +2366,62 @@ export class PeekfeedLauncherServer {
         }
 
         if (!prepared.paused) {
-          const liveParser = createRecordParser(discovered.agent);
+          const liveParser = handoffParser ?? createRecordParser(discovered.agent);
           const tailer = new JsonlFileTailer(discovered.sourceLocation, {
             startFrom: "end",
             pollIntervalMs: 100,
             pinnedDev: verifiedInfo.dev,
             pinnedIno: verifiedInfo.ino,
             startOffset: initialOffset,
+            expectedPrefixSha256: handoffPrefixSha256,
+            continuityMode: handoffPrefixSha256 !== undefined ? "full" : "anchor",
           });
           const stopTailer = tailer.start(
-            (line) => {
+            (line, meta) => {
               if (prepared.paused) return;
-              const recordEvents = liveParser(line);
-              if (recordEvents.length === 0) return;
-              // Validate ALL events from the complete record BEFORE emitting its first event (H3).
-              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+              if (
+                discovered.agent === "antigravity" &&
+                !this.isAntigravitySourceAuthorized(discovered.sourceLocation)
+              ) {
+                liveConsentRevoked = true;
+                prepared.paused = true;
+                prepared.pauseReason = "source_lost";
+                tailer.stop();
+                prepared.sidecar.stopAndTerminate("consent_revoked");
+                void this.runExclusive(async () => {
+                  if (this.active === prepared) {
+                    await this.stopActiveShare("consent_revoked");
+                  }
+                }).catch(() => undefined);
+                return;
+              }
+              if (!workspaceMatchesPin(redactionWorkspace, verifiedInfo.wsDev, verifiedInfo.wsIno)) {
+                prepared.paused = true;
+                prepared.pauseReason = "source_lost";
+                tailer.stop();
+                return;
+              }
+              const recordEvents = liveParser.parseLine(line);
+              // Validate ALL events and raw path evidence from the complete record BEFORE emitting its first event (H3).
+              const batchCheck = liveParser.checkRecordContainment(
+                line,
+                recordEvents,
+                redactionWorkspace,
+              );
               if (!batchCheck.allowed) {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
                 tailer.stop();
                 return;
               }
+              if (fromNowCutoffOffset !== undefined && meta.startOffset < fromNowCutoffOffset) {
+                // Boundary-crossing record started before the from_now cutoff: retain its
+                // workspace/drift state, scrub any newly opened pre-share calls, and suppress
+                // outward emission.
+                liveParser.markPreShareCutoff?.();
+                return;
+              }
+              if (recordEvents.length === 0) return;
               for (const ev of recordEvents) {
                 if (prepared.paused) break;
                 session.ingest(ev);
@@ -1962,22 +2437,72 @@ export class PeekfeedLauncherServer {
           prepared.stopAdapter = stopTailer;
         }
       } else if (target.kind === "workspace_live") {
+        const verifiedWs = this.verifyPinnedLauncherWorkspace();
+        if (
+          !verifiedWorkspaceLive ||
+          verifiedWs.canonicalWorkspaceRoot !== verifiedWorkspaceLive.canonicalWorkspaceRoot ||
+          verifiedWs.wsDev !== verifiedWorkspaceLive.wsDev ||
+          verifiedWs.wsIno !== verifiedWorkspaceLive.wsIno
+        ) {
+          throw new SourceLostError("Selected workspace directory changed");
+        }
+        const canonicalSensorRoot = verifiedWs.canonicalWorkspaceRoot;
+        const sensorWsDev = verifiedWs.wsDev;
+        const sensorWsIno = verifiedWs.wsIno;
+        prepared.canonicalWorkspaceRoot = canonicalSensorRoot;
+        prepared.wsDev = sensorWsDev;
+        prepared.wsIno = sensorWsIno;
+
         const sensor = new WorkspaceSensorAdapter({
-          workspaceDir: this.workspaceDir,
+          workspaceDir: canonicalSensorRoot,
+          configuredWorkspaceDir: this.workspaceDir,
+          expectedRootDev: sensorWsDev,
+          expectedRootIno: sensorWsIno,
           includePaths: target.includePaths,
+          debounceMs: this.options.workspaceSensorDebounceMs,
+          reconcileIntervalMs: this.options.workspaceSensorReconcileIntervalMs,
         });
-        const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(this.workspaceDir, title);
-        prepared.stopAdapter = await sensor.watch(descriptor, (event) => {
+        const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(canonicalSensorRoot, title);
+        let stopSensor: (() => void | Promise<void>) | undefined;
+        let stoppedDuringStartup = false;
+        const pauseWorkspaceShare = (reason: "workspace_drift" | "source_lost") => {
           if (prepared.paused) return;
-          const check = verifyEventWorkspaceContainment(event, redactionWorkspace);
-          if (!check.allowed) {
-            prepared.paused = true;
-            prepared.pauseReason = "workspace_drift";
-            void Promise.resolve().then(() => prepared.stopAdapter?.());
-            return;
+          prepared.paused = true;
+          prepared.pauseReason = reason;
+          if (stopSensor) {
+            void Promise.resolve().then(() => stopSensor?.());
+          } else {
+            stoppedDuringStartup = true;
           }
-          session.ingest(event);
-        });
+        };
+        stopSensor = await sensor.watch(
+          descriptor,
+          (event) => {
+            if (prepared.paused) return;
+            if (!configuredWorkspaceMatchesPin(this.workspaceDir, canonicalSensorRoot, sensorWsDev, sensorWsIno)) {
+              pauseWorkspaceShare("source_lost");
+              return;
+            }
+            const check = verifyEventWorkspaceContainment(event, canonicalSensorRoot);
+            if (!check.allowed) {
+              pauseWorkspaceShare("workspace_drift");
+              return;
+            }
+            session.ingest(event);
+          },
+          () => {
+            pauseWorkspaceShare("source_lost");
+          },
+        );
+        prepared.stopAdapter = stopSensor;
+        if (
+          stoppedDuringStartup ||
+          !configuredWorkspaceMatchesPin(this.workspaceDir, canonicalSensorRoot, sensorWsDev, sensorWsIno)
+        ) {
+          pauseWorkspaceShare("source_lost");
+          await Promise.resolve(stopSensor());
+          throw new SourceLostError("Selected workspace directory changed during startup");
+        }
       } else if (target.kind === "demo") {
         session.ingestBatch([
           { id: "demo-goal", ts: now, kind: "goal_update", goal: "Preview live session sharing" },
@@ -2037,9 +2562,14 @@ export class PeekfeedLauncherServer {
         // H4: Revalidate Antigravity consent inside runExclusive before touching active share A.
         if (
           inFlightMeta.cancelledByRevoke ||
+          liveConsentRevoked ||
           (discovered?.agent === "antigravity" && !this.isAntigravitySourceAuthorized(discovered.sourceLocation))
         ) {
           throw new HttpError(409, "consent_revoked", "consent_revoked");
+        }
+
+        if (target.kind === "workspace_live") {
+          this.verifyPinnedLauncherWorkspace();
         }
 
         // H7: Complete fallible metadata publication BEFORE stopping active share A.
@@ -2056,6 +2586,9 @@ export class PeekfeedLauncherServer {
               !this.isAntigravitySourceAuthorized(discovered.sourceLocation))
           ) {
             throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
+          if (target.kind === "workspace_live") {
+            this.verifyPinnedLauncherWorkspace();
           }
         };
         let committed = false;
@@ -2100,7 +2633,7 @@ export class PeekfeedLauncherServer {
               shareUrl: sidecar.shareUrl,
               startedAt: now,
             },
-            this.workspaceDir,
+            target.kind === "workspace_live" ? prepared.canonicalWorkspaceRoot : this.workspaceDir,
             {
               ...extraHostMetaOptions,
               signal: publishSignal,
@@ -2162,6 +2695,12 @@ export class PeekfeedLauncherServer {
           throw startTeardownError;
         }
       }
+      if (error instanceof SourceLostError) {
+        if (target.kind === "workspace_live") {
+          throw new HttpError(409, "source_lost", "source_lost");
+        }
+        throw new HttpError(409, "stale_selection", "source_changed");
+      }
       throw error;
     }
   }
@@ -2178,19 +2717,40 @@ export class PeekfeedLauncherServer {
 
     const candidate = this.lookupPin(pin);
     const opened = this.openVerifiedPinnedCandidate(candidate);
-    let raw: string;
+    let buffer: Buffer;
     let bytesRead: number;
     let contentSha256: string;
     try {
       // H2: Never silently truncate preview below EOF (which would allow live tail to drain unpreviewed bytes).
       if (opened.size > this.maxPreviewBytes) {
+        if (candidate.session.agent === "codex" && opened.size > DEFAULT_MAX_PREFIX_VERIFY_BYTES) {
+          throw new HttpError(
+            413,
+            `Codex transcript exceeds maximum verifiable size (${DEFAULT_MAX_PREFIX_VERIFY_BYTES} bytes); start a new Codex session to share`,
+            "preview_too_large",
+          );
+        }
         throw new HttpError(
           413,
           "Transcript exceeds history preview size limit; share from_now instead",
           "preview_too_large",
         );
       }
-      ({ raw, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
+      try {
+        ({ buffer, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(
+          opened.fd,
+          opened.size,
+          { exactBytes: true },
+        ));
+      } catch (err) {
+        if (err instanceof SourceLostError) {
+          throw new HttpError(409, "stale_selection", "source_changed");
+        }
+        throw err;
+      }
+      if (bytesRead !== opened.size) {
+        throw new HttpError(409, "stale_selection", "source_changed");
+      }
     } finally {
       try {
         closeSync(opened.fd);
@@ -2222,14 +2782,15 @@ export class PeekfeedLauncherServer {
       workspaceRoot: opened.canonicalWorkspaceRoot,
     });
 
-    const parseLine = createRecordParser(candidate.session.agent);
+    const recordParser = createRecordParser(candidate.session.agent);
     let safeEventCount = 0;
-    for (const rawLine of raw.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
-      const recordEvents = parseLine(trimmed);
-      if (recordEvents.length === 0) continue;
-      const batchCheck = checkRecordBatchContainment(recordEvents, opened.canonicalWorkspaceRoot);
+    parseJsonlBufferForHandoff(buffer, (trimmed) => {
+      const recordEvents = recordParser.parseLine(trimmed);
+      const batchCheck = recordParser.checkRecordContainment(
+        trimmed,
+        recordEvents,
+        opened.canonicalWorkspaceRoot,
+      );
       if (!batchCheck.allowed) {
         throw new HttpError(
           422,
@@ -2237,23 +2798,33 @@ export class PeekfeedLauncherServer {
           "workspace_drift",
         );
       }
+      if (recordEvents.length === 0) return;
       for (const ev of recordEvents) {
         tempSession.ingest(ev);
         safeEventCount += 1;
       }
+    });
+    const finalCtxCheck = recordParser.checkActiveContext(opened.canonicalWorkspaceRoot);
+    if (!finalCtxCheck.allowed) {
+      throw new HttpError(
+        422,
+        "Transcript contains paths outside the verified workspace; history opt-in rejected",
+        "workspace_drift",
+      );
     }
 
     const redactedEvents = tempSession.getHostPreviewEvents({ limit: 500 });
     const sampleLines = redactedEvents.slice(-5).map((ev) => {
+      const payload = ev.payload as unknown as Record<string, unknown>;
       const payloadText =
-        typeof ev.payload.text === "string"
-          ? ev.payload.text
-          : typeof ev.payload.goal === "string"
-            ? ev.payload.goal
-            : typeof ev.payload.summary === "string"
-              ? ev.payload.summary
-              : typeof ev.payload.filePath === "string"
-                ? `${ev.kind}: ${ev.payload.filePath}`
+        typeof payload.text === "string"
+          ? payload.text
+          : typeof payload.goal === "string"
+            ? payload.goal
+            : typeof payload.summary === "string"
+              ? payload.summary
+              : typeof payload.filePath === "string"
+                ? `${ev.kind}: ${payload.filePath}`
                 : ev.kind;
       const singleLine = payloadText.replace(/\s+/g, " ").trim().slice(0, 180);
       return `[${ev.kind}] ${singleLine}`;
@@ -2352,6 +2923,27 @@ export class PeekfeedLauncherServer {
   private ingestEventsWithDriftGate(share: RunningShare, events: readonly RawAgentEvent[]) {
     if (share.paused) {
       throw new HttpError(409, "share_paused", share.pauseReason ?? "source_lost");
+    }
+    if (
+      share.agent === "antigravity" &&
+      share.sourceLocation &&
+      !this.isAntigravitySourceAuthorized(share.sourceLocation)
+    ) {
+      share.paused = true;
+      share.pauseReason = "source_lost";
+      share.sidecar.stopAndTerminate("consent_revoked");
+      void this.runExclusive(async () => {
+        if (this.active === share) {
+          await this.stopActiveShare("consent_revoked");
+        }
+      }).catch(() => undefined);
+      throw new HttpError(409, "consent_revoked", "consent_revoked");
+    }
+    if (!this.shareWorkspaceMatchesPin(share)) {
+      share.paused = true;
+      share.pauseReason = "source_lost";
+      void Promise.resolve().then(() => share.stopAdapter?.());
+      throw new HttpError(409, "share_paused", "source_lost");
     }
     const batchCheck = checkRecordBatchContainment(events, share.canonicalWorkspaceRoot);
     if (!batchCheck.allowed) {
@@ -2660,6 +3252,12 @@ export class PeekfeedLauncherServer {
               ...(pendingTeardownShareIds.length > 0 ? { pendingTeardownShareIds } : {}),
             };
           }
+          if (!this.active.paused && !this.shareWorkspaceMatchesPin(this.active)) {
+            const activeShare = this.active;
+            activeShare.paused = true;
+            activeShare.pauseReason = "source_lost";
+            void Promise.resolve().then(() => activeShare.stopAdapter?.());
+          }
           const share = summarizeShare(this.active, this.localUrl);
           return {
             active: true,
@@ -2690,11 +3288,12 @@ export class PeekfeedLauncherServer {
           resolved = await resolveExplicitSourcePath(rawPath, {
             workspaceDir: this.workspaceDir,
             consentStore: this.consentStore,
+            homeDir: this.options.discoverOptions?.homeDir,
           });
         } catch (err) {
           throw new HttpError(422, err instanceof Error ? err.message : "Unable to resolve path");
         }
-        if (resolved.resolvable === false || !resolved.resolvedWorkspaceDir) {
+        if (resolved.resolvable === false || !resolved.resolvedWorkspaceDir || !resolved.matchesWorkspace) {
           throw new HttpError(422, "Cannot verify workspace boundary for this path");
         }
         const snapshotId = `explicit-${randomBytes(6).toString("hex")}`;
@@ -2771,6 +3370,9 @@ export class PeekfeedLauncherServer {
         if (!generation) {
           throw new HttpError(409, "stale_selection", "stale_selection");
         }
+        if (generation.truncated) {
+          throw new HttpError(409, "discovery_truncated", "discovery_truncated");
+        }
         if (generation.ambiguousPins.length < 2) {
           throw new HttpError(409, "not_ambiguous", "not_ambiguous");
         }
@@ -2794,10 +3396,40 @@ export class PeekfeedLauncherServer {
         if (candidates.length < 2) {
           throw new HttpError(409, "stale_selection", "stale_selection");
         }
+        for (const c of candidates) {
+          if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
+        }
+        const baselines = new Map<string, BindCandidateBaseline>();
+        for (const c of candidates) {
+          // Revalidate consent immediately before opening/hashing each Antigravity transcript
+          // and again before retaining its baseline so a mid-loop revocation never reads or retains it.
+          if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
+          const baseline = captureCandidateBaseline({
+            sourceLocation: c.session.sourceLocation,
+            agent: c.session.agent,
+            dev: c.session.dev,
+            ino: c.session.ino,
+          });
+          if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
+          if (baseline) {
+            baselines.set(c.session.sourceLocation, baseline);
+          }
+        }
+        for (const c of candidates) {
+          if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
+        }
         const nonce = generateBindNonce();
         const command = formatBindCommand(nonce);
         const expiresAt = this.now() + this.bindTtlMs;
-        this.activeBinds.set(nonce, { nonce, command, candidates, expiresAt });
+        this.activeBinds.set(nonce, { nonce, command, candidates, baselines, expiresAt });
         sendJson(res, 200, { nonce, command, expiresAt, candidateCount: candidates.length });
         return;
       }
@@ -2836,15 +3468,26 @@ export class PeekfeedLauncherServer {
         try {
           const scanReport = scanCandidatesForBindNonceReport(
             nonce,
-            record.candidates.map((c) => ({
-              sourceLocation: c.session.sourceLocation,
-              agent: c.session.agent,
-              dev: c.session.dev,
-              ino: c.session.ino,
-              candidate: c,
-            })),
+            record.candidates.map((c) => {
+              const baseline = record.baselines.get(c.session.sourceLocation);
+              return {
+                sourceLocation: c.session.sourceLocation,
+                agent: c.session.agent,
+                dev: baseline?.dev ?? c.session.dev,
+                ino: baseline?.ino ?? c.session.ino,
+                baseline,
+                candidate: c,
+              };
+            }),
             undefined,
             this.options.bindScanFsOps,
+            {
+              consentStore: this.consentStore,
+              onRevokedConsent: "throw",
+              ...(record.matched
+                ? { ignoreUnverifiedSourceLocation: record.matched.session.sourceLocation }
+                : {}),
+            },
           );
           const matched = scanReport.match;
           const postScanNow = this.now();
@@ -2862,7 +3505,7 @@ export class PeekfeedLauncherServer {
               sendJson(res, 409, { error: "ambiguous_bind_nonce" });
               return;
             }
-            if (scanReport.unreadableCandidates > 0) {
+            if (scanReport.unreadableCandidates > 0 || (scanReport.unverifiedCandidates ?? 0) > 0) {
               this.activeBinds.delete(nonce);
               sendJson(res, 409, { error: "incomplete_bind_scan" });
               return;
@@ -2899,9 +3542,16 @@ export class PeekfeedLauncherServer {
             });
             return;
           }
-          if (matched && scanReport.unreadableCandidates > 0) {
-            this.activeBinds.delete(nonce);
-            sendJson(res, 409, { error: "incomplete_bind_scan" });
+          if (matched && (scanReport.unreadableCandidates > 0 || (scanReport.unverifiedCandidates ?? 0) > 0)) {
+            if (
+              (scanReport.unstableCandidates ?? 0) > 0 ||
+              !record.candidates.every((c) => this.verifyBindCandidateIdentity(c))
+            ) {
+              this.activeBinds.delete(nonce);
+              sendJson(res, 409, { error: "incomplete_bind_scan" });
+              return;
+            }
+            sendJson(res, 200, { status: "pending", matched: false, incompleteScan: true });
             return;
           }
           if (!matched) {
@@ -2948,14 +3598,18 @@ export class PeekfeedLauncherServer {
           });
           return;
         } catch (err) {
+          if (err instanceof BindConsentRevokedError) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "consent_revoked" });
+            return;
+          }
           if (err instanceof AmbiguousBindNonceError) {
             this.activeBinds.delete(nonce);
             sendJson(res, 409, { error: "ambiguous_bind_nonce" });
             return;
           }
           if (err instanceof IncompleteBindScanError) {
-            this.activeBinds.delete(nonce);
-            sendJson(res, 409, { error: "incomplete_bind_scan" });
+            sendJson(res, 200, { status: "pending", matched: false, incompleteScan: true });
             return;
           }
           throw err;

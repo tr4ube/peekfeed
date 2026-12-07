@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import {
   appendFileSync,
   existsSync,
@@ -17,7 +18,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, request, type Server } from "node:http";
-import { tmpdir } from "node:os";
+import * as os from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { discoverSessions } from "../src/adapters/discover.ts";
 import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
@@ -132,16 +134,20 @@ afterEach(async () => {
 });
 
 async function startV3Launcher(options: Partial<LauncherServerOptions> = {}) {
+  const consentHomeDir = join(root, "home");
+  mkdirSync(consentHomeDir, { recursive: true });
+  const consentConfigDir = options.consentConfigDir ?? join(root, "config", "peekfeed");
   launcher = new PeekfeedLauncherServer({
     workspaceDir,
     discoverOptions: {
       workspaceDir,
+      homeDir: consentHomeDir,
       claudeProjectsDir: claudeDir,
       codexSessionsDir: join(root, "codex-absent"),
       genericDirs: [],
       includeDefaultAgentDirs: false,
     },
-    consentConfigDir: join(root, "config", "peekfeed"),
+    consentConfigDir,
     controlFilePath: join(root, "runtime", "peekfeed", "launcher.json"),
     renderHtml: renderLauncherPickerHtml,
     tunnelBinaryPath: join(root, "absent-cloudflared"),
@@ -1357,6 +1363,7 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
     try {
       const discoveredMixed = await discoverSessions({
         workspaceDir,
+        homeDir: root,
         antigravityBrainDir: mixedAgDir,
         claudeProjectsDir: join(root, "absent-c"),
         codexSessionsDir: join(root, "absent-x"),
@@ -1469,6 +1476,79 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
       expect(lpRes.status).toBe(403);
     } finally {
       await Promise.all([pairedGuestL2.close(), pairedHostL1.close()]);
+    }
+  });
+
+  test("launcher consent store probes stay strictly inside synthetic fixture home without touching process HOME", async () => {
+    const originalHomeEnv = process.env.HOME;
+    const originalProcessHome = homedir();
+    const isolatedProcessHome = join(root, "isolated-process-home");
+    const syntheticDiscoverHome = join(root, "synthetic-discover-home");
+    const consentConfigDir = join(root, "config-wiring", "peekfeed");
+    mkdirSync(isolatedProcessHome, { recursive: true });
+    mkdirSync(syntheticDiscoverHome, { recursive: true });
+
+    const agentDirs = [".claude", ".codex", ".gemini", ".antigravity", ".t3"];
+    const probed: string[] = [];
+    const realLstat = fs.lstatSync;
+    const realRealpathNative = fs.realpathSync.native;
+
+    process.env.HOME = isolatedProcessHome;
+    const homedirSpy = spyOn(os, "homedir").mockReturnValue(isolatedProcessHome);
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation((path, ...rest) => {
+      probed.push(String(path));
+      return realLstat(path, ...(rest as [fs.StatSyncOptions?]));
+    });
+    const realpathSpy = spyOn(fs.realpathSync, "native").mockImplementation((path, ...rest) => {
+      probed.push(String(path));
+      return realRealpathNative(path, ...(rest as [fs.EncodingOption?]));
+    });
+    try {
+      expect(os.homedir()).toBe(isolatedProcessHome);
+      homedirSpy.mockClear();
+
+      // Instantiate PeekfeedLauncherServer directly WITHOUT injecting consentStore so the
+      // constructor's own forwarding of consentConfigDir + discoverOptions.homeDir is verified.
+      launcher = new PeekfeedLauncherServer({
+        workspaceDir,
+        consentConfigDir,
+        discoverOptions: {
+          workspaceDir,
+          homeDir: syntheticDiscoverHome,
+          claudeProjectsDir: claudeDir,
+          codexSessionsDir: join(root, "codex-absent"),
+          genericDirs: [],
+          includeDefaultAgentDirs: false,
+        },
+        controlFilePath: join(root, "runtime", "peekfeed", "launcher-home-wiring.json"),
+        renderHtml: renderLauncherPickerHtml,
+        tunnelBinaryPath: join(root, "absent-cloudflared"),
+        verifyRetryDelayMs: 10,
+      });
+      const started = await launcher.start();
+      const client = await bootstrapSession(started);
+      const consentsRes = await fetch(`${started.localUrl}/api/launcher/consents`, {
+        headers: client.getHeaders,
+      });
+      expect(consentsRes.status).toBe(200);
+      expect(homedirSpy).not.toHaveBeenCalled();
+    } finally {
+      homedirSpy.mockRestore();
+      lstatSpy.mockRestore();
+      realpathSpy.mockRestore();
+      if (originalHomeEnv === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = originalHomeEnv;
+      }
+    }
+
+    for (const name of agentDirs) {
+      expect(probed).toContain(join(syntheticDiscoverHome, name));
+      expect(probed).not.toContain(join(isolatedProcessHome, name));
+      if (originalProcessHome !== syntheticDiscoverHome) {
+        expect(probed).not.toContain(join(originalProcessHome, name));
+      }
     }
   });
 });
