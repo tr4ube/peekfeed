@@ -465,6 +465,26 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
         expected: "{url:https://[REDACTED:CREDENTIALS]@example.invalid},email:ops@b.example",
         leaks: ["dummy{value}"],
       },
+      {
+        input: "{url:https://demo:dummy{value@example.invalid},email:ops@b.example",
+        expected: "{url:https://[REDACTED:CREDENTIALS]@example.invalid},email:ops@b.example",
+        leaks: ["dummy{value"],
+      },
+      {
+        input: "https://demo:dummy{value}@example.invalid/db?k=v#frag",
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid/db?k=v#frag",
+        leaks: ["dummy{value}"],
+      },
+      {
+        input: "https://demo:dummy}value@example.invalid/db?email=ops@b.example#frag",
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid/db?email=ops@b.example#frag",
+        leaks: ["dummy}value"],
+      },
+      {
+        input: "https://demo:a{b@c}@example.invalid/db?q=1#top",
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid/db?q=1#top",
+        leaks: ["a{b@c}"],
+      },
     ];
 
     for (const { input, expected, leaks } of braceCredCases) {
@@ -1726,6 +1746,124 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
     expect(multiFlowPlain.categories).toEqual(["secret_field"]);
   });
 
+  test("redacts untagged inline YAML block-mapping plain scalars and indented continuations while keeping sibling keys and prose safe", () => {
+    const cases = [
+      {
+        input: "passphrase: my secret words\n  continued\nother_key: visible",
+        expected: "passphrase: [REDACTED:SECRET]\nother_key: visible",
+        leaks: ["my secret words", "secret", "words", "continued"],
+      },
+      {
+        input: "password: alpha beta gamma\n  delta epsilon\n  zeta eta\nnext_key: safe",
+        expected: "password: [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"],
+      },
+      {
+        input: "auth:\n  passphrase: first secret line\n    indented second line\n  other_key: visible",
+        expected: "auth:\n  passphrase: [REDACTED:SECRET]\n  other_key: visible",
+        leaks: ["first secret line", "indented second line"],
+      },
+      {
+        input: "items:\n  - passphrase: seq secret words\n      seq continued\n    other_key: visible",
+        expected: "items:\n  - passphrase: [REDACTED:SECRET]\n    other_key: visible",
+        leaks: ["seq secret words", "seq continued"],
+      },
+      {
+        input: "passphrase: my secret words\n\n  continued after blank\n\nother_key: visible",
+        expected: "passphrase: [REDACTED:SECRET]\n\nother_key: visible",
+        leaks: ["my secret words", "continued after blank"],
+      },
+      {
+        input: "passphrase: my secret words\r\n  continued crlf\r\nother_key: visible",
+        expected: "passphrase: [REDACTED:SECRET]\r\nother_key: visible",
+        leaks: ["my secret words", "continued crlf"],
+      },
+      {
+        input: "passphrase: my secret words # trailing comment\n  not continued\nother_key: visible",
+        expected: "passphrase: [REDACTED:SECRET] # trailing comment\n  not continued\nother_key: visible",
+        leaks: ["my secret words"],
+      },
+      {
+        input: "passphrase: my secret words\n  nested_key: visible",
+        expected: "passphrase: [REDACTED:SECRET]\n  nested_key: visible",
+        leaks: ["my secret words"],
+      },
+      {
+        input: "passphrase: my secret:123 words\n  part2:456\nother_key: visible",
+        expected: "passphrase: [REDACTED:SECRET]\nother_key: visible",
+        leaks: ["secret:123", "part2:456"],
+      },
+      {
+        input: "passphrase: alpha, beta, gamma\n  delta\nother_key: visible",
+        expected: "passphrase: [REDACTED:SECRET]\nother_key: visible",
+        leaks: ["alpha", "beta", "gamma", "delta"],
+      },
+      {
+        input: "passphrase: {api_key: dummy value, host: app.example}",
+        expected: "passphrase: {api_key: [REDACTED:SECRET], host: app.example}",
+        leaks: ["dummy", "value"],
+      },
+      {
+        input: "passphrase: dummy1, other: safe",
+        expected: "passphrase: [REDACTED:SECRET], other: safe",
+        leaks: ["dummy1"],
+      },
+      {
+        input: "passphrase: dummy1; other: safe",
+        expected: "passphrase: [REDACTED:SECRET]; other: safe",
+        leaks: ["dummy1"],
+      },
+      {
+        input: "Note: passphrase: dummy1 expires today",
+        expected: "Note: passphrase: [REDACTED:SECRET] expires today",
+        leaks: ["dummy1"],
+      },
+      {
+        input: "status: ok; passphrase: dummy1 expires today",
+        expected: "status: ok; passphrase: [REDACTED:SECRET] expires today",
+        leaks: ["dummy1"],
+      },
+    ];
+
+    for (const { input, expected, leaks } of cases) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["secret_field"]);
+      for (const secret of leaks) {
+        expect(res.text).not.toContain(secret);
+      }
+
+      // Idempotent on second pass
+      const again = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(again.text).toBe(expected);
+      expect(again.count).toBe(0);
+    }
+
+    // Multiple untagged inline block-mapping secrets in one YAML document
+    const multiDoc = scrubSecretsAndPii(
+      "passphrase: first secret words\n  continued one\nother_key: visible\napi_key: second secret words\n  continued two\nfinal_key: ok",
+      { redactHighEntropy: false },
+    );
+    expect(multiDoc.text).toBe(
+      "passphrase: [REDACTED:SECRET]\nother_key: visible\napi_key: [REDACTED:SECRET]\nfinal_key: ok",
+    );
+    expect(multiDoc.count).toBe(2);
+    expect(multiDoc.categories).toEqual(["secret_field"]);
+
+    // Adversarial O(n) check on repeated empty single-quote pairs inside a block plain scalar
+    const repeatedSq = "password: x" + " ''".repeat(20_000);
+    const start = performance.now();
+    const advRes = scrubSecretsAndPii(repeatedSq, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    expect(advRes.text).toBe("password: [REDACTED:SECRET]");
+    expect(advRes.count).toBe(1);
+    expect(performance.now() - start).toBeLessThan(250);
+  });
+
   test("scales linearly O(n) across tagged YAML headers, property-only headers, and single-line bare assignments", () => {
     const scrubOpts = {
       redactPii: false,
@@ -1937,6 +2075,52 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
         expect(masked.text).toBe("runtime=[REDACTED:ENV]!");
         expect(masked.count).toBe(1);
       }
+    }
+  });
+
+  test("extracts and masks complete python-dotenv double-quoted escapes (\\', \\a, \\b, \\f, \\v) as distinct variants", () => {
+    const content = [
+      String.raw`PY_SQ_TOKEN="dummy\'secret"`,
+      String.raw`PY_BS_TOKEN="dummy\bsecret"`,
+      String.raw`PY_FF_TOKEN="dummy\fsecret"`,
+      String.raw`PY_VT_TOKEN="dummy\vsecret"`,
+      String.raw`PY_BEL_TOKEN="dummy\asecret"`,
+      String.raw`PY_FULL_SECRET="dummy\"dq\'sq\\sl\a\b\f\n\r\t\vend"`,
+      String.raw`PY_COMBO_SECRET="dummy\"dq\'sq\\sl\b\f\n\r\t\vend"`,
+      String.raw`PY_ESC_BS_SECRET="dummy\\b\\f\\v\\'keep"`,
+      String.raw`PY_UNKNOWN_SECRET="dummy\'ok\zstay"`,
+    ].join("\n");
+
+    const parsed = parseEnvLiterals(content);
+    const masker = new EnvLiteralMasker(parsed);
+
+    const decodedCases = [
+      // python-dotenv decoded forms
+      "dummy'secret",
+      "dummy\bsecret",
+      "dummy\fsecret",
+      "dummy\vsecret",
+      "dummy\x07secret",
+      'dummy"dq\'sq\\sl\x07\b\f\n\r\t\vend',
+      'dummy"dq\'sq\\sl\b\f\n\r\t\vend',
+      "dummy\\b\\f\\v\\'keep",
+      "dummy'ok\\zstay",
+      // Distinct Ruby/common subset variant (keeps \', \b, \f, \v, \a literal while decoding \", \\, \n, \r, \t)
+      'dummy"dq\\\'sq\\sl\\a\\b\\f\n\r\t\\vend',
+      // Distinct C-style subset without \a (keeps \a literal while decoding \', \b, \f, \v)
+      'dummy"dq\'sq\\sl\\a\b\f\n\r\t\vend',
+      // Raw on-disk literal still registered
+      String.raw`dummy\'secret`,
+      String.raw`dummy\bsecret`,
+      String.raw`dummy\fsecret`,
+      String.raw`dummy\vsecret`,
+    ];
+
+    for (const variant of decodedCases) {
+      expect(parsed).toContain(variant);
+      const masked = masker.mask(`leaked=${variant};`);
+      expect(masked.text).toBe("leaked=[REDACTED:ENV];");
+      expect(masked.count).toBe(1);
     }
   });
 

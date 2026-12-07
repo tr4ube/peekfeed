@@ -312,6 +312,7 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
       }
       if (ch === "@") {
         lastAtInScan = authorityEnd;
+        openBracesInAuthority = 0;
       } else if (ch === "{") {
         openBracesInAuthority += 1;
       } else if (ch === "}") {
@@ -494,7 +495,7 @@ const API_KEY_PATTERNS: readonly RegExp[] = [
 ];
 
 const SECRET_FIELD_KEY_PATTERN =
-  "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
+  "(?:[A-Za-z0-9_-]*[_-])?(?:password|passphrase|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
 
 const JSON_SECRET_FIELD_RE = new RegExp(
   `("${SECRET_FIELD_KEY_PATTERN}"\\s*:\\s*")([^"\\\\]*(?:\\\\.[^"\\\\]*)*)(")`,
@@ -618,6 +619,17 @@ function isBareKvStopChar(ch: string): boolean {
   );
 }
 
+function isYamlUnquotedKeyChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 45 ||
+    code === 46
+  );
+}
+
 /**
  * Checks whether the line content starting at `contentStart` looks like a nested YAML mapping
  * entry (`key: value`, `key:`, `"key": value`, `'key': value`) so an indented block mapping
@@ -657,15 +669,7 @@ function isYamlNestedMappingEntryAt(input: string, contentStart: number): boolea
     }
   } else {
     while (i < input.length) {
-      const c = input.charCodeAt(i);
-      const isKeyChar =
-        (c >= 65 && c <= 90) ||
-        (c >= 97 && c <= 122) ||
-        (c >= 48 && c <= 57) ||
-        c === 95 ||
-        c === 45 ||
-        c === 46;
-      if (!isKeyChar) {
+      if (!isYamlUnquotedKeyChar(input.charCodeAt(i))) {
         break;
       }
       i += 1;
@@ -696,8 +700,9 @@ function isYamlFlowPlainStopCode(code: number): boolean {
 
 /**
  * Scans a single line of a YAML plain scalar starting at `start` without slicing the remaining
- * line. Stops at EOL, a YAML inline comment (`[ \t]#`), or (in flow context) flow indicators
- * and mapping separators, while preserving `[REDACTED:...]` placeholders atomically.
+ * line. Stops at EOL, a YAML inline comment (`[ \t]#`), (in flow context) flow indicators and
+ * mapping separators, or (in block context) an inline `key:` mapping separator following an
+ * earlier value token, while preserving `[REDACTED:...]` placeholders atomically in O(n) time.
  */
 function scanYamlPlainScalarLine(
   input: string,
@@ -707,6 +712,19 @@ function scanYamlPlainScalarLine(
   let i = start;
   let lastNonWs = start;
   let stoppedEarly = false;
+
+  // Single-pass O(1)-per-char inline `key:` detector for block-context plain scalars so
+  // inline multi-KV lines (e.g. `password: v0 password: v1` or `password: v0, other: safe`)
+  // stop cleanly before the sibling key without lookahead or quadratic rescanning.
+  let inToken = false;
+  let tokenStart = start;
+  let tokenPrevContentEnd = start;
+  let tokenValidKey = false;
+  let tokenQuote = 0; // 0 = unquoted, 34 = `"`, 39 = `'`, -1 = closed quoted key
+  let tokenEscape = false;
+  let lastCompletedTokenStart = start;
+  let lastCompletedTokenPrevContentEnd = start;
+  let lastCompletedTokenValidKey = false;
 
   while (i < input.length) {
     const code = input.charCodeAt(i);
@@ -727,6 +745,8 @@ function scanYamlPlainScalarLine(
       if (j > i + ALREADY_REDACTED_PREFIX.length && input.charCodeAt(j) === 93) {
         i = j + 1;
         lastNonWs = i;
+        inToken = false;
+        lastCompletedTokenValidKey = false;
         continue;
       }
     }
@@ -753,6 +773,101 @@ function scanYamlPlainScalarLine(
         stoppedEarly = true;
         break;
       }
+    }
+
+    if (!isFlowContext) {
+      const inOpenQuote = inToken && (tokenQuote === 34 || tokenQuote === 39);
+      if (isHorizontalSpaceCode(code)) {
+        if (inToken && !inOpenQuote) {
+          lastCompletedTokenStart = tokenStart;
+          lastCompletedTokenPrevContentEnd = tokenPrevContentEnd;
+          lastCompletedTokenValidKey = tokenValidKey;
+          inToken = false;
+        }
+        i += 1;
+        continue;
+      }
+
+      if (!inOpenQuote && code === 58) {
+        const nextCode = i + 1 < input.length ? input.charCodeAt(i + 1) : -1;
+        if (nextCode === -1 || isHorizontalSpaceCode(nextCode) || isEolCode(nextCode)) {
+          const matchedActiveKey =
+            inToken && tokenStart > start && tokenValidKey && (tokenQuote === 0 || tokenQuote === -1);
+          const matchedSpacedKey =
+            !inToken && lastCompletedTokenStart > start && lastCompletedTokenValidKey;
+          if (matchedActiveKey || matchedSpacedKey) {
+            let cutEnd = matchedActiveKey ? tokenPrevContentEnd : lastCompletedTokenPrevContentEnd;
+            while (cutEnd > start && isHorizontalSpaceCode(input.charCodeAt(cutEnd - 1))) {
+              cutEnd -= 1;
+            }
+            if (cutEnd > start) {
+              const sepCode = input.charCodeAt(cutEnd - 1);
+              if (sepCode === 44 || sepCode === 59) {
+                cutEnd -= 1;
+                while (cutEnd > start && isHorizontalSpaceCode(input.charCodeAt(cutEnd - 1))) {
+                  cutEnd -= 1;
+                }
+              }
+            }
+            lastNonWs = cutEnd;
+            stoppedEarly = true;
+            break;
+          }
+        }
+      }
+
+      if (!inOpenQuote && (code === 44 || code === 59)) {
+        inToken = false;
+        lastCompletedTokenValidKey = false;
+        lastNonWs = i + 1;
+        i += 1;
+        continue;
+      }
+
+      if (!inToken) {
+        inToken = true;
+        tokenStart = i;
+        tokenPrevContentEnd = lastNonWs;
+        lastCompletedTokenValidKey = false;
+        if (code === 34 || code === 39) {
+          tokenQuote = code;
+          tokenValidKey = false;
+          tokenEscape = false;
+        } else {
+          tokenQuote = 0;
+          tokenValidKey = isYamlUnquotedKeyChar(code);
+        }
+      } else if (tokenQuote === 0) {
+        if (!isYamlUnquotedKeyChar(code)) {
+          tokenValidKey = false;
+        }
+      } else if (tokenQuote === 34) {
+        if (tokenEscape) {
+          tokenEscape = false;
+        } else if (code === 92) {
+          tokenEscape = true;
+        } else if (code === 34) {
+          tokenQuote = -1;
+          tokenValidKey = i > tokenStart + 1;
+        }
+      } else if (tokenQuote === 39) {
+        if (code === 39) {
+          if (input.charCodeAt(i + 1) === 39) {
+            lastNonWs = i + 2;
+            i += 2;
+            continue;
+          }
+          tokenQuote = -1;
+          tokenValidKey = i > tokenStart + 1;
+        }
+      } else if (tokenQuote === -1) {
+        tokenQuote = 0;
+        tokenValidKey = false;
+      }
+
+      lastNonWs = i + 1;
+      i += 1;
+      continue;
     }
 
     if (!isHorizontalSpaceCode(code)) {
@@ -1041,8 +1156,9 @@ function findNextYamlIndentedNode(input: string, eolPos: number, baseIndent: num
  *   block or flow mapping context (never mid-line prose), skipping arbitrary blank and comment-only
  *   lines between key / properties and the indented value, and never falsely redacting tags with
  *   no following scalar value
- * - Full tagged / next-line indented YAML plain scalars (including multi-word values and indented
- *   multiline continuations up to any comment, flow terminator, nested mapping, or dedent)
+ * - Full YAML plain scalars in block and flow mappings (inline untagged, tagged, and next-line
+ *   indented — including multi-word values and indented multiline continuations up to any comment,
+ *   flow terminator, inline/nested mapping entry, or dedent)
  * - YAML single-quoted (`''` doubled-apostrophe escapes before backslash) and double-quoted
  *   multiline continuations in both block mappings and flow mappings (`{...}`, `,`)
  * - Backtick-quoted strings, unterminated quotes, and O(n) single-line bare values without
@@ -1533,7 +1649,20 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         }
       }
 
-      if (isYamlContext && (hasYamlNodeProperty || isNextLineIndented || isYamlFlowMappingEntry)) {
+      // An inline flow mapping (`password: {api_key: ...}`) is a nested collection, not a plain
+      // scalar — let the loop advance into `{...}` to inspect any nested secret keys.
+      if (isYamlBlockMappingLine && !hasYamlNodeProperty && firstChar === "{") {
+        KV_SECRET_KEY_SEP_RE.lastIndex = valueStart;
+        continue;
+      }
+
+      if (
+        isYamlContext &&
+        (hasYamlNodeProperty ||
+          isNextLineIndented ||
+          isYamlFlowMappingEntry ||
+          (isYamlBlockMappingLine && hasSpaceAfterSep))
+      ) {
         const scalarEnd = scanYamlPlainScalarEnd(
           input,
           valueStart,

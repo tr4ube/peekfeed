@@ -86,9 +86,38 @@ function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
   values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n" }));
   // Unescape `\"`, `\\`, `\n`, and `\r` (dotenv / Bun / godotenv).
   values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n", r: "\r" }));
-  // Unescape `\"`, `\\`, `\n`, `\r`, and `\t` (python-dotenv / Ruby dotenv).
+  // Unescape `\"`, `\\`, `\n`, `\r`, and `\t` (Ruby dotenv / common subset).
   values.add(
     expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n", r: "\r", t: "\t" }),
+  );
+  // Unescape `\"`, `\'`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\v` (C-style subset without `\a`).
+  values.add(
+    expandDoubleQuotedEscapes(raw, {
+      '"': '"',
+      "'": "'",
+      "\\": "\\",
+      b: "\b",
+      f: "\f",
+      n: "\n",
+      r: "\r",
+      t: "\t",
+      v: "\v",
+    }),
+  );
+  // Complete python-dotenv double-quoted escapes (`\\[\\'"abfnrtv]` via `unicode-escape`).
+  values.add(
+    expandDoubleQuotedEscapes(raw, {
+      '"': '"',
+      "'": "'",
+      "\\": "\\",
+      a: "\x07",
+      b: "\b",
+      f: "\f",
+      n: "\n",
+      r: "\r",
+      t: "\t",
+      v: "\v",
+    }),
   );
 }
 
@@ -109,9 +138,10 @@ function nextLineOffset(src: string, from: number): number {
  *   following lines into a multiline quoted value on its own authority: runtimes disagree (Bun drops
  *   `SOME BAD KEY="` and loads the next line's `TOKEN=...`, Node keeps the multiline value), so both
  *   readings are reported and parsing resumes on the very next line;
- * - double-quoted values expand `\n`, `\r` (including `\r\n`), and (across dotenv runtimes)
- *   `\t`, `\"`, and `\\`; raw, newline/CR-expanded, and unescaped forms are all returned so
- *   every runtime rendering is masked. Where `close` and `escapeAwareClose` land on different
+ * - double-quoted values expand `\n`, `\r` (including `\r\n`), and (across dotenv runtimes such as
+ *   dotenv, Bun, godotenv, Ruby dotenv, and python-dotenv) `\t`, `\"`, `\'`, `\\`, `\a`, `\b`,
+ *   `\f`, and `\v`; raw, newline/CR-expanded, and unescaped forms are all returned so every
+ *   runtime rendering is masked. Where `close` and `escapeAwareClose` land on different
  *   lines, both continuation line offsets are explored via a visited-offset worklist so neither
  *   interpretation skips subsequent secrets.
  *
