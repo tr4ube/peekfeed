@@ -575,7 +575,7 @@ function parseSubagentTrackList(
   return roots;
 }
 
-function parseStreamStatusSnapshot(
+export function parseStreamStatusSnapshot(
   raw: unknown,
   scrub: StringScrubber = IDENTITY_SCRUBBER,
 ): StreamStatusSnapshot {
@@ -615,6 +615,12 @@ function parseStreamStatusSnapshot(
     if (lastChatSyncAt !== undefined) freshness.lastChatSyncAt = lastChatSyncAt;
   }
 
+  const rawActiveFiles = expectStringArray(raw.activeFiles, scrub);
+  const subagents = parseSubagentTrackList(raw.subagents, scrub);
+  if (disclosure.level === "chat_only" && (rawActiveFiles.length > 0 || subagents.length > 0)) {
+    invalidRemoteResponse();
+  }
+
   const status: StreamStatusSnapshot = {
     streamId: expectNonEmptyString(raw.streamId, scrub),
     publisher,
@@ -627,8 +633,8 @@ function parseStreamStatusSnapshot(
     remainingMs: expectNonNegativeFiniteNumber(raw.remainingMs),
     viewerCount: expectNonNegativeSafeInteger(raw.viewerCount),
     pendingKnockCount: expectNonNegativeSafeInteger(raw.pendingKnockCount),
-    activeFiles: expectStringArray(raw.activeFiles, scrub).slice(0, MAX_ACTIVE_FILES),
-    subagents: parseSubagentTrackList(raw.subagents, scrub),
+    activeFiles: rawActiveFiles.slice(0, MAX_ACTIVE_FILES),
+    subagents,
     latestSeq: expectNonNegativeSafeInteger(raw.latestSeq),
   };
   const title = expectOptionalString(raw.title, scrub);

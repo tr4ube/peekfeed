@@ -1292,6 +1292,182 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     }
   });
 
+  test("redacts YAML flow sequences under secret keys while preserving sibling keys and nested flow mappings", () => {
+    const flowSeqCases: Array<{
+      label: string;
+      input: string;
+      expected: string;
+      count: number;
+      forbidden: string[];
+    }> = [
+      {
+        label: "basic flow sequence inside flow mapping",
+        input: "{password: [one, two], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "nested flow sequences inside flow mapping",
+        input: "{password: [one, [two, [three, four]], five], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two", "three", "four", "five"],
+      },
+      {
+        label: "quoted commas, brackets, escaped quotes, and doubled apostrophes inside flow sequence",
+        input: `{password: ["a, b", "c]d", "e\\"f]g", "trail\\\\", 'h'' ] i', 'trail\\'], ok: keep}`,
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["a, b", "c]d", "trail"],
+      },
+      {
+        label: "plain scalar with apostrophe inside flow sequence",
+        input: "{password: [it's secret, two], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["it's", "secret", "two"],
+      },
+      {
+        label: "flow mappings nested inside secret flow sequence",
+        input: '{password: [{a: secret1}, {b: "val]2"}], ok: keep}',
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["secret1", "val]2"],
+      },
+      {
+        label: "multiple flow sequence secrets in one flow mapping",
+        input: "{password: [one, two], api_key: [three, four], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], api_key: [REDACTED:SECRET], ok: keep}",
+        count: 2,
+        forbidden: ["one", "two", "three", "four"],
+      },
+      {
+        label: "JSON array value under secret key",
+        input: '{"password": ["one", "two"], "ok": "keep"}',
+        expected: '{"password": [REDACTED:SECRET], "ok": "keep"}',
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "block mapping with inline flow sequence",
+        input: "password: [one, two]\nok: keep",
+        expected: "password: [REDACTED:SECRET]\nok: keep",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "block mapping with multiline flow sequence",
+        input: "password: [\n  one,\n  two\n]\nok: keep",
+        expected: "password: [REDACTED:SECRET]\nok: keep",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "block mapping with next-line indented flow sequence",
+        input: "password:\n  [one, two]\nok: keep",
+        expected: "password:\n  [REDACTED:SECRET]\nok: keep",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "flow mapping with zero-indent next-line flow sequence",
+        input: "{\npassword:\n[one, two],\nok: keep\n}",
+        expected: "{\npassword:\n[REDACTED:SECRET],\nok: keep\n}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "tagged flow sequence inside flow mapping",
+        input: "{password: !!seq [one, two], ok: keep}",
+        expected: "{password: !!seq [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "explicit YAML key with flow sequence inside flow mapping",
+        input: "{? password : [one, two], ok: keep}",
+        expected: "{? password : [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "multiline flow sequence with inline comment containing closing bracket",
+        input: "{password: [one, # comment with ]\n  two], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "flow sequence containing verbatim tag with closing bracket",
+        input: "{password: [!<tag:example.org:a]b> secretval], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["secretval"],
+      },
+      {
+        label: "flow mapping nested under secret key preserves non-secret sibling while redacting nested secret flow sequence",
+        input: "{password: {api_key: [one, two], host: app.example}, ok: keep}",
+        expected: "{password: {api_key: [REDACTED:SECRET], host: app.example}, ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "anchored flow mapping under block secret key still recurses into nested secret keys",
+        input: "password: &a {api_key: dummy value, host: app.example}",
+        expected: "password: &a {api_key: [REDACTED:SECRET], host: app.example}",
+        count: 1,
+        forbidden: ["dummy", "value"],
+      },
+      {
+        label: "unclosed flow sequence inside flow mapping fails closed without swallowing outer closing brace",
+        input: "{password: [one, two}",
+        expected: "{password: [REDACTED:SECRET]}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "empty flow sequence stays unredacted",
+        input: "{password: [], ok: keep}",
+        expected: "{password: [], ok: keep}",
+        count: 0,
+        forbidden: [],
+      },
+      {
+        label: "whitespace-only flow sequence stays unredacted",
+        input: "{password: [   ], ok: keep}",
+        expected: "{password: [   ], ok: keep}",
+        count: 0,
+        forbidden: [],
+      },
+    ];
+
+    for (const c of flowSeqCases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      expect(res.text, c.label).toBe(c.expected);
+      expect(res.count, `${c.label} count`).toBe(c.count);
+      for (const bad of c.forbidden) {
+        expect(res.text, `${c.label} forbid ${bad}`).not.toContain(bad);
+      }
+      // Verify idempotency on second pass
+      const again = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(again.text, `${c.label} idempotent text`).toBe(res.text);
+      expect(again.count, `${c.label} idempotent count`).toBe(0);
+    }
+
+    // Adversarial O(n) check on repeated unclosed flow sequences
+    const repeatedUnclosed = "password: [".repeat(10_000);
+    const t0 = performance.now();
+    const advRes = scrubSecretsAndPii(repeatedUnclosed, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    expect(performance.now() - t0).toBeLessThan(250);
+    expect(advRes.text).toBe("password: [REDACTED:SECRET]");
+    expect(advRes.count).toBe(1);
+  });
+
   test("scans many uncommented YAML secret block-scalar headers in linear time (no O(N^2) # lookup)", () => {
     const regularMany = "password: |\n  dummy_val\n".repeat(10_000);
     const t0 = performance.now();

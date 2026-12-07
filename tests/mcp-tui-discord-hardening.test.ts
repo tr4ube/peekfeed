@@ -37,6 +37,7 @@ import {
   MAX_REMOTE_ERROR_BYTES,
   MAX_REMOTE_RESPONSE_BYTES,
   parseProjectedStreamEvent,
+  parseStreamStatusSnapshot,
   readBoundedResponseText,
   RemoteHttpStreamClient,
   ResponseTooLargeError,
@@ -10854,6 +10855,172 @@ describe("PR #28 Astra re-review round 2: launcher host state, picker retryable 
           expect(serialized).not.toContain(secretSentinel);
           expect(serialized).not.toContain(token);
         }
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("rejects contradictory chat_only status payloads with activeFiles or subagents in parseStreamStatusSnapshot, RemoteHttpStreamClient, and peek_status", async () => {
+    const token = "pf_guest_chat_only_status_99513";
+    const privateFile = "synthetic-private.ts";
+    const privateSubagentTitle = "Synthetic Private Subagent";
+    const privateSubagentSummary = "Synthetic private subagent summary";
+
+    const makeChatOnlyStatus = (overrides: Record<string, unknown> = {}) => ({
+      ...VALID_STATUS_SNAPSHOT,
+      disclosure: {
+        ...VALID_STATUS_SNAPSHOT.disclosure,
+        level: "chat_only" as const,
+      },
+      allowedGuestViews: ["chat_only"],
+      activeFiles: [],
+      subagents: [],
+      ...overrides,
+    });
+
+    const contradictoryStatusCases: Array<{ label: string; status: unknown }> = [
+      {
+        label: "chat_only with populated activeFiles",
+        status: makeChatOnlyStatus({ activeFiles: [privateFile] }),
+      },
+      {
+        label: "chat_only with empty-string activeFiles entry",
+        status: makeChatOnlyStatus({ activeFiles: [""] }),
+      },
+      {
+        label: "chat_only with populated subagents",
+        status: makeChatOnlyStatus({
+          subagents: [
+            {
+              childId: "sub-chat-only-1",
+              parentEventId: "ev-parent-1",
+              title: privateSubagentTitle,
+              status: "running",
+              touchedFiles: [privateFile],
+              finalSummary: privateSubagentSummary,
+              startedAt: 1_700_000_000_100,
+              updatedAt: 1_700_000_000_200,
+              children: [],
+            },
+          ],
+        }),
+      },
+      {
+        label: "chat_only with both activeFiles and subagents populated",
+        status: makeChatOnlyStatus({
+          activeFiles: [privateFile],
+          subagents: [
+            {
+              childId: "sub-chat-only-2",
+              parentEventId: "ev-parent-2",
+              title: privateSubagentTitle,
+              status: "done",
+              touchedFiles: [],
+              startedAt: 1_700_000_000_100,
+              updatedAt: 1_700_000_000_300,
+              children: [],
+            },
+          ],
+        }),
+      },
+    ];
+
+    // 1. Direct parser fails closed on every contradictory chat_only status payload.
+    for (const tc of contradictoryStatusCases) {
+      expect(() => parseStreamStatusSnapshot(tc.status), tc.label).toThrow(
+        "Invalid JSON response from peekfeed host",
+      );
+    }
+
+    // 2. Valid chat_only (empty activeFiles & subagents) and non-chat_only payloads continue to parse cleanly.
+    const validChatOnly = makeChatOnlyStatus({ currentGoal: "Chat-only goal" });
+    expect(parseStreamStatusSnapshot(validChatOnly)).toEqual(validChatOnly);
+
+    const validActivityStatus = {
+      ...VALID_STATUS_SNAPSHOT,
+      disclosure: { ...VALID_STATUS_SNAPSHOT.disclosure, level: "activity_only" as const },
+      allowedGuestViews: ["activity_only"],
+      activeFiles: ["src/visible-activity.ts"],
+      subagents: [
+        {
+          childId: "sub-act-1",
+          parentEventId: "ev-act-1",
+          title: "Visible Worker",
+          status: "done" as const,
+          touchedFiles: ["src/visible-activity.ts"],
+          startedAt: 1_700_000_000_100,
+          updatedAt: 1_700_000_000_200,
+          children: [],
+        },
+      ],
+    };
+    expect(parseStreamStatusSnapshot(validActivityStatus)).toEqual(validActivityStatus);
+
+    // 3. End-to-end RemoteHttpStreamClient + MCP peek_status rejects contradictory chat_only payloads without forwarding metadata.
+    let currentStatus: unknown = validChatOnly;
+    const srv = await startTempServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/api/stream/status") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(currentStatus));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(srv.baseUrl, token);
+
+      // Valid chat_only passes through cleanly.
+      const okResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "chat-only-valid-status",
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        },
+        client,
+      );
+      const okResult = okResp?.result as {
+        isError?: boolean;
+        structuredContent?: { activeFiles?: string[]; subagents?: unknown[] };
+      };
+      expect(okResult?.isError).toBe(false);
+      expect(okResult?.structuredContent?.activeFiles).toEqual([]);
+      expect(okResult?.structuredContent?.subagents).toEqual([]);
+
+      // Contradictory chat_only payloads fail closed on both client.getStatus() and peek_status.
+      for (const tc of contradictoryStatusCases) {
+        currentStatus = tc.status;
+        await expect(client.getStatus()).rejects.toThrow(
+          "Invalid JSON response from peekfeed host",
+        );
+
+        const resp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: `contradictory-status-${tc.label}`,
+            method: "tools/call",
+            params: { name: "peek_status", arguments: {} },
+          },
+          client,
+        );
+        const result = resp?.result as {
+          isError?: boolean;
+          content?: Array<{ type: string; text: string }>;
+          structuredContent?: unknown;
+        };
+        expect(result?.isError).toBe(true);
+        expect(result?.structuredContent).toBeUndefined();
+        expect(result?.content?.[0]?.text).toBe("Invalid JSON response from peekfeed host");
+        const serialized = JSON.stringify(resp);
+        expect(serialized).not.toContain(privateFile);
+        expect(serialized).not.toContain(privateSubagentTitle);
+        expect(serialized).not.toContain(privateSubagentSummary);
+        expect(serialized).not.toContain(token);
       }
     } finally {
       await srv.close();

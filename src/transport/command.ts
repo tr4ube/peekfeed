@@ -1817,6 +1817,8 @@ const PINNED_IDLE_GRACE_MS = 50;
  *   a non-reaping PID 1 while still keeping PGID pinned (and watching parent EOF) until teardown.
  */
 const POSIX_SUPERVISOR_SCRIPT = [
+  "stop_requested=0",
+  'trap "stop_requested=1" USR1',
   'trap ":" TERM',
   '"/bin/sh" -c "$1" </dev/null 3>&- &',
   "cmd_pid=$!",
@@ -1829,7 +1831,8 @@ const POSIX_SUPERVISOR_SCRIPT = [
   "  kill -KILL 0 2>/dev/null || true",
   ") <&5 3>&- 5<&- &",
   "watcher_pid=$!",
-  'trap \'kill -KILL "$cmd_pid" 2>/dev/null || true\' USR1',
+  'trap \'stop_requested=1; kill -KILL "$cmd_pid" 2>/dev/null || true\' USR1',
+  'if [ "$stop_requested" -eq 1 ]; then kill -KILL "$cmd_pid" 2>/dev/null || true; fi',
   'wait "$cmd_pid"',
   "code=$?",
   'trap "" USR1',

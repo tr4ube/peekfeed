@@ -4,7 +4,7 @@ import { PassThrough } from "node:stream";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawn as nodeSpawn, type ChildProcess, type spawn } from "node:child_process";
+import { execFileSync, spawn as nodeSpawn, type ChildProcess, type spawn } from "node:child_process";
 import { createShareCleanup, createShareShutdown, handleShareStartupFailure } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
@@ -1296,6 +1296,75 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
         } finally {
           rmSync(dir, { recursive: true, force: true });
         }
+      }
+    },
+  );
+
+  posixTest(
+    "POSIX supervisor has zero remaining watcher or inner-command children in PGID right before final group SIGKILL",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "peekfeed-watcher-pre-sigkill-"));
+      const pgidFile = join(dir, "pgid.txt");
+      const cmdPidFile = join(dir, "cmd.pid");
+      let pgid = 0;
+
+      const listPgidMembers = (targetPgid: number): Array<{ pid: number; ppid: number; stat: string }> => {
+        const out = execFileSync("ps", ["-ax", "-o", "pid=,ppid=,pgid=,stat="], {
+          encoding: "utf8",
+        });
+        const members: Array<{ pid: number; ppid: number; stat: string }> = [];
+        for (const rawLine of out.split("\n")) {
+          const parts = rawLine.trim().split(/\s+/);
+          if (parts.length < 4) continue;
+          const p = Number.parseInt(parts[0]!, 10);
+          const pp = Number.parseInt(parts[1]!, 10);
+          const g = Number.parseInt(parts[2]!, 10);
+          const stat = parts[3]!;
+          if (g === targetPgid && Number.isFinite(p)) {
+            members.push({ pid: p, ppid: pp, stat });
+          }
+        }
+        return members;
+      };
+
+      try {
+        let membersBeforeSigkill: Array<{ pid: number; ppid: number; stat: string }> | undefined;
+        const adapter = new CommandTunnelAdapter({
+          commandTemplate: `echo $$ > '${cmdPidFile}'; ps -o pgid= -p $$ > '${pgidFile}'; echo https://reap-pre-sigkill.example.test; sleep 30`,
+          startupTimeoutMs: 5000,
+          termGraceMs: 1000,
+          killWaitMs: 1000,
+          killImpl: (pid, sig) => {
+            if (sig === "SIGKILL" && pgid > 0 && pid === -pgid && membersBeforeSigkill === undefined) {
+              membersBeforeSigkill = listPgidMembers(pgid);
+            }
+            return process.kill(pid, sig);
+          },
+        });
+
+        const handle = await adapter.start({ localPort: 4173, streamId: "s-pre-sigkill-reap" });
+        pgid = readPid(pgidFile);
+        const cmdPid = readPid(cmdPidFile);
+        const runningMembers = listPgidMembers(pgid);
+        expect(runningMembers.some((m) => m.pid === pgid)).toBe(true);
+        expect(runningMembers.some((m) => m.ppid === pgid && m.pid !== cmdPid)).toBe(true);
+
+        await handle.close();
+
+        expect(membersBeforeSigkill).toBeDefined();
+        expect(membersBeforeSigkill!.map((m) => m.pid)).toEqual([pgid]);
+        expect(membersBeforeSigkill!.some((m) => m.stat.startsWith("Z"))).toBe(false);
+        expect(signalGroup(pgid, 0)).toBe(false);
+        await expect(handle.close()).resolves.toBeUndefined();
+      } finally {
+        if (pgid) {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
       }
     },
   );
