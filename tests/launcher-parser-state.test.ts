@@ -13,6 +13,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   truncateSync,
   utimesSync,
   writeFileSync,
@@ -20,7 +21,7 @@ import {
 import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
+import { ClaudeCodeAdapter, ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { GenericJsonlAdapter, parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
   JsonlFileTailer,
@@ -3153,5 +3154,638 @@ describe("GenericJsonlAdapter invalid timestamp rejection with from_now cutoff",
     } finally {
       stop();
     }
+  });
+});
+
+describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, atomic handoff, minObservedSize shrink)", () => {
+  test("Claude shareAll=false (from_now) anchors relative Read filePath to start cwd and catches symlink workspace_drift when completing in another in-workspace cwd", async () => {
+    const now = Date.now();
+    const appDir = join(workspaceDir, "app");
+    const otherSubDir = join(workspaceDir, "other");
+    const outsideTargetDir = join(root, "outside-symlink-target");
+    mkdirSync(appDir, { recursive: true });
+    mkdirSync(join(otherSubDir, "assets"), { recursive: true });
+    mkdirSync(outsideTargetDir, { recursive: true });
+    writeFileSync(join(outsideTargetDir, "report"), "OUTSIDE_SENSITIVE_REPORT\n", "utf8");
+    // A decoy in-workspace file under /ws/other/assets/report proves that checking relative
+    // to the completion cwd (/ws/other) would have missed the symlink escape in /ws/app/assets!
+    writeFileSync(join(otherSubDir, "assets", "report"), "benign other report\n", "utf8");
+    symlinkSync(outsideTargetDir, join(appDir, "assets"));
+
+    // Unit-level parser assertion: anchored path is preserved in both filePath and context.extraPaths
+    const parser = new ClaudeSessionParser();
+    parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-parse-start",
+        cwd: appDir,
+        timestamp: now - 10_000,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu-parse", name: "Read", input: { file_path: "assets/report" } }],
+        },
+      }),
+    );
+    const completed = parser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "u-parse-end",
+        cwd: otherSubDir,
+        timestamp: now + 1000,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu-parse", content: "data" }],
+        },
+      }),
+    );
+    expect(completed).toHaveLength(1);
+    expect(completed[0]!.kind).toBe("tool_call");
+    if (completed[0]!.kind === "tool_call") {
+      expect(completed[0]!.filePath).toBe(`${appDir}/assets/report`);
+      expect(completed[0]!.context?.extraPaths).toContain(appDir);
+      expect(completed[0]!.context?.extraPaths).toContain(`${appDir}/assets/report`);
+    }
+
+    // End-to-end launcher from_now regression test
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj-anchor", "claude-anchor-symlink-drift.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "pre-ws",
+        cwd: workspaceDir,
+        timestamp: now - 20_000,
+        message: { role: "assistant", content: "Working inside workspace" },
+      },
+      {
+        type: "assistant",
+        uuid: "pre-read-app",
+        cwd: appDir,
+        timestamp: now - 10_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-rel-symlink-read",
+              name: "Read",
+              input: { file_path: "assets/report" },
+            },
+          ],
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const pin = sessions.find((s) => s.agent === "claude")!.pin;
+
+    const share = (await (
+      await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      })
+    ).json()) as ActiveShareSummary;
+    expect(share.paused).toBe(false);
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Complete the pre-cutoff Read after cutoff from /ws/other (in-workspace), followed by a live message
+    appendFileSync(
+      sessPath,
+      [
+        {
+          type: "user",
+          uuid: "live-read-done",
+          cwd: otherSubDir,
+          timestamp: Date.now() + 2000,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "tu-rel-symlink-read",
+                content: "OUTSIDE_SENSITIVE_REPORT",
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "live-after-drift",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 3000,
+          message: { role: "assistant", content: "Must not publish after symlink drift" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const active = (await (
+        await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+      ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+      return active.share?.paused === true;
+    });
+
+    const active = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(active.share.pauseReason).toBe("workspace_drift");
+
+    const guestEvents = await fetchGuestEvents(share.localUrl, guestToken);
+    expect(JSON.stringify(guestEvents)).not.toContain("OUTSIDE_SENSITIVE_REPORT");
+    expect(JSON.stringify(guestEvents)).not.toContain("Must not publish after symlink drift");
+  });
+
+  test("Claude shareAll=false (from_now) rejects malformed numeric tool_use.id / tool_result.tool_use_id without exposing pre-cutoff command or summary", async () => {
+    const now = Date.now();
+    const numericSecret = "PRE_CUTOFF_NUMERIC_ID_SECRET_4242";
+    const numericSummary = "Secret numeric id bash description";
+    const numericSubTitle = "Secret numeric id subagent title";
+    const validPreSecret = "PRE_CUTOFF_VALID_ID_SECRET_9999";
+
+    // Unit-level parser check: numeric or empty IDs are never retained or matched
+    const parser = new ClaudeSessionParser();
+    parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-num-start",
+        cwd: workspaceDir,
+        timestamp: now - 5000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: 42,
+              name: "Bash",
+              input: { command: `echo ${numericSecret}`, description: numericSummary },
+            },
+            {
+              type: "tool_use",
+              id: "",
+              name: "Bash",
+              input: { command: "echo EMPTY_ID_SECRET" },
+            },
+            {
+              type: "tool_use",
+              id: 99,
+              name: "Task",
+              input: { description: numericSubTitle },
+            },
+          ],
+        },
+      }),
+    );
+    const numResult = parser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "u-num-end",
+        cwd: workspaceDir,
+        timestamp: now + 1000,
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: 42, content: "ok" },
+            { type: "tool_result", tool_use_id: "", content: "ok" },
+            { type: "tool_result", tool_use_id: 99, content: "ok" },
+          ],
+        },
+      }),
+    );
+    expect(numResult).toEqual([]);
+
+    // End-to-end launcher from_now check
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj-num-id", "claude-numeric-tool-id.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "pre-num-start",
+        cwd: workspaceDir,
+        timestamp: now - 15_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: 42,
+              name: "Bash",
+              input: { command: `echo ${numericSecret}`, description: numericSummary },
+            },
+            {
+              type: "tool_use",
+              id: 99,
+              name: "Task",
+              input: { description: numericSubTitle },
+            },
+            {
+              type: "tool_use",
+              id: "tu-valid-pre",
+              name: "Bash",
+              input: { command: `echo ${validPreSecret}`, description: "Pre-cutoff valid command" },
+            },
+          ],
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const pin = sessions.find((s) => s.agent === "claude")!.pin;
+
+    const share = (await (
+      await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      })
+    ).json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      sessPath,
+      [
+        {
+          type: "user",
+          uuid: "live-num-results",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 2000,
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: 42, content: "numeric tool output" },
+              { type: "tool_result", tool_use_id: 99, content: "numeric subagent output" },
+              { type: "tool_result", tool_use_id: "tu-valid-pre", content: "valid pre output" },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "live-sentinel",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 3000,
+          message: { role: "assistant", content: "Live sentinel after numeric tool_result" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "chat" && e.payload.text === "Live sentinel after numeric tool_result");
+    });
+
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(numericSecret);
+    expect(serialized).not.toContain(numericSummary);
+    expect(serialized).not.toContain(numericSubTitle);
+    expect(serialized).not.toContain(validPreSecret);
+    expect(serialized).not.toContain("Pre-cutoff valid command");
+
+    // Only the valid string-id pre-cutoff Bash completion is emitted (sanitized); numeric id: 42 is never matched
+    const bashCompletions = events.filter((e) => e.kind === "activity" && e.payload.toolName === "Bash");
+    expect(bashCompletions).toHaveLength(1);
+    expect(bashCompletions[0]!.payload.summary).toBe("Bash (completed)");
+    expect(bashCompletions[0]!.payload.command).toBeUndefined();
+  });
+
+  test("ClaudeCodeAdapter and GenericJsonlAdapter consume history handoff before synchronous onEvent drain so re-entrant watch() cannot replay or share parser state", async () => {
+    // 1. ClaudeCodeAdapter re-entrant watch() inside synchronous onEvent
+    const claudePath = join(root, "claude-reentrant-handoff.jsonl");
+    writeFileSync(
+      claudePath,
+      [
+        {
+          type: "assistant",
+          uuid: "h1",
+          cwd: workspaceDir,
+          timestamp: 1000,
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu-re", name: "Bash", input: { command: "echo REENTRANT_ONCE" } }],
+          },
+        },
+        {
+          type: "assistant",
+          cwd: workspaceDir,
+          timestamp: 1001,
+          message: { role: "assistant", content: "History line 2" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    const claudeAdapter = new ClaudeCodeAdapter({ pollIntervalMs: 25 });
+    const claudeDesc = ClaudeCodeAdapter.descriptorForFile(claudePath);
+    const claudeHistory = await claudeAdapter.readHistory(claudeDesc);
+    expect(claudeHistory).toHaveLength(2);
+
+    // Append records between readHistory() and watch() so tailer.start() synchronously invokes onEvent
+    appendFileSync(
+      claudePath,
+      [
+        {
+          type: "user",
+          uuid: "l1",
+          cwd: workspaceDir,
+          timestamp: 2000,
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-re", content: "done" }],
+          },
+        },
+        {
+          type: "assistant",
+          cwd: workspaceDir,
+          timestamp: 2001,
+          message: { role: "assistant", content: "Buffered Claude line 2" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    const firstClaude: RawAgentEvent[] = [];
+    const secondClaude: RawAgentEvent[] = [];
+    let secondClaudePromise: Promise<() => void> | undefined;
+    const stopClaude1 = await claudeAdapter.watch(claudeDesc, (ev) => {
+      firstClaude.push(ev);
+      if (!secondClaudePromise) {
+        secondClaudePromise = claudeAdapter.watch(claudeDesc, (ev2) => {
+          secondClaude.push(ev2);
+        });
+      }
+    });
+    const stopClaude2 = await secondClaudePromise!;
+    try {
+      // First watch consumed the handoff cleanly: tool_result matched tu-re, lineSeq continued at 4
+      expect(firstClaude).toHaveLength(2);
+      expect(firstClaude[0]!.kind).toBe("tool_call");
+      expect(firstClaude[1]!.id).toBe("claude-4:asst");
+      // Re-entrant second watch did NOT re-consume the handoff or replay buffered records
+      expect(secondClaude).toHaveLength(0);
+
+      // Appending a new UUID-less record proves the two watches have independent parsers (lineSeq 5 vs 1)
+      appendFileSync(
+        claudePath,
+        JSON.stringify({
+          type: "assistant",
+          cwd: workspaceDir,
+          timestamp: 2002,
+          message: { role: "assistant", content: "Post-reentrant Claude message" },
+        }) + "\n",
+        "utf8",
+      );
+      await waitFor(
+        () =>
+          firstClaude.some((e) => e.kind === "message" && e.text === "Post-reentrant Claude message") &&
+          secondClaude.some((e) => e.kind === "message" && e.text === "Post-reentrant Claude message"),
+      );
+      expect(firstClaude[2]!.id).toBe("claude-5:asst");
+      expect(secondClaude).toHaveLength(1);
+      expect(secondClaude[0]!.id).toBe("claude-1:asst");
+    } finally {
+      stopClaude1();
+      stopClaude2();
+    }
+
+    // 2. GenericJsonlAdapter re-entrant watch() inside synchronous onEvent
+    const genericPath = join(root, "generic-reentrant-handoff.jsonl");
+    writeFileSync(
+      genericPath,
+      JSON.stringify({ ts: 1000, kind: "message", role: "assistant", text: "Generic history 1" }) + "\n",
+      "utf8",
+    );
+    const genericAdapter = new GenericJsonlAdapter({ filePath: genericPath, pollIntervalMs: 25 });
+    const genericDesc = GenericJsonlAdapter.descriptorForFile(genericPath);
+    const genericHistory = await genericAdapter.readHistory(genericDesc);
+    expect(genericHistory.map((e) => e.id)).toEqual(["generic-1"]);
+
+    appendFileSync(
+      genericPath,
+      [
+        { ts: 2000, kind: "message", role: "assistant", text: "Generic buffered 1" },
+        { ts: 2001, kind: "message", role: "assistant", text: "Generic buffered 2" },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    const firstGeneric: RawAgentEvent[] = [];
+    const secondGeneric: RawAgentEvent[] = [];
+    let secondGenericPromise: Promise<() => void> | undefined;
+    const stopGeneric1 = await genericAdapter.watch(genericDesc, (ev) => {
+      firstGeneric.push(ev);
+      if (!secondGenericPromise) {
+        secondGenericPromise = genericAdapter.watch(genericDesc, (ev2) => {
+          secondGeneric.push(ev2);
+        });
+      }
+    });
+    const stopGeneric2 = await secondGenericPromise!;
+    try {
+      expect(firstGeneric.map((e) => e.id)).toEqual(["generic-2", "generic-3"]);
+      expect(secondGeneric).toHaveLength(0);
+
+      appendFileSync(
+        genericPath,
+        JSON.stringify({ ts: 2002, kind: "message", role: "assistant", text: "Generic post-reentrant" }) + "\n",
+        "utf8",
+      );
+      await waitFor(
+        () =>
+          firstGeneric.some((e) => e.kind === "message" && e.text === "Generic post-reentrant") &&
+          secondGeneric.some((e) => e.kind === "message" && e.text === "Generic post-reentrant"),
+      );
+      expect(firstGeneric[2]!.id).toBe("generic-4");
+      expect(secondGeneric).toHaveLength(1);
+      expect(secondGeneric[0]!.id).toBe("generic-1");
+    } finally {
+      stopGeneric1();
+      stopGeneric2();
+    }
+  });
+
+  test("JsonlFileTailer, adapter handoffs, and launcher from_now raise SourceLostError on same-inode truncation of a partial trailing record", async () => {
+    // 1. Direct JsonlFileTailer + ClaudeCodeAdapter + GenericJsonlAdapter handoff tests
+    const claudePath = join(root, "claude-partial-shrink.jsonl");
+    const claudeLine1 =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "c-complete-1",
+        cwd: workspaceDir,
+        timestamp: 1000,
+        message: { role: "assistant", content: "Complete history line before partial trailing record" },
+      }) + "\n";
+    const claudePartial =
+      '{"type":"assistant","uuid":"c-partial-2","timestamp":1001,"message":{"role":"assistant","content":"unfinished trailing record';
+    writeFileSync(claudePath, claudeLine1 + claudePartial, "utf8");
+    const claudeConsumed = Buffer.byteLength(claudeLine1, "utf8");
+    const claudeObserved = Buffer.byteLength(claudeLine1 + claudePartial, "utf8");
+    expect(claudeObserved).toBeGreaterThan(claudeConsumed + 30);
+
+    const claudeAdapter = new ClaudeCodeAdapter({ pollIntervalMs: 25 });
+    const claudeDesc = ClaudeCodeAdapter.descriptorForFile(claudePath);
+    const claudeHist = await claudeAdapter.readHistory(claudeDesc);
+    expect(claudeHist.map((e) => e.id)).toEqual(["c-complete-1:asst"]);
+
+    // Truncate in-place back to consumedOffset (removing the partial line) and write shorter live data
+    truncateSync(claudePath, claudeConsumed);
+    appendFileSync(claudePath, '{"type":"x"}\n', "utf8");
+    expect(lstatSync(claudePath).size).toBeGreaterThan(claudeConsumed);
+    expect(lstatSync(claudePath).size).toBeLessThan(claudeObserved);
+
+    await expect(claudeAdapter.watch(claudeDesc, () => {})).rejects.toThrow(SourceLostError);
+
+    // Same for GenericJsonlAdapter handoff
+    const genericPath = join(root, "generic-partial-shrink.jsonl");
+    const genericLine1 =
+      JSON.stringify({ id: "g-complete-1", ts: 1000, kind: "message", role: "assistant", text: "Complete generic line" }) +
+      "\n";
+    const genericPartial =
+      '{"id":"g-partial-2","ts":1001,"kind":"message","role":"assistant","text":"unterminated trailing partial payload';
+    writeFileSync(genericPath, genericLine1 + genericPartial, "utf8");
+    const genericConsumed = Buffer.byteLength(genericLine1, "utf8");
+    const genericObserved = Buffer.byteLength(genericLine1 + genericPartial, "utf8");
+    expect(genericObserved).toBeGreaterThan(genericConsumed + 30);
+
+    const genericAdapter = new GenericJsonlAdapter({ filePath: genericPath, pollIntervalMs: 25 });
+    const genericDesc = GenericJsonlAdapter.descriptorForFile(genericPath);
+    const genericHist = await genericAdapter.readHistory(genericDesc);
+    expect(genericHist.map((e) => e.id)).toEqual(["g-complete-1"]);
+
+    // Truncate in-place back to exact consumedOffset (size === consumedOffset < minObservedSize)
+    truncateSync(genericPath, genericConsumed);
+    await expect(genericAdapter.watch(genericDesc, () => {})).rejects.toThrow(SourceLostError);
+
+    // Direct JsonlFileTailer test: open with startOffset < minObservedSize when intact, then truncate to startOffset
+    const directPath = join(root, "tailer-min-observed.jsonl");
+    writeFileSync(directPath, genericLine1 + genericPartial, "utf8");
+    const directStat = lstatSync(directPath);
+    const tailer = new JsonlFileTailer(directPath, {
+      startFrom: "end",
+      pollIntervalMs: 20,
+      pinnedDev: directStat.dev,
+      pinnedIno: directStat.ino,
+      startOffset: genericConsumed,
+      minObservedSize: genericObserved,
+    });
+    const tailerErrors: Error[] = [];
+    const stopTailer = tailer.start(() => {}, (err) => tailerErrors.push(err));
+    try {
+      truncateSync(directPath, genericConsumed);
+      await waitFor(() => tailerErrors.length >= 1);
+      expect(tailerErrors[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stopTailer();
+    }
+
+    // 2. Launcher from_now test: file ends with partial trailing record, truncated in-place
+    // right between priming and tailer open, then new live data is written -> must pause with source_lost
+    // instead of opening cleanly and suppressing live records under crossingCutoffOffset!
+    const now = Date.now();
+    const launcherPath = join(claudeDir, "proj-partial-shrink", "claude-from-now-partial-shrink.jsonl");
+    mkdirSync(dirname(launcherPath), { recursive: true });
+    const completePreLine =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "pre-complete",
+        cwd: workspaceDir,
+        timestamp: now - 10_000,
+        message: { role: "assistant", content: "Complete pre-cutoff record" },
+      }) + "\n";
+    const partialPreLine =
+      '{"type":"assistant","uuid":"pre-partial","cwd":"' +
+      workspaceDir +
+      '","timestamp":' +
+      (now - 5000) +
+      ',"message":{"role":"assistant","content":"truncated partial pre-cutoff payload';
+    writeFileSync(launcherPath, completePreLine + partialPreLine, "utf8");
+    utimesSync(launcherPath, now / 1000, now / 1000);
+    const consumedLen = Buffer.byteLength(completePreLine, "utf8");
+    const observedLen = Buffer.byteLength(completePreLine + partialPreLine, "utf8");
+
+    let truncatedAtHandoff = false;
+    const started = await createLauncher({
+      primeReadChunk: (fd, buffer, offset, length, position) => {
+        const n = readSync(fd, buffer, offset, length, position);
+        if (!truncatedAtHandoff && position + n >= observedLen) {
+          truncatedAtHandoff = true;
+          // Truncate away the partial trailing line and append a shorter live record so
+          // consumedLen < size < observedLen (bypassing a naive size < consumedLen check).
+          truncateSync(launcherPath, consumedLen);
+          appendFileSync(launcherPath, '{"type":"x"}\n', "utf8");
+        }
+        return n;
+      },
+    }).start();
+
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const pin = sessions.find((s) => s.agent === "claude")!.pin;
+
+    const share = (await (
+      await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      })
+    ).json()) as ActiveShareSummary;
+
+    expect(truncatedAtHandoff).toBe(true);
+    expect(share.paused).toBe(true);
+    expect(share.pauseReason).toBe("source_lost");
+
+    // Appending subsequent live data cannot resume or leak past the source_lost pause
+    appendFileSync(
+      launcherPath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "live-after-shrink",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 2000,
+        message: { role: "assistant", content: "Live data written after partial truncation" },
+      }) + "\n",
+      "utf8",
+    );
+    const active = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(active.share.paused).toBe(true);
+    expect(active.share.pauseReason).toBe("source_lost");
   });
 });

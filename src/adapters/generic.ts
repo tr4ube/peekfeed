@@ -62,6 +62,7 @@ export function parseGenericEventLine(rawLine: string, fallbackSeq = 0): RawAgen
 interface GenericHistoryState {
   sourceLocation: string;
   offset: number;
+  minObservedSize: number;
   dev: number;
   ino: number;
   seq: number;
@@ -125,6 +126,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     let dev: number;
     let ino: number;
     let consumedOffset = 0;
+    let minObservedSize = 0;
     try {
       const st = fstatSync(fd);
       if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
@@ -157,6 +159,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         throw new SourceLostError(`Session source truncated during read: ${session.sourceLocation}`);
       }
       consumedOffset = result.consumedOffset;
+      minObservedSize = Math.max(targetSize, result.bytesRead);
     } finally {
       try {
         closeSync(fd);
@@ -168,6 +171,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     this.historyStates.set(session, {
       sourceLocation: session.sourceLocation,
       offset: consumedOffset,
+      minObservedSize,
       dev,
       ino,
       seq,
@@ -206,7 +210,13 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       pinnedDev: session.pinnedDev ?? handoff?.dev,
       pinnedIno: session.pinnedIno ?? handoff?.ino,
       startOffset: session.startOffset ?? handoff?.offset,
+      minObservedSize: session.startOffset === undefined ? handoff?.minObservedSize : undefined,
     });
+    // Consume the handoff only after pinned open/validation succeeds, and strictly before
+    // tailer.start() synchronously drains records and invokes onEvent.
+    if (handoff) {
+      this.historyStates.delete(session);
+    }
     const stop = tailer.start((line) => {
       seq += 1;
       const ev = parseGenericEventLine(line, seq);
@@ -214,9 +224,6 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         onEvent(ev);
       }
     }, onError);
-    if (handoff) {
-      this.historyStates.delete(session);
-    }
     return stop;
   }
 }

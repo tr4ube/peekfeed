@@ -28,6 +28,7 @@ import {
   JsonlFileTailer,
   SourceLostError,
   streamCompleteJsonlLinesFromFd,
+  type StreamJsonlOptions,
 } from "../adapters/jsonl-tailer.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
@@ -114,6 +115,8 @@ export interface LauncherServerOptions {
   maxPreviewBytes?: number;
   /** Optional override for max from_now priming byte cap (default 128 MiB). */
   maxPrimeBytes?: number;
+  /** Optional custom fd chunk reader for from_now priming (defaults to `fs.readSync`). */
+  primeReadChunk?: StreamJsonlOptions["readChunk"];
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
@@ -449,6 +452,7 @@ class PreCutoffPendingTracker {
   private readonly agent: DiscoveredAgentKind;
   private readonly pendingToolIds = new Set<string>();
   private readonly pendingSubagentIds = new Set<string>();
+  private hasMalformedPreCutoffClaudeId = false;
   private readonly blocklist = new PathSourceBlocklist();
 
   constructor(agent: DiscoveredAgentKind) {
@@ -458,17 +462,19 @@ class PreCutoffPendingTracker {
   observePreCutoffRecord(rawLine: string, events: readonly RawAgentEvent[]): void {
     if (this.agent !== "codex" && this.agent !== "claude") return;
 
-    // Observe the actual RawAgentEvent objects emitted by the parser so parser-generated
-    // fallback IDs (e.g. Codex `codex-<seq>` or Claude `<baseId>:tool:<blockIdx>`) are tracked
-    // identically to the parser's internal pending maps.
-    for (const ev of events) {
-      if (ev.kind === "subagent_event") {
-        if (ev.status === "running") {
-          if (!ev.id.endsWith(":sidechain")) {
-            this.pendingSubagentIds.add(ev.childId);
+    // Observe the actual RawAgentEvent objects emitted by the Codex parser so parser-generated
+    // fallback subagent IDs (e.g. `codex-<seq>`) are tracked identically to the parser's map.
+    // Claude subagent IDs are validated strictly from raw `tool_use.id` strings below.
+    if (this.agent === "codex") {
+      for (const ev of events) {
+        if (ev.kind === "subagent_event") {
+          if (ev.status === "running") {
+            if (!ev.id.endsWith(":sidechain")) {
+              this.pendingSubagentIds.add(ev.childId);
+            }
+          } else if (ev.status === "done" || ev.status === "failed") {
+            this.pendingSubagentIds.delete(ev.childId);
           }
-        } else if (ev.status === "done" || ev.status === "failed") {
-          this.pendingSubagentIds.delete(ev.childId);
         }
       }
     }
@@ -531,20 +537,39 @@ class PreCutoffPendingTracker {
 
     if (record.type === "assistant") {
       for (const ev of events) {
-        if (ev.kind !== "tool_call") continue;
-        const match = /:tool:(\d+)$/.exec(ev.id);
-        if (!match) continue;
-        const blockIdx = Number.parseInt(match[1]!, 10);
-        const rec = asRecord(message.content[blockIdx - 1]);
-        const toolUseId = typeof rec?.id === "string" ? rec.id : ev.id;
-        this.pendingToolIds.add(toolUseId);
+        if (ev.kind === "tool_call") {
+          const match = /:tool:(\d+)$/.exec(ev.id);
+          if (!match) continue;
+          const blockIdx = Number.parseInt(match[1]!, 10);
+          const rec = asRecord(message.content[blockIdx - 1]);
+          const toolUseId = pickNonEmptyString(rec?.id);
+          if (toolUseId !== undefined) {
+            this.pendingToolIds.add(toolUseId);
+          } else {
+            this.hasMalformedPreCutoffClaudeId = true;
+          }
+        } else if (ev.kind === "subagent_event" && ev.status === "running" && !ev.id.endsWith(":sidechain")) {
+          const match = /:substart:(\d+)$/.exec(ev.id);
+          if (!match) continue;
+          const blockIdx = Number.parseInt(match[1]!, 10);
+          const rec = asRecord(message.content[blockIdx - 1]);
+          const toolUseId = pickNonEmptyString(rec?.id);
+          if (toolUseId !== undefined) {
+            this.pendingSubagentIds.add(toolUseId);
+          } else {
+            this.hasMalformedPreCutoffClaudeId = true;
+          }
+        }
       }
     } else if (record.type === "user") {
       for (const block of message.content) {
         const rec = asRecord(block);
-        if (rec?.type === "tool_result" && typeof rec.tool_use_id === "string") {
-          this.pendingToolIds.delete(rec.tool_use_id);
-          this.pendingSubagentIds.delete(rec.tool_use_id);
+        if (rec?.type === "tool_result") {
+          const toolUseId = pickNonEmptyString(rec.tool_use_id);
+          if (toolUseId !== undefined) {
+            this.pendingToolIds.delete(toolUseId);
+            this.pendingSubagentIds.delete(toolUseId);
+          }
         }
       }
     }
@@ -599,7 +624,9 @@ class PreCutoffPendingTracker {
   sanitizeLiveEvents(rawLine: string, events: readonly RawAgentEvent[]): RawAgentEvent[] {
     if (
       events.length === 0 ||
-      (this.pendingToolIds.size === 0 && this.pendingSubagentIds.size === 0)
+      (this.pendingToolIds.size === 0 &&
+        this.pendingSubagentIds.size === 0 &&
+        !this.hasMalformedPreCutoffClaudeId)
     ) {
       return [...events];
     }
@@ -698,12 +725,18 @@ class PreCutoffPendingTracker {
       for (const block of message.content) {
         blockIdx += 1;
         const rec = asRecord(block);
-        if (rec?.type === "tool_result" && typeof rec.tool_use_id === "string") {
-          if (this.pendingSubagentIds.has(rec.tool_use_id)) {
-            this.pendingSubagentIds.delete(rec.tool_use_id);
+        if (rec?.type === "tool_result") {
+          const toolUseId = pickNonEmptyString(rec.tool_use_id);
+          if (toolUseId === undefined) {
+            // Defense in depth: never expose unvalidated command/path/title metadata for
+            // malformed non-string or empty tool_use_id completions.
             subagentSuffixes.add(`:subdone:${blockIdx}`);
-          } else if (this.pendingToolIds.has(rec.tool_use_id)) {
-            this.pendingToolIds.delete(rec.tool_use_id);
+            toolSuffixes.set(`:res:${blockIdx}`, rec.is_error ? "error" : "completed");
+          } else if (this.pendingSubagentIds.has(toolUseId)) {
+            this.pendingSubagentIds.delete(toolUseId);
+            subagentSuffixes.add(`:subdone:${blockIdx}`);
+          } else if (this.pendingToolIds.has(toolUseId)) {
+            this.pendingToolIds.delete(toolUseId);
             toolSuffixes.set(`:res:${blockIdx}`, rec.is_error ? "error" : "completed");
           }
         }
@@ -1624,6 +1657,7 @@ export class PeekfeedLauncherServer {
     try {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
+        let minObservedSize = verifiedInfo.size;
         let crossingCutoffOffset: number | undefined;
         const recordParser = createRecordParser(discovered.agent);
         let preCutoffTracker: PreCutoffPendingTracker | undefined;
@@ -1643,6 +1677,7 @@ export class PeekfeedLauncherServer {
             // partial trailing line) so a record split at the preview boundary is reassembled,
             // parsed once, and containment-checked when completed.
             initialOffset = consumedOffset;
+            minObservedSize = Math.max(verifiedInfo.size, bytesRead);
             let ingested = 0;
             for (const trimmed of historyLines) {
               const recordEvents = recordParser(trimmed);
@@ -1684,6 +1719,7 @@ export class PeekfeedLauncherServer {
                     chunkSize: 64 * 1024,
                     maxLineBytes: MAX_PRIME_LINE_BYTES,
                     parseCompleteFinalLine: false,
+                    readChunk: this.options.primeReadChunk,
                   },
                 );
                 if (primed.eofEarly) {
@@ -1691,6 +1727,7 @@ export class PeekfeedLauncherServer {
                   prepared.pauseReason = "source_lost";
                 } else {
                   initialOffset = primed.consumedOffset;
+                  minObservedSize = Math.max(verifiedInfo.size, primed.bytesRead);
                   if (primed.consumedOffset < verifiedInfo.size) {
                     crossingCutoffOffset = verifiedInfo.size;
                   }
@@ -1707,58 +1744,72 @@ export class PeekfeedLauncherServer {
         }
 
         if (!prepared.paused) {
-          const tailer = new JsonlFileTailer(discovered.sourceLocation, {
-            startFrom: "end",
-            pollIntervalMs: 100,
-            pinnedDev: verifiedInfo.dev,
-            pinnedIno: verifiedInfo.ino,
-            startOffset: initialOffset,
-          });
-          const stopTailer = tailer.start(
-            (line, meta) => {
-              if (prepared.paused) return;
-              const recordEvents = recordParser(line);
-              if (crossingCutoffOffset !== undefined && meta.startOffset < crossingCutoffOffset) {
-                // A record that began before the `from_now` snapshot completed live after startup.
-                // Keep parser state, drift containment, and pre-cutoff call tracking accurate,
-                // while suppressing publication of its pre-cutoff events to guests.
-                if (recordEvents.length > 0) {
-                  const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
-                  if (!batchCheck.allowed) {
-                    prepared.paused = true;
-                    prepared.pauseReason = "workspace_drift";
-                    tailer.stop();
-                    return;
-                  }
-                }
-                preCutoffTracker?.observePreCutoffRecord(line, recordEvents);
-                return;
-              }
-              if (recordEvents.length === 0) return;
-              // Validate ALL events from the complete record BEFORE emitting its first event (H3).
-              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
-              if (!batchCheck.allowed) {
-                prepared.paused = true;
-                prepared.pauseReason = "workspace_drift";
-                tailer.stop();
-                return;
-              }
-              const eventsToIngest = preCutoffTracker
-                ? preCutoffTracker.sanitizeLiveEvents(line, recordEvents)
-                : recordEvents;
-              for (const ev of eventsToIngest) {
-                if (prepared.paused) break;
-                session.ingest(ev);
-              }
-            },
-            (err) => {
-              if (prepared.paused) return;
+          let tailer: JsonlFileTailer | undefined;
+          try {
+            tailer = new JsonlFileTailer(discovered.sourceLocation, {
+              startFrom: "end",
+              pollIntervalMs: 100,
+              pinnedDev: verifiedInfo.dev,
+              pinnedIno: verifiedInfo.ino,
+              startOffset: initialOffset,
+              minObservedSize,
+            });
+          } catch (err) {
+            if (err instanceof SourceLostError) {
               prepared.paused = true;
-              prepared.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
-              tailer.stop();
-            },
-          );
-          prepared.stopAdapter = stopTailer;
+              prepared.pauseReason = "source_lost";
+            } else {
+              throw err;
+            }
+          }
+          if (tailer && !prepared.paused) {
+            const activeTailer = tailer;
+            const stopTailer = activeTailer.start(
+              (line, meta) => {
+                if (prepared.paused) return;
+                const recordEvents = recordParser(line);
+                if (crossingCutoffOffset !== undefined && meta.startOffset < crossingCutoffOffset) {
+                  // A record that began before the `from_now` snapshot completed live after startup.
+                  // Keep parser state, drift containment, and pre-cutoff call tracking accurate,
+                  // while suppressing publication of its pre-cutoff events to guests.
+                  if (recordEvents.length > 0) {
+                    const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+                    if (!batchCheck.allowed) {
+                      prepared.paused = true;
+                      prepared.pauseReason = "workspace_drift";
+                      activeTailer.stop();
+                      return;
+                    }
+                  }
+                  preCutoffTracker?.observePreCutoffRecord(line, recordEvents);
+                  return;
+                }
+                if (recordEvents.length === 0) return;
+                // Validate ALL events from the complete record BEFORE emitting its first event (H3).
+                const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+                if (!batchCheck.allowed) {
+                  prepared.paused = true;
+                  prepared.pauseReason = "workspace_drift";
+                  activeTailer.stop();
+                  return;
+                }
+                const eventsToIngest = preCutoffTracker
+                  ? preCutoffTracker.sanitizeLiveEvents(line, recordEvents)
+                  : recordEvents;
+                for (const ev of eventsToIngest) {
+                  if (prepared.paused) break;
+                  session.ingest(ev);
+                }
+              },
+              (err) => {
+                if (prepared.paused) return;
+                prepared.paused = true;
+                prepared.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
+                activeTailer.stop();
+              },
+            );
+            prepared.stopAdapter = stopTailer;
+          }
         }
       } else if (target.kind === "workspace_live") {
         const sensor = new WorkspaceSensorAdapter({

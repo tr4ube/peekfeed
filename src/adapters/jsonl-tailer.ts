@@ -181,6 +181,12 @@ export interface JsonlTailerOptions {
   pinnedIno?: number;
   /** Explicit starting byte offset (overrides startFrom when provided). */
   startOffset?: number;
+  /**
+   * Minimum file size previously observed for this pinned file (e.g. a snapshot's full
+   * `bytesRead` when `startOffset` rewinds to an earlier complete-record boundary before
+   * a partial trailing record). Used monotonically alongside `offset` for shrink detection.
+   */
+  minObservedSize?: number;
   /** Stop with SourceLostError if file shrinks below current offset (default: true). */
   failOnShrink?: boolean;
 }
@@ -198,6 +204,7 @@ export class JsonlFileTailer {
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
   private offset = 0;
+  private minObservedSize = 0;
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
   private pendingLineStartOffset?: number;
@@ -213,6 +220,15 @@ export class JsonlFileTailer {
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
     this.startFrom = options.startFrom ?? "end";
     this.explicitStartOffset = options.startOffset;
+    const initialMinObserved =
+      options.minObservedSize !== undefined && Number.isFinite(options.minObservedSize)
+        ? Math.max(0, options.minObservedSize)
+        : 0;
+    const initialStart =
+      options.startOffset !== undefined && Number.isFinite(options.startOffset)
+        ? Math.max(0, options.startOffset)
+        : 0;
+    this.minObservedSize = Math.max(initialMinObserved, initialStart);
     this.failOnShrink = options.failOnShrink ?? true;
     this.pinnedDev = options.pinnedDev;
     this.pinnedIno = options.pinnedIno;
@@ -262,17 +278,19 @@ export class JsonlFileTailer {
       if (fdStat.nlink === 0) {
         throw new SourceLostError("Source file has been unlinked");
       }
+      const minRequiredSize = Math.max(0, this.explicitStartOffset ?? 0, this.minObservedSize);
+      if ((this.explicitStartOffset !== undefined || this.minObservedSize > 0) && fdStat.size < minRequiredSize) {
+        throw new SourceLostError("Source file shrunk before live tailing started");
+      }
       this.pinnedDev = fdStat.dev;
       this.pinnedIno = fdStat.ino;
       this.fd = fd;
       if (this.explicitStartOffset !== undefined) {
-        if (this.explicitStartOffset > fdStat.size) {
-          throw new SourceLostError("Source file shrunk before live tailing started");
-        }
         this.offset = Math.max(0, this.explicitStartOffset);
       } else {
         this.offset = this.startFrom === "start" ? 0 : fdStat.size;
       }
+      this.minObservedSize = Math.max(this.minObservedSize, this.offset, fdStat.size);
       this.pendingLineStartOffset = undefined;
     } catch (err) {
       try {
@@ -341,15 +359,20 @@ export class JsonlFileTailer {
           return;
         }
 
-        if (fdStat.size < this.offset) {
+        const shrinkFloor = Math.max(this.offset, this.minObservedSize);
+        if (fdStat.size < shrinkFloor) {
           if (this.failOnShrink) {
             failLost("Source file shrunk or rotated during live tailing");
             return;
           }
           this.offset = 0;
+          this.minObservedSize = fdStat.size;
           this.pendingChunks = [];
           this.pendingBytes = 0;
           this.pendingLineStartOffset = undefined;
+        }
+        if (fdStat.size > this.minObservedSize) {
+          this.minObservedSize = fdStat.size;
         }
         if (fdStat.size === this.offset) {
           return;
@@ -359,10 +382,20 @@ export class JsonlFileTailer {
         const bytesToRead = fdStat.size - readStartOffset;
         const buffer = Buffer.alloc(bytesToRead);
         const bytesRead = readSync(this.fd!, buffer, 0, bytesToRead, readStartOffset);
+        if (bytesRead < bytesToRead && this.failOnShrink) {
+          const postReadStat = fstatSync(this.fd!);
+          if (postReadStat.size < Math.max(this.offset, this.minObservedSize)) {
+            failLost("Source file shrunk or rotated during live tailing");
+            return;
+          }
+        }
         if (bytesRead <= 0) {
           return;
         }
         this.offset = readStartOffset + bytesRead;
+        if (this.offset > this.minObservedSize) {
+          this.minObservedSize = this.offset;
+        }
 
         const incoming = buffer.subarray(0, bytesRead);
         const lines: Array<{ text: string; startOffset: number; endOffset: number }> = [];
