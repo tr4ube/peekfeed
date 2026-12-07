@@ -31,12 +31,14 @@ import {
   computeByteFingerprint,
   computeHistoryObservedFingerprint,
   JsonlFileTailer,
+  type PinnedFsOps,
   readPinnedFile,
   SourceLostError,
 } from "../src/adapters/jsonl-tailer.ts";
 import { runShare } from "../src/cli.ts";
 import {
   HYDRATION_TRUNCATION_MARKER,
+  MAX_EVICTED_SETTLED_REVISIONS,
   MAX_HYDRATION_REVISION_RETRIES,
   MAX_HYDRATION_TOTAL_BYTES,
   MAX_OBSERVED_DIFF_PATHS,
@@ -46,6 +48,7 @@ import {
   parseT3ThreadItems,
   reduceT3ThreadPage,
   T3IngestState,
+  T3ReplayCapacityError,
   T3ThreadAdapter,
   type T3ThreadFetcher,
   type T3ThreadItem,
@@ -14028,6 +14031,227 @@ describe("Antigravity transcript adapter hardening", () => {
     } finally {
       stop();
     }
+
+    // 4. Astra Finding 3: Force completion compaction (> MAX_HYDRATION_TOTAL_BYTES = 2 MiB across
+    //    completed items so msg-800 is compacted to a 256-char prefix sample), then verify that
+    //    a 400-char revision edited at char 300 (same timestamp) is NEVER hidden across
+    //    reduceT3ThreadPage, T3IngestState, and T3ThreadAdapter (which resolves full text first).
+    const filler600k = "f".repeat(600_000);
+    const compactionFillers: T3ThreadItem[] = [2, 3, 4, 5].map((pos) =>
+      threadItem(pos, {
+        itemId: `filler-${pos}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `${pos}:${filler600k}`,
+        updatedAt: t1,
+      }),
+    );
+
+    // 4a. reduceT3ThreadPage: verify compaction actually reduced msg-800's retained prefix to 256
+    //     chars, then verify editedAt300Truncated is emitted (not suppressed as stale).
+    const rc1 = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: completed800,
+            updatedAt: t1,
+          }),
+          ...compactionFillers,
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      undefined,
+      { threadId: "synthetic-reduce-compacted-800" },
+    );
+    const compactedMeta = Array.from(rc1.nextCursor.completedItems?.values() ?? []).find(
+      (meta) => meta.position === 1,
+    );
+    expect(compactedMeta?.textLength).toBe(800);
+    expect(compactedMeta?.textPrefixSample.length).toBe(256);
+
+    const rc2Edit = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: editedAt300Truncated,
+            textTruncated: true,
+            nextTextOffset: 400,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      rc1.nextCursor,
+      { threadId: "synthetic-reduce-compacted-800" },
+    );
+    expect(rc2Edit.updates).toMatchObject([
+      { event: { id: "msg-800", kind: "message", text: editedAt300Truncated } },
+    ]);
+    expect(rc2Edit.skipped).toBe(0);
+    expect(rc2Edit.nextCursor.afterPosition).toBe(0);
+
+    // 4b. T3IngestState: force compaction, then verify edit at char 300 is emitted cleanly.
+    const compactIngest = new T3IngestState();
+    const compactIngestThread = { threadId: "synthetic-ingest-compacted-800" };
+    const ci1 = compactIngest.ingestPage(
+      {
+        thread: compactIngestThread,
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: completed800,
+            updatedAt: t1,
+          }),
+          ...compactionFillers,
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: compactIngestThread.threadId },
+    );
+    expect(ci1.updates).toHaveLength(5);
+
+    const ci2Edit = compactIngest.ingestPage(
+      {
+        thread: compactIngestThread,
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: editedAt300Truncated,
+            textTruncated: true,
+            nextTextOffset: 400,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: compactIngestThread.threadId },
+    );
+    expect(ci2Edit.updates).toMatchObject([
+      { id: "msg-800", kind: "message", text: editedAt300Truncated },
+    ]);
+    expect(ci2Edit.truncatedItemIds).toEqual(["msg-800"]);
+    expect(ci2Edit.skipped).toBe(0);
+    expect(ci2Edit.nextAfterPosition).toBe(0);
+
+    // 4c. T3ThreadAdapter (poll mode): force compaction of msg-800; an unchanged 400-char truncated
+    //     replay resolves its full revision via continuation and suppresses without emitting or
+    //     rewinding the cursor, while a 400-char revision edited at char 300 resolves and emits!
+    const compactPollThread = { threadId: "synthetic-poll-compacted-800" };
+    let compactPollStep = 0;
+    let compactContFetches = 0;
+    const compactAfterPositions: number[] = [];
+    const compactAdapter = new T3ThreadAdapter({
+      threadId: compactPollThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId !== undefined) {
+          compactContFetches += 1;
+          const tail = compactPollStep === 2 ? completed800.slice(400) : editedAt300Full.slice(400);
+          return {
+            thread: compactPollThread,
+            items: [
+              threadItem(1, {
+                itemId: "msg-800",
+                type: "assistant_message",
+                status: "completed",
+                text: tail,
+                textTruncated: false,
+                nextTextOffset: null,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 5,
+          };
+        }
+        compactAfterPositions.push(req.afterPosition ?? -1);
+        compactPollStep += 1;
+        if (compactPollStep === 1) {
+          return {
+            thread: compactPollThread,
+            items: [
+              threadItem(1, {
+                itemId: "msg-800",
+                type: "assistant_message",
+                status: "completed",
+                text: completed800,
+                updatedAt: t1,
+              }),
+              ...compactionFillers,
+            ],
+            hasMore: false,
+            nextPosition: 5,
+          };
+        }
+        if (compactPollStep === 2) {
+          return {
+            thread: compactPollThread,
+            items: [
+              threadItem(1, {
+                itemId: "msg-800",
+                type: "assistant_message",
+                status: "completed",
+                text: unchangedPrefix400,
+                textTruncated: true,
+                nextTextOffset: 400,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 5,
+          };
+        }
+        if (compactPollStep === 3) {
+          return {
+            thread: compactPollThread,
+            items: [
+              threadItem(1, {
+                itemId: "msg-800",
+                type: "assistant_message",
+                status: "completed",
+                text: editedAt300Truncated,
+                textTruncated: true,
+                nextTextOffset: 400,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 5,
+          };
+        }
+        return { thread: compactPollThread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [compactSession] = await compactAdapter.discoverSessions();
+    const compactHistory = await compactAdapter.readHistory(compactSession!);
+    expect(compactHistory).toHaveLength(5);
+    const compactLive: RawAgentEvent[] = [];
+    const compactStop = await compactAdapter.watch(compactSession!, (ev) => compactLive.push(ev));
+    try {
+      await until(() => compactPollStep >= 4 && compactLive.length >= 1, 2000);
+      expect(compactLive).toHaveLength(1);
+      expect(compactLive[0]).toMatchObject({ id: "msg-800", kind: "message", text: editedAt300Full });
+      // Both indeterminate truncated polls resolved via continuation: poll 2 matched and was
+      // suppressed without emitting or rewinding cursor; poll 3 differed at char 300 and emitted.
+      expect(compactContFetches).toBe(2);
+      expect(compactAfterPositions.slice(0, 4)).toEqual([-1, 5, 5, 5]);
+    } finally {
+      compactStop();
+    }
   });
 
   test("Astra: 64-bit file and brain-directory identity pins preserve bigint precision above Number.MAX_SAFE_INTEGER and reject unsafe numeric pins", async () => {
@@ -14402,9 +14626,11 @@ describe("Antigravity transcript adapter hardening", () => {
     const cases: Array<{
       name: string;
       makeHistoryLine: (idx: number) => string;
+      betweenLine: string;
+      expectedBetweenText: string;
       liveLine: string;
       expectedLiveText: string;
-      createAdapter: (filePath: string, fsOps: { readSync: typeof readSync }) => {
+      createAdapter: (filePath: string, fsOps: PinnedFsOps) => {
         readHistory: (session: ReturnType<typeof GenericJsonlAdapter.descriptorForFile>) => Promise<RawAgentEvent[]>;
         watch: (
           session: ReturnType<typeof GenericJsonlAdapter.descriptorForFile>,
@@ -14418,6 +14644,8 @@ describe("Antigravity transcript adapter hardening", () => {
         name: "generic",
         makeHistoryLine: (idx) =>
           JSON.stringify({ id: `g-${idx}`, ts: 1000 + idx, kind: "message", role: "assistant", text: `old-${idx}-${pad}` }),
+        betweenLine: JSON.stringify({ id: "g-between", ts: 8500, kind: "message", role: "assistant", text: "between-open-drain-generic" }),
+        expectedBetweenText: "between-open-drain-generic",
         liveLine: JSON.stringify({ id: "g-live", ts: 9000, kind: "message", role: "assistant", text: "fresh-live-generic" }),
         expectedLiveText: "fresh-live-generic",
         createAdapter: (filePath, fsOps) =>
@@ -14433,6 +14661,13 @@ describe("Antigravity transcript adapter hardening", () => {
             timestamp: "2026-12-07T14:00:00.000Z",
             message: { role: "assistant", content: [{ type: "text", text: `old-${idx}-${pad}` }] },
           }),
+        betweenLine: JSON.stringify({
+          type: "assistant",
+          uuid: "c-between",
+          timestamp: "2026-12-07T14:00:30.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: "between-open-drain-claude" }] },
+        }),
+        expectedBetweenText: "between-open-drain-claude",
         liveLine: JSON.stringify({
           type: "assistant",
           uuid: "c-live",
@@ -14456,6 +14691,16 @@ describe("Antigravity transcript adapter hardening", () => {
               content: [{ type: "output_text", text: `old-${idx}-${pad}` }],
             },
           }),
+        betweenLine: JSON.stringify({
+          timestamp: "2026-12-07T14:00:30.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "between-open-drain-codex" }],
+          },
+        }),
+        expectedBetweenText: "between-open-drain-codex",
         liveLine: JSON.stringify({
           timestamp: "2026-12-07T14:01:00.000Z",
           type: "response_item",
@@ -14479,6 +14724,13 @@ describe("Antigravity transcript adapter hardening", () => {
             created_at: "2026-12-07T14:00:00.000Z",
             content: `old-${idx}-${pad}`,
           }),
+        betweenLine: JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 9998,
+          created_at: "2026-12-07T14:00:30.000Z",
+          content: "between-open-drain-antigravity",
+        }),
+        expectedBetweenText: "between-open-drain-antigravity",
         liveLine: JSON.stringify({
           type: "PLANNER_RESPONSE",
           step_index: 9999,
@@ -14502,7 +14754,7 @@ describe("Antigravity transcript adapter hardening", () => {
 
       let readCalls = 0;
       let totalBytesRead = 0;
-      const countingFsOps = {
+      const countingFsOps: PinnedFsOps = {
         readSync: ((fd, buffer, offset, length, position) => {
           readCalls += 1;
           const n = readSync(fd, buffer, offset, length, position);
@@ -14535,6 +14787,117 @@ describe("Antigravity transcript adapter hardening", () => {
         await stop();
       }
 
+      // Astra Finding 4: Append between opening at EOF and the initial synchronous drain on a
+      // successful fresh watch MUST read ONLY the newly appended bytes (zero full-file reread!).
+      const betweenFile = join(fixture, `${c.name}-between-open-drain.jsonl`);
+      writeFileSync(betweenFile, existingText, "utf8");
+      let betweenReadCalls = 0;
+      let betweenBytesRead = 0;
+      let injectedBetween = false;
+      const betweenFsOps: PinnedFsOps = {
+        fstatSync: (fd, options) => {
+          const st = fstatSync(fd, options);
+          if (!injectedBetween) {
+            injectedBetween = true;
+            // Append immediately after openPinnedFd() records EOF, before tailer.start()'s drain().
+            appendFileSync(betweenFile, `${c.betweenLine}\n`, "utf8");
+          }
+          return st;
+        },
+        readSync: ((fd, buffer, offset, length, position) => {
+          betweenReadCalls += 1;
+          const n = readSync(fd, buffer, offset, length, position);
+          if (n > 0) betweenBytesRead += n;
+          return n;
+        }) as typeof readSync,
+      };
+      const betweenAdapter = c.createAdapter(betweenFile, betweenFsOps);
+      const betweenDesc = c.createDescriptor(betweenFile);
+      const betweenDelivered: RawAgentEvent[] = [];
+      const betweenErrors: Error[] = [];
+      const betweenStop = await betweenAdapter.watch(
+        betweenDesc,
+        (ev) => betweenDelivered.push(ev),
+        (err) => betweenErrors.push(err),
+      );
+      try {
+        expect(injectedBetween).toBe(true);
+        expect(betweenErrors).toEqual([]);
+        expect(betweenDelivered).toHaveLength(1);
+        expect(betweenDelivered[0]).toMatchObject({ kind: "message", text: c.expectedBetweenText });
+        // Must have read ONLY the single appended line (never the 256 KiB prefix!).
+        expect(betweenReadCalls).toBe(1);
+        expect(betweenBytesRead).toBe(Buffer.byteLength(`${c.betweenLine}\n`, "utf8"));
+        expect(betweenBytesRead).toBeLessThan(4096);
+
+        appendFileSync(betweenFile, `${c.liveLine}\n`, "utf8");
+        await until(() => betweenDelivered.length >= 2, 1500);
+        expect(betweenDelivered[1]).toMatchObject({ kind: "message", text: c.expectedLiveText });
+        expect(betweenBytesRead).toBeLessThan(4096);
+      } finally {
+        await betweenStop();
+      }
+
+      // Failure path: if startup delivery throws on the between-open-and-drain event, the adapter
+      // captures the retry fingerprint BEFORE closing the descriptor so retry resumes safely and
+      // rejects in-place tampering before retry.
+      const failRetryFile = join(fixture, `${c.name}-between-fail-retry.jsonl`);
+      writeFileSync(failRetryFile, existingText, "utf8");
+      let injectedFailBetween = false;
+      const failRetryFsOps: PinnedFsOps = {
+        fstatSync: (fd, options) => {
+          const st = fstatSync(fd, options);
+          if (!injectedFailBetween) {
+            injectedFailBetween = true;
+            appendFileSync(failRetryFile, `${c.betweenLine}\n`, "utf8");
+          }
+          return st;
+        },
+      };
+      const failRetryAdapter = c.createAdapter(failRetryFile, failRetryFsOps);
+      const failRetryDesc = c.createDescriptor(failRetryFile);
+      await expect(
+        failRetryAdapter.watch(failRetryDesc, () => {
+          throw new Error("synthetic startup delivery failure");
+        }),
+      ).rejects.toThrow(/synthetic startup delivery failure/);
+      const retriedEvents: RawAgentEvent[] = [];
+      const retriedStop = await failRetryAdapter.watch(failRetryDesc, (ev) => retriedEvents.push(ev));
+      try {
+        expect(retriedEvents).toHaveLength(1);
+        expect(retriedEvents[0]).toMatchObject({ kind: "message", text: c.expectedBetweenText });
+      } finally {
+        await retriedStop();
+      }
+
+      // Tamper check on failed fresh watch retry checkpoint:
+      const failTamperFile = join(fixture, `${c.name}-between-fail-tamper.jsonl`);
+      writeFileSync(failTamperFile, existingText, "utf8");
+      let injectedTamperBetween = false;
+      const failTamperAdapter = c.createAdapter(failTamperFile, {
+        fstatSync: (fd, options) => {
+          const st = fstatSync(fd, options);
+          if (!injectedTamperBetween) {
+            injectedTamperBetween = true;
+            appendFileSync(failTamperFile, `${c.betweenLine}\n`, "utf8");
+          }
+          return st;
+        },
+      });
+      const failTamperDesc = c.createDescriptor(failTamperFile);
+      await expect(
+        failTamperAdapter.watch(failTamperDesc, () => {
+          throw new Error("synthetic tamper retry failure");
+        }),
+      ).rejects.toThrow(/synthetic tamper retry failure/);
+      const tamperFd = openSync(failTamperFile, "r+");
+      try {
+        writeSync(tamperFd, Buffer.from(" "), 0, 1, 0);
+      } finally {
+        closeSync(tamperFd);
+      }
+      await expect(failTamperAdapter.watch(failTamperDesc, () => {})).rejects.toThrow(SourceLostError);
+
       // Positive control: history handoff still verifies full-prefix integrity on watch().
       const handoffAdapter = c.createAdapter(filePath, { readSync });
       const handoffDesc = c.createDescriptor(filePath);
@@ -14549,5 +14912,471 @@ describe("Antigravity transcript adapter hardening", () => {
       }
       await expect(handoffAdapter.watch(handoffDesc, () => {})).rejects.toThrow(SourceLostError);
     }
+  });
+
+  test("Astra Findings 1 & 2: evicted pre-share replay with higher position + later updatedAt is suppressed, capacity exhaustion stops explicitly, and genuinely new undated/watermark-timestamp IDs are never dropped", async () => {
+    const overCapCount = MAX_REPLAY_WINDOW_REVISIONS + 1;
+    const baseMs = Date.parse("2026-12-07T14:00:00.000Z");
+    const tsAt = (offsetSec: number) => new Date(baseMs + offsetSec * 1000).toISOString();
+    const postShareTs = tsAt(overCapCount + 60);
+    const postShareTs2 = tsAt(overCapCount + 120);
+    const preShareLong800 = `SYNTHETIC-PRE-SHARE-TRUNCATED-SECRET-${"p".repeat(763)}`;
+    expect(preShareLong800.length).toBe(800);
+
+    const datedPreShareItems: T3ThreadItem[] = Array.from({ length: overCapCount }, (_, idx) =>
+      threadItem(idx, {
+        itemId: `pre-${idx}`,
+        type: "assistant_message",
+        status: "completed",
+        text:
+          idx === 0
+            ? "SYNTHETIC-PRE-SHARE-SECRET-0"
+            : idx === 1
+              ? preShareLong800
+              : `Synthetic pre-share #${idx}`,
+        updatedAt: tsAt(idx),
+      }),
+    );
+
+    // 1. Finding 1 (T3ThreadAdapter fresh watch): >10,000 pre-share items (evicting pre-0 and pre-1),
+    //    then Poll 2 replays pre-0 with SAME ID, SAME text, HIGHER position, and LATER updatedAt
+    //    (later than prunedMaxTimestamp AND >= sinceTs), and also replays pre-1 as a truncated
+    //    snapshot with higher position + later updatedAt. BOTH MUST be suppressed! Meanwhile a
+    //    genuine post-share edit with DIFFERENT text + later updatedAt and a fresh post-share
+    //    message emit cleanly.
+    const threadF1 = { threadId: "synthetic-f1-preshare-later-ts" };
+    let pollF1 = 0;
+    const adapterF1 = new T3ThreadAdapter({
+      threadId: threadF1.threadId,
+      pollIntervalMs: POLL_MS,
+      sinceTs: Date.parse(tsAt(overCapCount + 30)),
+      fetcher: async (req) => {
+        if (req.itemId === "pre-1") {
+          return {
+            thread: threadF1,
+            items: [
+              threadItem(overCapCount + 2, {
+                itemId: "pre-1",
+                type: "assistant_message",
+                status: "completed",
+                text: preShareLong800.slice(400),
+                textTruncated: false,
+                nextTextOffset: null,
+                updatedAt: postShareTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 2,
+          };
+        }
+        pollF1 += 1;
+        if (pollF1 === 1) {
+          return {
+            thread: threadF1,
+            items: [
+              ...datedPreShareItems,
+              threadItem(overCapCount, {
+                itemId: "pre-extra",
+                type: "assistant_message",
+                status: "completed",
+                text: "Synthetic pre-share extra",
+                updatedAt: tsAt(overCapCount),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount,
+          };
+        }
+        if (pollF1 === 2) {
+          return {
+            thread: threadF1,
+            items: [
+              // Evicted pre-0 replayed with SAME text, HIGHER position, and LATER updatedAt (>= sinceTs)!
+              threadItem(overCapCount + 1, {
+                itemId: "pre-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-SECRET-0",
+                updatedAt: postShareTs,
+              }),
+              // Evicted pre-1 replayed truncated with HIGHER position and LATER updatedAt; hydrates to exact pre-share text!
+              threadItem(overCapCount + 2, {
+                itemId: "pre-1",
+                type: "assistant_message",
+                status: "completed",
+                text: preShareLong800.slice(0, 400),
+                textTruncated: true,
+                nextTextOffset: 400,
+                updatedAt: postShareTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 2,
+          };
+        }
+        if (pollF1 === 3) {
+          return {
+            thread: threadF1,
+            items: [
+              // Distinct never-seen undated ID after eviction -> MUST emit (Finding 2)!
+              threadItem(overCapCount + 3, {
+                itemId: "fresh-undated-watch",
+                type: "assistant_message",
+                status: "completed",
+                text: "Fresh undated live message",
+                createdAt: undefined,
+                updatedAt: undefined,
+              }),
+              // Distinct never-seen dated ID sharing exact eviction watermark tsAt(0) -> MUST emit (Finding 2)!
+              threadItem(overCapCount + 4, {
+                itemId: "fresh-watermark-ts-watch",
+                type: "assistant_message",
+                status: "completed",
+                text: "Distinct ID at watermark timestamp",
+                updatedAt: tsAt(0),
+              }),
+              // Genuine post-share edit of evicted pre-0 with DIFFERENT text + later updatedAt -> emits cleanly.
+              threadItem(overCapCount + 5, {
+                itemId: "pre-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "Genuine post-share edited text",
+                updatedAt: postShareTs2,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 5,
+          };
+        }
+        return { thread: threadF1, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [sessionF1] = await adapterF1.discoverSessions();
+    const liveF1: RawAgentEvent[] = [];
+    const errorsF1: Error[] = [];
+    const stopF1 = await adapterF1.watch(
+      sessionF1!,
+      (ev) => liveF1.push(ev),
+      (err) => errorsF1.push(err),
+    );
+    try {
+      await until(() => pollF1 >= 4 && liveF1.length >= 3, 3000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errorsF1).toEqual([]);
+      expect(liveF1).toMatchObject([
+        { id: "fresh-undated-watch", text: "Fresh undated live message" },
+        { id: "fresh-watermark-ts-watch", text: "Distinct ID at watermark timestamp" },
+        { id: "pre-0", text: "Genuine post-share edited text" },
+      ]);
+      expect(liveF1.some((ev) => "text" in ev && ev.text.includes("SYNTHETIC-PRE-SHARE"))).toBe(false);
+    } finally {
+      stopF1();
+    }
+
+    // 2. Finding 2 (T3IngestState & reduceT3ThreadPage): eviction MUST NEVER drop genuinely new
+    //    undated IDs or distinct IDs sharing the eviction watermark timestamp, while still
+    //    suppressing replays of evicted IDs (even with later updatedAt and higher position!).
+    const ingest = new T3IngestState();
+    const ingDatedThread = { threadId: "synthetic-f2-ingest-dated" };
+    const ingD1 = ingest.ingestPage(
+      {
+        thread: ingDatedThread,
+        items: datedPreShareItems,
+        hasMore: false,
+        nextPosition: overCapCount - 1,
+      },
+      { threadId: ingDatedThread.threadId },
+    );
+    expect(ingD1.updates).toHaveLength(overCapCount);
+
+    const ingD2 = ingest.ingestPage(
+      {
+        thread: ingDatedThread,
+        items: [
+          // Replay of evicted pre-0 with SAME text, higher pos, LATER updatedAt -> suppressed!
+          threadItem(overCapCount, {
+            itemId: "pre-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "SYNTHETIC-PRE-SHARE-SECRET-0",
+            updatedAt: postShareTs,
+          }),
+          // Fresh never-seen undated ID at higher position -> MUST be emitted!
+          threadItem(overCapCount + 1, {
+            itemId: "brand-new-undated-after-dated",
+            type: "assistant_message",
+            status: "completed",
+            text: "Brand new undated item",
+            createdAt: undefined,
+            updatedAt: undefined,
+          }),
+          // Distinct never-seen dated ID with exact eviction watermark timestamp tsAt(0) -> MUST be emitted!
+          threadItem(overCapCount + 2, {
+            itemId: "brand-new-same-watermark-ts",
+            type: "assistant_message",
+            status: "completed",
+            text: "Distinct ID sharing eviction watermark timestamp",
+            updatedAt: tsAt(0),
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount + 2,
+      },
+      { threadId: ingDatedThread.threadId },
+    );
+    expect(ingD2.skipped).toBe(1);
+    expect(ingD2.updates).toMatchObject([
+      { id: "brand-new-undated-after-dated", text: "Brand new undated item" },
+      { id: "brand-new-same-watermark-ts", text: "Distinct ID sharing eviction watermark timestamp" },
+    ]);
+
+    // Also test T3IngestState after UNDATED eviction: evicted undated-0 is suppressed, fresh undated ID emits!
+    const undatedItems: T3ThreadItem[] = Array.from({ length: overCapCount }, (_, idx) =>
+      threadItem(idx, {
+        itemId: `und-${idx}`,
+        type: "assistant_message",
+        status: "completed",
+        text: idx === 0 ? "SYNTHETIC-UNDATED-EVICTED-0" : `Undated #${idx}`,
+        createdAt: undefined,
+        updatedAt: undefined,
+      }),
+    );
+    const ingUndThread = { threadId: "synthetic-f2-ingest-undated" };
+    expect(
+      ingest.ingestPage(
+        {
+          thread: ingUndThread,
+          items: undatedItems,
+          hasMore: false,
+          nextPosition: overCapCount - 1,
+        },
+        { threadId: ingUndThread.threadId },
+      ).updates,
+    ).toHaveLength(overCapCount);
+
+    const ingU2 = ingest.ingestPage(
+      {
+        thread: ingUndThread,
+        items: [
+          threadItem(overCapCount, {
+            itemId: "und-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "SYNTHETIC-UNDATED-EVICTED-0",
+            createdAt: undefined,
+            updatedAt: undefined,
+          }),
+          threadItem(overCapCount + 1, {
+            itemId: "brand-new-undated-after-undated",
+            type: "assistant_message",
+            status: "completed",
+            text: "Fresh undated after undated eviction",
+            createdAt: undefined,
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount + 1,
+      },
+      { threadId: ingUndThread.threadId },
+    );
+    expect(ingU2.skipped).toBe(1);
+    expect(ingU2.updates).toMatchObject([
+      { id: "brand-new-undated-after-undated", text: "Fresh undated after undated eviction" },
+    ]);
+
+    // Same verification for reduceT3ThreadPage:
+    const red1 = reduceT3ThreadPage(
+      { items: datedPreShareItems, hasMore: false, nextPosition: overCapCount - 1 },
+      undefined,
+      { threadId: "synthetic-f2-reduce" },
+    );
+    const red2 = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(overCapCount, {
+            itemId: "pre-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "SYNTHETIC-PRE-SHARE-SECRET-0",
+            updatedAt: postShareTs,
+          }),
+          threadItem(overCapCount + 1, {
+            itemId: "reduce-fresh-undated",
+            type: "assistant_message",
+            status: "completed",
+            text: "Fresh reducer undated",
+            createdAt: undefined,
+            updatedAt: undefined,
+          }),
+          threadItem(overCapCount + 2, {
+            itemId: "reduce-same-watermark-ts",
+            type: "assistant_message",
+            status: "completed",
+            text: "Fresh reducer watermark ts",
+            updatedAt: tsAt(0),
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount + 2,
+      },
+      red1.nextCursor,
+      { threadId: "synthetic-f2-reduce" },
+    );
+    expect(red2.skipped).toBe(1);
+    expect(red2.updates).toMatchObject([
+      { event: { id: "reduce-fresh-undated", text: "Fresh reducer undated" } },
+      { event: { id: "reduce-same-watermark-ts", text: "Fresh reducer watermark ts" } },
+    ]);
+
+    // 3. Finding 1 (capacity exhaustion stop): exceeding MAX_EVICTED_SETTLED_REVISIONS stops
+    //    explicitly before discarding replay suppression state (both on initial poll and on live poll).
+    const maxTrackedTotal = MAX_REPLAY_WINDOW_REVISIONS + MAX_EVICTED_SETTLED_REVISIONS;
+    const atCapItems: T3ThreadItem[] = Array.from({ length: maxTrackedTotal }, (_, idx) =>
+      threadItem(idx, {
+        itemId: `cap-${idx}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `Cap item ${idx}`,
+        updatedAt: tsAt(idx),
+      }),
+    );
+
+    // 3a. Initial poll exceeding capacity rejects watch() cleanly with T3ReplayCapacityError and 0 events.
+    const capInitThread = { threadId: "synthetic-f1-evicted-cap-init" };
+    const capInitAdapter = new T3ThreadAdapter({
+      threadId: capInitThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => ({
+        thread: capInitThread,
+        items: [
+          ...atCapItems,
+          threadItem(maxTrackedTotal, {
+            itemId: "cap-overflow",
+            type: "assistant_message",
+            status: "completed",
+            text: "Overflow pre-share item",
+            updatedAt: tsAt(maxTrackedTotal),
+          }),
+        ],
+        hasMore: false,
+        nextPosition: maxTrackedTotal,
+      }),
+    });
+    const [capInitSession] = await capInitAdapter.discoverSessions();
+    const capInitLive: RawAgentEvent[] = [];
+    await expect(
+      capInitAdapter.watch(capInitSession!, (ev) => capInitLive.push(ev)),
+    ).rejects.toThrow(T3ReplayCapacityError);
+    expect(capInitLive).toEqual([]);
+
+    // 3b. Live poll exceeding capacity reports T3ReplayCapacityError via onError AND stops polling
+    //     explicitly before discarding any evicted pre-share replay suppression entry!
+    const capLiveThread = { threadId: "synthetic-f1-evicted-cap-live" };
+    let capLivePolls = 0;
+    const capLiveAdapter = new T3ThreadAdapter({
+      threadId: capLiveThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        capLivePolls += 1;
+        if (capLivePolls === 1) {
+          return {
+            thread: capLiveThread,
+            items: atCapItems,
+            hasMore: false,
+            nextPosition: maxTrackedTotal - 1,
+          };
+        }
+        return {
+          thread: capLiveThread,
+          items: [
+            threadItem(maxTrackedTotal, {
+              itemId: "cap-live-overflow",
+              type: "assistant_message",
+              status: "completed",
+              text: "Live message pushing evicted set past capacity",
+              updatedAt: tsAt(maxTrackedTotal + 10),
+            }),
+          ],
+          hasMore: false,
+          nextPosition: maxTrackedTotal,
+        };
+      },
+    });
+    const [capLiveSession] = await capLiveAdapter.discoverSessions();
+    const capLiveEvents: RawAgentEvent[] = [];
+    const capLiveErrors: Error[] = [];
+    const capLiveStop = await capLiveAdapter.watch(
+      capLiveSession!,
+      (ev) => capLiveEvents.push(ev),
+      (err) => capLiveErrors.push(err),
+    );
+    try {
+      await until(() => capLiveErrors.length >= 1, 3000);
+      const pollsAtStop = capLivePolls;
+      // Wait multiple poll intervals to prove polling actually stopped explicitly.
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS * 6));
+      expect(capLivePolls).toBe(pollsAtStop);
+      expect(capLiveErrors).toHaveLength(1);
+      expect(capLiveErrors[0]).toBeInstanceOf(T3ReplayCapacityError);
+      expect(capLiveErrors[0]?.message).toMatch(/evicted replay tracking exceeded maximum tracked identities/i);
+      expect(capLiveEvents).toEqual([]);
+    } finally {
+      capLiveStop();
+    }
+
+    // 3c. T3IngestState rejects evicted capacity exhaustion atomically without losing existing state.
+    const capIngest = new T3IngestState();
+    const capIngestThread = { threadId: "synthetic-f1-evicted-cap-ingest" };
+    expect(
+      capIngest.ingestPage(
+        {
+          thread: capIngestThread,
+          items: atCapItems,
+          hasMore: false,
+          nextPosition: maxTrackedTotal - 1,
+        },
+        { threadId: capIngestThread.threadId },
+      ).updates,
+    ).toHaveLength(maxTrackedTotal);
+    expect(() =>
+      capIngest.ingestPage(
+        {
+          thread: capIngestThread,
+          items: [
+            threadItem(maxTrackedTotal, {
+              itemId: "cap-ingest-overflow",
+              type: "assistant_message",
+              status: "completed",
+              text: "Overflow ingest item",
+              updatedAt: tsAt(maxTrackedTotal + 1),
+            }),
+          ],
+          hasMore: false,
+          nextPosition: maxTrackedTotal,
+        },
+        { threadId: capIngestThread.threadId },
+      ),
+    ).toThrow(T3ReplayCapacityError);
+    // Existing evicted suppression remains intact after atomic rejection:
+    const replayAfterReject = capIngest.ingestPage(
+      {
+        thread: capIngestThread,
+        items: [
+          threadItem(maxTrackedTotal + 5, {
+            itemId: "cap-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "Cap item 0",
+            updatedAt: tsAt(maxTrackedTotal + 100),
+          }),
+        ],
+        hasMore: false,
+        nextPosition: maxTrackedTotal + 5,
+      },
+      { threadId: capIngestThread.threadId },
+    );
+    expect(replayAfterReject.updates).toEqual([]);
+    expect(replayAfterReject.skipped).toBe(1);
   });
 });

@@ -900,10 +900,15 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       tailer.observedByteLength,
     );
     const needsHistoryPinUpdate = historyPinMatchesEffectivePin && matchingHistoryPin !== undefined;
-    const needsCheckpointFingerprint = needsHistoryPinUpdate || initialEvents.length > 0;
-    const checkpointObservedFingerprint = needsCheckpointFingerprint
-      ? (tailer.getTrailingFingerprint() ?? observedFingerprint)
-      : observedFingerprint;
+    let cachedCheckpointFingerprint: ObservedByteFingerprint | undefined;
+    let hasCachedCheckpointFingerprint = false;
+    const getCheckpointObservedFingerprint = () => {
+      if (!hasCachedCheckpointFingerprint) {
+        hasCachedCheckpointFingerprint = true;
+        cachedCheckpointFingerprint = tailer.getTrailingFingerprint() ?? observedFingerprint;
+      }
+      return cachedCheckpointFingerprint;
+    };
     const checkpointDev = tailer.openedDevBigInt ?? effectivePinnedDev;
     const checkpointIno = tailer.openedInoBigInt ?? effectivePinnedIno;
     const saveRetryCheckpoint = (fromIndex: number) => {
@@ -914,7 +919,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
         sourceLocation: session.sourceLocation,
         offset: drainedOffset,
         observedByteLength: checkpointObservedByteLength,
-        observedFingerprint: checkpointObservedFingerprint,
+        observedFingerprint: getCheckpointObservedFingerprint(),
         dev: checkpointDev,
         ino: checkpointIno,
         parser,
@@ -925,16 +930,22 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
 
     for (let i = 0; i < initialEvents.length; i += 1) {
       if (stopped) {
-        stop();
-        saveRetryCheckpoint(i);
+        try {
+          saveRetryCheckpoint(i);
+        } finally {
+          stop();
+        }
         throw startupError ?? new SourceLostError("Claude transcript stopped during startup delivery");
       }
       try {
         onEvent(initialEvents[i]!);
       } catch (error) {
         stopped = true;
-        stop();
-        saveRetryCheckpoint(i);
+        try {
+          saveRetryCheckpoint(i);
+        } finally {
+          stop();
+        }
         throw error instanceof Error ? error : new Error(String(error));
       }
     }
@@ -945,11 +956,11 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     if (pendingHandoff !== undefined) {
       this.historyHandoffs.delete(session);
     }
-    if (historyPinMatchesEffectivePin && matchingHistoryPin !== undefined) {
+    if (needsHistoryPinUpdate) {
       this.historyPins.set(session, {
         ...matchingHistoryPin,
         observedByteLength: checkpointObservedByteLength,
-        observedFingerprint: checkpointObservedFingerprint,
+        observedFingerprint: getCheckpointObservedFingerprint(),
       });
     }
     return () => {

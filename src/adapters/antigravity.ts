@@ -837,10 +837,15 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       tailer.observedByteLength,
     );
     const needsHistoryPinUpdate = cachedPin !== undefined;
-    const needsCheckpointFingerprint = needsHistoryPinUpdate || initialEvents.length > 0;
-    const checkpointObservedFingerprint = needsCheckpointFingerprint
-      ? (tailer.getTrailingFingerprint() ?? observedFingerprint)
-      : observedFingerprint;
+    let cachedCheckpointFingerprint: ObservedByteFingerprint | undefined;
+    let hasCachedCheckpointFingerprint = false;
+    const getCheckpointObservedFingerprint = () => {
+      if (!hasCachedCheckpointFingerprint) {
+        hasCachedCheckpointFingerprint = true;
+        cachedCheckpointFingerprint = tailer.getTrailingFingerprint() ?? observedFingerprint;
+      }
+      return cachedCheckpointFingerprint;
+    };
     const checkpointDev = tailer.openedDevBigInt ?? pinnedDev;
     const checkpointIno = tailer.openedInoBigInt ?? pinnedIno;
 
@@ -851,7 +856,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         ino: checkpointIno,
         offset: drainedOffset,
         observedByteLength: checkpointObservedByteLength,
-        observedFingerprint: checkpointObservedFingerprint,
+        observedFingerprint: getCheckpointObservedFingerprint(),
         parser,
         pendingEvents: initialEvents.slice(fromIndex),
         requestedStartOffset: session.startOffset,
@@ -860,16 +865,22 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
     for (let i = 0; i < initialEvents.length; i += 1) {
       if (stopped) {
-        stop();
-        saveRetryCheckpoint(i);
+        try {
+          saveRetryCheckpoint(i);
+        } finally {
+          stop();
+        }
         throw startupError ?? new SourceLostError("Antigravity transcript stopped during startup delivery");
       }
       try {
         onEvent(initialEvents[i]!);
       } catch (error) {
         stopped = true;
-        stop();
-        saveRetryCheckpoint(i);
+        try {
+          saveRetryCheckpoint(i);
+        } finally {
+          stop();
+        }
         throw error instanceof Error ? error : new Error(String(error));
       }
     }
@@ -878,13 +889,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     if (candidate) {
       this.historyHandoffs.delete(session);
     }
-    if (cachedPin) {
+    if (needsHistoryPinUpdate) {
       this.historyPins.set(session, {
         path,
         dev: checkpointDev,
         ino: checkpointIno,
         observedByteLength: checkpointObservedByteLength,
-        observedFingerprint: checkpointObservedFingerprint,
+        observedFingerprint: getCheckpointObservedFingerprint(),
       });
     }
 
