@@ -3,6 +3,7 @@ import { posix, win32 } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
   canonicalizePath,
+  hasUnpairedUtf16Surrogate,
   isValidWin32CanonicalSegment,
   isWin32LocalDrivePath,
   isWin32VerbatimPath,
@@ -11,6 +12,7 @@ import {
   MAX_ATTACHMENTS_PER_EVENT,
   normalizeWin32LookupSegment,
   type ScopeFsOps,
+  type ScopeLstatResult,
   type ScopeRuntimeOptions,
   type Win32HandleStepResult,
   type Win32HandleTraversalOps,
@@ -54,14 +56,43 @@ export type DriftCheckResult =
   | { allowed: true }
   | { allowed: false; reason: "workspace_drift"; offendingPath: string };
 
+export interface PosixWorkspaceIdentity {
+  dev: number | bigint;
+  ino: number | bigint;
+}
+
 export interface DriftGuardOptions extends ScopeRuntimeOptions {
   /**
    * Optional lexical workspace alias prefixes (e.g. `/tmp/project` when the canonical workspace
    * root is `/private/tmp/project`). On POSIX, an alias prefix is accepted ONLY after verifying
-   * via `realpathSync` that it resolves to the canonical workspace root; descendants after that
-   * prefix are walked component-by-component strictly inside the canonical workspace root.
+   * via `realpathSync` that it resolves to the fixed canonical workspace root; descendants after
+   * that prefix are walked component-by-component strictly inside that fixed canonical root.
    */
   workspaceAliases?: readonly string[];
+  /**
+   * Optional pinned POSIX directory identity (`dev`, `ino`) captured once at share / guard
+   * creation time. When provided, containment fails closed if the canonical workspace root
+   * disappears, becomes a symlink or non-directory, or changes device/inode identity.
+   */
+  workspaceIdentity?: PosixWorkspaceIdentity;
+  /**
+   * When true, the pinned POSIX canonical workspace root must continue to exist on disk; `ENOENT`
+   * fails closed as `workspace_drift` instead of allowing virtual path checks.
+   */
+  requireExistingWorkspace?: boolean;
+  /**
+   * When true, every alias in `workspaceAliases` was verified at guard creation time and must
+   * continue to resolve to the fixed canonical workspace root; if any pinned alias disappears or
+   * resolves elsewhere, containment fails closed as `workspace_drift`.
+   */
+  requirePinnedAliases?: boolean;
+}
+
+export interface WorkspaceDriftGuard {
+  readonly canonicalWorkspaceRoot: string;
+  readonly workspaceAliases: readonly string[];
+  verifyEvent(event: RawAgentEvent): DriftCheckResult;
+  verifyBatch(events: readonly RawAgentEvent[]): DriftCheckResult;
 }
 
 /** Placeholder offending path reported when a call's observed-path list overflowed. */
@@ -153,7 +184,12 @@ function driftResult(offendingPath: unknown): DriftCheckResult {
 function parseWin32LocalDrivePath(
   rawPath: string,
 ): { root: string; segments: string[]; isVerbatim: boolean } | null {
-  if (!rawPath || rawPath.includes("\0") || !isWin32LocalDrivePath(rawPath)) {
+  if (
+    !rawPath ||
+    rawPath.includes("\0") ||
+    hasUnpairedUtf16Surrogate(rawPath) ||
+    !isWin32LocalDrivePath(rawPath)
+  ) {
     return null;
   }
   const isVerbatim = isWin32VerbatimPath(rawPath);
@@ -197,7 +233,21 @@ function normalizeWorkspaceRootForCheck(
   platform: NodeJS.Platform,
 ): string | null {
   if (platform !== "win32") {
-    return canonicalWorkspaceRoot;
+    const parsed = parseAbsoluteLocalPath(canonicalWorkspaceRoot, platform);
+    if (!parsed) {
+      return null;
+    }
+    const parts: string[] = [];
+    for (const segment of parsed.segments) {
+      if (segment === "" || segment === ".") {
+        continue;
+      }
+      if (segment === "..") {
+        return null;
+      }
+      parts.push(segment);
+    }
+    return parts.length === 0 ? "/" : posix.join("/", ...parts);
   }
   const parsed = parseWin32LocalDrivePath(canonicalWorkspaceRoot);
   if (!parsed) {
@@ -286,64 +336,118 @@ function matchPosixAliasPrefix(
   return null;
 }
 
-function resolvePosixWorkspaceContext(
-  normalizedWorkspaceRoot: string,
+type PosixWorkspaceContextResult =
+  | { ok: true; canonicalRoot: string; verifiedAliases: VerifiedPosixAlias[] }
+  | { ok: false; offendingPath: string };
+
+function verifyPosixWorkspaceIdentity(
+  canonicalRoot: string,
   fsOps: ScopeFsOps,
-  workspaceAliases?: readonly string[],
-): { canonicalRoot: string; verifiedAliases: VerifiedPosixAlias[] } | null {
-  let canonicalRoot = normalizedWorkspaceRoot;
+  expectedIdentity?: PosixWorkspaceIdentity,
+): boolean {
+  let stat: ScopeLstatResult | undefined;
+  try {
+    stat = fsOps.lstatSync(canonicalRoot);
+  } catch {
+    return false;
+  }
+  if (!stat || stat.isSymbolicLink()) {
+    return false;
+  }
+  if (typeof stat.isDirectory === "function" && !stat.isDirectory()) {
+    return false;
+  }
+  if (expectedIdentity) {
+    if (stat.dev === undefined || stat.ino === undefined) {
+      return false;
+    }
+    if (stat.dev !== expectedIdentity.dev || stat.ino !== expectedIdentity.ino) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolvePosixWorkspaceContext(
+  fixedCanonicalRoot: string,
+  fsOps: ScopeFsOps,
+  options?: DriftGuardOptions,
+): PosixWorkspaceContextResult {
+  const requireExisting =
+    options?.requireExistingWorkspace === true ||
+    options?.workspaceIdentity !== undefined ||
+    options?.requirePinnedAliases === true;
+  const requirePinnedAliases = options?.requirePinnedAliases === true;
+
   let workspaceExists = true;
   try {
-    const realRoot = fsOps.realpathSync(normalizedWorkspaceRoot);
+    const realRoot = fsOps.realpathSync(fixedCanonicalRoot);
     if (
       typeof realRoot !== "string" ||
       isUnsafeOrCrossPlatformPath(realRoot, "linux") ||
-      !posix.isAbsolute(realRoot)
+      !posix.isAbsolute(realRoot) ||
+      realRoot !== fixedCanonicalRoot
     ) {
-      return null;
+      // Never adopt a changed realpath as the new workspace root: if the fixed canonical
+      // workspace path now resolves elsewhere (e.g. moved and replaced with a symlink), fail closed.
+      return { ok: false, offendingPath: fixedCanonicalRoot };
     }
-    canonicalRoot = realRoot;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      if (requireExisting) {
+        return { ok: false, offendingPath: fixedCanonicalRoot };
+      }
       workspaceExists = false;
     } else {
-      return null;
+      return { ok: false, offendingPath: fixedCanonicalRoot };
+    }
+  }
+
+  if (workspaceExists && (options?.workspaceIdentity !== undefined || requireExisting)) {
+    if (!verifyPosixWorkspaceIdentity(fixedCanonicalRoot, fsOps, options?.workspaceIdentity)) {
+      return { ok: false, offendingPath: fixedCanonicalRoot };
     }
   }
 
   const verifiedAliases: VerifiedPosixAlias[] = [];
   const seenAliasPaths = new Set<string>();
-  const addVerifiedAlias = (rawAlias: string, alreadyVerified: boolean): void => {
-    const normalized = normalizePosixWorkspaceAlias(rawAlias);
-    if (!normalized || normalized.path === canonicalRoot || seenAliasPaths.has(normalized.path)) {
-      return;
-    }
-    if (!alreadyVerified) {
+  if (options?.workspaceAliases) {
+    for (const rawAlias of options.workspaceAliases) {
+      const normalized = normalizePosixWorkspaceAlias(rawAlias);
+      if (!normalized) {
+        if (requirePinnedAliases) {
+          return { ok: false, offendingPath: describeInvalidPath(rawAlias) };
+        }
+        continue;
+      }
+      if (normalized.path === fixedCanonicalRoot || seenAliasPaths.has(normalized.path)) {
+        continue;
+      }
       if (!workspaceExists) {
-        return;
+        if (requirePinnedAliases) {
+          return { ok: false, offendingPath: normalized.path };
+        }
+        continue;
       }
       try {
-        if (fsOps.realpathSync(normalized.path) !== canonicalRoot) {
-          return;
+        if (fsOps.realpathSync(normalized.path) !== fixedCanonicalRoot) {
+          if (requirePinnedAliases) {
+            return { ok: false, offendingPath: normalized.path };
+          }
+          continue;
         }
       } catch {
-        return;
+        if (requirePinnedAliases) {
+          return { ok: false, offendingPath: normalized.path };
+        }
+        continue;
       }
-    }
-    seenAliasPaths.add(normalized.path);
-    verifiedAliases.push(normalized);
-  };
-
-  if (workspaceExists && normalizedWorkspaceRoot !== canonicalRoot) {
-    addVerifiedAlias(normalizedWorkspaceRoot, true);
-  }
-  if (workspaceAliases) {
-    for (const alias of workspaceAliases) {
-      addVerifiedAlias(alias, false);
+      seenAliasPaths.add(normalized.path);
+      verifiedAliases.push(normalized);
     }
   }
 
-  return { canonicalRoot, verifiedAliases };
+  return { ok: true, canonicalRoot: fixedCanonicalRoot, verifiedAliases };
 }
 
 function isWithinOrWorkspaceAncestor(
@@ -1022,6 +1126,7 @@ function resolveContainedPath(
   relativeBase: string,
   canonicalWorkspaceRoot: string,
   options?: DriftGuardOptions,
+  verifiedPosixWorkspace?: { canonicalRoot: string; verifiedAliases: VerifiedPosixAlias[] },
 ): string | null {
   const platform = options?.platform ?? process.platform;
   if (
@@ -1044,11 +1149,12 @@ function resolveContainedPath(
       return resolveWin32ContainedPath(path, relativeBase, normalizedWorkspaceRoot, fsOps.win32HandleOps);
     }
 
-    const posixWorkspace = resolvePosixWorkspaceContext(
-      normalizedWorkspaceRoot,
-      fsOps,
-      options?.workspaceAliases,
-    );
+    const posixWorkspace =
+      verifiedPosixWorkspace ??
+      (() => {
+        const res = resolvePosixWorkspaceContext(normalizedWorkspaceRoot, fsOps, options);
+        return res.ok ? res : null;
+      })();
     if (!posixWorkspace) {
       return null;
     }
@@ -1181,13 +1287,37 @@ export function verifyEventWorkspaceContainment(
     }
   }
 
-  let relativeBase = canonicalWorkspaceRoot;
+  const platform = options?.platform ?? process.platform;
+  let verifiedPosixWorkspace: { canonicalRoot: string; verifiedAliases: VerifiedPosixAlias[] } | undefined;
+  let effectiveCanonicalWorkspaceRoot = canonicalWorkspaceRoot;
+  if (platform !== "win32") {
+    if (
+      typeof canonicalWorkspaceRoot !== "string" ||
+      isUnsafeOrCrossPlatformPath(canonicalWorkspaceRoot, platform)
+    ) {
+      return driftResult(canonicalWorkspaceRoot);
+    }
+    const normalizedWorkspaceRoot = normalizeWorkspaceRootForCheck(canonicalWorkspaceRoot, platform);
+    if (!normalizedWorkspaceRoot) {
+      return driftResult(canonicalWorkspaceRoot);
+    }
+    const fsOps = resolveDriftFsOps(options?.fsOps, platform);
+    const posixCtx = resolvePosixWorkspaceContext(normalizedWorkspaceRoot, fsOps, options);
+    if (!posixCtx.ok) {
+      return driftResult(posixCtx.offendingPath);
+    }
+    verifiedPosixWorkspace = posixCtx;
+    effectiveCanonicalWorkspaceRoot = posixCtx.canonicalRoot;
+  }
+
+  let relativeBase = effectiveCanonicalWorkspaceRoot;
   if (eventContext && eventContext.repoPath !== undefined) {
     const canonicalRepoPath = resolveContainedPath(
       eventContext.repoPath,
-      canonicalWorkspaceRoot,
-      canonicalWorkspaceRoot,
+      effectiveCanonicalWorkspaceRoot,
+      effectiveCanonicalWorkspaceRoot,
       options,
+      verifiedPosixWorkspace,
     );
     if (canonicalRepoPath === null) {
       return driftResult(eventContext.repoPath);
@@ -1234,10 +1364,189 @@ export function verifyEventWorkspaceContainment(
   }
 
   for (const path of paths) {
-    if (resolveContainedPath(path, relativeBase, canonicalWorkspaceRoot, options) === null) {
+    if (
+      resolveContainedPath(
+        path,
+        relativeBase,
+        effectiveCanonicalWorkspaceRoot,
+        options,
+        verifiedPosixWorkspace,
+      ) === null
+    ) {
       return driftResult(path);
     }
   }
 
   return { allowed: true };
+}
+
+function createFailClosedDriftGuard(
+  offendingWorkspace: string,
+): WorkspaceDriftGuard {
+  const failure = driftResult(offendingWorkspace);
+  return {
+    canonicalWorkspaceRoot: offendingWorkspace,
+    workspaceAliases: [],
+    verifyEvent: () => failure,
+    verifyBatch: () => failure,
+  };
+}
+
+/**
+ * Captures and pins the canonical workspace root (and on POSIX, its directory stat identity and
+ * initially verified lexical aliases) ONCE at drift-guard / share creation time.
+ *
+ * The pinned canonical root stays fixed for the entire lifetime of the guard. On every subsequent
+ * verification, if the pinned workspace path disappears, changes stat identity, or resolves
+ * elsewhere (e.g. moved and replaced with a symlink to another directory), or if any pinned alias
+ * disappears or resolves outside the fixed canonical root, containment fails closed with
+ * `workspace_drift`.
+ */
+export function createWorkspaceDriftGuard(
+  workspaceRoot: string,
+  options?: DriftGuardOptions,
+): WorkspaceDriftGuard {
+  const platform = options?.platform ?? process.platform;
+  if (typeof workspaceRoot !== "string" || isUnsafeOrCrossPlatformPath(workspaceRoot, platform)) {
+    return createFailClosedDriftGuard(describeInvalidPath(workspaceRoot));
+  }
+
+  if (platform === "win32") {
+    const normalizedRoot = normalizeWorkspaceRootForCheck(workspaceRoot, "win32");
+    if (!normalizedRoot) {
+      return createFailClosedDriftGuard(workspaceRoot);
+    }
+    const winOpts: DriftGuardOptions = {
+      fsOps: options?.fsOps,
+      platform: "win32",
+    };
+    return {
+      canonicalWorkspaceRoot: normalizedRoot,
+      workspaceAliases: [],
+      verifyEvent: (event) => verifyEventWorkspaceContainment(event, normalizedRoot, winOpts),
+      verifyBatch: (events) => {
+        for (const ev of events) {
+          const check = verifyEventWorkspaceContainment(ev, normalizedRoot, winOpts);
+          if (!check.allowed) {
+            return check;
+          }
+        }
+        return { allowed: true };
+      },
+    };
+  }
+
+  const normalizedInputRoot = normalizeWorkspaceRootForCheck(workspaceRoot, platform);
+  if (!normalizedInputRoot) {
+    return createFailClosedDriftGuard(workspaceRoot);
+  }
+  const fsOps = resolveDriftFsOps(options?.fsOps, platform);
+
+  let canonicalRoot: string;
+  try {
+    const resolved = fsOps.realpathSync(normalizedInputRoot);
+    if (
+      typeof resolved !== "string" ||
+      isUnsafeOrCrossPlatformPath(resolved, "linux") ||
+      !posix.isAbsolute(resolved)
+    ) {
+      return createFailClosedDriftGuard(workspaceRoot);
+    }
+    const normalizedCanonical = normalizeWorkspaceRootForCheck(resolved, platform);
+    if (!normalizedCanonical || normalizedCanonical !== resolved) {
+      return createFailClosedDriftGuard(workspaceRoot);
+    }
+    canonicalRoot = normalizedCanonical;
+  } catch {
+    return createFailClosedDriftGuard(workspaceRoot);
+  }
+
+  let stat: ScopeLstatResult | undefined;
+  try {
+    stat = fsOps.lstatSync(canonicalRoot);
+  } catch {
+    return createFailClosedDriftGuard(canonicalRoot);
+  }
+  if (!stat || stat.isSymbolicLink()) {
+    return createFailClosedDriftGuard(canonicalRoot);
+  }
+  if (typeof stat.isDirectory === "function" && !stat.isDirectory()) {
+    return createFailClosedDriftGuard(canonicalRoot);
+  }
+
+  let pinnedIdentity: PosixWorkspaceIdentity | undefined = options?.workspaceIdentity;
+  if (pinnedIdentity) {
+    if (
+      stat.dev === undefined ||
+      stat.ino === undefined ||
+      stat.dev !== pinnedIdentity.dev ||
+      stat.ino !== pinnedIdentity.ino
+    ) {
+      return createFailClosedDriftGuard(canonicalRoot);
+    }
+  } else if (stat.dev !== undefined && stat.ino !== undefined) {
+    pinnedIdentity = { dev: stat.dev, ino: stat.ino };
+  }
+
+  const pinnedAliases: string[] = [];
+  const seenAliases = new Set<string>();
+  const tryPinAlias = (rawAlias: string, alreadyVerified: boolean): void => {
+    const normalized = normalizePosixWorkspaceAlias(rawAlias);
+    if (!normalized || normalized.path === canonicalRoot || seenAliases.has(normalized.path)) {
+      return;
+    }
+    if (!alreadyVerified) {
+      try {
+        if (fsOps.realpathSync(normalized.path) !== canonicalRoot) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+    seenAliases.add(normalized.path);
+    pinnedAliases.push(normalized.path);
+  };
+
+  if (normalizedInputRoot !== canonicalRoot) {
+    tryPinAlias(normalizedInputRoot, true);
+  }
+  if (options?.workspaceAliases) {
+    for (const rawAlias of options.workspaceAliases) {
+      tryPinAlias(rawAlias, false);
+    }
+  }
+
+  const frozenAliases = Object.freeze([...pinnedAliases]);
+  const pinnedOptions: DriftGuardOptions = {
+    fsOps: options?.fsOps,
+    platform,
+    workspaceAliases: frozenAliases,
+    workspaceIdentity: pinnedIdentity,
+    requireExistingWorkspace: true,
+    requirePinnedAliases: true,
+  };
+
+  const verifyRootStillPinned = (): DriftCheckResult => {
+    const ctx = resolvePosixWorkspaceContext(canonicalRoot, fsOps, pinnedOptions);
+    return ctx.ok ? { allowed: true } : driftResult(ctx.offendingPath);
+  };
+
+  return {
+    canonicalWorkspaceRoot: canonicalRoot,
+    workspaceAliases: frozenAliases,
+    verifyEvent: (event) => verifyEventWorkspaceContainment(event, canonicalRoot, pinnedOptions),
+    verifyBatch: (events) => {
+      if (events.length === 0) {
+        return verifyRootStillPinned();
+      }
+      for (const ev of events) {
+        const check = verifyEventWorkspaceContainment(ev, canonicalRoot, pinnedOptions);
+        if (!check.allowed) {
+          return check;
+        }
+      }
+      return { allowed: true };
+    },
+  };
 }

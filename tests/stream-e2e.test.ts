@@ -150,6 +150,8 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
     expect(serialized).not.toContain("RAW STDOUT LEAK");
     expect(serialized).not.toContain("full file contents hidden by default");
     expect(serialized).not.toContain("PRIVATE SUBAGENT TRANSCRIPT");
+    expect(serialized).not.toContain("sub-blocked-env");
+    expect(serialized).not.toContain("Inspect env secrets");
     expect(serialized).not.toContain("SYNTHETIC_BLOCKED_SUBAGENT_SUMMARY_CONTENT");
     expect(serialized).not.toContain("SYNTHETIC_BLOCKED_SUBAGENT_TRANSCRIPT");
     expect(serialized).not.toContain("Earlier private discussion");
@@ -180,6 +182,88 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
       .map((e) => e.seq)).toEqual([2, 3]);
     expect(session.searchHostPreviewEvents("SessionsResponse").map((e) => e.seq)).toEqual([3]);
     expect(session.searchEventsForGuest(guest.guestId, "sample payload")).toEqual([]);
+  });
+
+  test("drops blocked-path subagent transcript, summary, title, and toolLog when includeSubagentLogs is true while delivering safe sibling subagent logs", () => {
+    const now = 150_000;
+    const session = new SharedStreamSession({
+      publisher: { kind: "claude", sessionId: "claude-sess-expanded-subagents" },
+      scope: {
+        kind: "session",
+        cutoff: { mode: "from_now", sinceTs: now },
+      },
+      disclosure: {
+        level: "activity_plus_chat",
+        includeSubagentLogs: true,
+      },
+      clock: () => now,
+    });
+
+    const guest = session.knock({ guestName: "Reviewer", agentName: "Codex CLI" });
+    session.approveGuest(guest.guestId);
+
+    const safeResult = session.ingest({
+      id: "sub-safe",
+      ts: now + 10,
+      kind: "subagent_event",
+      parentEventId: "tool-root",
+      childId: "sub-safe-sibling",
+      title: "SYNTHETIC_SAFE_SIBLING_TITLE",
+      status: "done",
+      touchedFiles: ["src/types/api.ts"],
+      summary: "SYNTHETIC_SAFE_SIBLING_SUMMARY",
+      rawTranscript: "SYNTHETIC_SAFE_SIBLING_TRANSCRIPT",
+      rawToolLog: "SYNTHETIC_SAFE_SIBLING_TOOL_LOG",
+    });
+    expect(safeResult.status).toBe("emitted");
+
+    const blockedResult = session.ingest({
+      id: "sub-blocked",
+      ts: now + 20,
+      kind: "subagent_event",
+      parentEventId: "tool-root",
+      childId: "sub-blocked-env",
+      title: "SYNTHETIC_BLOCKED_SUBAGENT_TITLE",
+      status: "done",
+      touchedFiles: ["src/types/api.ts", ".env"],
+      summary: "SYNTHETIC_BLOCKED_SUBAGENT_SUMMARY",
+      rawTranscript: "SYNTHETIC_BLOCKED_SUBAGENT_TRANSCRIPT",
+      rawToolLog: "SYNTHETIC_BLOCKED_SUBAGENT_TOOL_LOG",
+    });
+    expect(blockedResult).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    const status = session.getStatusForGuest(guest.guestId);
+    const events = session.getRecentEventsForGuest(guest.guestId, { afterSeq: 0 });
+    const diffs = session.getDiffSummaryForGuest(guest.guestId);
+    const safeHits = session.searchEventsForGuest(guest.guestId, "SYNTHETIC_SAFE_SIBLING_TRANSCRIPT");
+    const blockedHits = session.searchEventsForGuest(guest.guestId, "SYNTHETIC_BLOCKED_SUBAGENT");
+    const markdown = session.renderMarkdownContext();
+
+    // Safe sibling subagent MUST reach the guest with expanded transcript and toolLog intact.
+    expect(status.subagents).toHaveLength(1);
+    expect(status.subagents[0]!.childId).toBe("sub-safe-sibling");
+    expect(status.subagents[0]!.touchedFiles).toEqual(["src/types/api.ts"]);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.kind).toBe("subagent_summary");
+    if (events[0]!.kind === "subagent_summary") {
+      expect(events[0]!.payload.childId).toBe("sub-safe-sibling");
+      expect(events[0]!.payload.title).toBe("SYNTHETIC_SAFE_SIBLING_TITLE");
+      expect(events[0]!.payload.summary).toBe("SYNTHETIC_SAFE_SIBLING_SUMMARY");
+      expect(events[0]!.payload.transcript).toBe("SYNTHETIC_SAFE_SIBLING_TRANSCRIPT");
+      expect(events[0]!.payload.toolLog).toBe("SYNTHETIC_SAFE_SIBLING_TOOL_LOG");
+    }
+    expect(safeHits).toHaveLength(1);
+    expect(safeHits[0]!.id).toBe("sub-safe");
+
+    // Blocked-path subagent MUST be completely absent from every guest-visible surface.
+    expect(blockedHits).toEqual([]);
+    const serialized = JSON.stringify({ status, events, diffs, blockedHits, markdown });
+    expect(serialized).not.toContain("sub-blocked-env");
+    expect(serialized).not.toContain("SYNTHETIC_BLOCKED_SUBAGENT_TITLE");
+    expect(serialized).not.toContain("SYNTHETIC_BLOCKED_SUBAGENT_SUMMARY");
+    expect(serialized).not.toContain("SYNTHETIC_BLOCKED_SUBAGENT_TRANSCRIPT");
+    expect(serialized).not.toContain("SYNTHETIC_BLOCKED_SUBAGENT_TOOL_LOG");
+    expect(serialized).not.toContain(".env");
   });
 
   test("logs-only guests cannot use previously shared chat attachment URLs", () => {

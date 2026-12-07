@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import {
   ATTACHMENTS_OVERFLOW_OFFENDING_PATH,
+  createWorkspaceDriftGuard,
   verifyEventWorkspaceContainment,
 } from "../src/adapters/drift-guard.ts";
 import { GenericJsonlAdapter, parseGenericEventLine } from "../src/adapters/generic.ts";
@@ -18,9 +19,12 @@ import {
 import {
   canonicalizePath,
   evaluateScope,
+  hasUnpairedUtf16Surrogate,
   isPathWithin,
+  isValidWin32CanonicalSegment,
   isWithin,
   MAX_ATTACHMENTS_PER_EVENT,
+  normalizeWin32LookupSegment,
   sliceEventsForScope,
   type ScopeFsOps,
   type Win32HandleStepResult,
@@ -33,6 +37,7 @@ import {
   createWin32HandleOpsFromNativeBackend,
   decodeUtf16Le,
   encodeUtf16LeWithNull,
+  extractCanonicalParentAndSegmentFromFinalPath,
   getDefaultWin32HandleOps,
   isAllowedLocalWin32DosDeviceTarget,
   parseSubstDosDeviceDrive,
@@ -12148,18 +12153,28 @@ parentPort.on("message", (m) => {
       allowed: true,
     });
 
-    // B. Calling verifyEventWorkspaceContainment directly with the lexical workspace root also works:
+    // B. Creating a pinned drift guard from the lexical workspace root pins the canonical root
+    // ONCE at creation time and accepts both the lexical alias and canonical spellings, while
+    // stateless verifyEventWorkspaceContainment never adopts a symlinked root on the fly:
+    const lexicalGuard = createWorkspaceDriftGuard(aliasProject);
+    expect(lexicalGuard.canonicalWorkspaceRoot).toBe(canonicalProject);
+    expect(lexicalGuard.workspaceAliases).toContain(aliasProject);
+    expect(lexicalGuard.verifyEvent(makeFc(join(aliasProject, "a.txt")))).toEqual({
+      allowed: true,
+    });
+    expect(lexicalGuard.verifyEvent(makeFc(join(canonicalProject, "a.txt")))).toEqual({
+      allowed: true,
+    });
+    expect(lexicalGuard.verifyEvent(makeFc("a.txt"))).toEqual({
+      allowed: true,
+    });
+    expect(lexicalGuard.verifyEvent(makeFc("a.txt", aliasProject))).toEqual({
+      allowed: true,
+    });
     expect(verifyEventWorkspaceContainment(makeFc(join(aliasProject, "a.txt")), aliasProject)).toEqual({
-      allowed: true,
-    });
-    expect(verifyEventWorkspaceContainment(makeFc(join(canonicalProject, "a.txt")), aliasProject)).toEqual({
-      allowed: true,
-    });
-    expect(verifyEventWorkspaceContainment(makeFc("a.txt"), aliasProject)).toEqual({
-      allowed: true,
-    });
-    expect(verifyEventWorkspaceContainment(makeFc("a.txt", aliasProject), aliasProject)).toEqual({
-      allowed: true,
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: aliasProject,
     });
 
     // C. Descendant symlink escapes, dot-dot escapes, sibling directories under the same
@@ -12186,8 +12201,8 @@ parentPort.on("message", (m) => {
         offendingPath: c.filePath,
       });
       expect(
-        verifyEventWorkspaceContainment(makeFc(c.filePath, c.repoPath), aliasProject),
-        `lexical root reject: ${c.label}`,
+        lexicalGuard.verifyEvent(makeFc(c.filePath, c.repoPath)),
+        `pinned lexical guard reject: ${c.label}`,
       ).toEqual({
         allowed: false,
         reason: "workspace_drift",
@@ -12205,6 +12220,470 @@ parentPort.on("message", (m) => {
       reason: "workspace_drift",
       offendingPath: join(outsideDir, "secret.txt"),
     });
+  });
+
+  test("73. POSIX drift guard keeps canonical workspace root and stat identity fixed across post-creation workspace swaps", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const root = createFixtureDir();
+    const realParent = join(root, "real-parent");
+    const otherParent = join(root, "other-parent");
+    const realProject = join(realParent, "project");
+    const movedProject = join(realParent, "project-moved");
+    const replacementDir = join(root, "replacement-secret-repo");
+    const otherParentProject = join(otherParent, "project");
+    mkdirSync(realProject, { recursive: true });
+    mkdirSync(replacementDir, { recursive: true });
+    mkdirSync(otherParentProject, { recursive: true });
+    writeFileSync(join(realProject, "safe.txt"), "approved workspace file\n", "utf8");
+    writeFileSync(join(replacementDir, "secret.txt"), "foreign replacement file\n", "utf8");
+    writeFileSync(join(otherParentProject, "foreign.txt"), "repointed alias file\n", "utf8");
+
+    const aliasParent = join(root, "alias-parent");
+    symlinkSync(realParent, aliasParent, "dir");
+    const aliasProject = join(aliasParent, "project");
+    const canonicalProject = realpathSync(realProject);
+
+    const makeFc = (filePath: string, repoPath?: string): RawAgentEvent => ({
+      id: "swap-fc",
+      ts: 1,
+      kind: "file_change",
+      filePath,
+      changeType: "modify",
+      context: repoPath ? { repoPath } : undefined,
+    });
+    const pathlessMsg: RawAgentEvent = {
+      id: "swap-msg",
+      ts: 2,
+      kind: "message",
+      role: "assistant",
+      text: "synthetic message after swap",
+    };
+
+    const pinnedGuard = createWorkspaceDriftGuard(canonicalProject, {
+      workspaceAliases: [aliasProject],
+    });
+    const aliasGuard = createWorkspaceDriftGuard(aliasProject);
+
+    // Before swap: both canonical and alias paths pass containment.
+    expect(pinnedGuard.verifyEvent(makeFc(join(canonicalProject, "safe.txt")))).toEqual({ allowed: true });
+    expect(pinnedGuard.verifyEvent(makeFc(join(aliasProject, "safe.txt")))).toEqual({ allowed: true });
+    expect(aliasGuard.verifyEvent(makeFc(join(aliasProject, "safe.txt")))).toEqual({ allowed: true });
+    expect(pinnedGuard.verifyEvent(pathlessMsg)).toEqual({ allowed: true });
+
+    // Swap 1: move original workspace away and replace its path with a symlink to another directory.
+    renameSync(realProject, movedProject);
+    symlinkSync(replacementDir, realProject, "dir");
+
+    for (const ev of [
+      makeFc(join(replacementDir, "secret.txt")),
+      makeFc(join(realProject, "secret.txt")),
+      makeFc(join(aliasProject, "secret.txt")),
+      makeFc("secret.txt"),
+      makeFc("secret.txt", realProject),
+      pathlessMsg,
+    ]) {
+      expect(pinnedGuard.verifyEvent(ev)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: canonicalProject,
+      });
+      expect(aliasGuard.verifyEvent(ev)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: canonicalProject,
+      });
+      // Stateless check MUST NOT adopt realpathSync(canonicalProject) either.
+      expect(verifyEventWorkspaceContainment(ev, canonicalProject)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: canonicalProject,
+      });
+    }
+
+    // Swap 2: replace the pathname with a brand-new real directory (different inode).
+    rmSync(realProject, { force: true });
+    mkdirSync(realProject, { recursive: true });
+    writeFileSync(join(realProject, "new-dir-secret.txt"), "new inode dir\n", "utf8");
+    expect(pinnedGuard.verifyEvent(makeFc(join(realProject, "new-dir-secret.txt")))).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: canonicalProject,
+    });
+    expect(pinnedGuard.verifyEvent(pathlessMsg)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: canonicalProject,
+    });
+
+    // Swap 3: remove workspace completely (ENOENT) -> pinned guard fails closed.
+    rmSync(realProject, { recursive: true, force: true });
+    expect(pinnedGuard.verifyEvent(makeFc(join(realProject, "safe.txt")))).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: canonicalProject,
+    });
+
+    // Swap 4: restore original directory (same inode!), then repoint the pinned alias elsewhere.
+    renameSync(movedProject, realProject);
+    expect(pinnedGuard.verifyEvent(makeFc(join(canonicalProject, "safe.txt")))).toEqual({ allowed: true });
+    rmSync(aliasParent, { force: true });
+    symlinkSync(otherParent, aliasParent, "dir");
+    expect(pinnedGuard.verifyEvent(makeFc(join(aliasProject, "foreign.txt")))).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: aliasProject,
+    });
+    expect(aliasGuard.verifyEvent(makeFc(join(canonicalProject, "safe.txt")))).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: aliasProject,
+    });
+  });
+
+  test("74. Win32 unpaired UTF-16 surrogates fail closed consistently in shared validators, native backend, and PowerShell sync-worker backend", () => {
+    const malformedSegments = [
+      "\uD800",
+      "bad\uD800.txt",
+      "\uD800\uD800",
+      "\uDC00",
+      "bad\uDC00.txt",
+      "\uDC00\uD800",
+      "\uD83D\uDE00\uD800",
+      "\uD83D\uDE00\uDC00",
+    ];
+    const validSurrogatePairSeg = "ok-\uD83D\uDE00.txt";
+
+    // Part A: Shared UTF-16 surrogate validation helpers.
+    for (const seg of malformedSegments) {
+      expect(hasUnpairedUtf16Surrogate(seg), `hasUnpairedUtf16Surrogate(${JSON.stringify(seg)})`).toBe(true);
+      expect(normalizeWin32LookupSegment(seg, false)).toBeNull();
+      expect(normalizeWin32LookupSegment(seg, true)).toBeNull();
+      expect(isValidWin32CanonicalSegment(seg)).toBe(false);
+      expect(parseSubstDosDeviceTarget(`\\??\\C:\\${seg}`)).toBeNull();
+      expect(extractCanonicalParentAndSegmentFromFinalPath(`\\\\?\\C:\\work\\${seg}`)).toBeNull();
+    }
+    expect(hasUnpairedUtf16Surrogate(validSurrogatePairSeg)).toBe(false);
+    expect(normalizeWin32LookupSegment(validSurrogatePairSeg, false)).toBe(validSurrogatePairSeg);
+    expect(normalizeWin32LookupSegment(validSurrogatePairSeg, true)).toBe(validSurrogatePairSeg);
+    expect(isValidWin32CanonicalSegment(validSurrogatePairSeg)).toBe(true);
+    expect(parseSubstDosDeviceTarget(`\\??\\C:\\${validSurrogatePairSeg}`)).toEqual({
+      drive: "C",
+      segments: [validSurrogatePairSeg],
+    });
+    expect(extractCanonicalParentAndSegmentFromFinalPath(`\\\\?\\C:\\work\\${validSurrogatePairSeg}`)).toEqual({
+      canonicalPath: `C:\\work\\${validSurrogatePairSeg}`,
+      parentPath: "C:\\work",
+      segment: validSurrogatePairSeg,
+    });
+
+    // Reparse buffer whose UTF-16LE substitute name contains an unpaired surrogate fails closed.
+    const badSubUtf16 = encodeUtf16LeWithNull(`\\??\\C:\\work\\bad\uD800.txt`);
+    const badSubBytes = badSubUtf16.subarray(0, badSubUtf16.byteLength - 2);
+    const repBuf = new Uint8Array(20 + badSubBytes.byteLength);
+    const repView = new DataView(repBuf.buffer);
+    repView.setUint32(0, WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK, true);
+    repView.setUint16(4, 12 + badSubBytes.byteLength, true);
+    repView.setUint16(8, 0, true);
+    repView.setUint16(10, badSubBytes.byteLength, true);
+    repView.setUint32(16, 0, true);
+    repBuf.set(badSubBytes, 20);
+    expect(parseWin32ReparseDataBuffer(repBuf, repBuf.byteLength)).toEqual({
+      kind: "error",
+      code: "MALFORMED_REPARSE_TARGET",
+    });
+
+    // Part B: Native ABI backend (`createWin32HandleOpsFromNativeBackend`).
+    type NativeNode = { attrs: number; finalPath: string };
+    const nodes = new Map<string, NativeNode>([
+      ["\\device\\harddiskvolume1\\", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: "\\\\?\\C:\\" }],
+      ["c:\\work", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: "\\\\?\\C:\\work" }],
+      ["c:\\work\\repo", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: "\\\\?\\C:\\work\\repo" }],
+      [
+        `c:\\work\\repo\\${validSurrogatePairSeg.toLowerCase()}`,
+        { attrs: 0x20, finalPath: `\\\\?\\C:\\work\\repo\\${validSurrogatePairSeg}` },
+      ],
+      // Entry whose kernel-returned finalPath contains an unpaired surrogate:
+      ["c:\\work\\repo\\corrupt-final", { attrs: 0x20, finalPath: "\\\\?\\C:\\work\\repo\\bad\uD800.txt" }],
+    ]);
+    const dosDevices = new Map<string, string>([
+      ["C:", "\\Device\\HarddiskVolume1"],
+      ["Z:", "\\??\\C:\\work\\bad\uD800"],
+    ]);
+    let nextAddr = 0x100000n;
+    const addrToBuf = new Map<bigint, Uint8Array>();
+    const bufToAddr = new WeakMap<Uint8Array, bigint>();
+    let nextHandle = 0x100n;
+    const openHandles = new Map<bigint, { key: string; node: NativeNode }>();
+    const nativeOpenCalls: string[] = [];
+
+    const nativeBackend: Win32NativeBackend = {
+      pointerSize: 8,
+      addressOf(buf) {
+        let a = bufToAddr.get(buf);
+        if (a === undefined) {
+          a = nextAddr;
+          nextAddr += 0x1000n;
+          bufToAddr.set(buf, a);
+          addrToBuf.set(a, buf);
+        }
+        return a;
+      },
+      queryDosDeviceW(devBuf, targetBuf, cch) {
+        const dev = decodeUtf16Le(devBuf, 0, devBuf.byteLength - 2);
+        const target = dosDevices.get(dev);
+        if (!target) return 0;
+        const encoded = encodeUtf16LeWithNull(target);
+        if (encoded.byteLength / 2 > cch) return 0;
+        targetBuf.set(encoded, 0);
+        return encoded.byteLength / 2;
+      },
+      getDriveTypeW() {
+        return WIN32_CONSTANTS.DRIVE_FIXED;
+      },
+      ntOpenFile(outHandleBuf, _access, objectAttributesBuf, _iosb, _share, _options, refs) {
+        const oaView = new DataView(
+          objectAttributesBuf.buffer,
+          objectAttributesBuf.byteOffset,
+          objectAttributesBuf.byteLength,
+        );
+        const rootHandle = oaView.getBigUint64(8, true);
+        const usView = new DataView(
+          refs.unicodeStringBuf.buffer,
+          refs.unicodeStringBuf.byteOffset,
+          refs.unicodeStringBuf.byteLength,
+        );
+        const nameLen = usView.getUint16(0, true);
+        const name = decodeUtf16Le(refs.nameUtf16Buf, 0, nameLen);
+        nativeOpenCalls.push(name);
+
+        let lookupKey: string;
+        if (rootHandle === 0n) {
+          lookupKey = name.toLowerCase();
+        } else {
+          const parent = openHandles.get(rootHandle);
+          if (!parent) return WIN32_CONSTANTS.STATUS_OBJECT_PATH_INVALID;
+          const base = parent.key === "\\device\\harddiskvolume1\\" ? "c:" : parent.key;
+          lookupKey = `${base}\\${name.toLowerCase()}`;
+        }
+        const node = nodes.get(lookupKey);
+        if (!node) return WIN32_CONSTANTS.STATUS_OBJECT_NAME_NOT_FOUND;
+        const h = nextHandle;
+        nextHandle += 4n;
+        openHandles.set(h, { key: lookupKey, node });
+        new DataView(outHandleBuf.buffer, outHandleBuf.byteOffset, outHandleBuf.byteLength).setBigUint64(0, h, true);
+        return WIN32_CONSTANTS.STATUS_SUCCESS;
+      },
+      getFileInformationByHandle(handle, fileInfoBuf) {
+        const entry = openHandles.get(handle);
+        if (!entry) return 0;
+        new DataView(fileInfoBuf.buffer, fileInfoBuf.byteOffset, fileInfoBuf.byteLength).setUint32(
+          0,
+          entry.node.attrs,
+          true,
+        );
+        return 1;
+      },
+      deviceIoControlGetReparsePoint() {
+        return 0;
+      },
+      getFinalPathNameByHandleW(handle, outBuf, cch) {
+        const entry = openHandles.get(handle);
+        if (!entry) return 0;
+        const fp = entry.node.finalPath;
+        if (fp.length >= cch) return fp.length + 1;
+        outBuf.set(encodeUtf16LeWithNull(fp), 0);
+        return fp.length;
+      },
+      closeHandle(handle) {
+        openHandles.delete(handle);
+      },
+    };
+
+    const nativeOps = createWin32HandleOpsFromNativeBackend(nativeBackend);
+    // Subst drive with unpaired surrogate suffix fails closed before NtOpenFile.
+    expect(nativeOps.openRootDir("Z:\\")).toEqual({ kind: "error", code: "NON_LOCAL_ROOT" });
+    expect(nativeOpenCalls).toEqual([]);
+
+    const nativeRoot = nativeOps.openRootDir("C:\\");
+    expect(nativeRoot.kind).toBe("dir");
+    if (nativeRoot.kind !== "dir") throw new Error("expected C:\\ dir");
+    const nativeWork = nativeOps.stepComponent(nativeRoot.handle, "work");
+    if (nativeWork.kind !== "dir") throw new Error("expected work dir");
+    const nativeRepo = nativeOps.stepComponent(nativeWork.handle, "repo");
+    if (nativeRepo.kind !== "dir") throw new Error("expected repo dir");
+
+    const callsBeforeMalformed = nativeOpenCalls.length;
+    for (const badSeg of malformedSegments) {
+      expect(nativeOps.stepComponent(nativeRepo.handle, badSeg)).toEqual({
+        kind: "error",
+        code: "EINVAL",
+      });
+    }
+    expect(nativeOpenCalls.length).toBe(callsBeforeMalformed);
+    expect(nativeOps.stepComponent(nativeRepo.handle, "corrupt-final")).toEqual({
+      kind: "error",
+      code: "INVALID_CANONICAL_NAME",
+    });
+    expect(nativeOps.stepComponent(nativeRepo.handle, validSurrogatePairSeg)).toEqual({
+      kind: "file",
+      canonicalName: validSurrogatePairSeg,
+    });
+    nativeOps.closeHandle(nativeRepo.handle);
+    nativeOps.closeHandle(nativeWork.handle);
+    nativeOps.closeHandle(nativeRoot.handle);
+
+    // Part C: PowerShell C# script static verification + sync-worker bridge backend.
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("Encoding.Unicode.GetBytes");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("new UnicodeEncoding(false, false, true)");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("HasUnpairedSurrogate(");
+    const openRelStart = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("private static uint OpenRelative(");
+    const openRelEnd = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("private static Hashtable ValidatePinnedDirHandle(", openRelStart);
+    expect(openRelStart).toBeGreaterThan(-1);
+    expect(openRelEnd).toBeGreaterThan(openRelStart);
+    const openRelBody = WIN32_POWERSHELL_BRIDGE_SCRIPT.slice(openRelStart, openRelEnd);
+    expect(openRelBody).toContain("HasUnpairedSurrogate(name)");
+    expect(openRelBody).toContain("StrictUtf16Le.GetBytes(name)");
+
+    const dir = createFixtureDir();
+    const bridgeLogPath = join(dir, "surrogate-bridge-log.jsonl");
+    const bridgeChildPath = join(dir, "surrogate-bridge-child.cjs");
+    writeFileSync(
+      bridgeChildPath,
+      [
+        'const fs = require("node:fs");',
+        'const readline = require("node:readline");',
+        `const logPath = ${JSON.stringify(bridgeLogPath)};`,
+        'process.stdout.write(JSON.stringify({ ready: true }) + "\\n", "utf8");',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  if (req.op === "openRoot") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 1, finalPath: "\\\\\\\\?\\\\C:\\\\" }) + "\\n", "utf8");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step") {',
+        '    fs.appendFileSync(logPath, JSON.stringify({ segment: req.segment }) + "\\n");',
+        '    if (req.handle === 1 && req.segment === "work") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 2, finalPath: "\\\\\\\\?\\\\C:\\\\work" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (req.handle === 2 && req.segment === "repo") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 3, finalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        `    if (req.handle === 3 && req.segment === ${JSON.stringify(validSurrogatePairSeg)}) {`,
+        `      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo\\\\" + ${JSON.stringify(validSurrogatePairSeg)} }) + "\\n", "utf8");`,
+        '      return;',
+        '    }',
+        '    const parentFinalPath = req.handle === 1 ? "\\\\\\\\?\\\\C:\\\\" : req.handle === 2 ? "\\\\\\\\?\\\\C:\\\\work" : "\\\\\\\\?\\\\C:\\\\work\\\\repo";',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: false, status: 0xC0000034, parentFinalPath }) + "\\n", "utf8");',
+        '    return;',
+        '  }',
+        '  if (req.op === "close") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n", "utf8");',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const psOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [bridgeChildPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 2_000,
+    });
+    expect(psOps).toBeDefined();
+    try {
+      const psRoot = psOps!.openRootDir("C:\\");
+      expect(psRoot.kind).toBe("dir");
+      if (psRoot.kind !== "dir") throw new Error("expected ps C:\\ dir");
+      const psWork = psOps!.stepComponent(psRoot.handle, "work");
+      if (psWork.kind !== "dir") throw new Error("expected ps work dir");
+      const psRepo = psOps!.stepComponent(psWork.handle, "repo");
+      if (psRepo.kind !== "dir") throw new Error("expected ps repo dir");
+
+      for (const badSeg of malformedSegments) {
+        expect(psOps!.stepComponent(psRepo.handle, badSeg)).toEqual({
+          kind: "error",
+          code: "EINVAL",
+        });
+      }
+      expect(psOps!.stepComponent(psRepo.handle, validSurrogatePairSeg)).toEqual({
+        kind: "file",
+        canonicalName: validSurrogatePairSeg,
+      });
+      psOps!.closeHandle(psRepo.handle);
+      psOps!.closeHandle(psWork.handle);
+      psOps!.closeHandle(psRoot.handle);
+
+      // Verify zero unpaired-surrogate segments were forwarded over the UTF-8 JSON pipe.
+      const forwardedSegments = readFileSync(bridgeLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as { segment: string }).segment);
+      expect(forwardedSegments).toEqual(["work", "repo", validSurrogatePairSeg]);
+
+      // Part D: End-to-end Win32 containment, scope, and blocklist parity across BOTH backends.
+      const winWorkspace = "C:\\work\\repo";
+      const winScope: StreamScope = {
+        kind: "project",
+        filter: { repoPath: winWorkspace },
+        cutoff: { mode: "all" },
+      };
+      const makeWinEvent = (filePath: string): RawAgentEvent => ({
+        id: "win-surrogate-ev",
+        ts: 1,
+        kind: "file_change",
+        filePath,
+        changeType: "modify",
+      });
+
+      for (const [label, handleOps] of [
+        ["native", nativeOps],
+        ["powershell-sync-worker", psOps!],
+      ] as const) {
+        const winOpts = { platform: "win32" as const, fsOps: { win32HandleOps: handleOps } };
+        const blocklist = new PathSourceBlocklist({
+          workspaceRoot: winWorkspace,
+          platform: "win32",
+          fsOps: { win32HandleOps: handleOps },
+        });
+
+        for (const badPath of [
+          `C:\\work\\repo\\bad\uD800.txt`,
+          `C:\\work\\repo\\bad\uDC00\\file.txt`,
+          `C:\\work\\repo\\bad\uDC00\uD800.txt`,
+        ]) {
+          const badEv = makeWinEvent(badPath);
+          expect(verifyEventWorkspaceContainment(badEv, winWorkspace, winOpts), `${label} drift`).toEqual({
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: badPath,
+          });
+          expect(blocklist.checkEvent(badEv), `${label} blocklist`).toEqual({
+            blocked: true,
+            reason: "blocked_path",
+          });
+          expect(evaluateScope(badEv, winScope, winOpts).allowed, `${label} scope`).toBe(false);
+        }
+
+        const okPath = `C:\\work\\repo\\${validSurrogatePairSeg}`;
+        const okEv = makeWinEvent(okPath);
+        expect(verifyEventWorkspaceContainment(okEv, winWorkspace, winOpts), `${label} valid drift`).toEqual({
+          allowed: true,
+        });
+        expect(blocklist.checkEvent(okEv), `${label} valid blocklist`).toEqual({ blocked: false });
+        expect(evaluateScope(okEv, winScope, winOpts), `${label} valid scope`).toEqual({ allowed: true });
+      }
+    } finally {
+      psOps!.shutdown();
+    }
   });
 });
 

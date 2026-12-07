@@ -22,7 +22,11 @@ import {
   type DiscoveredSession,
   type DiscoverSessionsOptions,
 } from "../adapters/discover.ts";
-import { isWithin, verifyEventWorkspaceContainment } from "../adapters/drift-guard.ts";
+import {
+  createWorkspaceDriftGuard,
+  isWithin,
+  type WorkspaceDriftGuard,
+} from "../adapters/drift-guard.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
 import { JsonlFileTailer, SourceLostError } from "../adapters/jsonl-tailer.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
@@ -196,6 +200,7 @@ interface RunningShare {
   sourceLocation?: string;
   canonicalWorkspaceRoot: string;
   workspaceAliases: string[];
+  driftGuard: WorkspaceDriftGuard;
   transport?: TransportHandle;
   stopAdapter?: () => void | Promise<void>;
   removeHostMetadata?: () => void;
@@ -431,15 +436,11 @@ function createRecordParser(agent: DiscoveredAgentKind): (line: string) => RawAg
 
 function checkRecordBatchContainment(
   events: readonly RawAgentEvent[],
-  canonicalWorkspaceRoot: string,
-  workspaceAliases?: readonly string[],
+  driftGuard: WorkspaceDriftGuard,
 ): { allowed: true } | { allowed: false; offendingPath: string } {
-  const options = workspaceAliases && workspaceAliases.length > 0 ? { workspaceAliases } : undefined;
-  for (const ev of events) {
-    const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot, options);
-    if (!check.allowed) {
-      return { allowed: false, offendingPath: check.offendingPath };
-    }
+  const check = driftGuard.verifyBatch(events);
+  if (!check.allowed) {
+    return { allowed: false, offendingPath: check.offendingPath };
   }
   return { allowed: true };
 }
@@ -942,6 +943,8 @@ export class PeekfeedLauncherServer {
     size: number;
     dev: number;
     ino: number;
+    wsDev: number;
+    wsIno: number;
     canonicalWorkspaceRoot: string;
     workspaceAliases: string[];
   } {
@@ -1006,6 +1009,8 @@ export class PeekfeedLauncherServer {
         size: st.size,
         dev: st.dev,
         ino: st.ino,
+        wsDev: wsStat.dev,
+        wsIno: wsStat.ino,
         canonicalWorkspaceRoot: wsReal,
         workspaceAliases: this.collectWorkspaceAliases(
           this.workspaceDir,
@@ -1080,7 +1085,15 @@ export class PeekfeedLauncherServer {
 
     let pinnedCandidate: PinnedCandidate | undefined;
     let verifiedInfo:
-      | { size: number; dev: number; ino: number; canonicalWorkspaceRoot: string; workspaceAliases: string[] }
+      | {
+          size: number;
+          dev: number;
+          ino: number;
+          wsDev: number;
+          wsIno: number;
+          canonicalWorkspaceRoot: string;
+          workspaceAliases: string[];
+        }
       | undefined;
     let openFd: number | undefined;
     const closeOpenFd = () => {
@@ -1120,6 +1133,8 @@ export class PeekfeedLauncherServer {
         size: opened.size,
         dev: opened.dev,
         ino: opened.ino,
+        wsDev: opened.wsDev,
+        wsIno: opened.wsIno,
         canonicalWorkspaceRoot: opened.canonicalWorkspaceRoot,
         workspaceAliases: opened.workspaceAliases,
       };
@@ -1153,6 +1168,12 @@ export class PeekfeedLauncherServer {
     const redactionWorkspace = verifiedInfo?.canonicalWorkspaceRoot ?? this.canonicalWorkspaceDir;
     const workspaceAliases =
       verifiedInfo?.workspaceAliases ?? this.collectWorkspaceAliases(this.workspaceDir);
+    const driftGuard = createWorkspaceDriftGuard(redactionWorkspace, {
+      workspaceAliases,
+      workspaceIdentity: verifiedInfo
+        ? { dev: verifiedInfo.wsDev, ino: verifiedInfo.wsIno }
+        : undefined,
+    });
     const freshness: StreamFreshness =
       target.kind === "discovered"
         ? {
@@ -1223,6 +1244,7 @@ export class PeekfeedLauncherServer {
       sourceLocation: discovered?.sourceLocation,
       canonicalWorkspaceRoot: redactionWorkspace,
       workspaceAliases,
+      driftGuard,
       paused: false,
       pauseReason: null,
     };
@@ -1250,7 +1272,7 @@ export class PeekfeedLauncherServer {
               const recordEvents = parseLine(trimmed);
               if (recordEvents.length === 0) continue;
               // Record-level drift guard BEFORE emitting any event from this record (H3).
-              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace, workspaceAliases);
+              const batchCheck = checkRecordBatchContainment(recordEvents, driftGuard);
               if (!batchCheck.allowed) {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
@@ -1285,7 +1307,7 @@ export class PeekfeedLauncherServer {
               const recordEvents = liveParser(line);
               if (recordEvents.length === 0) return;
               // Validate ALL events from the complete record BEFORE emitting its first event (H3).
-              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace, workspaceAliases);
+              const batchCheck = checkRecordBatchContainment(recordEvents, driftGuard);
               if (!batchCheck.allowed) {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
@@ -1314,7 +1336,7 @@ export class PeekfeedLauncherServer {
         const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(this.workspaceDir, title);
         prepared.stopAdapter = await sensor.watch(descriptor, (event) => {
           if (prepared.paused) return;
-          const check = verifyEventWorkspaceContainment(event, redactionWorkspace, { workspaceAliases });
+          const check = driftGuard.verifyEvent(event);
           if (!check.allowed) {
             prepared.paused = true;
             prepared.pauseReason = "workspace_drift";
@@ -1477,6 +1499,10 @@ export class PeekfeedLauncherServer {
       workspaceRoot: opened.canonicalWorkspaceRoot,
     });
 
+    const previewDriftGuard = createWorkspaceDriftGuard(opened.canonicalWorkspaceRoot, {
+      workspaceAliases: opened.workspaceAliases,
+      workspaceIdentity: { dev: opened.wsDev, ino: opened.wsIno },
+    });
     const parseLine = createRecordParser(candidate.session.agent);
     let safeEventCount = 0;
     for (const rawLine of raw.split(/\r?\n/)) {
@@ -1484,11 +1510,7 @@ export class PeekfeedLauncherServer {
       if (!trimmed) continue;
       const recordEvents = parseLine(trimmed);
       if (recordEvents.length === 0) continue;
-      const batchCheck = checkRecordBatchContainment(
-        recordEvents,
-        opened.canonicalWorkspaceRoot,
-        opened.workspaceAliases,
-      );
+      const batchCheck = checkRecordBatchContainment(recordEvents, previewDriftGuard);
       if (!batchCheck.allowed) {
         throw new HttpError(
           422,
@@ -1610,11 +1632,7 @@ export class PeekfeedLauncherServer {
     if (share.paused) {
       throw new HttpError(409, "share_paused", share.pauseReason ?? "source_lost");
     }
-    const batchCheck = checkRecordBatchContainment(
-      events,
-      share.canonicalWorkspaceRoot,
-      share.workspaceAliases,
-    );
+    const batchCheck = checkRecordBatchContainment(events, share.driftGuard);
     if (!batchCheck.allowed) {
       share.paused = true;
       share.pauseReason = "workspace_drift";

@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import type {
-  Win32HandleStepResult,
-  Win32HandleTraversalOps,
-  Win32RootOpenResult,
+import {
+  hasUnpairedUtf16Surrogate,
+  type Win32HandleStepResult,
+  type Win32HandleTraversalOps,
+  type Win32RootOpenResult,
 } from "./scope.ts";
 
 export const WIN32_CONSTANTS = {
@@ -184,6 +185,9 @@ function encodeUnicodeString(
   addressOf: (buffer: Uint8Array) => bigint,
   pointerSize: 4 | 8,
 ): { unicodeStringBuf: Uint8Array; nameUtf16Buf: Uint8Array } | null {
+  if (hasUnpairedUtf16Surrogate(text)) {
+    return null;
+  }
   const byteLength = text.length * 2;
   if (byteLength > MAX_UNICODE_STRING_BYTES) {
     return null;
@@ -356,7 +360,7 @@ export function parseWin32ReparseDataBuffer(
       return { kind: "error", code: "MALFORMED_REPARSE_BUFFER" };
     }
     const substitute = decodeUtf16Le(buf, pathBufStart + subOffset, subLength);
-    if (!substitute || substitute.includes("\0")) {
+    if (!substitute || substitute.includes("\0") || hasUnpairedUtf16Surrogate(substitute)) {
       return { kind: "error", code: "MALFORMED_REPARSE_TARGET" };
     }
     if ((flags & WIN32_CONSTANTS.SYMLINK_FLAG_RELATIVE) !== 0) {
@@ -398,6 +402,9 @@ export function parseWin32ReparseDataBuffer(
       return { kind: "error", code: "MALFORMED_REPARSE_BUFFER" };
     }
     const substitute = decodeUtf16Le(buf, pathBufStart + subOffset, subLength);
+    if (!substitute || substitute.includes("\0") || hasUnpairedUtf16Surrogate(substitute)) {
+      return { kind: "error", code: "MALFORMED_REPARSE_TARGET" };
+    }
     if (hasAmbiguousWin32ReparseSegment(substitute)) {
       return { kind: "error", code: "AMBIGUOUS_REPARSE_TARGET" };
     }
@@ -419,12 +426,13 @@ function isValidCanonicalSegment(name: string): boolean {
     !name.includes("\0") &&
     !name.includes("\\") &&
     !name.includes("/") &&
-    !name.includes(":")
+    !name.includes(":") &&
+    !hasUnpairedUtf16Surrogate(name)
   );
 }
 
 function normalizeDosFinalPath(finalPath: string): string | null {
-  if (!finalPath || finalPath.includes("\0")) {
+  if (!finalPath || finalPath.includes("\0") || hasUnpairedUtf16Surrogate(finalPath)) {
     return null;
   }
   let normalized = finalPath;
@@ -516,7 +524,8 @@ function validateStepSegmentInput(segment: string): boolean {
     !segment.includes("\0") &&
     !segment.includes("\\") &&
     !segment.includes("/") &&
-    !segment.includes(":")
+    !segment.includes(":") &&
+    !hasUnpairedUtf16Surrogate(segment)
   );
 }
 
@@ -545,7 +554,7 @@ export interface ParsedSubstDosDeviceTarget {
  * traversal/empty/colon/slash suffix segments, and all non-drive targets.
  */
 export function parseSubstDosDeviceTarget(target: string): ParsedSubstDosDeviceTarget | null {
-  if (!target || target.includes("\0")) {
+  if (!target || target.includes("\0") || hasUnpairedUtf16Surrogate(target)) {
     return null;
   }
   const match = /^\\\?\?\\([A-Za-z]):(?:\\(.*))?$/s.exec(target);
@@ -1182,8 +1191,23 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "    }",
   "    return true;",
   "  }",
+  "  private static readonly Encoding StrictUtf16Le = new UnicodeEncoding(false, false, true);",
+  "  private static bool HasUnpairedSurrogate(string s) {",
+  "    if (string.IsNullOrEmpty(s)) return false;",
+  "    for (int i = 0; i < s.Length; i++) {",
+  "      char c = s[i];",
+  "      if (char.IsHighSurrogate(c)) {",
+  "        if (i + 1 >= s.Length || !char.IsLowSurrogate(s[i + 1])) return true;",
+  "        i++;",
+  "      } else if (char.IsLowSurrogate(c)) {",
+  "        return true;",
+  "      }",
+  "    }",
+  "    return false;",
+  "  }",
   "  private static bool IsValidStepSegment(string seg) {",
   "    if (string.IsNullOrEmpty(seg) || seg == \".\" || seg == \"..\") return false;",
+  "    if (HasUnpairedSurrogate(seg)) return false;",
   "    return seg.IndexOf('\\0') < 0 && seg.IndexOf('\\\\') < 0 && seg.IndexOf('/') < 0 && seg.IndexOf(':') < 0;",
   "  }",
   "  private static bool HasTrailingDotOrSpace(string seg) {",
@@ -1194,7 +1218,7 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "  private static bool TryParseSubstDriveAndSuffix(string target, out char drive, out List<string> segments) {",
   "    drive = '\\0';",
   "    segments = null;",
-  "    if (target == null || target.Length < 6 || target.IndexOf('\\0') >= 0) return false;",
+  "    if (target == null || target.Length < 6 || target.IndexOf('\\0') >= 0 || HasUnpairedSurrogate(target)) return false;",
   "    if (!target.StartsWith(\"\\\\??\\\\\", StringComparison.Ordinal)) return false;",
   "    char c = target[4];",
   "    bool isLetter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');",
@@ -1325,7 +1349,8 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "  }",
   "  private static uint OpenRelative(IntPtr root, string name, uint options, out IntPtr h) {",
   "    h = IntPtr.Zero;",
-  "    byte[] bytes = Encoding.Unicode.GetBytes(name);",
+  "    if (name == null || HasUnpairedSurrogate(name)) return 0xC0000033u;",
+  "    byte[] bytes = StrictUtf16Le.GetBytes(name);",
   "    if (bytes.Length > 65532) return 0xC0000106u;",
   "    IntPtr namePtr = Marshal.AllocHGlobal(bytes.Length + 2);",
   "    IntPtr usPtr = IntPtr.Zero;",
@@ -1351,7 +1376,7 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "    return null;",
   "  }",
   "  private static string NormalizeDosFinalPath(string fp) {",
-  "    if (string.IsNullOrEmpty(fp) || fp.IndexOf('\\0') >= 0) return null;",
+  "    if (string.IsNullOrEmpty(fp) || fp.IndexOf('\\0') >= 0 || HasUnpairedSurrogate(fp)) return null;",
   "    string s = fp;",
   "    if (s.StartsWith(\"\\\\\\\\?\\\\UNC\\\\\", StringComparison.OrdinalIgnoreCase) || s.StartsWith(\"\\\\\\\\.\\\\UNC\\\\\", StringComparison.OrdinalIgnoreCase)) return null;",
   "    if ((s.StartsWith(\"\\\\\\\\?\\\\\", StringComparison.Ordinal) || s.StartsWith(\"\\\\\\\\.\\\\\", StringComparison.Ordinal)) && s.Length >= 7 && s[5] == ':' && s[6] == '\\\\') {",
@@ -1434,6 +1459,7 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "    }",
   "  }",
   "  public static Hashtable Step(long parentId, string seg) {",
+  "    if (!IsValidStepSegment(seg)) return new Hashtable { {\"ok\", false}, {\"code\", \"EINVAL\"} };",
   "    IntPtr parent;",
   "    if (!Handles.TryGetValue(parentId, out parent)) return new Hashtable { {\"ok\", false}, {\"code\", \"INVALID_HANDLE\"} };",
   "    IntPtr h;",

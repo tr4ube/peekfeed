@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -794,5 +795,74 @@ describe("launcher HTTP server", () => {
     const countsPayload = JSON.stringify(await countsRes.json());
     expect(countsPayload).toContain("workspace_activity");
     expect(countsPayload).not.toContain("secret-named-file.ts");
+  });
+
+  test("pauses live share with workspace_drift if approved workspace is moved and replaced by a symlink after share creation", async () => {
+    if (process.platform === "win32") return;
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json() as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const claudeId = rawSessions.find((session) => session.sourceLocation === data.claudePath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === claudeId)!.pin;
+
+    const share = await launch(
+      localUrl,
+      { target: { kind: "discovered", pin }, admissionMode: "auto", shareAll: false },
+      client.postHeaders,
+    );
+    const guest = await knock(share);
+
+    // Legitimate event before swap reaches the guest.
+    appendFileSync(
+      data.claudePath,
+      JSON.stringify(claudeMessage(data.workspaceDir, "before-swap", "Legitimate pre-swap message")) + "\n",
+    );
+    const preSwapRes = await get(`${share.localUrl}/api/stream/events?afterSeq=0&waitMs=1200`, guest);
+    expect(preSwapRes.status).toBe(200);
+    const preSwapBody = await preSwapRes.json() as { events: unknown[]; nextCursor: number };
+    expect(JSON.stringify(preSwapBody)).toContain("Legitimate pre-swap message");
+
+    // Move the approved workspace directory away and replace its old pathname with a symlink
+    // pointing to a different directory.
+    const movedWorkspace = join(root, "repo-moved-away");
+    const replacementWorkspace = join(root, "replacement-other-repo");
+    mkdirSync(replacementWorkspace, { recursive: true });
+    writeFileSync(join(replacementWorkspace, "foreign.ts"), "export const secret = 1;\n");
+    renameSync(data.workspaceDir, movedWorkspace);
+    symlinkSync(replacementWorkspace, data.workspaceDir, "dir");
+
+    // Append a record from the replacement directory (using the old workspace pathname).
+    appendFileSync(
+      data.claudePath,
+      JSON.stringify(claudeMessage(data.workspaceDir, "after-swap", "SYNTHETIC_REPLACEMENT_DIR_LEAK")) + "\n",
+    );
+
+    // Poll /api/launcher/active until the tailer processes the record and trips workspace_drift.
+    let activeStatus: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      activeStatus = await (await get(`${localUrl}${api}/active`, client.getHeaders)).json() as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeStatus.share?.paused) break;
+      await Bun.sleep(50);
+    }
+
+    expect(activeStatus.active).toBe(true);
+    expect(activeStatus.share?.paused).toBe(true);
+    expect(activeStatus.share?.pauseReason).toBe("workspace_drift");
+
+    // The replacement-directory record must NEVER reach the guest.
+    const postSwapEvents = await getEvents(share, guest);
+    const serialized = JSON.stringify(postSwapEvents);
+    expect(serialized).toContain("Legitimate pre-swap message");
+    expect(serialized).not.toContain("SYNTHETIC_REPLACEMENT_DIR_LEAK");
   });
 });

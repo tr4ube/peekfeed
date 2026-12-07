@@ -36,9 +36,16 @@ export interface Win32HandleTraversalOps {
   closeHandle: (handle: unknown) => void;
 }
 
+export interface ScopeLstatResult {
+  isSymbolicLink(): boolean;
+  isDirectory?: () => boolean;
+  dev?: number | bigint;
+  ino?: number | bigint;
+}
+
 export interface ScopeFsOps {
   realpathSync: (path: string) => string;
-  lstatSync: (path: string) => { isSymbolicLink(): boolean } | undefined;
+  lstatSync: (path: string) => ScopeLstatResult | undefined;
   readlinkSync: (path: string) => string;
   /** Optional handle-relative no-reparse traversal ops for Win32 (fails closed when absent). */
   win32HandleOps?: Win32HandleTraversalOps;
@@ -97,6 +104,31 @@ export function isWin32UncOrDevicePath(rawPath: string): boolean {
   return /^[\\/]{2}/.test(rawPath) && !isWin32LocalDrivePath(rawPath);
 }
 
+/**
+ * Returns true if `value` contains any unpaired UTF-16 high (`0xD800..0xDBFF`) or low
+ * (`0xDC00..0xDFFF`) surrogate code unit. Rejecting malformed UTF-16 fail-closed prevents
+ * encoding mismatches between Win32 backends (e.g. native UTF-16 code units vs UTF-8/JSON
+ * bridges or .NET `Encoding.Unicode` replacement fallback `U+FFFD`).
+ */
+export function hasUnpairedUtf16Surrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) {
+        return true;
+      }
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) {
+        return true;
+      }
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isValidWin32CanonicalSegment(name: string): boolean {
   return (
     typeof name === "string" &&
@@ -106,7 +138,8 @@ export function isValidWin32CanonicalSegment(name: string): boolean {
     !name.includes("\0") &&
     !name.includes("\\") &&
     !name.includes("/") &&
-    !name.includes(":")
+    !name.includes(":") &&
+    !hasUnpairedUtf16Surrogate(name)
   );
 }
 
@@ -156,6 +189,9 @@ export function stripWin32TrailingDotsAndSpaces(segment: string): string {
  *   (e.g. `"..."`, `"   "`, `". "`, `".. "`), fails closed (`null`).
  */
 export function normalizeWin32LookupSegment(segment: string, isVerbatim: boolean): string | null {
+  if (hasUnpairedUtf16Surrogate(segment)) {
+    return null;
+  }
   if (!hasWin32TrailingDotOrSpace(segment)) {
     return segment;
   }
@@ -172,7 +208,12 @@ export function normalizeWin32LookupSegment(segment: string, isVerbatim: boolean
 function parseWin32LocalDrivePath(
   rawPath: string,
 ): { root: string; segments: string[]; isVerbatim: boolean } | null {
-  if (!rawPath || rawPath.includes("\0") || !isWin32LocalDrivePath(rawPath)) {
+  if (
+    !rawPath ||
+    rawPath.includes("\0") ||
+    hasUnpairedUtf16Surrogate(rawPath) ||
+    !isWin32LocalDrivePath(rawPath)
+  ) {
     return null;
   }
   const isVerbatim = isWin32VerbatimPath(rawPath);
@@ -717,11 +758,7 @@ function parseAndResolvePath(input: unknown, relativeFlavor: PathFlavor = "win32
       segments.pop();
       continue;
     }
-    if (
-      flavor === "win32" &&
-      hasWin32TrailingDotOrSpace(segment) &&
-      normalizeWin32LookupSegment(segment, false) === null
-    ) {
+    if (flavor === "win32" && normalizeWin32LookupSegment(segment, false) === null) {
       return null;
     }
     segments.push(segment);
@@ -823,11 +860,7 @@ function resolveRelativeAgainstAnchor(
       segments.pop();
       continue;
     }
-    if (
-      flavor === "win32" &&
-      hasWin32TrailingDotOrSpace(segment) &&
-      normalizeWin32LookupSegment(segment, false) === null
-    ) {
+    if (flavor === "win32" && normalizeWin32LookupSegment(segment, false) === null) {
       return null;
     }
     segments.push(segment);
