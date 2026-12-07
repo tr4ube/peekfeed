@@ -4,7 +4,7 @@ import { PassThrough } from "node:stream";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChildProcess, spawn } from "node:child_process";
+import { spawnSync, type ChildProcess, type spawn } from "node:child_process";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
   createWindowsJobStderrFramer,
@@ -178,6 +178,7 @@ function readPid(file: string): number {
 }
 
 const posixTest = process.platform === "win32" ? test.skip : test;
+const winTest = process.platform === "win32" ? test : test.skip;
 
 describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
   posixTest("close() terminates the shell wrapper AND its long-running grandchild", async () => {
@@ -783,8 +784,10 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
     expect(terminateCalls).toBe(2);
   });
 
-  test("Windows Job Object supervisor C# monitor loop stops waiting on signaled shell handle and sleeps between job polls", () => {
-    let capturedScript = "";
+  test("Windows Job Object supervisor builder emits valid Win32 Job Object C# monitor contract", () => {
+    let capturedExe = "";
+    let capturedArgs: string[] = [];
+    let capturedEnv: NodeJS.ProcessEnv = {};
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     const stderr = new PassThrough();
@@ -799,91 +802,228 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
 
     spawnWindowsJobCommand("my-tunnel --port 4173", {
       env: { SystemRoot: "C:\\Windows" },
-      spawnImpl: ((_exe: string, args: string[]) => {
-        capturedScript = args[args.length - 1] ?? "";
+      spawnImpl: ((exe: string, args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+        capturedExe = exe;
+        capturedArgs = args;
+        capturedEnv = opts.env ?? {};
         return proc;
       }) as unknown as typeof spawn,
     });
 
-    // Isolate the main monitor loop AFTER `ctrlThread.Start();` so checks cannot match `ctrlThread`'s Thread.Sleep.
-    const marker = "ctrlThread.Start();";
-    const markerIdx = capturedScript.indexOf(marker);
-    expect(markerIdx).toBeGreaterThan(-1);
-    const monitorSection = capturedScript.slice(markerIdx + marker.length);
+    expect(capturedExe).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    expect(capturedArgs.slice(0, 3)).toEqual(["-NoProfile", "-NonInteractive", "-Command"]);
+    expect(capturedEnv.PEEKFEED_TUNNEL_COMMAND).toBe("my-tunnel --port 4173");
+    expect(capturedEnv.PEEKFEED_TUNNEL_CMD_EXE).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(capturedEnv.PEEKFEED_JOB_TOKEN).toMatch(/^[0-9a-f]{32}$/);
 
-    // Must track shell exit once, guard WaitForSingleObject behind `!shellExited`,
-    // and sleep between IsJobEmpty polls after shell exit.
+    const capturedScript = capturedArgs[capturedArgs.length - 1] ?? "";
+    const csMatch = /\$code = @'\n([\s\S]*?)\n'@;/.exec(capturedScript);
+    expect(csMatch).not.toBeNull();
+    const csSource = csMatch![1]!;
+
+    // Verify Win32 Job Object lifecycle contract in the generated C# monitor source:
+    // 1. Creates Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x00002000u).
+    expect(csSource).toContain("CreateJobObjectW(IntPtr.Zero, null)");
+    expect(csSource).toContain("ext.BasicLimitInformation.LimitFlags = 0x00002000u;");
+    expect(csSource).toContain("SetInformationJobObject(hJob, 9, ref ext,");
+    // 2. Spawns child suspended (CREATE_SUSPENDED | CREATE_NO_WINDOW = 0x08000004u) and binds it
+    //    to the Job Object before calling ResumeThread.
+    expect(csSource).toContain("0x08000004u");
+    const assignIdx = csSource.indexOf("AssignProcessToJobObject(hJob, pi.hProcess)");
+    const resumeIdx = csSource.indexOf("ResumeThread(pi.hThread)");
+    expect(assignIdx).toBeGreaterThan(-1);
+    expect(resumeIdx).toBeGreaterThan(assignIdx);
+    // 3. Terminates via retained job handle (TerminateJobObject) and confirms ActiveProcesses == 0.
+    expect(csSource).toContain("TerminateJobObject(hJob, 1u)");
+    expect(csSource).toContain("QueryInformationJobObject(hJob, 1, out acct,");
+    expect(csSource).toContain("return acct.ActiveProcesses == 0;");
+    // 4. Two-phase monitor loop after ctrlThread.Start(): waits on shell handle once until signaled,
+    //    then sleeps between IsJobEmpty polls without busy-spinning on the signaled shell handle.
+    const marker = "ctrlThread.Start();";
+    const markerIdx = csSource.indexOf(marker);
+    expect(markerIdx).toBeGreaterThan(-1);
+    const monitorSection = csSource.slice(markerIdx + marker.length);
     expect(monitorSection).toContain("bool shellExited = false;");
     expect(monitorSection).toMatch(
       /if\s*\(\s*!shellExited\s*\)\s*\{[\s\S]*?WaitForSingleObject\(pi\.hProcess,\s*50u\)[\s\S]*?shellExited\s*=\s*true;/,
     );
     expect(monitorSection).toContain("if (waitRes != 0x00000102u) Thread.Sleep(50);");
-    expect(monitorSection).toContain("if (IsJobEmpty(hJob))");
     expect(monitorSection).toMatch(/if\s*\(IsJobEmpty\(hJob\)\)\s*\{[\s\S]*?\}\s*Thread\.Sleep\(50\);/);
-    // Ensure the old busy-spin pattern (`if (waitRes == 0u && IsJobEmpty(hJob))`) is completely gone.
     expect(monitorSection).not.toContain("waitRes == 0u && IsJobEmpty(hJob)");
 
-    // Deterministic state-transition check of the two-phase monitor loop:
-    // 2 ticks shell running (WAIT_TIMEOUT) -> shell exits (WAIT_OBJECT_0, exitCode=7) while descendant stays alive
-    // for 3 polls -> descendant exits (ActiveProcesses == 0).
-    let waitCalls = 0;
-    let jobPollCalls = 0;
-    let sleepCalls = 0;
-    let shellStillRunning = true;
-    let activeProcesses = 2;
-    const stepLog: string[] = [];
+    // Optional real C# compilation check when a C# compiler (mcs, csc, or dotnet SDK) is installed.
+    const tryCompileCSharp = (source: string): { compiled: boolean; ok: boolean; output: string } => {
+      const dir = mkdtempSync(join(tmpdir(), "peekfeed-winjob-cs-"));
+      try {
+        const csPath = join(dir, "PeekfeedWinJob.cs");
+        const dllPath = join(dir, "PeekfeedWinJob.dll");
+        writeFileSync(csPath, source, "utf8");
 
-    const simulateMonitorLoop = (): number => {
-      let shellExited = false;
-      let exitCode = 0;
-      for (let iter = 0; iter < 20; iter += 1) {
-        if (!shellExited) {
-          waitCalls += 1;
-          // Shell runs for first 2 wait calls, exits on the 3rd.
-          if (waitCalls >= 3) {
-            shellStillRunning = false;
-          }
-          const waitRes = shellStillRunning ? 0x00000102 : 0;
-          stepLog.push(`wait:${waitRes}`);
-          if (waitRes === 0) {
-            exitCode = 7;
-            shellExited = true;
-          } else {
-            continue;
-          }
+        const mcsCheck = spawnSync("mcs", ["--version"], { encoding: "utf8" });
+        if (!mcsCheck.error && mcsCheck.status === 0) {
+          const res = spawnSync("mcs", ["-target:library", `-out:${dllPath}`, csPath], {
+            encoding: "utf8",
+          });
+          return {
+            compiled: true,
+            ok: !res.error && res.status === 0,
+            output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim(),
+          };
         }
-        jobPollCalls += 1;
-        if (jobPollCalls >= 4) {
-          activeProcesses = 0;
+
+        const cscCheck = spawnSync("csc", ["-version"], { encoding: "utf8" });
+        if (!cscCheck.error && cscCheck.status === 0) {
+          const res = spawnSync("csc", ["-nologo", "-target:library", `-out:${dllPath}`, csPath], {
+            encoding: "utf8",
+          });
+          return {
+            compiled: true,
+            ok: !res.error && res.status === 0,
+            output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim(),
+          };
         }
-        stepLog.push(`poll:${activeProcesses}`);
-        if (activeProcesses === 0) {
-          return exitCode;
+
+        const sdkCheck = spawnSync("dotnet", ["--list-sdks"], { encoding: "utf8" });
+        const hasSdk =
+          !sdkCheck.error &&
+          sdkCheck.status === 0 &&
+          typeof sdkCheck.stdout === "string" &&
+          sdkCheck.stdout.trim().length > 0;
+        if (hasSdk) {
+          const major = sdkCheck.stdout.trim().split(/\r?\n/)[0]?.match(/^(\d+)\./)?.[1] ?? "8";
+          const csprojPath = join(dir, "PeekfeedWinJob.csproj");
+          writeFileSync(
+            csprojPath,
+            [
+              '<Project Sdk="Microsoft.NET.Sdk">',
+              "  <PropertyGroup>",
+              `    <TargetFramework>net${major}.0</TargetFramework>`,
+              "    <OutputType>Library</OutputType>",
+              "    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>",
+              "  </PropertyGroup>",
+              "  <ItemGroup>",
+              '    <Compile Include="PeekfeedWinJob.cs" />',
+              "  </ItemGroup>",
+              "</Project>",
+            ].join("\n"),
+            "utf8",
+          );
+          const res = spawnSync("dotnet", ["build", "--nologo", csprojPath], {
+            cwd: dir,
+            encoding: "utf8",
+          });
+          return {
+            compiled: true,
+            ok: !res.error && res.status === 0,
+            output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim(),
+          };
         }
-        sleepCalls += 1;
-        stepLog.push("sleep:50");
+
+        return { compiled: false, ok: true, output: "" };
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
-      throw new Error("Monitor simulation did not terminate");
     };
 
-    expect(simulateMonitorLoop()).toBe(7);
-    // WaitForSingleObject is never called again once shellExited flips true (3 calls total, 0 after shell exit).
-    expect(waitCalls).toBe(3);
-    // 3 non-empty job polls each incur a bounded 50ms sleep before the 4th poll sees ActiveProcesses == 0.
-    expect(jobPollCalls).toBe(4);
-    expect(sleepCalls).toBe(3);
-    expect(stepLog).toEqual([
-      "wait:258",
-      "wait:258",
-      "wait:0",
-      "poll:2",
-      "sleep:50",
-      "poll:2",
-      "sleep:50",
-      "poll:2",
-      "sleep:50",
-      "poll:0",
-    ]);
+    const compileResult = tryCompileCSharp(csSource);
+    if (compileResult.compiled) {
+      expect(compileResult.output, compileResult.output).toBeDefined();
+      expect(compileResult.ok).toBe(true);
+    }
+  });
+
+  winTest("Windows Job Object supervisor executes real shell/child lifecycle, preserves shell exit code, and terminates lingering children", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "peekfeed-winjob-live-"));
+    const childDoneFile = join(dir, "child-done.txt");
+    const longChildPidFile = join(dir, "long-child.pid");
+    let longChildPid = 0;
+
+    try {
+      // 1. Short-lived shell (exits with code 7) spawns a longer-lived child (~250ms).
+      //    Supervisor must stay alive until the child finishes, mark JOB_GONE, and exit with code 7.
+      const naturalSpawn = spawnWindowsJobCommand(
+        'start /b "" "%PEEKFEED_TEST_EXEC%" -e "eval(process.env.PEEKFEED_TEST_SCRIPT)" & exit /b 7',
+        {
+          env: {
+            ...process.env,
+            PEEKFEED_TEST_EXEC: process.execPath,
+            PEEKFEED_TEST_DONE_FILE: childDoneFile,
+            PEEKFEED_TEST_SCRIPT:
+              "setTimeout(() => { require('node:fs').writeFileSync(process.env.PEEKFEED_TEST_DONE_FILE, 'done'); }, 250);",
+          },
+          termTimeoutMs: 5000,
+        },
+      );
+      naturalSpawn.stdout?.resume();
+      naturalSpawn.stderr?.resume();
+
+      const naturalExitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("Timed out waiting for Windows Job Object natural exit")),
+          15_000,
+        );
+        naturalSpawn.child.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        naturalSpawn.child.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+
+      expect(naturalExitCode).toBe(7);
+      expect(readFileSync(childDoneFile, "utf8")).toBe("done");
+      expect(await waitFor(() => Boolean(naturalSpawn.job.isJobGone?.()), 2000)).toBe(true);
+
+      // 2. Short-lived shell (exits with code 7) spawns a long-lived child (30s).
+      //    Explicit terminateJob() must terminate the surviving child cleanly via TerminateJobObject.
+      const termSpawn = spawnWindowsJobCommand(
+        'start /b "" "%PEEKFEED_TEST_EXEC%" -e "eval(process.env.PEEKFEED_TEST_SCRIPT)" & exit /b 7',
+        {
+          env: {
+            ...process.env,
+            PEEKFEED_TEST_EXEC: process.execPath,
+            PEEKFEED_TEST_PID_FILE: longChildPidFile,
+            PEEKFEED_TEST_SCRIPT:
+              "require('node:fs').writeFileSync(process.env.PEEKFEED_TEST_PID_FILE, String(process.pid)); setTimeout(() => {}, 30000);",
+          },
+          termTimeoutMs: 5000,
+        },
+      );
+      termSpawn.stdout?.resume();
+      termSpawn.stderr?.resume();
+
+      expect(
+        await waitFor(() => {
+          try {
+            longChildPid = readPid(longChildPidFile);
+            return longChildPid > 0;
+          } catch {
+            return false;
+          }
+        }, 10_000),
+      ).toBe(true);
+      expect(pidAlive(longChildPid)).toBe(true);
+
+      // Give the short-lived cmd.exe shell time to exit while the background child stays alive in the job.
+      await new Promise((r) => setTimeout(r, 150));
+      expect(pidAlive(longChildPid)).toBe(true);
+
+      const termRes = await termSpawn.job.terminateJob();
+      expect(termRes.terminated).toBe(true);
+      expect(termSpawn.job.isJobGone?.()).toBe(true);
+      expect(await waitFor(() => !pidAlive(longChildPid), 5000)).toBe(true);
+    } finally {
+      if (longChildPid && pidAlive(longChildPid)) {
+        try {
+          process.kill(longChildPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("Windows stderr framing forwards unterminated URLs immediately without stalling startup and strips subsequent JOB_GONE", async () => {
@@ -1849,14 +1989,36 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
     });
 
     const fakeProc = mkdtempSync(join(tmpdir(), "peekfeed-fake-proc-"));
+    let supervisedPgid = 0;
     try {
-      // 2. Real production POSIX supervisor with synthetic `/proc` fixture:
-      //    - A live `S` entry in the group causes shutdown to fail closed with TunnelTerminationError.
+      // 2. Real production POSIX supervisor with synthetic `/proc` fixture + isolated signal hook:
+      //    - Signal delivery is isolated via `processKillImpl` so synthetic PIDs can NEVER receive real OS signals.
+      //    - A live `S` entry in the group causes shutdown to fail closed (only signaling `-pgid`).
       //    - Once that entry transitions to `Z` (unreaped zombie under PID 1), retry succeeds cleanly!
+      const killCalls: Array<{ target: number; signal: string | number | undefined }> = [];
+      let spawnedRef: ReturnType<typeof spawnPosixSupervisedCommand> | undefined;
+      const isolatedKill = ((target: number, signal?: NodeJS.Signals | number) => {
+        killCalls.push({ target, signal });
+        if (supervisedPgid > 1 && target === -supervisedPgid) {
+          if (signal === "SIGTERM") {
+            // Forward SIGTERM only to our own test-spawned process group so its real `sleep 30`
+            // child exits while the supervisor catches SIGTERM and stays pinned.
+            return process.kill(-supervisedPgid, "SIGTERM");
+          }
+          // Intercept SIGKILL and signal-0 probes so `isGroupAlive` consults `fakeProc` and the
+          // supervisor remains alive for the zombie-transition retry check.
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process");
+      }) as typeof process.kill;
+
       const spawned = spawnPosixSupervisedCommand("echo https://zombie-sup.example.test; exec sleep 30", {
         procRoot: fakeProc,
+        processKillImpl: isolatedKill,
       });
-      const pgid = spawned.child.pid!;
+      spawnedRef = spawned;
+      supervisedPgid = spawned.child.pid!;
+      const pgid = supervisedPgid;
       expect(pgid).toBeGreaterThan(1);
 
       const fakeWorkerPid = 999_991;
@@ -1871,6 +2033,10 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       const failedRes = await spawned.supervisor.shutdown({ termGraceMs: 40, killWaitMs: 60 });
       expect(failedRes.terminated).toBe(false);
       expect(failedRes.error?.message).toMatch(/survived SIGKILL/i);
+      expect(killCalls.length).toBeGreaterThan(0);
+      expect(killCalls.every((entry) => entry.target === -pgid)).toBe(true);
+      expect(killCalls.some((entry) => entry.target === -pgid && entry.signal === "SIGTERM")).toBe(true);
+      expect(killCalls.some((entry) => entry.target === -pgid && entry.signal === "SIGKILL")).toBe(true);
 
       // Transition the fake entry to zombie `Z` state (simulating an unreaped orphan under PID 1).
       writeFileSync(
@@ -1887,6 +2053,8 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       const okRes = await spawned.supervisor.shutdown({ termGraceMs: 40, killWaitMs: 60 });
       expect(okRes.terminated).toBe(true);
       expect(spawned.supervisor.isGroupGone()).toBe(true);
+      expect(killCalls.every((entry) => entry.target === -pgid)).toBe(true);
+      expect(spawnedRef.child.exitCode === 0 || (await waitFor(() => spawnedRef!.child.exitCode !== null, 1000))).toBe(true);
 
       // 3. Parent completion check (`terminate()`) with mocked `process.kill(-pgid, 0)` succeeding
       //    only because of a zombie-only group in `posixProcRoot` resolves cleanly, while a live
@@ -1934,6 +2102,101 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
         }),
       ).rejects.toBeInstanceOf(TunnelTerminationError);
     } finally {
+      if (supervisedPgid > 1) {
+        try {
+          process.kill(-supervisedPgid, "SIGKILL");
+        } catch {
+          // already exited
+        }
+      }
+      rmSync(fakeProc, { recursive: true, force: true });
+    }
+  });
+
+  posixTest("POSIX supervisor teardown uses group-directed signaling while PGID is pinned and never signals a potentially recycled worker PID", async () => {
+    const fakeProc = mkdtempSync(join(tmpdir(), "peekfeed-recycle-worker-"));
+    const fakeWorkerPid = 999_992;
+    const fakeWorkerDir = join(fakeProc, String(fakeWorkerPid));
+    const fakeWorkerStatPath = join(fakeWorkerDir, "stat");
+    mkdirSync(fakeWorkerDir, { recursive: true });
+
+    let pgid = 0;
+    let supervisorAliveAtSigkill = false;
+    let recycledToOtherGroup = false;
+    let spawnedRef: ReturnType<typeof spawnPosixSupervisedCommand> | undefined;
+    const killCalls: Array<{ target: number; signal: string | number | undefined }> = [];
+
+    try {
+      const recordingKill = ((target: number, signal?: NodeJS.Signals | number) => {
+        killCalls.push({ target, signal });
+        if (pgid > 1 && target === -pgid) {
+          if (signal === "SIGTERM") {
+            // Forward SIGTERM only to our test-owned PGID so the real `sleep 30` child exits
+            // while the supervisor stays alive and observes `fakeWorkerPid` in `fakeProc`.
+            return process.kill(-pgid, "SIGTERM");
+          }
+          if (signal === "SIGKILL") {
+            // Verify PGID is still pinned by the live supervisor at SIGKILL delivery time.
+            supervisorAliveAtSigkill =
+              Boolean(spawnedRef) &&
+              spawnedRef!.child.exitCode === null &&
+              !spawnedRef!.child.signalCode;
+            // Model the worker exiting between observation and SIGKILL delivery, with the OS
+            // immediately recycling its numeric PID to an unrelated process in another PGID.
+            const unrelatedPgid = pgid + 7777;
+            writeFileSync(
+              fakeWorkerStatPath,
+              `${fakeWorkerPid} (unrelated daemon) S 1 ${unrelatedPgid} ${unrelatedPgid} 0 -1\n`,
+            );
+            recycledToOtherGroup = true;
+            // Forward SIGKILL strictly to our test-owned `-pgid` (never to `fakeWorkerPid`).
+            return process.kill(-pgid, "SIGKILL");
+          }
+          return process.kill(-pgid, signal ?? 0);
+        }
+        throw makeErrno("ESRCH", "No such process");
+      }) as typeof process.kill;
+
+      const spawned = spawnPosixSupervisedCommand("echo https://recycle-race.example.test; exec sleep 30", {
+        procRoot: fakeProc,
+        processKillImpl: recordingKill,
+      });
+      spawnedRef = spawned;
+      pgid = spawned.child.pid!;
+      expect(pgid).toBeGreaterThan(1);
+
+      // Initially, `fakeWorkerPid` is observed as a live member in `pgid`.
+      writeFileSync(
+        fakeWorkerStatPath,
+        `${fakeWorkerPid} (tunnel worker) S 1 ${pgid} ${pgid} 0 -1\n`,
+      );
+
+      const res = await spawned.supervisor.shutdown({ termGraceMs: 40, killWaitMs: 1000 });
+      expect(res.terminated).toBe(true);
+      expect(spawned.supervisor.isGroupGone()).toBe(true);
+      expect(supervisorAliveAtSigkill).toBe(true);
+      expect(recycledToOtherGroup).toBe(true);
+
+      // Every signal must target strictly `-pgid` — NEVER `fakeWorkerPid` or any positive PID.
+      expect(killCalls.some((entry) => entry.target === -pgid && entry.signal === "SIGTERM")).toBe(true);
+      expect(killCalls.some((entry) => entry.target === -pgid && entry.signal === "SIGKILL")).toBe(true);
+      expect(killCalls.every((entry) => entry.target === -pgid)).toBe(true);
+      expect(killCalls.some((entry) => entry.target === fakeWorkerPid || entry.target > 0)).toBe(false);
+
+      // The recycled PID now belongs to an unrelated process group and is not in `pgid`.
+      expect(inspectPosixProcessGroup(pgid, { procRoot: fakeProc })).toEqual({
+        livePids: [],
+        zombiePids: [],
+        inspected: true,
+      });
+    } finally {
+      if (pgid > 1) {
+        try {
+          process.kill(-pgid, "SIGKILL");
+        } catch {
+          // already exited
+        }
+      }
       rmSync(fakeProc, { recursive: true, force: true });
     }
   });

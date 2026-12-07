@@ -400,65 +400,27 @@ const POSIX_SUPERVISOR_SCRIPT = [
   "  const info = inspectLiveOtherMembers();",
   "  return info.inspected && info.livePids.length === 0;",
   "}",
-  "function killLiveMembersOnce() {",
-  "  if (!childExited && childProc && childProc.pid) {",
-  "    try { process.kill(childProc.pid, 'SIGKILL'); } catch {}",
-  "  }",
-  "  const info = inspectLiveOtherMembers();",
-  "  if (info.inspected) {",
-  "    for (const p of info.livePids) {",
-  "      try { process.kill(p, 'SIGKILL'); } catch {}",
-  "    }",
-  "  }",
-  "}",
-  "function beginShutdown(termGraceMs, killWaitMs, fromParentGone) {",
+  "function beginShutdown(termGraceMs, fromParentGone) {",
   "  if (shutdownInProgress) return;",
   "  shutdownInProgress = true;",
   "  if (isGroupConfirmedEmpty()) {",
   "    sendControl({ type: 'group_gone' });",
   "    process.exit(0);",
   "  }",
-  "  try { process.kill(-pgid, 'SIGTERM'); } catch {}",
+  "  if (fromParentGone || parentGone) {",
+  "    try { process.kill(-pgid, 'SIGTERM'); } catch {}",
+  "  } else {",
+  "    // Parent delivers SIGTERM (and, if needed, SIGKILL) strictly to `-pgid` while this",
+  "    // supervisor stays alive and pins `pgid` (never signaling individual worker PIDs).",
+  "    sendControl({ type: 'term_armed' });",
+  "  }",
   "  const termDeadline = Date.now() + Math.max(0, termGraceMs);",
   "  let termTimer = null;",
-  "  let killTimer = null;",
   "  const finishGone = () => {",
   "    if (termTimer) { clearInterval(termTimer); termTimer = null; }",
-  "    if (killTimer) { clearInterval(killTimer); killTimer = null; }",
   "    activeCheck = null;",
   "    sendControl({ type: 'group_gone' });",
   "    process.exit(0);",
-  "  };",
-  "  const startKillPhase = () => {",
-  "    if (termTimer) { clearInterval(termTimer); termTimer = null; }",
-  "    if (fromParentGone || parentGone) {",
-  "      try { process.kill(-pgid, 'SIGKILL'); } catch {}",
-  "      process.exit(1);",
-  "    }",
-  "    killLiveMembersOnce();",
-  "    const killDeadline = Date.now() + Math.max(0, killWaitMs);",
-  "    const tickKill = () => {",
-  "      if (isGroupConfirmedEmpty()) {",
-  "        finishGone();",
-  "        return;",
-  "      }",
-  "      if (Date.now() >= killDeadline) {",
-  "        if (killTimer) { clearInterval(killTimer); killTimer = null; }",
-  "        activeCheck = null;",
-  "        shutdownInProgress = false;",
-  "        const info = inspectLiveOtherMembers();",
-  "        const reason = !childExited ? 'child process survived SIGKILL' : (!info.inspected ? 'failed to inspect process group' : 'process group members survived SIGKILL');",
-  "        sendControl({ type: 'shutdown_failed', reason });",
-  "        if (parentGone) {",
-  "          try { process.kill(-pgid, 'SIGKILL'); } catch {}",
-  "          process.exit(1);",
-  "        }",
-  "        return;",
-  "      }",
-  "      killLiveMembersOnce();",
-  "    };",
-  "    activeCheck = tickKill;",
-  "    killTimer = setInterval(tickKill, 20);",
   "  };",
   "  const tickTerm = () => {",
   "    if (isGroupConfirmedEmpty()) {",
@@ -466,7 +428,18 @@ const POSIX_SUPERVISOR_SCRIPT = [
   "      return;",
   "    }",
   "    if (Date.now() >= termDeadline) {",
-  "      startKillPhase();",
+  "      if (termTimer) { clearInterval(termTimer); termTimer = null; }",
+  "      activeCheck = null;",
+  "      shutdownInProgress = false;",
+  "      if (fromParentGone || parentGone) {",
+  "        try { process.kill(-pgid, 'SIGKILL'); } catch {}",
+  "        process.exit(1);",
+  "      }",
+  "      const info = inspectLiveOtherMembers();",
+  "      const reason = !childExited",
+  "        ? 'child process survived SIGTERM'",
+  "        : (!info.inspected ? 'failed to inspect process group' : 'process group members survived SIGTERM');",
+  "      sendControl({ type: 'term_timeout', reason });",
   "    }",
   "  };",
   "  activeCheck = tickTerm;",
@@ -518,20 +491,21 @@ const POSIX_SUPERVISOR_SCRIPT = [
   "  while ((nl = stdinBuf.indexOf('\\n')) !== -1) {",
   "    const line = stdinBuf.slice(0, nl).trim();",
   "    stdinBuf = stdinBuf.slice(nl + 1);",
-  "    const m = /^SHUTDOWN(?::(\\d+):(\\d+))?$/.exec(line);",
+  "    const m = /^SHUTDOWN(?::(\\d+)(?::(\\d+))?)?$/.exec(line);",
   "    if (m) {",
   "      const tg = m[1] !== undefined ? Number(m[1]) : 2000;",
-  "      const kw = m[2] !== undefined ? Number(m[2]) : 1000;",
-  "      beginShutdown(tg, kw, false);",
+  "      beginShutdown(tg, false);",
   "    }",
   "  }",
   "});",
   "function onParentGone() {",
   "  if (parentGone) return;",
   "  parentGone = true;",
-  "  if (!shutdownInProgress) {",
-  "    beginShutdown(1500, 500, true);",
+  "  if (shutdownInProgress) {",
+  "    try { process.kill(-pgid, 'SIGTERM'); } catch {}",
+  "    return;",
   "  }",
+  "  beginShutdown(1500, true);",
   "}",
   "process.stdin.on('end', onParentGone);",
   "process.stdin.on('close', onParentGone);",
@@ -597,9 +571,17 @@ export function spawnPosixSupervisedCommand(
 
   interface PendingShutdownWaiter {
     resolve: (res: PosixSupervisorTerminationResult) => void;
+    onTermArmed: () => void;
+    onTermTimeout: (reason: string) => void;
     onControlEnded: () => void;
   }
   const pendingShutdownWaiters: PendingShutdownWaiter[] = [];
+  let inFlightShutdown: Promise<PosixSupervisorTerminationResult> | undefined;
+
+  const toError = (err: unknown): Error | undefined => {
+    if (err === undefined || err === null) return undefined;
+    return err instanceof Error ? err : new Error(String(err));
+  };
 
   const settleWaiters = (res: PosixSupervisorTerminationResult) => {
     while (pendingShutdownWaiters.length > 0) {
@@ -637,6 +619,18 @@ export function spawnPosixSupervisedCommand(
       lastSpawnError = err;
       for (const listener of spawnErrorListeners) {
         listener(err);
+      }
+    } else if (msg.type === "term_armed") {
+      for (const waiter of [...pendingShutdownWaiters]) {
+        waiter.onTermArmed();
+      }
+    } else if (msg.type === "term_timeout") {
+      const reason =
+        typeof msg.reason === "string" && msg.reason.length > 0
+          ? msg.reason
+          : "process group members survived SIGTERM";
+      for (const waiter of [...pendingShutdownWaiters]) {
+        waiter.onTermTimeout(reason);
       }
     } else if (msg.type === "group_gone") {
       groupGone = true;
@@ -692,14 +686,16 @@ export function spawnPosixSupervisedCommand(
     });
   }
 
-  child.once("exit", () => {
+  const markSupervisorExited = () => {
     supervisorExited = true;
     if (!groupGone) {
       for (const waiter of [...pendingShutdownWaiters]) {
         waiter.onControlEnded();
       }
     }
-  });
+  };
+  child.once("exit", markSupervisorExited);
+  child.once("error", markSupervisorExited);
 
   const supervisor: PosixSupervisorController = {
     isGroupGone: () => groupGone,
@@ -721,45 +717,63 @@ export function spawnPosixSupervisedCommand(
         spawnErrorListeners.delete(listener);
       };
     },
-    async shutdown(shutdownOpts = {}): Promise<PosixSupervisorTerminationResult> {
+    shutdown(shutdownOpts = {}): Promise<PosixSupervisorTerminationResult> {
       if (groupGone) {
-        return { terminated: true };
+        return Promise.resolve({ terminated: true });
       }
-      const termGraceMs = Math.max(0, Math.floor(shutdownOpts.termGraceMs ?? TERM_GRACE_MS));
-      const killWaitMs = Math.max(0, Math.floor(shutdownOpts.killWaitMs ?? KILL_WAIT_MS));
-      const pid = child.pid;
-      const canSignalPid =
-        pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+      if (inFlightShutdown) {
+        return inFlightShutdown;
+      }
 
-      const fallbackCheckOrEscalate = async (
-        reason: string,
-      ): Promise<PosixSupervisorTerminationResult> => {
-        if (groupGone) {
-          return { terminated: true };
-        }
-        if (supervisorExited) {
-          if (!canSignalPid || !isGroupAlive(pid, killProcess, options.procRoot)) {
-            groupGone = true;
+      const runShutdown = async (): Promise<PosixSupervisorTerminationResult> => {
+        const termGraceMs = Math.max(0, Math.floor(shutdownOpts.termGraceMs ?? TERM_GRACE_MS));
+        const killWaitMs = Math.max(0, Math.floor(shutdownOpts.killWaitMs ?? KILL_WAIT_MS));
+        const pid = child.pid;
+        const canSignalPid =
+          pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+
+        const hasSupervisorExited = (): boolean =>
+          supervisorExited || child.exitCode !== null || Boolean(child.signalCode);
+
+        const escalateToSigkill = async (
+          priorError?: unknown,
+          fallbackReason = "process group members survived SIGKILL",
+        ): Promise<PosixSupervisorTerminationResult> => {
+          if (groupGone) {
             return { terminated: true };
           }
-          return {
-            terminated: false,
-            error:
-              lastControlError ??
-              new Error(
-                `Cannot safely terminate POSIX tunnel process group (pgid=${pid}): supervisor exited before confirming cleanup`,
-              ),
-          };
-        }
-        // Supervisor is still alive (so we still own -pgid): force SIGKILL escalation as a last resort.
-        if (canSignalPid) {
-          const killRes = sendGroupSignal(pid, "SIGKILL", killProcess);
-          if (killRes.esrch) {
-            groupGone = true;
-            await waitForExit(child, 500);
-            return { terminated: true };
+          if (hasSupervisorExited()) {
+            supervisorExited = true;
+            if (!canSignalPid || !isGroupAlive(pid, killProcess, options.procRoot)) {
+              groupGone = true;
+              return { terminated: true };
+            }
+            return {
+              terminated: false,
+              error:
+                toError(priorError) ??
+                lastControlError ??
+                new Error(
+                  `Cannot safely terminate POSIX tunnel process group (pgid=${pid}): supervisor exited before confirming cleanup`,
+                ),
+            };
           }
-          if (!killRes.error) {
+          // Supervisor is still alive, so `-pid` is guaranteed to be our owned process group.
+          // Always signal the group atomically (`-pid`) rather than enumerating individual worker PIDs.
+          if (canSignalPid) {
+            const killRes = sendGroupSignal(pid, "SIGKILL", killProcess);
+            if (killRes.esrch) {
+              groupGone = true;
+              await waitForExit(child, 500);
+              if (priorError) {
+                return { terminated: false, error: toError(priorError) };
+              }
+              return { terminated: true };
+            }
+            const signalError = killRes.error ?? priorError;
+            if (signalError) {
+              return { terminated: false, error: toError(signalError) };
+            }
             const gone = await waitForGroupGone(
               pid,
               killWaitMs,
@@ -773,69 +787,113 @@ export function spawnPosixSupervisedCommand(
               return { terminated: true };
             }
           }
+          return {
+            terminated: false,
+            error: lastControlError ?? new Error(fallbackReason),
+          };
+        };
+
+        if (
+          hasSupervisorExited() ||
+          !child.stdin ||
+          child.stdin.destroyed ||
+          !child.stdin.writable
+        ) {
+          return escalateToSigkill(undefined, "POSIX supervisor control pipe unavailable");
         }
-        return {
-          terminated: false,
-          error: lastControlError ?? new Error(reason),
-        };
-      };
 
-      if (supervisorExited || !child.stdin || child.stdin.destroyed || !child.stdin.writable) {
-        return fallbackCheckOrEscalate("POSIX supervisor control pipe unavailable");
-      }
+        const termHandshakeTimeoutMs = Math.max(1000, termGraceMs + 1000);
+        return new Promise<PosixSupervisorTerminationResult>((resolveDone) => {
+          let done = false;
+          let escalating = false;
+          let endDrainTimer: ReturnType<typeof setTimeout> | undefined;
 
-      const overallTimeoutMs = Math.max(1000, termGraceMs + killWaitMs + 500);
-      const handshakeResult = await new Promise<PosixSupervisorTerminationResult>((resolveDone) => {
-        let done = false;
-        let endDrainTimer: ReturnType<typeof setTimeout> | undefined;
-
-        const finish = (res: PosixSupervisorTerminationResult) => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          if (endDrainTimer !== undefined) {
-            clearTimeout(endDrainTimer);
-          }
-          const idx = pendingShutdownWaiters.indexOf(waiter);
-          if (idx >= 0) pendingShutdownWaiters.splice(idx, 1);
-          resolveDone(res);
-        };
-
-        const waiter: PendingShutdownWaiter = {
-          resolve: finish,
-          onControlEnded() {
-            if (done || groupGone) return;
-            if (endDrainTimer === undefined) {
-              endDrainTimer = setTimeout(() => {
-                void fallbackCheckOrEscalate("POSIX supervisor control channel closed").then(
-                  finish,
-                );
-              }, 50);
+          const detachWaiter = () => {
+            clearTimeout(timer);
+            if (endDrainTimer !== undefined) {
+              clearTimeout(endDrainTimer);
+              endDrainTimer = undefined;
             }
-          },
-        };
+            const idx = pendingShutdownWaiters.indexOf(waiter);
+            if (idx >= 0) pendingShutdownWaiters.splice(idx, 1);
+          };
 
-        const timer = setTimeout(() => {
-          void fallbackCheckOrEscalate(
-            `Timed out after ${overallTimeoutMs}ms waiting for POSIX supervisor shutdown`,
-          ).then(finish);
-        }, overallTimeoutMs);
+          const finish = (res: PosixSupervisorTerminationResult) => {
+            if (done) return;
+            done = true;
+            detachWaiter();
+            resolveDone(res);
+          };
 
-        pendingShutdownWaiters.push(waiter);
-        try {
-          child.stdin!.write(`SHUTDOWN:${termGraceMs}:${killWaitMs}\n`, (writeErr) => {
-            if (writeErr && !groupGone) {
+          const beginEscalation = (priorError?: unknown, reason?: string) => {
+            if (done || escalating) return;
+            escalating = true;
+            detachWaiter();
+            void escalateToSigkill(priorError, reason).then(finish);
+          };
+
+          const waiter: PendingShutdownWaiter = {
+            resolve: finish,
+            onTermArmed() {
+              if (done || escalating || groupGone) return;
+              if (hasSupervisorExited() || !canSignalPid) {
+                beginEscalation(undefined, "POSIX supervisor exited before SIGTERM");
+                return;
+              }
+              const termRes = sendGroupSignal(pid, "SIGTERM", killProcess);
+              if (termRes.esrch) {
+                groupGone = true;
+                escalating = true;
+                detachWaiter();
+                void waitForExit(child, 500).then(() => finish({ terminated: true }));
+                return;
+              }
+              if (termRes.error) {
+                beginEscalation(termRes.error);
+              }
+            },
+            onTermTimeout() {
+              beginEscalation(undefined, "process group members survived SIGKILL");
+            },
+            onControlEnded() {
+              if (done || escalating || groupGone) return;
+              if (endDrainTimer === undefined) {
+                endDrainTimer = setTimeout(() => {
+                  beginEscalation(undefined, "POSIX supervisor control channel closed");
+                }, 50);
+              }
+            },
+          };
+
+          const timer = setTimeout(() => {
+            beginEscalation(
+              undefined,
+              `Timed out after ${termHandshakeTimeoutMs}ms waiting for POSIX supervisor shutdown`,
+            );
+          }, termHandshakeTimeoutMs);
+
+          pendingShutdownWaiters.push(waiter);
+          try {
+            child.stdin!.write(`SHUTDOWN:${termGraceMs}:${killWaitMs}\n`, (writeErr) => {
+              if (writeErr && !groupGone) {
+                waiter.onControlEnded();
+              }
+            });
+          } catch {
+            if (!groupGone) {
               waiter.onControlEnded();
             }
-          });
-        } catch {
-          if (!groupGone) {
-            waiter.onControlEnded();
           }
+        });
+      };
+
+      const promise = runShutdown().finally(() => {
+        if (inFlightShutdown === promise) {
+          inFlightShutdown = undefined;
         }
       });
-
-      return handshakeResult;
+      inFlightShutdown = promise;
+      return promise;
     },
   };
 
