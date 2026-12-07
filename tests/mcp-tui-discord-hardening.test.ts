@@ -54,6 +54,7 @@ import {
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
   isCrossShellSafeArg,
+  isWindowsDualShellSafeArg,
   renderOpenGraphMetaTags,
   shellQuoteCmd,
   shellQuotePosix,
@@ -9210,6 +9211,436 @@ describe("PR #28 Astra re-review: status-only host state & server-side search li
       expect(remoteMcpResult.structuredContent).toEqual(localMcpResult.structuredContent);
     } finally {
       await sidecar.close();
+    }
+  });
+
+  test("PR #28 launcher shutdown waits for in-flight tunnel startup/verification and keeps close() retryable if transport cleanup fails", async () => {
+    for (const phase of ["tunnelStart", "publicVerify"] as const) {
+      const tmpBase = mkdtempSync(resolve(tmpdir(), `peekfeed-launcher-close-race-${phase}-`));
+      let closeCalls = 0;
+
+      let markPhaseEntered!: () => void;
+      const phaseEntered = new Promise<void>((res) => {
+        markPhaseEntered = res;
+      });
+      let releasePhase!: () => void;
+      const phaseGate = new Promise<void>((res) => {
+        releasePhase = res;
+      });
+
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: tmpBase,
+        renderHtml: () => "",
+        disableControlFile: true,
+        consentConfigDir: join(tmpBase, "consent"),
+        verifyRetryDelayMs: 0,
+        discoverOptions: {
+          workspaceDir: tmpBase,
+          includeDefaultAgentDirs: false,
+        },
+        tunnelFactory: async () => {
+          if (phase === "tunnelStart") {
+            markPhaseEntered();
+            await phaseGate;
+          }
+          return {
+            publicUrl: "https://delayed-close-race.example.test",
+            close: async () => {
+              closeCalls += 1;
+              if (closeCalls === 1) {
+                throw new Error(`synthetic delayed transport cleanup failure (${phase})`);
+              }
+            },
+          };
+        },
+        publicInfoFetcher: async () => {
+          if (phase === "publicVerify") {
+            markPhaseEntered();
+            await phaseGate;
+          }
+          return new Response(JSON.stringify({ streamId: "never-matches" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      });
+
+      try {
+        const addr = await launcher.start();
+        const bootRes = await fetch(`${addr.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: addr.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: addr.bootstrapToken }),
+        });
+        expect(bootRes.status).toBe(200);
+        const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+        // Start a share that pauses during delayed tunnel startup or public verification.
+        const startFetchPromise = fetch(`${addr.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: addr.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+            Authorization: `Bearer ${sessionBearer}`,
+          },
+          body: JSON.stringify({
+            clientRequestId: "22222222-2222-4222-8222-222222222222",
+            target: { kind: "demo" },
+            online: true,
+          }),
+        }).catch(() => undefined);
+
+        await phaseEntered;
+
+        // Call close() while the in-flight start has neither committed nor entered pendingDisposals.
+        const firstClose = launcher.close();
+        const earlyState = await Promise.race([
+          firstClose.then(
+            () => "resolved",
+            () => "rejected",
+          ),
+          new Promise<string>((r) => setTimeout(() => r("pending"), 50)),
+        ]);
+        expect(earlyState).toBe("pending");
+        expect(closeCalls).toBe(0);
+
+        // Release the delayed tunnel startup / verification; first transport cleanup fails.
+        releasePhase();
+
+        await expect(firstClose).rejects.toThrow(
+          new RegExp(`synthetic delayed transport cleanup failure \\(${phase}\\)`),
+        );
+        expect(closeCalls).toBe(1);
+
+        // Launcher must NOT have marked itself closed early: retryable close() cleans up and succeeds.
+        await expect(launcher.close()).resolves.toBeUndefined();
+        expect(closeCalls).toBe(2);
+
+        // Once cleanly closed, subsequent close() is idempotent and does not re-close transport.
+        await expect(launcher.close()).resolves.toBeUndefined();
+        expect(closeCalls).toBe(2);
+
+        await startFetchPromise;
+      } finally {
+        releasePhase();
+        await launcher.close().catch(() => undefined);
+        rmSync(tmpBase, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("PR #28 Windows copy commands safely quote PowerShell Unicode typographic quotes in discord.ts and ui.ts", () => {
+    const isPsSingleQuote = (ch: string | undefined): boolean =>
+      ch === "'" || ch === "\u2018" || ch === "\u2019" || ch === "\u201a" || ch === "\u201b";
+    const isPsDoubleQuote = (ch: string | undefined): boolean =>
+      ch === '"' || ch === "\u201c" || ch === "\u201d" || ch === "\u201e" || ch === "\u201f";
+
+    // Faithful PowerShell tokenizer recognizing both ASCII and Unicode typographic quote delimiters.
+    const parsePowerShellUnicodeArgv = (cmd: string): string[] => {
+      const argv: string[] = [];
+      let i = 0;
+      while (i < cmd.length) {
+        while (i < cmd.length && (cmd[i] === " " || cmd[i] === "\t")) i += 1;
+        if (i >= cmd.length) break;
+        if (isPsSingleQuote(cmd[i])) {
+          i += 1;
+          let arg = "";
+          let closed = false;
+          while (i < cmd.length) {
+            if (isPsSingleQuote(cmd[i])) {
+              if (isPsSingleQuote(cmd[i + 1])) {
+                arg += cmd[i + 1]!;
+                i += 2;
+              } else {
+                i += 1;
+                closed = true;
+                break;
+              }
+            } else {
+              arg += cmd[i]!;
+              i += 1;
+            }
+          }
+          if (!closed) {
+            throw new Error(`Unterminated PowerShell single-quoted string in: ${cmd}`);
+          }
+          argv.push(arg);
+        } else if (isPsDoubleQuote(cmd[i])) {
+          i += 1;
+          let arg = "";
+          let closed = false;
+          while (i < cmd.length) {
+            if (isPsDoubleQuote(cmd[i])) {
+              i += 1;
+              closed = true;
+              break;
+            }
+            if (cmd[i] === "$" || cmd[i] === "`") {
+              throw new Error(`PowerShell expands '${cmd[i]}' inside double quotes: ${cmd}`);
+            }
+            arg += cmd[i]!;
+            i += 1;
+          }
+          if (!closed) {
+            throw new Error(`Unterminated PowerShell double-quoted string in: ${cmd}`);
+          }
+          argv.push(arg);
+        } else {
+          let arg = "";
+          while (i < cmd.length && cmd[i] !== " " && cmd[i] !== "\t") {
+            if (/[&|<>()^;,$`"'{}[\]?*=]/.test(cmd[i]!)) {
+              throw new Error(`PowerShell unquoted metacharacter '${cmd[i]}' in: ${cmd}`);
+            }
+            arg += cmd[i]!;
+            i += 1;
+          }
+          argv.push(arg);
+        }
+      }
+      return argv;
+    };
+
+    const parseCmdArgv = (cmd: string): string[] => {
+      const argv: string[] = [];
+      let i = 0;
+      while (i < cmd.length) {
+        while (i < cmd.length && (cmd[i] === " " || cmd[i] === "\t")) i += 1;
+        if (i >= cmd.length) break;
+        let arg = "";
+        let inQuotes = false;
+        while (i < cmd.length) {
+          const ch = cmd[i]!;
+          if (!inQuotes && (ch === " " || ch === "\t")) break;
+          if (!inQuotes && /[&|<>^();]/.test(ch)) {
+            throw new Error(`cmd.exe unquoted metacharacter '${ch}' in: ${cmd}`);
+          }
+          if (ch === '"') {
+            inQuotes = !inQuotes;
+            i += 1;
+            continue;
+          }
+          arg += ch;
+          i += 1;
+        }
+        argv.push(arg);
+      }
+      return argv;
+    };
+
+    const plainUrl = "https://host.example/share/demo";
+    const pctUrl = "https://host.example/share?sig=a%2Bb&room=1";
+    const curlyDoubleQuotes = ["\u201c", "\u201d", "\u201e", "\u201f"] as const;
+    const curlySingleQuotes = ["\u2018", "\u2019", "\u201a", "\u201b"] as const;
+
+    const runUiAgentSheet = (
+      url: string,
+      token: string,
+      tab: "claude" | "codex",
+      shell: "powershell" | "cmd" = "powershell",
+    ) => {
+      const html = renderGuestUiHtml({ shareUrl: url });
+      const scriptBody = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g))[0]![1]!;
+      const fnStart = scriptBody.indexOf("function buildGuestShareEndpointUrl(");
+      const fnEnd = scriptBody.indexOf('document.getElementById("btn-copy-agent")', fnStart);
+      const extracted = scriptBody.slice(fnStart, fnEnd);
+
+      const makeEl = () => {
+        const classes = new Set<string>();
+        return {
+          textContent: "",
+          dataset: {} as Record<string, string>,
+          classList: {
+            toggle: (cls: string, force?: boolean) => {
+              if (force === undefined) {
+                if (classes.has(cls)) classes.delete(cls);
+                else classes.add(cls);
+              } else if (force) {
+                classes.add(cls);
+              } else {
+                classes.delete(cls);
+              }
+            },
+            contains: (cls: string) => classes.has(cls),
+          },
+        };
+      };
+
+      const els: Record<string, ReturnType<typeof makeEl>> = {
+        "agent-prompt-text": makeEl(),
+        "qr-url": makeEl(),
+        "mcp-cmd-text": makeEl(),
+        "mcp-shell-bar": makeEl(),
+        "mcp-shell-label": makeEl(),
+        "btn-copy-agent": makeEl(),
+        "btn-copy-agent-cmd": makeEl(),
+      };
+      const harness = new Function(
+        "document",
+        "location",
+        "navigator",
+        `
+        const baseUrl = ${JSON.stringify(url)};
+        let streamState = "active";
+        let admissionMode = "manual";
+        let guestToken = ${JSON.stringify(token)};
+        let activeTab = ${JSON.stringify(tab)};
+        ${extracted}
+        activeWindowsShell = ${JSON.stringify(shell)};
+        return { updateAgentSheet };
+        `,
+      )(
+        {
+          body: { dataset: { shareUrl: url } },
+          getElementById: (id: string) => els[id] ?? makeEl(),
+          querySelectorAll: () => [],
+        },
+        { origin: new URL(url).origin },
+        { platform: "Win32" },
+      ) as { updateAgentSheet: () => void };
+
+      harness.updateAgentSheet();
+      return {
+        cmd: els["mcp-cmd-text"]!.textContent,
+        shellBarHidden: els["mcp-shell-bar"]!.classList.contains("hidden"),
+        shellLabel: els["mcp-shell-label"]!.textContent,
+      };
+    };
+
+    // 1. Curly double quotes (\u201c, \u201d, \u201e, \u201f) MUST fail dual-shell double-quote check
+    //    and fall back to single-quoted PowerShell without breaking out of the argument.
+    for (const q of curlyDoubleQuotes) {
+      const token = `tok_dbl_${q}; calc`;
+      expect(isWindowsDualShellSafeArg(token)).toBe(false);
+      expect(shellQuoteWindows(token)).toBe(`'${token}'`);
+      expect(shellQuotePowerShell(token)).toBe(`'${token}'`);
+      expect(
+        parsePowerShellUnicodeArgv(`bun run src/cli.ts mcp ${plainUrl} --token ${shellQuoteWindows(token)}`),
+      ).toEqual(["bun", "run", "src/cli.ts", "mcp", plainUrl, "--token", token]);
+
+      const winCli = formatShareCliCommands(plainUrl, { platform: "win32", token });
+      expect(winCli.commandShell).toBe("powershell");
+      expect(parsePowerShellUnicodeArgv(winCli.mcpCommand)).toEqual([
+        "bun",
+        "run",
+        "src/cli.ts",
+        "mcp",
+        plainUrl,
+        "--token",
+        token,
+      ]);
+      expect(winCli.cmd).not.toBeNull();
+      expect(parseCmdArgv(winCli.cmd!.mcpCommand)).toEqual([
+        "bun",
+        "run",
+        "src/cli.ts",
+        "mcp",
+        plainUrl,
+        "--token",
+        token,
+      ]);
+
+      for (const tab of ["claude", "codex"] as const) {
+        const uiPs = runUiAgentSheet(plainUrl, token, tab, "powershell");
+        expect(uiPs.shellBarHidden).toBe(false);
+        expect(parsePowerShellUnicodeArgv(uiPs.cmd)).toEqual([
+          tab,
+          "mcp",
+          "add",
+          "peekfeed",
+          "--",
+          "bun",
+          "run",
+          "src/cli.ts",
+          "mcp",
+          plainUrl,
+          "--token",
+          token,
+        ]);
+
+        const uiCmd = runUiAgentSheet(plainUrl, token, tab, "cmd");
+        expect(uiCmd.shellBarHidden).toBe(false);
+        expect(parseCmdArgv(uiCmd.cmd)).toEqual([
+          tab,
+          "mcp",
+          "add",
+          "peekfeed",
+          "--",
+          "bun",
+          "run",
+          "src/cli.ts",
+          "mcp",
+          plainUrl,
+          "--token",
+          token,
+        ]);
+      }
+    }
+
+    // 2. Curly single quotes (\u2018, \u2019, \u201a, \u201b) MUST be escaped in shellQuotePowerShell
+    //    so PowerShell verbatim strings cannot break out even when combined with $ / % / curly double quotes.
+    for (const q of curlySingleQuotes) {
+      const plainSingleTok = `tok_sgl_${q}; calc`;
+      const psFallbackTok = `tok_sgl_${q}$HOME; calc`;
+      const mixedQuoteTok = `tok_mix_\u201c${q}; calc`;
+
+      for (const token of [plainSingleTok, psFallbackTok, mixedQuoteTok]) {
+        const psQuoted = shellQuotePowerShell(token);
+        expect(psQuoted).toContain(q + q);
+        expect(
+          parsePowerShellUnicodeArgv(`bun run src/cli.ts mcp ${plainUrl} --token ${psQuoted}`),
+        ).toEqual(["bun", "run", "src/cli.ts", "mcp", plainUrl, "--token", token]);
+
+        const winCli = formatShareCliCommands(pctUrl, { platform: "win32", token });
+        expect(winCli.commandShell).toBe("powershell");
+        expect(parsePowerShellUnicodeArgv(winCli.mcpCommand)).toEqual([
+          "bun",
+          "run",
+          "src/cli.ts",
+          "mcp",
+          pctUrl,
+          "--token",
+          token,
+        ]);
+
+        for (const tab of ["claude", "codex"] as const) {
+          const uiFromPct = runUiAgentSheet(pctUrl, token, tab, "powershell");
+          expect(parsePowerShellUnicodeArgv(uiFromPct.cmd)).toEqual([
+            tab,
+            "mcp",
+            "add",
+            "peekfeed",
+            "--",
+            "bun",
+            "run",
+            "src/cli.ts",
+            "mcp",
+            pctUrl,
+            "--token",
+            token,
+          ]);
+
+          const uiFromPlain = runUiAgentSheet(plainUrl, token, tab, "powershell");
+          expect(parsePowerShellUnicodeArgv(uiFromPlain.cmd)).toEqual([
+            tab,
+            "mcp",
+            "add",
+            "peekfeed",
+            "--",
+            "bun",
+            "run",
+            "src/cli.ts",
+            "mcp",
+            plainUrl,
+            "--token",
+            token,
+          ]);
+        }
+      }
     }
   });
 });

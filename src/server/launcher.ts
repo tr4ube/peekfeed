@@ -845,10 +845,26 @@ export class PeekfeedLauncherServer {
       this.server = undefined;
     });
     const teardownAll = async () => {
-      if (this.inFlightDisposals.size > 0) {
-        await Promise.allSettled(Array.from(this.inFlightDisposals));
+      while (true) {
+        const activeStart = this.inFlightStart?.promise;
+        if (activeStart) {
+          await Promise.allSettled([activeStart]);
+          continue;
+        }
+        if (this.inFlightDisposals.size > 0) {
+          await Promise.allSettled(Array.from(this.inFlightDisposals));
+          continue;
+        }
+        await this.runExclusive(() => this.stopActiveShare());
+        if (
+          !this.inFlightStart &&
+          this.inFlightDisposals.size === 0 &&
+          !this.active &&
+          this.pendingDisposals.size === 0
+        ) {
+          break;
+        }
       }
-      await this.runExclusive(() => this.stopActiveShare());
     };
     const [, teardownResult] = await Promise.allSettled([closingServer, teardownAll()]);
     if (teardownResult.status === "rejected") {
@@ -1206,6 +1222,9 @@ export class PeekfeedLauncherServer {
       return false;
     }
     for (let attempt = 0; attempt < VERIFY_PUBLIC_ATTEMPTS; attempt += 1) {
+      if (this.isClosing) {
+        return false;
+      }
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 4000);
       try {
@@ -1233,6 +1252,9 @@ export class PeekfeedLauncherServer {
         // Retry until attempts exhausted.
       } finally {
         clearTimeout(timeoutId);
+      }
+      if (this.isClosing) {
+        return false;
       }
       if (attempt < VERIFY_PUBLIC_ATTEMPTS - 1 && this.verifyRetryDelayMs > 0) {
         await new Promise((r) => setTimeout(r, this.verifyRetryDelayMs));
@@ -1502,6 +1524,9 @@ export class PeekfeedLauncherServer {
       }
 
       const { port } = await sidecar.start();
+      if (this.isClosing) {
+        throw new HttpError(503, "Launcher is closing");
+      }
       if (online) {
         const registerPendingTransport = (handle: PendingTransportHandle) => {
           prepared.pendingTransport = handle;
@@ -1527,6 +1552,9 @@ export class PeekfeedLauncherServer {
           });
         }
         prepared.pendingTransport = undefined;
+        if (this.isClosing) {
+          throw new HttpError(503, "Launcher is closing");
+        }
 
         const verified = await this.verifyPublicInfo(prepared.transport.publicUrl, session.id);
         if (!verified) {
@@ -1627,16 +1655,28 @@ export class PeekfeedLauncherServer {
       ) {
         prepared.pendingTransport = errPendingHandle;
       }
-      try {
-        await this.disposeAndRetainOnFailure({
+      if (this.isClosing) {
+        // Shutdown waits for inFlightStart outside runExclusive and then drains pendingDisposals
+        // via stopActiveShare(), preserving disposal errors so close() remains retryable.
+        this.pendingDisposals.set(prepared.shareId, {
           shareId: prepared.shareId,
           share: prepared,
           removeHostMeta: false,
           terminateReason: "stream_stopped",
           notifyStopped: false,
         });
-      } catch {
-        // Retained in pendingDisposals so launcher.close() or subsequent stop/replacement can retry.
+      } else {
+        try {
+          await this.disposeAndRetainOnFailure({
+            shareId: prepared.shareId,
+            share: prepared,
+            removeHostMeta: false,
+            terminateReason: "stream_stopped",
+            notifyStopped: false,
+          });
+        } catch {
+          // Retained in pendingDisposals so launcher.close() or subsequent stop/replacement can retry.
+        }
       }
       throw error;
     }
@@ -2297,6 +2337,9 @@ export class PeekfeedLauncherServer {
         this.pruneExpiredState();
         const body = await readJsonBody(req);
         const request = parseStartBody(body);
+        if (this.isClosing) {
+          throw new HttpError(503, "Launcher is closing");
+        }
 
         if (this.inFlightStart) {
           if (this.inFlightStart.clientRequestId === request.clientRequestId) {
@@ -2324,7 +2367,11 @@ export class PeekfeedLauncherServer {
           sourceLocation?: string;
           agent?: string;
         } = { cancelledByRevoke: false };
-        const promise = this.prepareAndCommitStart(request, inFlightMeta);
+        const promise = this.prepareAndCommitStart(request, inFlightMeta).finally(() => {
+          if (this.inFlightStart?.clientRequestId === request.clientRequestId) {
+            this.inFlightStart = undefined;
+          }
+        });
         this.inFlightStart = {
           clientRequestId: request.clientRequestId,
           fingerprint: request.fingerprint,

@@ -118,8 +118,12 @@ function formatDiscordViewUrl(url: string): string {
 // Excludes query/shell metacharacters (?, &, =, ;, ,, %, !, ^, $, `, ', ", (, ), [, ], {, },
 // |, <, >, *, #, \, whitespace) and avoids leading ~ or @ (tilde/splatting expansion).
 const CROSS_SHELL_SAFE_ARG_RE = /^[A-Za-z0-9._:/-][A-Za-z0-9._~:/@-]*$/;
+// PowerShell also recognizes Unicode typographic quotes as string delimiters:
+// - Double quotes: U+201C (“), U+201D (”), U+201E („), plus U+201F (‟) defensively.
+// - Single quotes: U+2018 (‘), U+2019 (’), U+201A (‚), U+201B (‛).
+const POWERSHELL_SINGLE_QUOTE_RE = /['\u2018\u2019\u201a\u201b]/g;
 // Safe inside double quotes in BOTH Windows cmd.exe and PowerShell.
-const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$`%!\\\r\n]+$/;
+const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$`%!\\\r\n\u201c\u201d\u201e\u201f]+$/;
 
 export function isCrossShellSafeArg(arg: string): boolean {
   return arg.length > 0 && CROSS_SHELL_SAFE_ARG_RE.test(arg);
@@ -140,7 +144,7 @@ export function shellQuotePowerShell(arg: string): string {
   if (isCrossShellSafeArg(arg)) {
     return arg;
   }
-  return `'${arg.replace(/'/g, "''")}'`;
+  return `'${arg.replace(POWERSHELL_SINGLE_QUOTE_RE, (q) => q + q)}'`;
 }
 
 export function canShellQuoteCmd(arg: string): boolean {

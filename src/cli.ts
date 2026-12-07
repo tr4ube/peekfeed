@@ -121,7 +121,12 @@ export function formatShareCliCommands(
       : isDualSafeWindows
         ? "windows"
         : "powershell";
-  const primary = platform === "win32" ? buildPair(shellQuoteWindows) : posix;
+  const primary =
+    platform === "win32"
+      ? isDualSafeWindows
+        ? buildPair(shellQuoteWindows)
+        : powershell
+      : posix;
 
   return {
     mcpCommand: primary.mcpCommand,

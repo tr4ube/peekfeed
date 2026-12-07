@@ -3349,10 +3349,13 @@ ${SHARED_VIEWER_JS}
       return "'" + s.replace(/'/g, "'\\\\''") + "'";
     }
 
+    const POWERSHELL_SINGLE_QUOTE_RE = /['\\u2018\\u2019\\u201a\\u201b]/g;
+    const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$\`%!\\\\\\r\\n\\u201c\\u201d\\u201e\\u201f]+$/;
+
     function shellQuotePowerShell(arg) {
       const s = String(arg);
       if (isCrossShellSafeArg(s)) return s;
-      return "'" + s.replace(/'/g, "''") + "'";
+      return "'" + s.replace(POWERSHELL_SINGLE_QUOTE_RE, (q) => q + q) + "'";
     }
 
     function canShellQuoteCmd(arg) {
@@ -3390,13 +3393,13 @@ ${SHARED_VIEWER_JS}
 
     function isWindowsDualShellSafeArg(arg) {
       const s = String(arg);
-      return isCrossShellSafeArg(s) || /^[^"$\`%!\\\\\\r\\n]+$/.test(s);
+      return isCrossShellSafeArg(s) || DOUBLE_QUOTE_WIN_DUAL_SAFE_RE.test(s);
     }
 
     function shellQuoteWindows(arg) {
       const s = String(arg);
       if (isCrossShellSafeArg(s)) return s;
-      if (/^[^"$\`%!\\\\\\r\\n]+$/.test(s)) {
+      if (DOUBLE_QUOTE_WIN_DUAL_SAFE_RE.test(s)) {
         return '"' + s + '"';
       }
       return shellQuotePowerShell(s);
