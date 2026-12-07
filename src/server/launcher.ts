@@ -16,7 +16,7 @@ import { CodexSessionParser } from "../adapters/codex.ts";
 import { DirectoryConsentStore } from "../adapters/consents.ts";
 import {
   analyzeDiscoveredSessions,
-  discoverSessions,
+  discoverSessionsWithMeta,
   resolveExplicitSourcePath,
   type DiscoveredAgentKind,
   type DiscoveredSession,
@@ -830,12 +830,14 @@ export class PeekfeedLauncherServer {
 
   private async refreshSessionsSnapshot() {
     this.pruneExpiredState();
-    const rawSessions = await discoverSessions({
+    const discovery = await discoverSessionsWithMeta({
       ...this.options.discoverOptions,
       workspaceDir: this.workspaceDir,
       consentStore: this.consentStore,
     });
-    const analyzed = analyzeDiscoveredSessions(rawSessions);
+    const analyzed = analyzeDiscoveredSessions(discovery.sessions, undefined, {
+      truncated: discovery.truncated,
+    });
     const now = Date.now();
 
     const identities = analyzed.sessions.map((s) => this.computeIdentityHash(s));
@@ -844,6 +846,7 @@ export class PeekfeedLauncherServer {
       ambiguous: analyzed.ambiguous,
       ambiguousIds: [...analyzed.ambiguousIds].sort(),
       focusId: analyzed.focusId,
+      truncated: discovery.truncated,
     });
 
     const latest = this.snapshotGenerations[this.snapshotGenerations.length - 1];
@@ -867,7 +870,9 @@ export class PeekfeedLauncherServer {
     const ambiguousPins = analyzed.ambiguousIds
       .map((id) => idToPin.get(id))
       .filter((pin): pin is string => Boolean(pin));
-    const focus = analyzed.focusId ? (idToPin.get(analyzed.focusId) ?? null) : null;
+    const focus = discovery.truncated || analyzed.ambiguous
+      ? null
+      : (analyzed.focusId ? (idToPin.get(analyzed.focusId) ?? null) : null);
 
     if (reuseLatest) {
       latest.entries = entries;
@@ -891,6 +896,7 @@ export class PeekfeedLauncherServer {
       ambiguous: analyzed.ambiguous,
       ambiguousPins,
       focus,
+      truncated: discovery.truncated,
     };
   }
 
@@ -911,12 +917,12 @@ export class PeekfeedLauncherServer {
       const canonicalBrain = canonicalDir(explicitBrainDir);
       if (isWithin(canonicalBrain, sourceLocation)) return true;
     }
-    const grants = this.consentStore.list();
-    return grants.some(
+    const snapshot = this.consentStore.snapshot();
+    return snapshot.grants.some(
       (grant) =>
         grant.agent === "antigravity" &&
         isWithin(grant.realpath, sourceLocation) &&
-        this.consentStore.hasValidConsent("antigravity", grant.realpath),
+        snapshot.hasValidConsent("antigravity", grant.realpath),
     );
   }
 

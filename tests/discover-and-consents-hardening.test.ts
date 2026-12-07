@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,8 +10,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DirectoryConsentStore, type DirectoryConsent } from "../src/adapters/consents.ts";
 import {
-  analyzeDiscoveredSessions, discoverSessions, resolveExplicitSourcePath, type DiscoveredSession,
+  analyzeDiscoveredSessions, discoverSessions, discoverSessionsWithMeta, isDiscoveryTruncated,
+  resolveExplicitSourcePath, type DiscoveredSession,
 } from "../src/adapters/discover.ts";
+import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 
 const fixtures: string[] = [];
 
@@ -373,6 +375,7 @@ describe("discover.ts hardening", () => {
     consentStore.grant("antigravity", brainDir);
 
     const readdirSpy = spyOn(fs, "readdirSync");
+    const opendirSpy = spyOn(fs, "opendirSync");
     const openSpy = spyOn(fs, "openSync");
     const readSpy = spyOn(fs, "readSync");
     const lstatSpy = spyOn(fs, "lstatSync");
@@ -391,12 +394,13 @@ describe("discover.ts hardening", () => {
         expect(result).toEqual([]);
       }
       expect(readdirSpy).not.toHaveBeenCalled();
+      expect(opendirSpy).not.toHaveBeenCalled();
       expect(openSpy).not.toHaveBeenCalled();
       expect(readSpy).not.toHaveBeenCalled();
       expect(lstatSpy).not.toHaveBeenCalled();
       expect(listConsentsSpy).not.toHaveBeenCalled();
 
-      // Positive control: limit: 1 actually exercises the spied filesystem & consentStore paths.
+      // Positive control: limit: 1 uses streaming opendirSync (never readdirSync) and reads consents once.
       const one = await discoverSessions({
         workspaceDir,
         claudeProjectsDir,
@@ -406,12 +410,14 @@ describe("discover.ts hardening", () => {
         limit: 1,
       });
       expect(one).toHaveLength(1);
-      expect(readdirSpy).toHaveBeenCalled();
+      expect(readdirSpy).not.toHaveBeenCalled();
+      expect(opendirSpy).toHaveBeenCalled();
       expect(openSpy).toHaveBeenCalled();
       expect(lstatSpy).toHaveBeenCalled();
-      expect(listConsentsSpy).toHaveBeenCalled();
+      expect(listConsentsSpy).toHaveBeenCalledTimes(1);
     } finally {
       readdirSpy.mockRestore();
+      opendirSpy.mockRestore();
       openSpy.mockRestore();
       readSpy.mockRestore();
       lstatSpy.mockRestore();
@@ -509,6 +515,320 @@ describe("discover.ts hardening", () => {
       openSpy.mockRestore();
     }
   });
+
+  test("bounds streaming directory entry enumeration via opendirSync and stops opening subsequent roots when global budget hits 0", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const hugeClaudeDir = join(root, "huge-claude");
+    const hugeProj = join(hugeClaudeDir, "proj");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(hugeProj, { recursive: true });
+
+    // Subcase 1: Single huge directory (>4096 entries) must stream with opendirSync and cap readSync calls.
+    const totalHugeEntries = 4300;
+    for (let i = 0; i < totalHugeEntries; i++) {
+      writeFileSync(
+        join(hugeProj, `entry-${String(i).padStart(4, "0")}.jsonl`),
+        JSON.stringify({ type: "assistant", cwd: workspaceDir }) + "\n",
+      );
+    }
+
+    const realOpendirSync = fs.opendirSync;
+    const openedDirs: string[] = [];
+    let dirReadCalls = 0;
+    const readdirSpy = spyOn(fs, "readdirSync");
+    const readSpy = spyOn(fs, "readSync");
+    const opendirSpy = spyOn(fs, "opendirSync").mockImplementation((path, options) => {
+      openedDirs.push(String(path));
+      const handle = realOpendirSync(path, options as Parameters<typeof realOpendirSync>[1]);
+      const realDirRead = handle.readSync.bind(handle);
+      handle.readSync = () => {
+        dirReadCalls++;
+        return realDirRead();
+      };
+      return handle;
+    });
+
+    try {
+      const hugeResult = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: hugeClaudeDir,
+        includeDefaultAgentDirs: false,
+        limit: 5,
+      });
+      expect(hugeResult.truncated).toBe(true);
+      expect(hugeResult.sessions).toHaveLength(5);
+      expect(readdirSpy).not.toHaveBeenCalled();
+      expect(openedDirs).toEqual([hugeClaudeDir, hugeProj]);
+      // Total dir.readSync() calls must never read all 4300 entries (bounded by MAX_SCANNED_ENTRIES=4096 + EOF on root).
+      expect(dirReadCalls).toBeLessThanOrEqual(4098);
+      expect(dirReadCalls).toBeLessThan(totalHugeEntries);
+      expect(readSpy.mock.calls.length).toBeLessThanOrEqual(32);
+
+      // Subcase 2: Multiple roots exhausting the 4096 global entry budget must NOT open trailing Antigravity/Generic roots.
+      openedDirs.length = 0;
+      dirReadCalls = 0;
+      readSpy.mockClear();
+
+      const configDir = join(root, "budget-config", "peekfeed");
+      const consentStore = new DirectoryConsentStore({ configDir });
+      const brainRoots: string[] = [];
+      for (let i = 0; i < 18; i++) {
+        const dir = join(root, `brain-root-${String(i).padStart(2, "0")}`);
+        mkdirSync(dir, { recursive: true });
+        for (let j = 0; j < 260; j++) {
+          writeFileSync(join(dir, `note-${j}.txt`), "x");
+        }
+        consentStore.grant("antigravity", dir);
+        brainRoots.push(dir);
+      }
+      const trailingGenericDir = join(root, "trailing-generic");
+      mkdirSync(trailingGenericDir, { recursive: true });
+      writeFileSync(join(trailingGenericDir, "stream.jsonl"), "{}\n");
+
+      const multiResult = await discoverSessionsWithMeta({
+        workspaceDir,
+        consentStore,
+        genericDirs: [trailingGenericDir],
+        includeDefaultAgentDirs: false,
+        limit: 5,
+      });
+      expect(multiResult.truncated).toBe(true);
+      expect(readdirSpy).not.toHaveBeenCalled();
+      // 16 roots * 256 entries = 4096 exhausts the global budget -> roots #16, #17 and trailingGenericDir are never opened.
+      expect(openedDirs).toHaveLength(16);
+      expect(openedDirs).not.toContain(brainRoots[16]!);
+      expect(openedDirs).not.toContain(brainRoots[17]!);
+      expect(openedDirs).not.toContain(trailingGenericDir);
+      expect(dirReadCalls).toBeLessThanOrEqual(4096);
+    } finally {
+      readdirSpy.mockRestore();
+      readSpy.mockRestore();
+      opendirSpy.mockRestore();
+    }
+  });
+
+  test("marks truncated discovery and suppresses automatic launcher focus when foreign sessions hide an older workspace match", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-alpha");
+    const foreignDir = join(root, "repo-beta");
+    const claudeProjectsDir = join(root, "claude-projects");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(foreignDir, ".git"), { recursive: true });
+
+    const baseTime = Date.now() - 10_000;
+    // 1 newest matching session (read #1)
+    writeJsonl(
+      join(claudeProjectsDir, "proj", "match-new.jsonl"),
+      baseTime,
+      { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+    );
+    // 120 foreign sessions right below match-new (exhaust the default 120 metadata read budget)
+    for (let i = 0; i < 120; i++) {
+      writeJsonl(
+        join(claudeProjectsDir, "proj", `foreign-${String(i).padStart(3, "0")}.jsonl`),
+        baseTime - (i + 1) * 500,
+        { type: "assistant", cwd: foreignDir, gitBranch: "other" },
+      );
+    }
+    // 2nd matching session 2 minutes older than match-new (inside the 5-minute ambiguity window, past the 120-read cap)
+    writeJsonl(
+      join(claudeProjectsDir, "proj", "match-old.jsonl"),
+      baseTime - 120_000,
+      { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+    );
+
+    const detailed = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(detailed.truncated).toBe(true);
+    expect(detailed.sessions.filter((s) => s.matchesWorkspace).map((s) => s.sessionId)).toEqual(["match-new"]);
+
+    const legacy = await discoverSessions({
+      workspaceDir,
+      claudeProjectsDir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(isDiscoveryTruncated(legacy)).toBe(true);
+    const analyzed = analyzeDiscoveredSessions(legacy);
+    expect(analyzed.ambiguous).toBe(true);
+    expect(analyzed.focusId).toBeNull();
+
+    // End-to-end launcher check: GET /api/launcher/sessions suppresses automatic single-session focus on truncated discovery.
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir,
+        includeDefaultAgentDirs: false,
+      },
+      consentConfigDir: join(root, "launcher-config", "peekfeed"),
+      controlFilePath: join(root, "launcher-runtime", "launcher.json"),
+      tunnelBinaryPath: join(root, "absent-cloudflared"),
+    });
+    try {
+      const started = await launcher.start();
+      const exchangeRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(exchangeRes.status).toBe(200);
+      const { sessionBearer } = (await exchangeRes.json()) as { sessionBearer: string };
+
+      const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Sec-Fetch-Site": "same-origin",
+        },
+      });
+      expect(sessionsRes.status).toBe(200);
+      const snapshot = (await sessionsRes.json()) as {
+        sessions: Array<{ pin: string; matchesWorkspace: boolean }>;
+        ambiguous: boolean;
+        focus: string | null;
+        truncated: boolean;
+      };
+      expect(snapshot.truncated).toBe(true);
+      expect(snapshot.ambiguous).toBe(true);
+      expect(snapshot.focus).toBeNull();
+      expect(snapshot.sessions.filter((s) => s.matchesWorkspace)).toHaveLength(1);
+    } finally {
+      await launcher.close();
+    }
+
+    // Positive control: when discovery is NOT truncated, a unique workspace match still receives focus.
+    const cleanClaudeDir = join(root, "claude-clean");
+    writeJsonl(
+      join(cleanClaudeDir, "proj", "only-match.jsonl"),
+      baseTime,
+      { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+    );
+    writeJsonl(
+      join(cleanClaudeDir, "proj", "one-foreign.jsonl"),
+      baseTime - 1_000,
+      { type: "assistant", cwd: foreignDir, gitBranch: "other" },
+    );
+    const cleanDetailed = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: cleanClaudeDir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(cleanDetailed.truncated).toBe(false);
+    const cleanAnalyzed = analyzeDiscoveredSessions(cleanDetailed.sessions, undefined, {
+      truncated: cleanDetailed.truncated,
+    });
+    expect(cleanAnalyzed.ambiguous).toBe(false);
+    expect(cleanAnalyzed.focusId).toBe(cleanDetailed.sessions.find((s) => s.matchesWorkspace)!.id);
+  });
+
+  test("caches consent snapshot in O(1) across hundreds of grants and entries while enforcing mid-discovery revocation fail-closed", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const brainDir = join(root, "brain-main");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const fileInWorkspace = join(workspaceDir, "index.ts");
+    writeFileSync(fileInWorkspace, "export const ok = true;\n");
+
+    // Populate 180 non-jsonl junk entries + 20 valid Antigravity transcripts in the consented brainDir.
+    for (let i = 0; i < 180; i++) {
+      writeFileSync(join(brainDir, `unrelated-${i}.txt`), "ignored");
+    }
+    const baseTime = Date.now() - 5_000;
+    for (let i = 0; i < 20; i++) {
+      const p = join(brainDir, `agy-${String(i).padStart(2, "0")}.jsonl`);
+      writeFileSync(p, planner({ Cwd: workspaceDir, Path: fileInWorkspace }));
+      utimesSync(p, (baseTime + i * 100) / 1000, (baseTime + i * 100) / 1000);
+    }
+
+    const consentStore = new DirectoryConsentStore({ configDir });
+    const realGrant = consentStore.grant("antigravity", brainDir);
+
+    // Seed 150 total grants (1 real + 149 additional synthetic grants) directly into consents.json.
+    const manyGrants: DirectoryConsent[] = [realGrant];
+    for (let i = 0; i < 149; i++) {
+      manyGrants.push({
+        id: `extra-grant-${i}`,
+        agent: "antigravity",
+        realpath: join(root, `missing-brain-${i}`),
+        dev: 1,
+        ino: 10_000 + i,
+        grantedAt: 1_700_000_000_000 + i,
+      });
+    }
+    const consentsFilePath = writeConsentStoreFile(configDir, JSON.stringify(manyGrants) + "\n");
+
+    const listSpy = spyOn(consentStore, "list");
+    const realOpenSync = fs.openSync;
+    let consentFileOpens = 0;
+    const openSpy = spyOn(fs, "openSync").mockImplementation((path, ...rest) => {
+      if (String(path) === consentsFilePath) {
+        consentFileOpens++;
+      }
+      return realOpenSync(path, ...(rest as [fs.OpenMode, fs.Mode?]));
+    });
+
+    try {
+      const result = await discoverSessionsWithMeta({
+        workspaceDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        limit: 5,
+      });
+      expect(result.sessions).toHaveLength(5);
+      expect(result.sessions.every((s) => s.agent === "antigravity" && s.matchesWorkspace)).toBe(true);
+      // 150 grants exceeds MAX_CONSENT_ROOTS (64) -> discovery marks truncated.
+      expect(result.truncated).toBe(true);
+      // Consent store must be read/parsed ONCE (O(1)), never per grant or per directory entry.
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(consentFileOpens).toBe(1);
+    } finally {
+      listSpy.mockRestore();
+      openSpy.mockRestore();
+    }
+
+    // Mid-discovery revocation: revoking consent after scanning brainDir prevents opening any transcript.
+    const freshConfigDir = join(root, "revoke-mid-config", "peekfeed");
+    const freshStore = new DirectoryConsentStore({ configDir: freshConfigDir });
+    const grant = freshStore.grant("antigravity", brainDir);
+
+    const realOpendirSync = fs.opendirSync;
+    let revokedMidScan = false;
+    const revokeOpendirSpy = spyOn(fs, "opendirSync").mockImplementation((path, options) => {
+      const handle = realOpendirSync(path, options as Parameters<typeof realOpendirSync>[1]);
+      if (!revokedMidScan && String(path) === brainDir) {
+        revokedMidScan = true;
+        const realClose = handle.closeSync.bind(handle);
+        handle.closeSync = () => {
+          realClose();
+          freshStore.revoke(grant.id);
+        };
+      }
+      return handle;
+    });
+
+    try {
+      const afterRevoke = await discoverSessions({
+        workspaceDir,
+        consentStore: freshStore,
+        includeDefaultAgentDirs: false,
+        limit: 5,
+      });
+      expect(revokedMidScan).toBe(true);
+      expect(afterRevoke).toEqual([]);
+    } finally {
+      revokeOpendirSpy.mockRestore();
+    }
+  });
 });
 
 describe("consents.ts hardening", () => {
@@ -562,7 +882,8 @@ describe("consents.ts hardening", () => {
     const root = fixture();
     const realHome = join(root, "real-home");
     const linkHome = join(root, "link-home");
-    mkdirSync(realHome);
+    mkdirSync(realHome, { mode: 0o700 });
+    chmodSync(realHome, 0o700);
     symlinkSync(realHome, linkHome, "dir");
 
     const consentsModule = fileURLToPath(new URL("../src/adapters/consents.ts", import.meta.url));
@@ -609,8 +930,10 @@ describe("consents.ts hardening", () => {
     // Case 3: An agent config directory itself is a symlink to an external target directory.
     const agentTargetsRoot = join(root, "external-agent-targets");
     const agentAliasRoot = join(root, "external-agent-aliases");
-    mkdirSync(agentTargetsRoot, { recursive: true });
-    mkdirSync(agentAliasRoot, { recursive: true });
+    mkdirSync(agentTargetsRoot, { recursive: true, mode: 0o700 });
+    chmodSync(agentTargetsRoot, 0o700);
+    mkdirSync(agentAliasRoot, { recursive: true, mode: 0o700 });
+    chmodSync(agentAliasRoot, 0o700);
     for (const agentDir of [".claude", ".codex", ".gemini", ".antigravity", ".t3"]) {
       const target = join(agentTargetsRoot, agentDir.slice(1));
       const alias = join(agentAliasRoot, agentDir.slice(1));
@@ -673,7 +996,8 @@ describe("consents.ts hardening", () => {
     //   <home>/alias   -> future  (does NOT exist yet)
     const nestedHome = join(root, "nested-dangling-home");
     const futureDir = join(nestedHome, "future");
-    mkdirSync(nestedHome, { recursive: true });
+    mkdirSync(nestedHome, { recursive: true, mode: 0o700 });
+    chmodSync(nestedHome, 0o700);
     symlinkSync("alias/agent", join(nestedHome, ".claude"), "dir");
     symlinkSync("future", join(nestedHome, "alias"), "dir");
     symlinkSync("future/agent", join(nestedHome, "other-alias"), "dir");
@@ -710,7 +1034,8 @@ describe("consents.ts hardening", () => {
 
     // Symlink cycles terminate cleanly without infinite looping.
     const cycleHome = join(root, "cycle-home");
-    mkdirSync(cycleHome, { recursive: true });
+    mkdirSync(cycleHome, { recursive: true, mode: 0o700 });
+    chmodSync(cycleHome, 0o700);
     symlinkSync("loop-a", join(cycleHome, ".claude"), "dir");
     symlinkSync("loop-b", join(cycleHome, "loop-a"), "dir");
     symlinkSync(".claude", join(cycleHome, "loop-b"), "dir");
@@ -769,8 +1094,10 @@ describe("consents.ts hardening", () => {
     const realTarget = join(root, "real-target");
     const missingDir = join(agentHome, "missing");
     const missingDeepDir = join(agentHome, "missing-a");
-    mkdirSync(agentHome, { recursive: true });
-    mkdirSync(realTarget, { recursive: true });
+    mkdirSync(agentHome, { recursive: true, mode: 0o700 });
+    chmodSync(agentHome, 0o700);
+    mkdirSync(realTarget, { recursive: true, mode: 0o700 });
+    chmodSync(realTarget, 0o700);
     symlinkSync(realTarget, join(agentHome, "alias"), "dir");
     symlinkSync("missing/../alias/agent", join(agentHome, ".claude"), "dir");
     symlinkSync("missing-a/missing-b/../../alias/agent-deep", join(agentHome, ".gemini"), "dir");
@@ -804,7 +1131,8 @@ describe("consents.ts hardening", () => {
     const configHome = join(root, "missing-dotdot-config-home");
     const configMissing = join(configHome, "missing");
     const configMissingDeep = join(configHome, "missing-a");
-    mkdirSync(configHome, { recursive: true });
+    mkdirSync(configHome, { recursive: true, mode: 0o700 });
+    chmodSync(configHome, 0o700);
     symlinkSync(".claude", join(configHome, "alias-claude"), "dir");
     symlinkSync("missing/../alias-claude", join(configHome, "cfg-link"), "dir");
     symlinkSync("missing-a/missing-b/../../alias-claude", join(configHome, "cfg-deep"), "dir");
@@ -1118,33 +1446,109 @@ describe("consents.ts hardening", () => {
     const deadPid = deadChild.pid;
     const staleBrain = join(root, "brain-after-dead-lock");
     mkdirSync(staleBrain);
+    const lockPath = join(configDir, ".consents.lock");
     writeFileSync(
-      join(configDir, ".consents.lock"),
+      lockPath,
       JSON.stringify({ pid: deadPid, token: "dead-lock-token", createdAt: Date.now() }) + "\n",
       { mode: 0o600 },
     );
     const recoveredGrant = store.grant("antigravity", staleBrain);
     expect(store.hasValidConsent("antigravity", staleBrain)).toBe(true);
-    expect(existsSync(join(configDir, ".consents.lock"))).toBe(false);
+    expect(existsSync(lockPath)).toBe(false);
 
-    // Stale lock recovery: expired lock age is safely reclaimed even if PID is alive.
-    const expiredLockPath = join(configDir, ".consents.lock");
-    const expiredAt = Date.now() - 60_000;
-    writeFileSync(
-      expiredLockPath,
-      JSON.stringify({ pid: process.pid, token: "expired-lock-token", createdAt: expiredAt }) + "\n",
-      { mode: 0o600 },
-    );
-    utimesSync(expiredLockPath, expiredAt / 1000, expiredAt / 1000);
-    expect(store.revoke(recoveredGrant.id)?.id).toBe(recoveredGrant.id);
-    expect(existsSync(expiredLockPath)).toBe(false);
+    // Live-PID aged lock MUST NEVER be reclaimed (tested with both another live process PID and process.pid).
+    const shortTimeoutStore = new DirectoryConsentStore({ configDir, lockTimeoutMs: 120 });
+    const liveHolder = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 30000)"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      const agedAt = Date.now() - 120_000;
+      for (const livePid of [liveHolder.pid, process.pid]) {
+        const agedPayload = JSON.stringify({ pid: livePid, token: `live-lock-${livePid}`, createdAt: agedAt }) + "\n";
+        writeFileSync(lockPath, agedPayload, { mode: 0o600 });
+        utimesSync(lockPath, agedAt / 1000, agedAt / 1000);
+        const beforeStat = lstatSync(lockPath, { bigint: true });
+
+        expect(() => shortTimeoutStore.revoke(recoveredGrant.id)).toThrow(/timed out acquiring consent store lock/i);
+        expect(existsSync(lockPath)).toBe(true);
+        const afterStat = lstatSync(lockPath, { bigint: true });
+        expect(afterStat.dev).toBe(beforeStat.dev);
+        expect(afterStat.ino).toBe(beforeStat.ino);
+        expect(readFileSync(lockPath, "utf8")).toBe(agedPayload);
+        unlinkSync(lockPath);
+      }
+    } finally {
+      liveHolder.kill();
+      await liveHolder.exited;
+    }
+
+    // Paused-writer protection: if a writer loses its lock while paused before renameSync, it MUST abort fail-closed
+    // and NEVER overwrite a subsequent revocation (nor unlink another writer's newly acquired lock).
+    const pausedConfigDir = join(root, "paused-writer-config", "peekfeed");
+    const pausedStore = new DirectoryConsentStore({ configDir: pausedConfigDir });
+    const pausedBrainA = join(root, "paused-brain-a");
+    const pausedBrainB = join(root, "paused-brain-b");
+    mkdirSync(pausedBrainA);
+    mkdirSync(pausedBrainB);
+    const pausedGrantA = pausedStore.grant("antigravity", pausedBrainA);
+
+    const realWriteFileSync = fs.writeFileSync;
+    let writer1Paused = false;
+    const pauseSpy = spyOn(fs, "writeFileSync").mockImplementation((...args) => {
+      realWriteFileSync(...(args as Parameters<typeof realWriteFileSync>));
+      // Pause Writer 1 right after writing its temp consents.json payload and before renameSync.
+      if (!writer1Paused && Buffer.isBuffer(args[1])) {
+        writer1Paused = true;
+        // Simulate Writer 1's lock being lost and Writer 2 revoking grantA cleanly.
+        unlinkSync(join(pausedConfigDir, ".consents.lock"));
+        const writer2 = new DirectoryConsentStore({ configDir: pausedConfigDir });
+        expect(writer2.revoke(pausedGrantA.id)?.id).toBe(pausedGrantA.id);
+        expect(writer2.hasValidConsent("antigravity", pausedBrainA)).toBe(false);
+      }
+    });
+    try {
+      expect(() => pausedStore.grant("antigravity", pausedBrainB)).toThrow(/lock ownership lost/i);
+    } finally {
+      pauseSpy.mockRestore();
+    }
+    expect(writer1Paused).toBe(true);
+    expect(pausedStore.hasValidConsent("antigravity", pausedBrainA)).toBe(false);
+    expect(pausedStore.hasValidConsent("antigravity", pausedBrainB)).toBe(false);
+    expect(pausedStore.list()).toEqual([]);
+
+    // Also verify when Writer 2 still holds a fresh lock during Writer 1's resume, Writer 1 aborts AND leaves Writer 2's lock intact.
+    const pausedGrantA2 = pausedStore.grant("antigravity", pausedBrainA);
+    const activeWriter2LockContent = JSON.stringify({ pid: process.pid, token: "writer-2-active", createdAt: Date.now() }) + "\n";
+    let writer1PausedWithReplacementLock = false;
+    const pauseSpy2 = spyOn(fs, "writeFileSync").mockImplementation((...args) => {
+      realWriteFileSync(...(args as Parameters<typeof realWriteFileSync>));
+      if (!writer1PausedWithReplacementLock && Buffer.isBuffer(args[1])) {
+        writer1PausedWithReplacementLock = true;
+        const pausedLockPath = join(pausedConfigDir, ".consents.lock");
+        unlinkSync(pausedLockPath);
+        const writer2 = new DirectoryConsentStore({ configDir: pausedConfigDir });
+        expect(writer2.revoke(pausedGrantA2.id)?.id).toBe(pausedGrantA2.id);
+        realWriteFileSync(pausedLockPath, activeWriter2LockContent, { mode: 0o600 });
+      }
+    });
+    try {
+      expect(() => pausedStore.grant("antigravity", pausedBrainB)).toThrow(/lock ownership lost/i);
+    } finally {
+      pauseSpy2.mockRestore();
+    }
+    expect(writer1PausedWithReplacementLock).toBe(true);
+    expect(readFileSync(join(pausedConfigDir, ".consents.lock"), "utf8")).toBe(activeWriter2LockContent);
+    unlinkSync(join(pausedConfigDir, ".consents.lock"));
+    expect(pausedStore.hasValidConsent("antigravity", pausedBrainA)).toBe(false);
+    expect(pausedStore.list()).toEqual([]);
 
     // Symlink at lock path fails closed without unlinking or modifying the symlink target.
     const decoyTarget = join(root, "decoy-lock-target.txt");
     writeFileSync(decoyTarget, "untouched\n", { mode: 0o600 });
-    symlinkSync(decoyTarget, expiredLockPath, "file");
+    symlinkSync(decoyTarget, lockPath, "file");
     expect(() => store.grant("antigravity", staleBrain)).toThrow(/regular file|symlink/i);
-    expect(lstatSync(expiredLockPath).isSymbolicLink()).toBe(true);
+    expect(lstatSync(lockPath).isSymbolicLink()).toBe(true);
     expect(readFileSync(decoyTarget, "utf8")).toBe("untouched\n");
   });
 
@@ -1250,6 +1654,22 @@ describe("consents.ts hardening", () => {
     const groupStore = new DirectoryConsentStore({ configDir: join(unshieldedParent, "peekfeed") });
     expect(() => groupStore.grant("antigravity", brainA)).toThrow(/group-writable/i);
     expect(() => groupStore.list()).toThrow(/group-writable/i);
+
+    // 2b. Group-writable (0770) inner ancestor UNDER a 0700 outer directory MUST ALSO be rejected fail-closed.
+    const privateOuter = join(root, "private-outer-0700");
+    const groupInner = join(privateOuter, "group-inner-0770");
+    const shieldedConfigDir = join(groupInner, "peekfeed");
+    mkdirSync(privateOuter, { mode: 0o700 });
+    chmodSync(privateOuter, 0o700);
+    mkdirSync(groupInner, { mode: 0o770 });
+    chmodSync(groupInner, 0o770);
+    mkdirSync(shieldedConfigDir, { mode: 0o700 });
+    chmodSync(shieldedConfigDir, 0o700);
+    writeConsentStoreFile(shieldedConfigDir, "[]\n");
+    const shieldedGroupStore = new DirectoryConsentStore({ configDir: shieldedConfigDir });
+    expect(() => shieldedGroupStore.grant("antigravity", brainA)).toThrow(/group-writable/i);
+    expect(() => shieldedGroupStore.list()).toThrow(/group-writable/i);
+    expect(shieldedGroupStore.hasValidConsent("antigravity", brainA)).toBe(false);
 
     // 3. Parent-directory swap at publication aborts fail-closed and leaves the replacement tree untouched.
     const liveParent = join(root, "swap-parent");

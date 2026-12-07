@@ -13,7 +13,7 @@ import type { RawAgentEvent } from "../src/core/model.ts";
 
 const fixtures: string[] = [];
 
-function fixture(parent = import.meta.dir): string {
+function fixture(parent = tmpdir()): string {
   const path = mkdtempSync(join(realpathSync(parent), ".consents-drift-"));
   fixtures.push(path);
   return path;

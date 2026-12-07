@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync,
+  closeSync, constants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync,
   openSync, readlinkSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
   type BigIntStats,
 } from "node:fs";
@@ -17,7 +17,6 @@ const CANONICAL_UINT_RE = /^(?:0|[1-9][0-9]*)$/;
 const LOCK_FILENAME = ".consents.lock";
 const RECLAIM_LOCK_FILENAME = ".consents.lock.reclaim";
 const LOCK_TIMEOUT_MS = 5_000;
-const LOCK_STALE_MS = 30_000;
 const LOCK_CORRUPT_GRACE_MS = 2_000;
 const MAX_LOCK_FILE_BYTES = 4096;
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
@@ -33,8 +32,14 @@ export interface DirectoryConsent {
   grantedAt: number;
 }
 
+export interface DirectoryConsentSnapshot {
+  readonly grants: readonly DirectoryConsent[];
+  hasValidConsent(agent: "antigravity", dir: string): boolean;
+}
+
 export interface ConsentStoreOptions {
   configDir?: string;
+  lockTimeoutMs?: number;
 }
 
 interface LockMetadata {
@@ -46,7 +51,23 @@ interface LockMetadata {
 interface AcquiredLock {
   configStat: BigIntStats;
   lockStat: BigIntStats;
+  pid: number;
+  token: string;
 }
+
+interface ConsentStoreReadMeta {
+  grants: DirectoryConsent[];
+  configStat?: BigIntStats;
+  fileStat?: BigIntStats;
+}
+
+interface SnapshotMetadata {
+  store: DirectoryConsentStore;
+  configStat?: BigIntStats;
+  fileStat?: BigIntStats;
+}
+
+const SNAPSHOT_META = new WeakMap<DirectoryConsentSnapshot, SnapshotMetadata>();
 
 function missing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -62,13 +83,14 @@ function sleepSync(ms: number): void {
   }
 }
 
-function isProcessAlive(pid: number): boolean {
+function isProcessConfirmedDead(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return false;
   try {
     process.kill(pid, 0);
-    return true;
+    return false;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
 }
 
@@ -237,9 +259,8 @@ function readBoundedUtf8(fd: number, maxBytes: number): string {
 function assertSafeAncestorDir(
   stat: BigIntStats,
   uid: bigint | undefined,
-  privateBarrierAbove: boolean,
-): boolean {
-  if (uid === undefined) return privateBarrierAbove;
+): void {
+  if (uid === undefined) return;
   const isOwner = stat.uid === uid;
   const isRoot = stat.uid === 0n;
   if (!isOwner && !isRoot) {
@@ -252,10 +273,9 @@ function assertSafeAncestorDir(
   if (isWorldWritable && !(isRoot && isSticky)) {
     throw new Error("Consent config ancestor must not be world-writable");
   }
-  if (isGroupWritable && !(isRoot && isSticky) && !(privateBarrierAbove && isOwner)) {
+  if (isGroupWritable && !(isRoot && isSticky)) {
     throw new Error("Consent config ancestor must not be group-writable");
   }
-  return privateBarrierAbove || (isOwner && (mode & 0o077n) === 0n);
 }
 
 function checkedConfigDir(path: string, create: boolean): BigIntStats | undefined {
@@ -270,7 +290,6 @@ function checkedConfigDir(path: string, create: boolean): BigIntStats | undefine
   }
 
   const uid = currentUid();
-  let privateBarrierAbove = false;
   let leafStat: BigIntStats | undefined;
 
   for (let i = 0; i < prefixes.length; i++) {
@@ -294,7 +313,7 @@ function checkedConfigDir(path: string, create: boolean): BigIntStats | undefine
       throw new Error("Consent config path must be a directory without symlinks");
     }
     if (!isLeaf) {
-      privateBarrierAbove = assertSafeAncestorDir(stat, uid, privateBarrierAbove);
+      assertSafeAncestorDir(stat, uid);
     } else {
       if (uid !== undefined && stat.uid !== uid) {
         throw new Error("Consent config directory must be owned by the current user");
@@ -356,7 +375,6 @@ function parseLockMetadata(raw: string): LockMetadata | undefined {
 
 function isLockFileStale(
   lockPath: string,
-  staleMs: number,
   corruptGraceMs: number,
   uid: bigint | undefined,
 ): { stale: boolean; stat?: BigIntStats } {
@@ -395,9 +413,8 @@ function isLockFileStale(
     const mtimeAgeMs = now - Number(opened.mtimeMs);
     const meta = parseLockMetadata(raw);
     if (meta) {
-      const deadPid = meta.pid !== process.pid && !isProcessAlive(meta.pid);
-      const expired = now - meta.createdAt > staleMs || mtimeAgeMs > staleMs;
-      return { stale: deadPid || expired, stat: opened };
+      // Never reclaim a lock while its owner PID is still alive (or cannot be confirmed dead with ESRCH).
+      return { stale: isProcessConfirmedDead(meta.pid), stat: opened };
     }
     return { stale: mtimeAgeMs > corruptGraceMs, stat: opened };
   } finally {
@@ -446,11 +463,46 @@ function isDirectoryConsent(value: unknown): value is DirectoryConsent {
     typeof grant.grantedAt === "number" && Number.isFinite(grant.grantedAt);
 }
 
+class IndexedConsentSnapshot implements DirectoryConsentSnapshot {
+  readonly grants: readonly DirectoryConsent[];
+  private readonly byKey = new Map<string, Array<{ dev: bigint; ino: bigint }>>();
+
+  constructor(grants: readonly DirectoryConsent[]) {
+    this.grants = grants;
+    for (const grant of grants) {
+      const dev = parseStatId(grant.dev);
+      const ino = parseStatId(grant.ino);
+      if (dev === undefined || ino === undefined) continue;
+      const key = `${grant.agent}:${grant.realpath}`;
+      const existing = this.byKey.get(key);
+      if (existing) {
+        existing.push({ dev, ino });
+      } else {
+        this.byKey.set(key, [{ dev, ino }]);
+      }
+    }
+  }
+
+  hasValidConsent(agent: "antigravity", dir: string): boolean {
+    if (agent !== "antigravity") return false;
+    try {
+      const { path, stat } = directoryIdentity(dir);
+      const entries = this.byKey.get(`${agent}:${path}`);
+      if (!entries) return false;
+      return entries.some((entry) => entry.dev === stat.dev && entry.ino === stat.ino);
+    } catch {
+      return false;
+    }
+  }
+}
+
 export class DirectoryConsentStore {
   private readonly configDir: string;
   private readonly filePath: string;
   private readonly lockPath: string;
   private readonly reclaimLockPath: string;
+  private readonly lockTimeoutMs: number;
+  private lastReadMeta: ConsentStoreReadMeta | undefined;
 
   constructor(options: ConsentStoreOptions = {}) {
     if (options.configDir !== undefined && (typeof options.configDir !== "string" || options.configDir.trim().length === 0)) {
@@ -461,6 +513,13 @@ export class DirectoryConsentStore {
     this.filePath = join(this.configDir, "consents.json");
     this.lockPath = join(this.configDir, LOCK_FILENAME);
     this.reclaimLockPath = join(this.configDir, RECLAIM_LOCK_FILENAME);
+    this.lockTimeoutMs =
+      options.lockTimeoutMs !== undefined &&
+      typeof options.lockTimeoutMs === "number" &&
+      Number.isFinite(options.lockTimeoutMs) &&
+      options.lockTimeoutMs >= 0
+        ? Math.floor(options.lockTimeoutMs)
+        : LOCK_TIMEOUT_MS;
     this.assertSafeConfigLocation();
   }
 
@@ -505,7 +564,9 @@ export class DirectoryConsentStore {
       if (expectedConfig) {
         throw new Error("Consent store changed during verification");
       }
-      return [];
+      const empty: DirectoryConsent[] = [];
+      this.lastReadMeta = { grants: empty, configStat: undefined, fileStat: undefined };
+      return empty;
     }
     if (expectedConfig && !sameIdentity(config, expectedConfig)) {
       throw new Error("Consent store changed during verification");
@@ -517,7 +578,11 @@ export class DirectoryConsentStore {
     try {
       stat = lstatSync(this.filePath, { bigint: true });
     } catch (error) {
-      if (missing(error)) return [];
+      if (missing(error)) {
+        const empty: DirectoryConsent[] = [];
+        this.lastReadMeta = { grants: empty, configStat: config, fileStat: undefined };
+        return empty;
+      }
       throw error;
     }
     if (!stat.isFile()) throw new Error("Consent store must be a regular file without a symlink");
@@ -546,6 +611,7 @@ export class DirectoryConsentStore {
       if (!Array.isArray(parsed) || !parsed.every(isDirectoryConsent)) {
         throw new Error("Invalid consent store");
       }
+      this.lastReadMeta = { grants: parsed, configStat: current, fileStat: opened };
       return parsed;
     } finally {
       closeSync(fd);
@@ -556,6 +622,149 @@ export class DirectoryConsentStore {
     return this.readStore();
   }
 
+  snapshot(): DirectoryConsentSnapshot {
+    this.lastReadMeta = undefined;
+    const grants = this.list();
+    const meta = this.lastReadMeta && this.lastReadMeta.grants === grants ? this.lastReadMeta : undefined;
+    const snap = new IndexedConsentSnapshot(grants);
+    if (meta) {
+      SNAPSHOT_META.set(snap, { store: this, configStat: meta.configStat, fileStat: meta.fileStat });
+    }
+    return snap;
+  }
+
+  refreshSnapshot(current?: DirectoryConsentSnapshot): DirectoryConsentSnapshot {
+    if (!current) return this.snapshot();
+    const meta = SNAPSHOT_META.get(current);
+    if (!meta || meta.store !== this) return this.snapshot();
+
+    this.assertSafeConfigLocation();
+    const config = checkedConfigDir(this.configDir, false);
+    if (!config) {
+      if (!meta.configStat && !meta.fileStat) return current;
+      return this.snapshot();
+    }
+    if ((config.mode & 0o777n) !== 0o700n) {
+      throw new Error("Consent store requires directory mode 0700 and file mode 0600");
+    }
+    const fileStat = lstatSync(this.filePath, { bigint: true, throwIfNoEntry: false });
+    if (!fileStat) {
+      if (!meta.fileStat && meta.configStat && sameIdentity(config, meta.configStat)) {
+        return current;
+      }
+      return this.snapshot();
+    }
+    const uid = currentUid();
+    if (!fileStat.isFile()) {
+      throw new Error("Consent store must be a regular file without a symlink");
+    }
+    if (uid !== undefined && fileStat.uid !== uid) {
+      throw new Error("Consent store must be owned by the current user");
+    }
+    if ((fileStat.mode & 0o777n) !== 0o600n) {
+      throw new Error("Consent store requires directory mode 0700 and file mode 0600");
+    }
+    if (
+      meta.configStat &&
+      meta.fileStat &&
+      sameIdentity(config, meta.configStat) &&
+      sameIdentity(fileStat, meta.fileStat) &&
+      fileStat.size === meta.fileStat.size &&
+      fileStat.mtimeNs === meta.fileStat.mtimeNs &&
+      fileStat.ctimeNs === meta.fileStat.ctimeNs
+    ) {
+      return current;
+    }
+    return this.snapshot();
+  }
+
+  private stagePopulatedLockFile(
+    configStat: BigIntStats,
+    uid: bigint | undefined,
+  ): { stagingPath: string; stagingStat: BigIntStats; meta: LockMetadata } {
+    const meta: LockMetadata = {
+      pid: process.pid,
+      token: randomUUID(),
+      createdAt: Date.now(),
+    };
+    const stagingPath = join(this.configDir, `.consents-lock-${process.pid}-${randomUUID()}.tmp`);
+    const fd = openSync(
+      stagingPath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      0o600,
+    );
+    let stagingStat: BigIntStats;
+    try {
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, JSON.stringify(meta) + "\n", "utf8");
+      stagingStat = fstatSync(fd, { bigint: true });
+    } catch (writeError) {
+      try {
+        const failedStat = fstatSync(fd, { bigint: true });
+        closeSync(fd);
+        safeUnlinkVerifiedRegularFile(this.configDir, configStat, stagingPath, failedStat);
+      } catch {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      throw writeError;
+    }
+    closeSync(fd);
+
+    if (!stagingStat.isFile() || (stagingStat.mode & 0o777n) !== 0o600n || (uid !== undefined && stagingStat.uid !== uid)) {
+      safeUnlinkVerifiedRegularFile(this.configDir, configStat, stagingPath, stagingStat);
+      throw new Error("Consent lock file failed verification");
+    }
+
+    return { stagingPath, stagingStat, meta };
+  }
+
+  private verifyHeldLock(lock: AcquiredLock, uid: bigint | undefined): void {
+    const stat = lstatSync(this.lockPath, { bigint: true, throwIfNoEntry: false });
+    if (
+      !stat ||
+      !stat.isFile() ||
+      !sameIdentity(stat, lock.lockStat) ||
+      (stat.mode & 0o777n) !== 0o600n ||
+      (uid !== undefined && stat.uid !== uid)
+    ) {
+      throw new Error("Consent store lock ownership lost before write");
+    }
+    let fd: number;
+    try {
+      fd = openSync(this.lockPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch {
+      throw new Error("Consent store lock ownership lost before write");
+    }
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (
+        !opened.isFile() ||
+        !sameIdentity(opened, lock.lockStat) ||
+        opened.nlink === 0n ||
+        (opened.mode & 0o777n) !== 0o600n ||
+        (uid !== undefined && opened.uid !== uid)
+      ) {
+        throw new Error("Consent store lock ownership lost before write");
+      }
+      let raw = "";
+      try {
+        raw = readBoundedUtf8(fd, MAX_LOCK_FILE_BYTES);
+      } catch {
+        throw new Error("Consent store lock ownership lost before write");
+      }
+      const meta = parseLockMetadata(raw);
+      if (!meta || meta.pid !== lock.pid || meta.token !== lock.token) {
+        throw new Error("Consent store lock ownership lost before write");
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+
   private tryReclaimStaleLock(configStat: BigIntStats): boolean {
     const uid = currentUid();
     this.assertSafeConfigLocation();
@@ -564,41 +773,37 @@ export class DirectoryConsentStore {
       throw new Error("Consent config directory changed while acquiring lock");
     }
 
-    const inspection = isLockFileStale(this.lockPath, LOCK_STALE_MS, LOCK_CORRUPT_GRACE_MS, uid);
+    const inspection = isLockFileStale(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid);
     if (!inspection.stat) return true; // Disappeared between EEXIST and inspect; retry immediately.
     if (!inspection.stale) return false;
 
-    let reclaimFd: number;
+    const staged = this.stagePopulatedLockFile(configStat, uid);
+    let reclaimAcquired = false;
     try {
-      reclaimFd = openSync(
-        this.reclaimLockPath,
-        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-        0o600,
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-        // Recover an abandoned reclaim lock only when stale and identity-verified.
-        const reclaimCheck = isLockFileStale(this.reclaimLockPath, LOCK_STALE_MS, LOCK_CORRUPT_GRACE_MS, uid);
-        if (reclaimCheck.stale && reclaimCheck.stat) {
-          safeUnlinkVerifiedRegularFile(this.configDir, configStat, this.reclaimLockPath, reclaimCheck.stat);
-        }
-        return false;
+      this.assertSafeConfigLocation();
+      const verifiedBeforeLink = checkedConfigDir(this.configDir, false);
+      if (!verifiedBeforeLink || !sameIdentity(verifiedBeforeLink, configStat) || (verifiedBeforeLink.mode & 0o777n) !== 0o700n) {
+        throw new Error("Consent config directory changed while reclaiming lock");
       }
-      throw error;
+      try {
+        linkSync(staged.stagingPath, this.reclaimLockPath);
+        reclaimAcquired = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+          // Recover an abandoned reclaim lock only when its owner PID is confirmed dead (or corrupt past grace).
+          const reclaimCheck = isLockFileStale(this.reclaimLockPath, LOCK_CORRUPT_GRACE_MS, uid);
+          if (reclaimCheck.stale && reclaimCheck.stat) {
+            safeUnlinkVerifiedRegularFile(this.configDir, configStat, this.reclaimLockPath, reclaimCheck.stat);
+          }
+          return false;
+        }
+        throw error;
+      }
+    } finally {
+      safeUnlinkVerifiedRegularFile(this.configDir, configStat, staged.stagingPath, staged.stagingStat);
     }
 
-    let reclaimStat: BigIntStats;
-    try {
-      fchmodSync(reclaimFd, 0o600);
-      writeFileSync(
-        reclaimFd,
-        JSON.stringify({ pid: process.pid, token: randomUUID(), createdAt: Date.now() }) + "\n",
-        "utf8",
-      );
-      reclaimStat = fstatSync(reclaimFd, { bigint: true });
-    } finally {
-      closeSync(reclaimFd);
-    }
+    if (!reclaimAcquired) return false;
 
     try {
       this.assertSafeConfigLocation();
@@ -617,97 +822,94 @@ export class DirectoryConsentStore {
       }
       return false;
     } finally {
-      safeUnlinkVerifiedRegularFile(this.configDir, configStat, this.reclaimLockPath, reclaimStat);
+      safeUnlinkVerifiedRegularFile(this.configDir, configStat, this.reclaimLockPath, staged.stagingStat);
     }
   }
 
   private acquireWriteLock(): AcquiredLock {
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    const deadline = Date.now() + this.lockTimeoutMs;
     const uid = currentUid();
     let attempt = 0;
+    let staged: { configStat: BigIntStats; stagingPath: string; stagingStat: BigIntStats; meta: LockMetadata } | undefined;
 
-    while (true) {
-      this.assertSafeConfigLocation();
-      const configStat = checkedConfigDir(this.configDir, true)!;
-      if ((configStat.mode & 0o777n) !== 0o700n) {
-        throw new Error("Consent config directory requires mode 0700");
-      }
-
-      let fd: number;
-      try {
-        fd = openSync(
-          this.lockPath,
-          constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-          0o600,
-        );
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-          throw error;
+    try {
+      while (true) {
+        this.assertSafeConfigLocation();
+        const configStat = checkedConfigDir(this.configDir, true)!;
+        if ((configStat.mode & 0o777n) !== 0o700n) {
+          throw new Error("Consent config directory requires mode 0700");
         }
-        if (this.tryReclaimStaleLock(configStat)) {
+
+        if (!staged || !sameIdentity(staged.configStat, configStat)) {
+          if (staged) {
+            safeUnlinkVerifiedRegularFile(this.configDir, staged.configStat, staged.stagingPath, staged.stagingStat);
+            staged = undefined;
+          }
+          const created = this.stagePopulatedLockFile(configStat, uid);
+          staged = { configStat, ...created };
+        }
+
+        this.assertSafeConfigLocation();
+        const verifiedBeforeLink = checkedConfigDir(this.configDir, false);
+        if (!verifiedBeforeLink || !sameIdentity(verifiedBeforeLink, configStat) || (verifiedBeforeLink.mode & 0o777n) !== 0o700n) {
+          throw new Error("Consent config directory changed while acquiring lock");
+        }
+
+        try {
+          linkSync(staged.stagingPath, this.lockPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+            throw error;
+          }
+          if (this.tryReclaimStaleLock(configStat)) {
+            continue;
+          }
+          if (Date.now() >= deadline) {
+            throw new Error("Timed out acquiring consent store lock");
+          }
+          attempt++;
+          const remaining = deadline - Date.now();
+          sleepSync(Math.min(remaining, Math.min(25, 2 + attempt * 2)));
           continue;
         }
-        if (Date.now() >= deadline) {
-          throw new Error("Timed out acquiring consent store lock");
-        }
-        attempt++;
-        const remaining = deadline - Date.now();
-        sleepSync(Math.min(remaining, Math.min(25, 2 + attempt * 2)));
-        continue;
-      }
 
-      let lockStat: BigIntStats;
-      try {
-        fchmodSync(fd, 0o600);
-        writeFileSync(
-          fd,
-          JSON.stringify({ pid: process.pid, token: randomUUID(), createdAt: Date.now() }) + "\n",
-          "utf8",
-        );
-        lockStat = fstatSync(fd, { bigint: true });
-      } catch (writeError) {
+        const acquired: AcquiredLock = {
+          configStat,
+          lockStat: staged.stagingStat,
+          pid: staged.meta.pid,
+          token: staged.meta.token,
+        };
+
+        // Remove the staging link so only `.consents.lock` remains bound to the lock inode.
+        safeUnlinkVerifiedRegularFile(this.configDir, staged.configStat, staged.stagingPath, staged.stagingStat);
+        staged = undefined;
+
+        this.assertSafeConfigLocation();
+        const verifiedConfig = checkedConfigDir(this.configDir, false);
+        if (!verifiedConfig || !sameIdentity(verifiedConfig, configStat) || (verifiedConfig.mode & 0o777n) !== 0o700n) {
+          safeUnlinkVerifiedRegularFile(this.configDir, configStat, this.lockPath, acquired.lockStat);
+          throw new Error("Consent config directory changed while acquiring lock");
+        }
         try {
-          const failedStat = fstatSync(fd, { bigint: true });
-          closeSync(fd);
-          safeUnlinkVerifiedRegularFile(this.configDir, configStat, this.lockPath, failedStat);
+          this.verifyHeldLock(acquired, uid);
         } catch {
-          try {
-            closeSync(fd);
-          } catch {
-            // ignore
-          }
+          safeUnlinkVerifiedRegularFile(this.configDir, configStat, this.lockPath, acquired.lockStat);
+          throw new Error("Consent config directory changed while acquiring lock");
         }
-        throw writeError;
-      }
-      closeSync(fd);
 
-      if (!lockStat.isFile() || (lockStat.mode & 0o777n) !== 0o600n || (uid !== undefined && lockStat.uid !== uid)) {
-        safeUnlinkVerifiedRegularFile(this.configDir, configStat, this.lockPath, lockStat);
-        throw new Error("Consent lock file failed verification");
+        return acquired;
       }
-
-      this.assertSafeConfigLocation();
-      const verifiedConfig = checkedConfigDir(this.configDir, false);
-      const verifiedLock = lstatSync(this.lockPath, { bigint: true, throwIfNoEntry: false });
-      if (
-        !verifiedConfig ||
-        !sameIdentity(verifiedConfig, configStat) ||
-        !verifiedLock ||
-        !verifiedLock.isFile() ||
-        !sameIdentity(verifiedLock, lockStat)
-      ) {
-        safeUnlinkVerifiedRegularFile(this.configDir, configStat, this.lockPath, lockStat);
-        throw new Error("Consent config directory changed while acquiring lock");
+    } finally {
+      if (staged) {
+        safeUnlinkVerifiedRegularFile(this.configDir, staged.configStat, staged.stagingPath, staged.stagingStat);
       }
-
-      return { configStat, lockStat };
     }
   }
 
-  private withWriteLock<T>(operation: (configStat: BigIntStats) => T): T {
+  private withWriteLock<T>(operation: (lock: AcquiredLock) => T): T {
     const lock = this.acquireWriteLock();
     try {
-      return operation(lock.configStat);
+      return operation(lock);
     } finally {
       safeUnlinkVerifiedRegularFile(this.configDir, lock.configStat, this.lockPath, lock.lockStat);
     }
@@ -719,8 +921,8 @@ export class DirectoryConsentStore {
     }
     this.assertSafeConfigLocation();
     const { path, stat } = directoryIdentity(rawDir);
-    return this.withWriteLock((configStat) => {
-      const grants = this.readStore(configStat);
+    return this.withWriteLock((lock) => {
+      const grants = this.readStore(lock.configStat);
       const matching = grants.filter((grant) => grant.agent === agent && grant.realpath === path);
       const existing = matching.find((grant) =>
         parseStatId(grant.dev) === stat.dev && parseStatId(grant.ino) === stat.ino,
@@ -728,7 +930,7 @@ export class DirectoryConsentStore {
       if (existing && matching.length === 1) return existing;
       const remaining = grants.filter((entry) => !(entry.agent === agent && entry.realpath === path));
       if (existing) {
-        this.persistUnlocked([...remaining, existing], configStat);
+        this.persistUnlocked([...remaining, existing], lock);
         return existing;
       }
       const grant: DirectoryConsent = {
@@ -739,7 +941,7 @@ export class DirectoryConsentStore {
         ino: serializeStatId(stat.ino),
         grantedAt: Date.now(),
       };
-      this.persistUnlocked([...remaining, grant], configStat);
+      this.persistUnlocked([...remaining, grant], lock);
       return grant;
     });
   }
@@ -748,11 +950,11 @@ export class DirectoryConsentStore {
     this.assertSafeConfigLocation();
     const existingDir = checkedConfigDir(this.configDir, false);
     if (!existingDir) return undefined;
-    return this.withWriteLock((configStat) => {
-      const grants = this.readStore(configStat);
+    return this.withWriteLock((lock) => {
+      const grants = this.readStore(lock.configStat);
       const revoked = grants.find((grant) => grant.id === id);
       if (revoked) {
-        this.persistUnlocked(grants.filter((grant) => grant.id !== id), configStat);
+        this.persistUnlocked(grants.filter((grant) => grant.id !== id), lock);
       }
       return revoked;
     });
@@ -774,21 +976,22 @@ export class DirectoryConsentStore {
     }
   }
 
-  private persistUnlocked(grants: DirectoryConsent[], expectedConfig: BigIntStats): void {
+  private persistUnlocked(grants: DirectoryConsent[], lock: AcquiredLock): void {
     const payload = Buffer.from(JSON.stringify(grants) + "\n", "utf8");
     if (payload.byteLength > MAX_CONSENT_STORE_BYTES) {
       throw new Error(`Consent store exceeds maximum size of ${MAX_CONSENT_STORE_BYTES} bytes`);
     }
+    const uid = currentUid();
     this.assertSafeConfigLocation();
     const config = checkedConfigDir(this.configDir, true)!;
-    if (!sameIdentity(config, expectedConfig)) {
+    if (!sameIdentity(config, lock.configStat)) {
       throw new Error("Consent config directory changed before write");
     }
     if ((config.mode & 0o777n) !== 0o700n) {
       throw new Error("Consent config directory requires mode 0700");
     }
+    this.verifyHeldLock(lock, uid);
 
-    const uid = currentUid();
     const temporaryFile = join(this.configDir, `.consents-${process.pid}-${randomUUID()}.tmp`);
     const fd = openSync(
       temporaryFile,
@@ -822,12 +1025,13 @@ export class DirectoryConsentStore {
         throw new Error("Consent temporary file failed verification");
       }
 
-      // Revalidate protected-directory policy, ancestors, configDir, temp file, and destination right before publish.
+      // Revalidate protected-directory policy, ancestors, configDir, lock ownership, temp file, and destination right before publish.
       this.assertSafeConfigLocation();
       const current = checkedConfigDir(this.configDir, false);
       if (!current || !sameIdentity(current, config) || (current.mode & 0o777n) !== 0o700n) {
         throw new Error("Consent config directory changed before write");
       }
+      this.verifyHeldLock(lock, uid);
       const staged = lstatSync(temporaryFile, { bigint: true, throwIfNoEntry: false });
       if (
         !staged ||
