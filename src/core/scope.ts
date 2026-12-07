@@ -1,6 +1,7 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import { isValidDateTimestamp, type RawAgentEvent, type StreamScope } from "./model.ts";
+import { getDefaultWin32HandleOps } from "./win32-handle-ops.ts";
 
 export const MAX_ATTACHMENTS_PER_EVENT = 16;
 
@@ -23,10 +24,11 @@ export type Win32HandleStepResult =
 /**
  * Handle-relative Win32 filesystem traversal operations that keep parent directories pinned
  * by handle and open each child component with reparse-point following disabled (equivalent
- * to `NtCreateFile` with `RootDirectory` + `FILE_OPEN_REPARSE_POINT`).
+ * to `NtOpenFile` with `RootDirectory` + `FILE_OPEN_REPARSE_POINT`).
  *
- * When omitted on Win32 (including default `node:fs`), Win32 local-path walkers fail closed
- * without calling pathname-based `lstatSync`/`readlinkSync`/`realpathSync`.
+ * When `fsOps` is omitted, Win32 uses the runtime default `getDefaultWin32HandleOps()`.
+ * When a caller supplies custom `fsOps` without `win32HandleOps`, Win32 local-path walkers fail
+ * closed without calling pathname-based `lstatSync`/`readlinkSync`/`realpathSync`.
  */
 export interface Win32HandleTraversalOps {
   openRootDir: (driveRoot: string) => Win32RootOpenResult;
@@ -55,8 +57,17 @@ const DEFAULT_SCOPE_FS_OPS: ScopeFsOps = {
   readlinkSync: (path) => readlinkSync(path, "utf8"),
 };
 
-function resolveScopeFsOps(overrides?: Partial<ScopeFsOps>): ScopeFsOps {
+function resolveScopeFsOps(
+  overrides?: Partial<ScopeFsOps>,
+  platform: NodeJS.Platform = process.platform,
+): ScopeFsOps {
   if (!overrides) {
+    if (platform === "win32") {
+      return {
+        ...DEFAULT_SCOPE_FS_OPS,
+        win32HandleOps: getDefaultWin32HandleOps(),
+      };
+    }
     return DEFAULT_SCOPE_FS_OPS;
   }
   return {
@@ -439,7 +450,7 @@ function runWin32CanonicalWalk(
 /** Resolve a prospective or deleted path without hiding dangling symlinks or inaccessible ancestors. */
 export function canonicalizePath(path: string, options?: ScopeRuntimeOptions): string {
   const platform = options?.platform ?? process.platform;
-  const fsOps = resolveScopeFsOps(options?.fsOps);
+  const fsOps = resolveScopeFsOps(options?.fsOps, platform);
 
   if (platform === "win32") {
     const parsed = parseWin32LocalDrivePath(path);
@@ -816,7 +827,7 @@ function canonicalizeLocalPath(
   }
 
   const platform = options?.platform ?? process.platform;
-  const fsOps = resolveScopeFsOps(options?.fsOps);
+  const fsOps = resolveScopeFsOps(options?.fsOps, platform);
 
   if (platform === "win32") {
     const parsed = parseWin32LocalDrivePath(rawFsPath);

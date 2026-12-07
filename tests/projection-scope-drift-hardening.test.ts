@@ -27,6 +27,16 @@ import {
   type Win32RootOpenResult,
 } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
+import {
+  createWin32HandleOpsFromNativeBackend,
+  decodeUtf16Le,
+  encodeUtf16LeWithNull,
+  getDefaultWin32HandleOps,
+  parseWin32ReparseDataBuffer,
+  setDefaultWin32HandleOpsProviderForTesting,
+  WIN32_CONSTANTS,
+  type Win32NativeBackend,
+} from "../src/core/win32-handle-ops.ts";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
@@ -8042,6 +8052,10 @@ describe("Astra security & correctness regression hardening", () => {
       "**/\ufeffbom-notes.txt",
       "**/review\vnotes.txt",
       "**/review\fnotes.txt",
+      "**/review\rnotes.txt",
+      "**/\rleading.txt",
+      "**/trailing.txt\r",
+      "**/\r#hash-after-cr.txt",
       "**/plain-secret.txt",
     ];
     const blocklist = new PathSourceBlocklist({
@@ -8071,6 +8085,10 @@ describe("Astra security & correctness regression hardening", () => {
       "\ufeffbom-notes.txt",
       "review\vnotes.txt",
       "review\fnotes.txt",
+      "review\rnotes.txt",
+      "\rleading.txt",
+      "trailing.txt\r",
+      "\r#hash-after-cr.txt",
     ];
     for (const p of deniedPaths) {
       expect(blocklist.isBlockedPath(p), `isBlockedPath(${JSON.stringify(p)})`).toBe(true);
@@ -8092,6 +8110,22 @@ describe("Astra security & correctness regression hardening", () => {
       "cat \ufeffbom-notes.txt",
       "cat review\vnotes.txt",
       "cat review\fnotes.txt",
+      "cat review\rnotes.txt",
+      "cat \rleading.txt",
+      "cat trailing.txt\r",
+      "cat trailing.txt\r\n",
+      "cat \r#hash-after-cr.txt",
+      "cat <review\rnotes.txt",
+      "INPUT=review\rnotes.txt printenv INPUT",
+      "reader --file=review\rnotes.txt",
+      "echo $(cat review\rnotes.txt)",
+      'cat "review"\rnotes.txt',
+      'cat review\r"notes.txt"',
+      "cat review\\\rnotes.txt",
+      "cat review\r\\\nnotes.txt",
+      'cat "review\rnotes.txt"',
+      "cat 'review\rnotes.txt'",
+      "echo ok\r\ncat review\rnotes.txt\r\n",
       "cat <review\u00a0notes.txt",
       "INPUT=review\u00a0notes.txt printenv INPUT",
       "reader --file=review\u00a0notes.txt",
@@ -8126,13 +8160,25 @@ describe("Astra security & correctness regression hardening", () => {
       });
     }
 
-    // Distinct filenames with leading/trailing non-ASCII whitespace must NOT be stripped by `.trim()`
-    // to match an unrelated deny rule (`plain-secret.txt`), and ASCII whitespace still separates words.
+    // Standalone bare `\r` filename denied via its own pattern must also be caught directly and in commands.
+    const crOnlyBlocklist = new PathSourceBlocklist({
+      platform: "linux",
+      extraDenyPatterns: ["**/\r"],
+      fsOps: mockFsOps,
+    });
+    expect(crOnlyBlocklist.isBlockedPath("\r")).toBe(true);
+    expect(crOnlyBlocklist.containsBlockedPathReference("cat \r")).toBe(true);
+    expect(crOnlyBlocklist.containsBlockedPathReference("\r")).toBe(true);
+
+    // Distinct filenames with leading/trailing non-ASCII whitespace or bare CR must NOT be stripped
+    // by trimming to match an unrelated deny rule (`plain-secret.txt`), and ASCII whitespace still separates words.
     const benignPaths = [
       "\u00a0plain-secret.txt",
       "plain-secret.txt\u00a0",
       "\u3000plain-secret.txt",
       "plain-secret.txt\u3000",
+      "\rplain-secret.txt",
+      "plain-secret.txt\r",
     ];
     for (const p of benignPaths) {
       expect(blocklist.isBlockedPath(p), `distinct filename allowed: ${JSON.stringify(p)}`).toBe(false);
@@ -8143,6 +8189,8 @@ describe("Astra security & correctness regression hardening", () => {
       "cat \u00a0plain-secret.txt",
       "cat plain-secret.txt\u00a0",
       "cat \u3000plain-secret.txt",
+      "cat \rplain-secret.txt",
+      "cat plain-secret.txt\r",
       "   \t\r\n  ",
     ];
     for (const [idx, cmd] of benignCommands.entries()) {
@@ -8165,19 +8213,23 @@ describe("Astra security & correctness regression hardening", () => {
       expect(res.status, `pipeline emit for ${JSON.stringify(cmd)}`).toBe("emitted");
     }
 
-    // Real on-disk POSIX symlinks using NBSP / ideographic-space filenames pointing to `.env`
+    // Real on-disk POSIX symlinks using NBSP / ideographic-space / CR filenames pointing to `.env`
     // must be caught by default blocklist + projection without any extra deny rules.
     if (process.platform !== "win32") {
       const ws = createFixtureDir();
       const envFile = join(ws, ".env");
       writeFileSync(envFile, "SYNTH_SECRET_TOKEN=dummy_nbsp_value_123\n", "utf8");
       writeFileSync(join(ws, "benign\u00a0notes.txt"), "safe public notes\n", "utf8");
+      writeFileSync(join(ws, "benign\rnotes.txt"), "safe cr notes\n", "utf8");
       const symlinkNames = [
         "review\u00a0notes.txt",
         "\u00a0leading.txt",
         "trailing.txt\u00a0",
         "\u00a0",
         "review\u3000notes.txt",
+        "review\rnotes.txt",
+        "\rleading.txt",
+        "trailing.txt\r",
       ];
       for (const name of symlinkNames) {
         symlinkSync(envFile, join(ws, name));
@@ -8212,9 +8264,11 @@ describe("Astra security & correctness regression hardening", () => {
         });
       }
 
-      // Benign regular NBSP file in the same workspace remains allowed.
+      // Benign regular NBSP and CR files in the same workspace remain allowed.
       expect(diskBlocklist.isBlockedPath("benign\u00a0notes.txt", ws)).toBe(false);
       expect(diskBlocklist.containsBlockedPathReference("cat benign\u00a0notes.txt", ws)).toBe(false);
+      expect(diskBlocklist.isBlockedPath("benign\rnotes.txt", ws)).toBe(false);
+      expect(diskBlocklist.containsBlockedPathReference("cat benign\rnotes.txt", ws)).toBe(false);
       const benignRes = diskPipeline.project(
         {
           id: "disk-nbsp-benign",
@@ -8228,6 +8282,486 @@ describe("Astra security & correctness regression hardening", () => {
         DEFAULT_DISCLOSURE_CONFIG,
       );
       expect(benignRes.status).toBe("emitted");
+    }
+  });
+
+  test("53. win32-handle-ops encodes NT ABI structs, parses REPARSE_DATA_BUFFER safely, maps NTSTATUS, and cleans up handles on both 64-bit and 32-bit", () => {
+    const buildReparseBuffer = (params: {
+      tag: number;
+      substituteName: string;
+      printName?: string;
+      flags?: number;
+    }): Uint8Array => {
+      const subBytes = encodeUtf16LeWithNull(params.substituteName);
+      const subLen = params.substituteName.length * 2;
+      const printText = params.printName ?? params.substituteName;
+      const printBytes = encodeUtf16LeWithNull(printText);
+      const printLen = printText.length * 2;
+      const isSymlink = params.tag === WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK;
+      const pathBufOffset = isSymlink ? 20 : 16;
+      const printOffset = subLen + 2;
+      const totalSize = pathBufOffset + printOffset + printLen + 2;
+      const buf = new Uint8Array(totalSize);
+      const view = new DataView(buf.buffer);
+      view.setUint32(0, params.tag, true);
+      view.setUint16(4, totalSize - 8, true);
+      view.setUint16(6, 0, true);
+      view.setUint16(8, 0, true);
+      view.setUint16(10, subLen, true);
+      view.setUint16(12, printOffset, true);
+      view.setUint16(14, printLen, true);
+      if (isSymlink) {
+        view.setUint32(16, params.flags ?? 0, true);
+      }
+      buf.set(subBytes, pathBufOffset);
+      buf.set(printBytes, pathBufOffset + printOffset);
+      return buf;
+    };
+
+    // Direct REPARSE_DATA_BUFFER parsing checks (always prefers SubstituteName over PrintName).
+    const absSymlinkBuf = buildReparseBuffer({
+      tag: WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK,
+      substituteName: "\\??\\C:\\ws\\secret.env",
+      printName: "C:\\ws\\benign.txt",
+      flags: 0,
+    });
+    expect(parseWin32ReparseDataBuffer(absSymlinkBuf, absSymlinkBuf.byteLength)).toEqual({
+      kind: "reparse",
+      target: "C:\\ws\\secret.env",
+    });
+
+    const relSymlinkBuf = buildReparseBuffer({
+      tag: WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK,
+      substituteName: "..\\private\\secret.txt",
+      printName: "safe.txt",
+      flags: WIN32_CONSTANTS.SYMLINK_FLAG_RELATIVE,
+    });
+    expect(parseWin32ReparseDataBuffer(relSymlinkBuf, relSymlinkBuf.byteLength)).toEqual({
+      kind: "reparse",
+      target: "..\\private\\secret.txt",
+    });
+
+    // Relative symlink flag combined with absolute/UNC substitute path must fail closed.
+    const spoofedRelSymlinkBuf = buildReparseBuffer({
+      tag: WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK,
+      substituteName: "\\??\\UNC\\evil-smb\\share\\secret",
+      flags: WIN32_CONSTANTS.SYMLINK_FLAG_RELATIVE,
+    });
+    expect(parseWin32ReparseDataBuffer(spoofedRelSymlinkBuf, spoofedRelSymlinkBuf.byteLength)).toEqual({
+      kind: "error",
+      code: "MALFORMED_REPARSE_TARGET",
+    });
+
+    const mountPointBuf = buildReparseBuffer({
+      tag: WIN32_CONSTANTS.IO_REPARSE_TAG_MOUNT_POINT,
+      substituteName: "\\??\\C:\\ws\\real-dir",
+      printName: "C:\\ws\\other",
+    });
+    expect(parseWin32ReparseDataBuffer(mountPointBuf, mountPointBuf.byteLength)).toEqual({
+      kind: "reparse",
+      target: "C:\\ws\\real-dir",
+    });
+
+    const uncJunctionBuf = buildReparseBuffer({
+      tag: WIN32_CONSTANTS.IO_REPARSE_TAG_MOUNT_POINT,
+      substituteName: "\\??\\UNC\\evil-smb\\share\\repo",
+      printName: "C:\\ws\\innocent",
+    });
+    expect(parseWin32ReparseDataBuffer(uncJunctionBuf, uncJunctionBuf.byteLength)).toEqual({
+      kind: "reparse",
+      target: "\\\\?\\UNC\\evil-smb\\share\\repo",
+    });
+
+    const unknownTagBuf = new Uint8Array(24);
+    new DataView(unknownTagBuf.buffer).setUint32(0, 0x9000001a, true);
+    new DataView(unknownTagBuf.buffer).setUint16(4, 16, true);
+    expect(parseWin32ReparseDataBuffer(unknownTagBuf, unknownTagBuf.byteLength)).toEqual({
+      kind: "error",
+      code: "UNSUPPORTED_REPARSE_TAG",
+    });
+
+    // Truncated / out-of-bounds buffer fails closed.
+    expect(parseWin32ReparseDataBuffer(absSymlinkBuf, 12)).toEqual({
+      kind: "error",
+      code: "MALFORMED_REPARSE_BUFFER",
+    });
+
+    // Full ABI round-trip against synthetic native backend for both 64-bit and 32-bit pointer layouts.
+    for (const pointerSize of [8, 4] as const) {
+      interface FakeNode {
+        attrs: number;
+        finalPath: string;
+        reparseBuf?: Uint8Array;
+        forceInfoFail?: boolean;
+        forceFinalPathFail?: boolean;
+        forceIoctlFail?: boolean;
+        requireFinalPathResize?: boolean;
+      }
+      const nodes = new Map<string, FakeNode>([
+        ["\\??\\c:\\", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: "\\\\?\\C:\\" }],
+        ["\\??\\z:\\", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: "\\\\?\\UNC\\evil-smb\\share\\" }],
+        ["\\??\\r:\\", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY | WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\R:\\" }],
+        ["c:\\ws", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: "\\\\?\\C:\\ws" }],
+        ["c:\\ws\\readme.md", { attrs: 0x20, finalPath: "\\\\?\\C:\\ws\\README.md" }],
+        ["c:\\ws\\longdir", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: `\\\\?\\C:\\ws\\${"a".repeat(520)}\\LongDir`, requireFinalPathResize: true }],
+        ["c:\\ws\\sym-abs", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\C:\\ws\\sym-abs", reparseBuf: absSymlinkBuf }],
+        ["c:\\ws\\sym-rel", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\C:\\ws\\sym-rel", reparseBuf: relSymlinkBuf }],
+        ["c:\\ws\\junc-unc", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY | WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\C:\\ws\\junc-unc", reparseBuf: uncJunctionBuf }],
+        ["c:\\ws\\cloud-reparse", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\C:\\ws\\cloud-reparse", reparseBuf: unknownTagBuf }],
+        ["c:\\ws\\info-fail", { attrs: 0x20, finalPath: "\\\\?\\C:\\ws\\info-fail", forceInfoFail: true }],
+        ["c:\\ws\\final-fail", { attrs: 0x20, finalPath: "\\\\?\\C:\\ws\\final-fail", forceFinalPathFail: true }],
+        ["c:\\ws\\ioctl-fail", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\C:\\ws\\ioctl-fail", forceIoctlFail: true }],
+      ]);
+
+      const addrMap = new WeakMap<Uint8Array, bigint>();
+      let nextAddr = 0x10000n;
+      const openHandles = new Map<bigint, { key: string; node: FakeNode }>();
+      let nextHandle = 0x100n;
+      let observedResizeRetry = false;
+
+      const backend: Win32NativeBackend = {
+        pointerSize,
+        addressOf(buf) {
+          let addr = addrMap.get(buf);
+          if (addr === undefined) {
+            addr = nextAddr;
+            nextAddr += 0x1000n;
+            addrMap.set(buf, addr);
+          }
+          return addr;
+        },
+        ntOpenFile(outHandleBuf, desiredAccess, oaBuf, _iosb, shareAccess, openOptions, refs) {
+          expect(desiredAccess).toBe(WIN32_CONSTANTS.FILE_READ_ATTRIBUTES | WIN32_CONSTANTS.SYNCHRONIZE);
+          expect(shareAccess).toBe(WIN32_CONSTANTS.FILE_SHARE_ALL);
+          expect(openOptions & WIN32_CONSTANTS.FILE_OPEN_REPARSE_POINT).toBe(WIN32_CONSTANTS.FILE_OPEN_REPARSE_POINT);
+          expect(openOptions & WIN32_CONSTANTS.FILE_SYNCHRONOUS_IO_NONALERT).toBe(WIN32_CONSTANTS.FILE_SYNCHRONOUS_IO_NONALERT);
+          expect(openOptions & WIN32_CONSTANTS.FILE_OPEN_FOR_BACKUP_INTENT).toBe(WIN32_CONSTANTS.FILE_OPEN_FOR_BACKUP_INTENT);
+
+          const oaView = new DataView(oaBuf.buffer, oaBuf.byteOffset, oaBuf.byteLength);
+          expect(oaView.getUint32(0, true)).toBe(pointerSize === 8 ? 48 : 24);
+          const rootHandle = pointerSize === 8 ? oaView.getBigUint64(8, true) : BigInt(oaView.getUint32(4, true));
+          const usPtr = pointerSize === 8 ? oaView.getBigUint64(16, true) : BigInt(oaView.getUint32(8, true));
+          const oaAttrs = oaView.getUint32(pointerSize === 8 ? 24 : 12, true);
+          expect(usPtr).toBe(backend.addressOf(refs.unicodeStringBuf));
+          expect(oaAttrs).toBe(WIN32_CONSTANTS.OBJ_CASE_INSENSITIVE);
+
+          const usView = new DataView(refs.unicodeStringBuf.buffer, refs.unicodeStringBuf.byteOffset, refs.unicodeStringBuf.byteLength);
+          const nameByteLen = usView.getUint16(0, true);
+          const nameMaxLen = usView.getUint16(2, true);
+          const namePtr = pointerSize === 8 ? usView.getBigUint64(8, true) : BigInt(usView.getUint32(4, true));
+          expect(nameMaxLen).toBe(nameByteLen + 2);
+          expect(namePtr).toBe(backend.addressOf(refs.nameUtf16Buf));
+          const name = decodeUtf16Le(refs.nameUtf16Buf, 0, nameByteLen);
+
+          let lookupKey: string;
+          if (rootHandle === 0n) {
+            expect(openOptions & WIN32_CONSTANTS.FILE_DIRECTORY_FILE).toBe(WIN32_CONSTANTS.FILE_DIRECTORY_FILE);
+            lookupKey = name.toLowerCase();
+          } else {
+            const parent = openHandles.get(rootHandle);
+            if (!parent) {
+              return WIN32_CONSTANTS.STATUS_OBJECT_PATH_INVALID;
+            }
+            if ((parent.node.attrs & WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY) === 0) {
+              return WIN32_CONSTANTS.STATUS_NOT_A_DIRECTORY;
+            }
+            const base = parent.key === "\\??\\c:\\" ? "c:" : parent.key;
+            lookupKey = `${base}\\${name.toLowerCase()}`;
+          }
+
+          if (lookupKey.endsWith("\\eacces")) return WIN32_CONSTANTS.STATUS_ACCESS_DENIED;
+          if (lookupKey.endsWith("\\toolong")) return WIN32_CONSTANTS.STATUS_NAME_TOO_LONG;
+          if (lookupKey.endsWith("\\notdir")) return WIN32_CONSTANTS.STATUS_NOT_A_DIRECTORY;
+
+          const node = nodes.get(lookupKey);
+          if (!node) {
+            return WIN32_CONSTANTS.STATUS_OBJECT_NAME_NOT_FOUND;
+          }
+          const h = nextHandle;
+          nextHandle += 4n;
+          openHandles.set(h, { key: lookupKey, node });
+          const outView = new DataView(outHandleBuf.buffer, outHandleBuf.byteOffset, outHandleBuf.byteLength);
+          if (pointerSize === 8) {
+            outView.setBigUint64(0, h, true);
+          } else {
+            outView.setUint32(0, Number(h), true);
+          }
+          return WIN32_CONSTANTS.STATUS_SUCCESS;
+        },
+        getFileInformationByHandle(handle, fileInfoBuf) {
+          const entry = openHandles.get(handle);
+          if (!entry || entry.node.forceInfoFail) {
+            return 0;
+          }
+          new DataView(fileInfoBuf.buffer, fileInfoBuf.byteOffset, fileInfoBuf.byteLength).setUint32(
+            0,
+            entry.node.attrs,
+            true,
+          );
+          return 1;
+        },
+        deviceIoControlGetReparsePoint(handle, ioControlCode, outBuf, bytesReturnedBuf) {
+          expect(ioControlCode).toBe(WIN32_CONSTANTS.FSCTL_GET_REPARSE_POINT);
+          const entry = openHandles.get(handle);
+          if (!entry || entry.node.forceIoctlFail || !entry.node.reparseBuf) {
+            return 0;
+          }
+          outBuf.set(entry.node.reparseBuf, 0);
+          new DataView(bytesReturnedBuf.buffer, bytesReturnedBuf.byteOffset, 4).setUint32(
+            0,
+            entry.node.reparseBuf.byteLength,
+            true,
+          );
+          return 1;
+        },
+        getFinalPathNameByHandleW(handle, outBuf, cchFilePath, flags) {
+          expect(flags).toBe(WIN32_CONSTANTS.VOLUME_NAME_DOS | WIN32_CONSTANTS.FILE_NAME_NORMALIZED);
+          const entry = openHandles.get(handle);
+          if (!entry || entry.node.forceFinalPathFail) {
+            return 0;
+          }
+          const fp = entry.node.finalPath;
+          if (fp.length >= cchFilePath) {
+            if (entry.node.requireFinalPathResize) {
+              observedResizeRetry = true;
+            }
+            return fp.length + 1;
+          }
+          const encoded = encodeUtf16LeWithNull(fp);
+          outBuf.set(encoded, 0);
+          return fp.length;
+        },
+        closeHandle(handle) {
+          expect(openHandles.has(handle)).toBe(true);
+          openHandles.delete(handle);
+        },
+      };
+
+      const ops = createWin32HandleOpsFromNativeBackend(backend);
+
+      // Network-mapped Z:\ and reparse root R:\ fail closed and auto-close handles.
+      expect(ops.openRootDir("Z:\\")).toEqual({ kind: "error", code: "NON_LOCAL_ROOT" });
+      expect(ops.openRootDir("R:\\")).toEqual({ kind: "error", code: "REPARSE_ROOT" });
+      expect(ops.openRootDir("Q:\\")).toEqual({ kind: "missing" });
+      expect(ops.openRootDir("\\\\server\\share")).toEqual({ kind: "error", code: "INVALID_DRIVE_ROOT" });
+      expect(openHandles.size).toBe(0);
+
+      const rootRes = ops.openRootDir("c:\\");
+      expect(rootRes.kind).toBe("dir");
+      if (rootRes.kind !== "dir") throw new Error("expected dir");
+      expect(rootRes.canonicalPath).toBe("C:\\");
+
+      const wsRes = ops.stepComponent(rootRes.handle, "ws");
+      expect(wsRes.kind).toBe("dir");
+      if (wsRes.kind !== "dir") throw new Error("expected ws dir");
+      expect(wsRes.canonicalName).toBe("ws");
+
+      // File step returns canonical case and auto-closes file handle.
+      expect(ops.stepComponent(wsRes.handle, "readme.md")).toEqual({
+        kind: "file",
+        canonicalName: "README.md",
+      });
+      // Dynamic GetFinalPathNameByHandleW buffer resize retry works.
+      const longRes = ops.stepComponent(wsRes.handle, "longdir");
+      expect(longRes.kind).toBe("dir");
+      if (longRes.kind === "dir") {
+        expect(longRes.canonicalName).toBe("LongDir");
+        ops.closeHandle(longRes.handle);
+      }
+      expect(observedResizeRetry).toBe(true);
+
+      // Reparse points (abs symlink, rel symlink, UNC junction, unknown tag) auto-close child handle.
+      expect(ops.stepComponent(wsRes.handle, "sym-abs")).toEqual({
+        kind: "reparse",
+        target: "C:\\ws\\secret.env",
+      });
+      expect(ops.stepComponent(wsRes.handle, "sym-rel")).toEqual({
+        kind: "reparse",
+        target: "..\\private\\secret.txt",
+      });
+      expect(ops.stepComponent(wsRes.handle, "junc-unc")).toEqual({
+        kind: "reparse",
+        target: "\\\\?\\UNC\\evil-smb\\share\\repo",
+      });
+      expect(ops.stepComponent(wsRes.handle, "cloud-reparse")).toEqual({
+        kind: "error",
+        code: "UNSUPPORTED_REPARSE_TAG",
+      });
+
+      // NTSTATUS and API failures map cleanly and never leak handles.
+      expect(ops.stepComponent(wsRes.handle, "does-not-exist")).toEqual({ kind: "missing" });
+      expect(ops.stepComponent(wsRes.handle, "notdir")).toEqual({ kind: "not_dir" });
+      expect(ops.stepComponent(wsRes.handle, "toolong")).toEqual({ kind: "error", code: "ENAMETOOLONG" });
+      expect(ops.stepComponent(wsRes.handle, "eacces")).toEqual({ kind: "error", code: "EACCES" });
+      expect(ops.stepComponent(wsRes.handle, "info-fail")).toEqual({ kind: "error", code: "GET_FILE_INFO_FAILED" });
+      expect(ops.stepComponent(wsRes.handle, "final-fail")).toEqual({ kind: "error", code: "GET_FINAL_PATH_FAILED" });
+      expect(ops.stepComponent(wsRes.handle, "ioctl-fail")).toEqual({ kind: "error", code: "GET_REPARSE_POINT_FAILED" });
+      // ADS / separator / traversal segment inputs are rejected before NtOpenFile.
+      expect(ops.stepComponent(wsRes.handle, "README.md:$DATA")).toEqual({ kind: "error", code: "EINVAL" });
+      expect(ops.stepComponent(wsRes.handle, "..")).toEqual({ kind: "error", code: "EINVAL" });
+      expect(ops.stepComponent(wsRes.handle, "a\\b")).toEqual({ kind: "error", code: "EINVAL" });
+
+      ops.closeHandle(wsRes.handle);
+      ops.closeHandle(rootRes.handle);
+      expect(openHandles.size).toBe(0);
+    }
+  });
+
+  test("54. default Win32 runtime wiring allows ordinary workspace files (README.md) across blocklist, scope, and drift-guard without custom fsOps while still blocking escapes and preserving Test 50A fail-closed custom fsOps", () => {
+    // Part A: Exercise the exact runtime default wiring in scope.ts, blocklist.ts, and drift-guard.ts
+    // with NO `fsOps` passed, backed by a real ABI-driven `createWin32HandleOpsFromNativeBackend`.
+    const synthWinFs = createSyntheticWin32HandleFs({
+      existingDirs: ["C:\\", "C:\\ws", "C:\\outside"],
+      existingFiles: ["C:\\ws\\README.md", "C:\\ws\\.env", "C:\\outside\\secret.txt"],
+      reparsePoints: new Map([
+        ["C:\\ws\\link-to-env", "C:\\ws\\.env"],
+        ["C:\\ws\\escape-link", "C:\\outside\\secret.txt"],
+        ["C:\\ws\\unc-junction", "\\\\?\\UNC\\evil-smb\\share\\secrets"],
+      ]),
+    });
+
+    setDefaultWin32HandleOpsProviderForTesting(() => synthWinFs.win32HandleOps);
+    try {
+      expect(getDefaultWin32HandleOps()).toBe(synthWinFs.win32HandleOps);
+
+      // 1. PathSourceBlocklist with NO `fsOps` allows ordinary workspace files and blocks secrets/reparse escapes.
+      const defaultBlocklist = new PathSourceBlocklist({
+        workspaceRoot: "C:\\ws",
+        platform: "win32",
+      });
+      expect(defaultBlocklist.isBlockedPath("README.md")).toBe(false);
+      expect(defaultBlocklist.isBlockedPath("C:\\ws\\README.md")).toBe(false);
+      expect(defaultBlocklist.containsBlockedPathReference("cat README.md")).toBe(false);
+      expect(defaultBlocklist.isBlockedPath(".env")).toBe(true);
+      expect(defaultBlocklist.isBlockedPath("link-to-env")).toBe(true);
+      expect(defaultBlocklist.isBlockedPath("unc-junction\\a.txt")).toBe(true);
+
+      // 2. scope.ts (`canonicalizePath`, `isPathWithin`, `evaluateScope`) with NO `fsOps`.
+      const defaultWinOpts = { platform: "win32" as const };
+      expect(canonicalizePath("C:\\ws\\README.md", defaultWinOpts)).toBe("C:\\ws\\README.md");
+      expect(isPathWithin("C:\\ws\\README.md", "C:\\ws", undefined, "C:\\ws", defaultWinOpts)).toBe(true);
+      expect(isPathWithin("C:\\ws\\escape-link", "C:\\ws", undefined, "C:\\ws", defaultWinOpts)).toBe(false);
+      expect(isPathWithin("C:\\ws\\unc-junction\\a.txt", "C:\\ws", undefined, "C:\\ws", defaultWinOpts)).toBe(false);
+
+      const readmeEvent: RawAgentEvent = {
+        id: "win-default-readme",
+        ts: 100,
+        kind: "file_change",
+        filePath: "README.md",
+        changeType: "modify",
+      };
+      const escapeEvent: RawAgentEvent = {
+        id: "win-default-escape",
+        ts: 101,
+        kind: "file_change",
+        filePath: "escape-link",
+        changeType: "modify",
+      };
+      const uncEvent: RawAgentEvent = {
+        id: "win-default-unc",
+        ts: 102,
+        kind: "file_change",
+        filePath: "unc-junction\\a.txt",
+        changeType: "modify",
+      };
+      const winScope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "C:\\ws" },
+      };
+      expect(evaluateScope(readmeEvent, winScope, { ...defaultWinOpts, workspaceRoot: "C:\\ws" })).toEqual({
+        allowed: true,
+      });
+      expect(evaluateScope(escapeEvent, winScope, { ...defaultWinOpts, workspaceRoot: "C:\\ws" })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(evaluateScope(uncEvent, winScope, { ...defaultWinOpts, workspaceRoot: "C:\\ws" })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+
+      // 3. drift-guard.ts (`verifyEventWorkspaceContainment`) with NO `fsOps`.
+      expect(verifyEventWorkspaceContainment(readmeEvent, "C:\\ws", defaultWinOpts)).toEqual({
+        allowed: true,
+      });
+      expect(verifyEventWorkspaceContainment(escapeEvent, "C:\\ws", defaultWinOpts)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "escape-link",
+      });
+      expect(verifyEventWorkspaceContainment(uncEvent, "C:\\ws", defaultWinOpts)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "unc-junction\\a.txt",
+      });
+
+      expect(synthWinFs.pathnameCalls).toEqual([]);
+      expect(synthWinFs.openHandles.size).toBe(0);
+      expect(synthWinFs.calls.some((c) => c.toLowerCase().includes("evil-smb"))).toBe(false);
+
+      // 4. Test 50A invariant: EVEN while the runtime default provider is active, an explicit custom
+      //    `fsOps` without `win32HandleOps` MUST STILL fail closed with zero pathname FS calls.
+      const customCalls: string[] = [];
+      const customNoHandleFs: ScopeFsOps = {
+        lstatSync: (p) => {
+          customCalls.push(`lstat:${p}`);
+          return { isSymbolicLink: () => false };
+        },
+        readlinkSync: (p) => {
+          customCalls.push(`readlink:${p}`);
+          return p;
+        },
+        realpathSync: (p) => {
+          customCalls.push(`realpath:${p}`);
+          return p;
+        },
+      };
+      const customBlocklist = new PathSourceBlocklist({
+        workspaceRoot: "C:\\ws",
+        platform: "win32",
+        fsOps: customNoHandleFs,
+      });
+      expect(customBlocklist.isBlockedPath("README.md")).toBe(true);
+      expect(() => canonicalizePath("C:\\ws\\README.md", { platform: "win32", fsOps: customNoHandleFs })).toThrow();
+      expect(
+        verifyEventWorkspaceContainment(readmeEvent, "C:\\ws", { platform: "win32", fsOps: customNoHandleFs }),
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "README.md",
+      });
+      expect(customCalls).toEqual([]);
+    } finally {
+      setDefaultWin32HandleOpsProviderForTesting(null);
+    }
+
+    // Part B: On real Windows hosts, verify live OS defaults with ZERO overrides at all.
+    if (process.platform === "win32") {
+      const ws = mkdtempSync(join(realpathSync(tmpdir()), "pf-win32-default-"));
+      tempDirs.push(ws);
+      writeFileSync(join(ws, "README.md"), "# hello\n", "utf8");
+      writeFileSync(join(ws, ".env"), "DUMMY_WIN_SECRET=synthetic_only\n", "utf8");
+
+      const liveBlocklist = new PathSourceBlocklist({ workspaceRoot: ws });
+      expect(liveBlocklist.isBlockedPath("README.md")).toBe(false);
+      expect(liveBlocklist.isBlockedPath(".env")).toBe(true);
+
+      const canonicalReadme = canonicalizePath(join(ws, "README.md"));
+      expect(canonicalReadme.toLowerCase()).toBe(join(ws, "README.md").toLowerCase());
+      expect(
+        evaluateScope(
+          { id: "win-live-readme", ts: 1, kind: "file_change", filePath: "README.md", changeType: "modify" },
+          { kind: "project", cutoff: { mode: "all" }, filter: { repoPath: ws } },
+          { workspaceRoot: ws },
+        ),
+      ).toEqual({ allowed: true });
+      expect(
+        verifyEventWorkspaceContainment(
+          { id: "win-live-drift", ts: 2, kind: "file_change", filePath: "README.md", changeType: "modify" },
+          ws,
+        ),
+      ).toEqual({ allowed: true });
     }
   });
 });

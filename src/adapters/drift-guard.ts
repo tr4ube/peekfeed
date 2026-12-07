@@ -14,6 +14,7 @@ import {
   type Win32HandleTraversalOps,
   type Win32RootOpenResult,
 } from "../core/scope.ts";
+import { getDefaultWin32HandleOps } from "../core/win32-handle-ops.ts";
 
 export { canonicalizePath, isWithin };
 
@@ -26,8 +27,17 @@ const DEFAULT_DRIFT_FS_OPS: ScopeFsOps = {
   readlinkSync: (path) => readlinkSync(path, "utf8"),
 };
 
-function resolveDriftFsOps(overrides?: Partial<ScopeFsOps>): ScopeFsOps {
+function resolveDriftFsOps(
+  overrides?: Partial<ScopeFsOps>,
+  platform: NodeJS.Platform = process.platform,
+): ScopeFsOps {
   if (!overrides) {
+    if (platform === "win32") {
+      return {
+        ...DEFAULT_DRIFT_FS_OPS,
+        win32HandleOps: getDefaultWin32HandleOps(),
+      };
+    }
     return DEFAULT_DRIFT_FS_OPS;
   }
   return {
@@ -815,7 +825,7 @@ function resolveContainedPath(
     if (!normalizedWorkspaceRoot) {
       return null;
     }
-    const fsOps = resolveDriftFsOps(options?.fsOps);
+    const fsOps = resolveDriftFsOps(options?.fsOps, platform);
     if (platform === "win32") {
       return resolveWin32ContainedPath(path, relativeBase, normalizedWorkspaceRoot, fsOps.win32HandleOps);
     }

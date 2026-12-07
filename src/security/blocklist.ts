@@ -11,6 +11,7 @@ import {
   type Win32HandleTraversalOps,
   type Win32RootOpenResult,
 } from "../core/scope.ts";
+import { getDefaultWin32HandleOps } from "../core/win32-handle-ops.ts";
 
 export interface BlocklistFsOps {
   realpathSync: (path: string) => string;
@@ -168,14 +169,24 @@ function normalizeLiteralCandidate(rawPath: string): string {
   return collapseSingleDotSegments(normalizePathForMatch(rawPath));
 }
 
-const ASCII_SHELL_WHITESPACE_TRIM_RE = /^[ \t\r\n]+|[ \t\r\n]+$/g;
+const POSIX_SHELL_WHITESPACE_TRIM_RE = /^[ \t\n]+|[ \t\n]+$/g;
+const WIN32_SHELL_WHITESPACE_TRIM_RE = /^[ \t\r\n]+|[ \t\r\n]+$/g;
 
-function trimAsciiShellWhitespace(value: string): string {
-  return value.replace(ASCII_SHELL_WHITESPACE_TRIM_RE, "");
+function trimAsciiShellWhitespace(
+  value: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return value.replace(
+    platform === "win32" ? WIN32_SHELL_WHITESPACE_TRIM_RE : POSIX_SHELL_WHITESPACE_TRIM_RE,
+    "",
+  );
 }
 
-function normalizeTrimmedTildeCandidate(rawPath: string): string | null {
-  const trimmed = trimAsciiShellWhitespace(rawPath);
+function normalizeTrimmedTildeCandidate(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const trimmed = trimAsciiShellWhitespace(rawPath, platform);
   if (!trimmed) {
     return null;
   }
@@ -1255,20 +1266,116 @@ function tryCanonicalizeForBlocklist(
 const COMMAND_TOKEN_DELIMITERS = new Set(['"', "'", "`", "<", ">", "|", ";", "&", "(", ")"]);
 const COMPOSITE_WORD_DELIMITERS = new Set(["`", "<", ">", "|", ";", "&", "(", ")"]);
 
-function isShellWhitespace(ch: string): boolean {
-  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+function isShellWhitespace(ch: string, platform: NodeJS.Platform): boolean {
+  if (platform === "win32") {
+    return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+  }
+  // POSIX shells only treat ASCII space, tab, and newline as word separators; bare `\r` is literal.
+  return ch === " " || ch === "\t" || ch === "\n";
 }
 
 function isHorizontalWhitespace(ch: string): boolean {
   return ch === " " || ch === "\t";
 }
 
-function isCommandDelimiter(ch: string): boolean {
-  return COMMAND_TOKEN_DELIMITERS.has(ch) || isShellWhitespace(ch);
+function isCommandDelimiter(ch: string, platform: NodeJS.Platform): boolean {
+  return COMMAND_TOKEN_DELIMITERS.has(ch) || isShellWhitespace(ch, platform);
 }
 
-function isCompositeWordDelimiter(ch: string): boolean {
-  return COMPOSITE_WORD_DELIMITERS.has(ch) || isShellWhitespace(ch);
+function isCompositeWordDelimiter(ch: string, platform: NodeJS.Platform): boolean {
+  return COMPOSITE_WORD_DELIMITERS.has(ch) || isShellWhitespace(ch, platform);
+}
+
+function normalizeUnquotedCrlf(text: string, platform: NodeJS.Platform): string {
+  let out = "";
+  let i = 0;
+  const len = text.length;
+  let inDoubleQuote = false;
+  let noMoreSingleQuote = false;
+  let noMoreDoubleQuote = false;
+  let atWordStart = true;
+
+  while (i < len) {
+    const ch = text[i]!;
+    if (ch === "#" && !inDoubleQuote && atWordStart) {
+      while (i < len && text[i] !== "\n") {
+        if (text[i] === "\r" && i + 1 < len && text[i + 1] === "\n") {
+          i += 1;
+          break;
+        }
+        out += text[i]!;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'" && !inDoubleQuote) {
+      if (!noMoreSingleQuote) {
+        const closeIdx = text.indexOf("'", i + 1);
+        if (closeIdx !== -1) {
+          out += text.slice(i, closeIdx + 1);
+          i = closeIdx + 1;
+          atWordStart = false;
+          continue;
+        }
+        noMoreSingleQuote = true;
+      }
+      out += ch;
+      i += 1;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === '"') {
+      if (inDoubleQuote) {
+        inDoubleQuote = false;
+      } else if (!noMoreDoubleQuote) {
+        if (findClosingDoubleQuote(text, i, platform) !== -1) {
+          inDoubleQuote = true;
+        } else {
+          noMoreDoubleQuote = true;
+        }
+      }
+      out += ch;
+      i += 1;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < len) {
+      const next = text[i + 1]!;
+      if (next === "\n") {
+        out += "\\\n";
+        i += 2;
+        continue;
+      }
+      if (next === "\r" && i + 2 < len && text[i + 2] === "\n") {
+        out += "\\\r\n";
+        i += 3;
+        continue;
+      }
+      if (inDoubleQuote && (next === '"' || next === "\\")) {
+        out += "\\" + next;
+        i += 2;
+        atWordStart = false;
+        continue;
+      }
+      if (!inDoubleQuote) {
+        out += "\\" + next;
+        i += 2;
+        atWordStart = false;
+        continue;
+      }
+    }
+    if (!inDoubleQuote && ch === "\r" && i + 1 < len && text[i + 1] === "\n") {
+      out += "\n";
+      i += 2;
+      atWordStart = true;
+      continue;
+    }
+    out += ch;
+    atWordStart = !inDoubleQuote && isCompositeWordDelimiter(ch, platform);
+    i += 1;
+  }
+
+  return out;
 }
 
 interface ShellCommandToken {
@@ -1356,10 +1463,10 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
         atWordStart = false;
         continue;
       }
-      if (!isCommandDelimiter(ch)) {
+      if (!isCommandDelimiter(ch, platform)) {
         break;
       }
-      atWordStart = isCompositeWordDelimiter(ch);
+      atWordStart = isCompositeWordDelimiter(ch, platform);
       i += 1;
     }
     if (i >= len) {
@@ -1408,7 +1515,7 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
             i += 2;
             continue;
           }
-          if (!isCommandDelimiter(next)) {
+          if (!isCommandDelimiter(next, platform)) {
             raw += "\\" + next;
             unescaped += "\\" + next;
             atWordStart = false;
@@ -1443,7 +1550,7 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
           i += 2;
           continue;
         }
-        if (platform !== "win32" && next !== "\n" && next !== "\r") {
+        if (platform !== "win32" && next !== "\n") {
           raw += "\\" + next;
           unescaped += next;
           hasEscape = true;
@@ -1452,7 +1559,7 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
           continue;
         }
       }
-      if (isCommandDelimiter(ch)) {
+      if (isCommandDelimiter(ch, platform)) {
         break;
       }
       raw += ch;
@@ -1486,7 +1593,7 @@ function extractCompositeQuotedTokens(text: string, platform: NodeJS.Platform): 
         }
         continue;
       }
-      if (!isCompositeWordDelimiter(ch)) {
+      if (!isCompositeWordDelimiter(ch, platform)) {
         break;
       }
       atWordStart = true;
@@ -1592,14 +1699,14 @@ function extractCompositeQuotedTokens(text: string, platform: NodeJS.Platform): 
           i += 2;
           continue;
         }
-        if (platform !== "win32" && next !== "\n" && next !== "\r") {
+        if (platform !== "win32" && next !== "\n") {
           word += next;
           atWordStart = false;
           i += 2;
           continue;
         }
       }
-      if (isCompositeWordDelimiter(ch) || ch === "'" || ch === '"') {
+      if (isCompositeWordDelimiter(ch, platform) || ch === "'" || ch === '"') {
         if (ch === "'" || ch === '"') {
           atWordStart = false;
           i += 1;
@@ -1633,13 +1740,22 @@ export class PathSourceBlocklist {
       typeof options.workspaceRoot === "string" && options.workspaceRoot.length > 0
         ? options.workspaceRoot
         : undefined;
-    this.fsOps = {
-      realpathSync: options.fsOps?.realpathSync ?? DEFAULT_BLOCKLIST_FS_OPS.realpathSync,
-      lstatSync: options.fsOps?.lstatSync ?? DEFAULT_BLOCKLIST_FS_OPS.lstatSync,
-      readlinkSync: options.fsOps?.readlinkSync ?? DEFAULT_BLOCKLIST_FS_OPS.readlinkSync,
-      win32HandleOps: options.fsOps?.win32HandleOps,
-    };
     this.platform = options.platform ?? process.platform;
+    this.fsOps = options.fsOps
+      ? {
+          realpathSync: options.fsOps.realpathSync ?? DEFAULT_BLOCKLIST_FS_OPS.realpathSync,
+          lstatSync: options.fsOps.lstatSync ?? DEFAULT_BLOCKLIST_FS_OPS.lstatSync,
+          readlinkSync: options.fsOps.readlinkSync ?? DEFAULT_BLOCKLIST_FS_OPS.readlinkSync,
+          win32HandleOps: options.fsOps.win32HandleOps,
+        }
+      : this.platform === "win32"
+        ? {
+            ...DEFAULT_BLOCKLIST_FS_OPS,
+            get win32HandleOps() {
+              return getDefaultWin32HandleOps();
+            },
+          }
+        : DEFAULT_BLOCKLIST_FS_OPS;
     this.compiledEnvPatterns = ENV_DENY_PATTERNS.map(globToRegExp);
     this.compiledStrictPatterns = [
       ...NON_ENV_DENY_PATTERNS,
@@ -1677,7 +1793,7 @@ export class PathSourceBlocklist {
     if (this.isBlockedNormalizedCandidate(literal)) {
       return true;
     }
-    const trimmedTilde = normalizeTrimmedTildeCandidate(filePath);
+    const trimmedTilde = normalizeTrimmedTildeCandidate(filePath, this.platform);
     if (trimmedTilde !== null && trimmedTilde !== literal && this.isBlockedNormalizedCandidate(trimmedTilde)) {
       return true;
     }
@@ -1753,7 +1869,7 @@ export class PathSourceBlocklist {
       return true;
     }
 
-    const trimmed = trimAsciiShellWhitespace(filePath);
+    const trimmed = trimAsciiShellWhitespace(filePath, this.platform);
     if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
       const tildeExpanded = `home/${normalizePathForMatch(trimmed).slice(2)}`;
       const resolvedTilde = resolvePathForMatch(tildeExpanded);
@@ -1852,7 +1968,10 @@ export class PathSourceBlocklist {
       }
     };
     const addLocalCandidate = (candidate: string): void => {
-      if (this.platform === "win32" && isWin32UncOrDevicePath(trimAsciiShellWhitespace(candidate))) {
+      if (
+        this.platform === "win32" &&
+        isWin32UncOrDevicePath(trimAsciiShellWhitespace(candidate, this.platform))
+      ) {
         return;
       }
       if (isLocalAbsoluteFsPath(candidate, this.platform)) {
@@ -2015,7 +2134,7 @@ export class PathSourceBlocklist {
     if (typeof text !== "string") {
       return true;
     }
-    if (!trimAsciiShellWhitespace(text)) {
+    if (!trimAsciiShellWhitespace(text, this.platform)) {
       return false;
     }
     const checked = new Set<string>();
@@ -2063,39 +2182,58 @@ export class PathSourceBlocklist {
       return false;
     };
 
-    const tokens = text.match(/[^ \t\r\n"'`<>|;&()]+/g) ?? [];
-    for (const rawToken of tokens) {
-      if (checkCandidate(rawToken)) {
-        return true;
-      }
-    }
-    // Recognize shell-escaped spaces, POSIX backslash escapes, and backslash-newline line
-    // continuations within command tokens, checking both raw and unescaped candidates so
-    // denied filenames with spaces or continuations cannot bypass deny rules.
-    for (const token of extractShellEscapedTokens(text, this.platform)) {
-      if (checkCandidate(token.raw)) {
-        return true;
-      }
-      if (token.hasEscape && token.unescaped.length > 0 && checkCandidate(token.unescaped)) {
-        return true;
-      }
-    }
-    // Also inspect quoted arguments and adjacent quoted/unquoted shell words so space-bearing
-    // or whitespace-only filenames (e.g. `cat " "`, `cat "private dir"/secret.txt`) are
-    // canonicalized and checked against deny rules.
-    const quotedRe = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'/g;
-    let match: RegExpExecArray | null;
-    while ((match = quotedRe.exec(text)) !== null) {
-      const quoted = match[1] ?? match[2] ?? "";
-      if (quoted.length > 0 && checkCandidate(quoted)) {
-        return true;
-      }
-    }
-    if (text.includes('"') || text.includes("'")) {
-      for (const composite of extractCompositeQuotedTokens(text, this.platform)) {
-        if (checkCandidate(composite)) {
+    const scanCommandText = (input: string): boolean => {
+      const tokenRe =
+        this.platform === "win32"
+          ? /[^ \t\r\n"'`<>|;&()]+/g
+          : /[^ \t\n"'`<>|;&()]+/g;
+      const tokens = input.match(tokenRe) ?? [];
+      for (const rawToken of tokens) {
+        if (checkCandidate(rawToken)) {
           return true;
         }
+      }
+      // Recognize shell-escaped spaces, POSIX backslash escapes, and backslash-newline line
+      // continuations within command tokens, checking both raw and unescaped candidates so
+      // denied filenames with spaces or continuations cannot bypass deny rules.
+      for (const token of extractShellEscapedTokens(input, this.platform)) {
+        if (checkCandidate(token.raw)) {
+          return true;
+        }
+        if (token.hasEscape && token.unescaped.length > 0 && checkCandidate(token.unescaped)) {
+          return true;
+        }
+      }
+      // Also inspect quoted arguments and adjacent quoted/unquoted shell words so space-bearing
+      // or whitespace-only filenames (e.g. `cat " "`, `cat "private dir"/secret.txt`) are
+      // canonicalized and checked against deny rules.
+      const quotedRe = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'/g;
+      let match: RegExpExecArray | null;
+      while ((match = quotedRe.exec(input)) !== null) {
+        const quoted = match[1] ?? match[2] ?? "";
+        if (quoted.length > 0 && checkCandidate(quoted)) {
+          return true;
+        }
+      }
+      if (input.includes('"') || input.includes("'")) {
+        for (const composite of extractCompositeQuotedTokens(input, this.platform)) {
+          if (checkCandidate(composite)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    if (scanCommandText(text)) {
+      return true;
+    }
+    // On POSIX, bare `\r` is a literal filename character (handled verbatim above), while
+    // CRLF-formatted transcripts/scripts may terminate unquoted lines with `\r\n`.
+    if (this.platform !== "win32" && text.includes("\r\n")) {
+      const crlfNormalized = normalizeUnquotedCrlf(text, this.platform);
+      if (crlfNormalized !== text && scanCommandText(crlfNormalized)) {
+        return true;
       }
     }
     return false;
