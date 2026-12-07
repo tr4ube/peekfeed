@@ -334,19 +334,32 @@ export class RedactionPipeline {
           const safeAttachments: ProjectedAttachment[] = [];
           const accepted: { attachment: ProjectedAttachment; encoded: string }[] = [];
           for (const att of rawEvent.attachments.slice(0, MAX_ATTACHMENTS_PER_EVENT)) {
-            const rawAttName: unknown = att && typeof att === "object" ? att.name : undefined;
-            const rawAttSourcePath: unknown = att && typeof att === "object" ? att.sourcePath : undefined;
-            if (
-              !att ||
-              typeof att !== "object" ||
+            if (!att || typeof att !== "object" || Array.isArray(att)) {
+              acc.add("blocked_path");
+              continue;
+            }
+            const attRecord = att as unknown as Record<string, unknown>;
+            const rawAttName: unknown = attRecord.name;
+            let blockedOrMalformed =
               typeof rawAttName !== "string" ||
               rawAttName.trim().length === 0 ||
-              this.blocklist.isBlockedPath(rawAttName) ||
-              (rawAttSourcePath !== undefined &&
-                (typeof rawAttSourcePath !== "string" ||
-                  rawAttSourcePath.trim().length === 0 ||
-                  this.blocklist.isBlockedPath(rawAttSourcePath)))
-            ) {
+              this.blocklist.isBlockedPath(rawAttName);
+            if (!blockedOrMalformed) {
+              for (const field of ["sourcePath", "filePath", "path"] as const) {
+                if (attRecord[field] !== undefined) {
+                  const rawAttPath: unknown = attRecord[field];
+                  if (
+                    typeof rawAttPath !== "string" ||
+                    rawAttPath.trim().length === 0 ||
+                    this.blocklist.isBlockedPath(rawAttPath)
+                  ) {
+                    blockedOrMalformed = true;
+                    break;
+                  }
+                }
+              }
+            }
+            if (blockedOrMalformed) {
               acc.add("blocked_path");
               continue;
             }
@@ -517,10 +530,13 @@ export class RedactionPipeline {
 
       case "chat": {
         const attachments = event.payload.attachments?.map((att) => ({
-          ...att,
+          id: att.id,
           name: cleanStr(att.name),
           mimeType: this.sanitizeMimeType(att.mimeType, disclosure, acc),
+          kind: att.kind,
           summary: clean(att.summary),
+          shared: att.shared,
+          url: att.url,
         }));
         return {
           ...event,

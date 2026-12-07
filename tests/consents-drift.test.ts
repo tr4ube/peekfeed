@@ -4,6 +4,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import {
   analyzeDiscoveredSessions, discoverSessions, resolveExplicitSourcePath, type DiscoveredSession,
@@ -522,6 +523,138 @@ describe("workspace drift", () => {
       }));
       expect(okMsg).not.toBeNull();
       expect(verifyEventWorkspaceContainment(okMsg!, workspace)).toEqual({ allowed: true });
+    }
+  });
+
+  test("Claude relative cwd is applied once so symlinks under workspace/pkg/link reject both tool_use and Read tool_result", () => {
+    const root = fixture();
+    const workspace = join(root, "project");
+    const pkgDir = join(workspace, "pkg");
+    const otherDir = join(workspace, "other");
+    const safeDir = join(pkgDir, "safe");
+    const outsideDir = join(root, "outside-secret");
+    mkdirSync(safeDir, { recursive: true });
+    mkdirSync(otherDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    writeFileSync(join(outsideDir, "file"), "SYNTHETIC_OUTSIDE_FILE_CONTENT\n", "utf8");
+    writeFileSync(join(safeDir, "ok.txt"), "SYNTHETIC_SAFE_CONTENT\n", "utf8");
+    writeFileSync(join(workspace, "README.md"), "# Synthetic Workspace\n", "utf8");
+    symlinkSync(outsideDir, join(pkgDir, "link"), "dir");
+
+    // 1. Same relative cwd ("pkg") on tool_use and Read tool_result
+    const parserSameCwd = new ClaudeSessionParser();
+    const useEvents = parserSameCwd.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-rel-use-1",
+        cwd: "pkg",
+        timestamp: 1000,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu-rel-1", name: "Read", input: { file_path: "link/file" } }],
+        },
+      }),
+    );
+    expect(useEvents).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(useEvents[0]!, workspace)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "link/file",
+    });
+
+    const resultEvents = parserSameCwd.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "u-rel-res-1",
+        cwd: "pkg",
+        timestamp: 1001,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu-rel-1", content: "SYNTHETIC_OUTSIDE_FILE_CONTENT" }],
+        },
+      }),
+    );
+    expect(resultEvents).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(resultEvents[0]!, workspace)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "link/file",
+    });
+
+    // 2. Relative cwd ("pkg") on tool_use followed by changed/omitted cwd on Read tool_result
+    for (const resultCwd of [undefined, "other", workspace, otherDir] as const) {
+      const parserChangedCwd = new ClaudeSessionParser();
+      const startEvs = parserChangedCwd.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "u-rel-use-2",
+          cwd: "pkg",
+          timestamp: 2000,
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu-rel-2", name: "Read", input: { file_path: "link/file" } }],
+          },
+        }),
+      );
+      expect(startEvs).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(startEvs[0]!, workspace).allowed).toBe(false);
+
+      const endEvs = parserChangedCwd.parseLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-rel-res-2",
+          ...(resultCwd !== undefined ? { cwd: resultCwd } : {}),
+          timestamp: 2001,
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-rel-2", content: "SYNTHETIC_OUTSIDE_FILE_CONTENT" }],
+          },
+        }),
+      );
+      expect(endEvs).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(endEvs[0]!, workspace)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+    }
+
+    // 3. Positive controls: in-workspace file under relative cwd ("pkg") and parent-relative "../README.md"
+    for (const [safePath, resultCwd] of [
+      ["safe/ok.txt", "pkg"],
+      ["safe/ok.txt", "other"],
+      ["../README.md", "pkg"],
+      ["../README.md", "other"],
+    ] as const) {
+      const parserOk = new ClaudeSessionParser();
+      const okStart = parserOk.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "u-rel-ok-start",
+          cwd: "pkg",
+          timestamp: 3000,
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu-ok", name: "Read", input: { file_path: safePath } }],
+          },
+        }),
+      );
+      const okEnd = parserOk.parseLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-rel-ok-end",
+          cwd: resultCwd,
+          timestamp: 3001,
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-ok", content: "ok" }],
+          },
+        }),
+      );
+      expect(okStart).toHaveLength(1);
+      expect(okEnd).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(okStart[0]!, workspace)).toEqual({ allowed: true });
+      expect(verifyEventWorkspaceContainment(okEnd[0]!, workspace)).toEqual({ allowed: true });
     }
   });
 });

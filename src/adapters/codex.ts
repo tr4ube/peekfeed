@@ -934,20 +934,88 @@ export class CodexSessionParser {
     this.startedSubagentIds.add(callId);
   }
 
-  private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
-    const rawDir = pickString(...dirs);
-    if (this.cwdTainted) {
-      // While the tracked session cwd is tainted, a relative call workdir cannot be resolved
-      // safely against the workspace; only an explicit valid absolute workdir can supply one.
-      if (rawDir !== undefined && isValidCodexCwd(rawDir) && isAbsolute(rawDir)) {
-        return { context: { ...this.context, repoPath: rawDir }, explicitDir: true };
+  private callContext(...dirs: unknown[]): {
+    context: EventContext;
+    explicitDir: boolean;
+    dirs: string[];
+    hasMalformedDir: boolean;
+  } {
+    const explicitDirs: string[] = [];
+    const seen = new Set<string>();
+    let hasMalformedDir = false;
+
+    for (const raw of dirs) {
+      if (raw === undefined) continue;
+      if (!isValidCodexCwd(raw)) {
+        hasMalformedDir = true;
+        continue;
       }
-      return { context: { ...this.context, repoPath: "" }, explicitDir: false };
+      if (this.cwdTainted) {
+        // While the tracked session cwd is tainted, a relative call workdir cannot be resolved
+        // safely against the workspace; only an explicit valid absolute workdir can supply one.
+        if (isAbsolute(raw)) {
+          if (!seen.has(raw)) {
+            seen.add(raw);
+            explicitDirs.push(raw);
+          }
+        } else {
+          hasMalformedDir = true;
+        }
+        continue;
+      }
+      const resolved = resolveCallDir(raw, this.context.repoPath);
+      if (resolved !== undefined) {
+        if (!seen.has(resolved)) {
+          seen.add(resolved);
+          explicitDirs.push(resolved);
+        }
+      } else {
+        hasMalformedDir = true;
+      }
     }
-    const dir = resolveCallDir(rawDir, this.context.repoPath);
-    return dir
-      ? { context: { ...this.context, repoPath: dir }, explicitDir: true }
-      : { context: { ...this.context }, explicitDir: false };
+
+    if (hasMalformedDir || (explicitDirs.length > 1 && explicitDirs.some((d) => !isAbsolute(d)))) {
+      return {
+        context: {
+          ...this.context,
+          repoPath: "",
+          ...(explicitDirs.length > 0 ? { extraPaths: explicitDirs } : {}),
+        },
+        explicitDir: false,
+        dirs: ["", ...explicitDirs],
+        hasMalformedDir: true,
+      };
+    }
+
+    if (explicitDirs.length > 0) {
+      const [primaryDir, ...extraDirs] = explicitDirs;
+      return {
+        context: {
+          ...this.context,
+          repoPath: primaryDir!,
+          ...(extraDirs.length > 0 ? { extraPaths: extraDirs } : {}),
+        },
+        explicitDir: true,
+        dirs: explicitDirs,
+        hasMalformedDir: false,
+      };
+    }
+
+    if (this.cwdTainted) {
+      return {
+        context: { ...this.context, repoPath: "" },
+        explicitDir: false,
+        dirs: [""],
+        hasMalformedDir: true,
+      };
+    }
+
+    return {
+      context: { ...this.context },
+      explicitDir: false,
+      dirs: this.context.repoPath !== undefined ? [this.context.repoPath] : [],
+      hasMalformedDir: false,
+    };
   }
 
   private markCallStarted(callId: string, track: CallTrack): void {
@@ -1065,7 +1133,7 @@ export class CodexSessionParser {
     name: string,
     command: ParsedCommand | undefined,
     filePath: string | undefined,
-    call: { context: EventContext; explicitDir: boolean },
+    call: { context: EventContext; explicitDir: boolean; dirs: string[]; hasMalformedDir: boolean },
     hasInternalConflict = false,
   ): RawAgentEvent[] {
     if (this.evictedCallIds.has(callId)) {
@@ -1073,13 +1141,27 @@ export class CodexSessionParser {
       // `custom_tool_call`, `local_shell_call`) when this call_id was previously evicted.
       return [];
     }
-    const { context, explicitDir } = call;
+    const { context, explicitDir, dirs: effectiveDirs, hasMalformedDir } = call;
     const dir = context.repoPath;
     const normalizedName = pickString(name) ?? "tool";
-    // A relative file belongs to THIS start's directory: resolve it there (keeping dot segments and
-    // symlinks for the drift guard) before it is retained next to other starts' paths. Without an
-    // absolute directory it stays relative and fails closed downstream.
+    // A relative file belongs to THIS start's directory (or directories when multiple dir keys
+    // are supplied): resolve it against each directory (keeping dot segments and symlinks for
+    // the drift guard) before it is retained next to other starts' paths. Without an absolute
+    // directory it stays relative and fails closed downstream.
     const absFile = filePath !== undefined ? (resolveCallDir(filePath, dir) ?? filePath) : undefined;
+    const effectiveFiles: string[] = [];
+    if (absFile !== undefined) {
+      effectiveFiles.push(absFile);
+      if (filePath !== undefined && !isAbsolute(filePath)) {
+        for (const extraDir of effectiveDirs) {
+          if (extraDir === "" || extraDir === dir) continue;
+          const altFile = resolveCallDir(filePath, extraDir) ?? filePath;
+          if (!effectiveFiles.includes(altFile)) {
+            effectiveFiles.push(altFile);
+          }
+        }
+      }
+    }
     const pending = this.pendingCalls.get(callId);
     const prior = pending?.track ?? this.startedCalls.get(callId);
     if (prior?.compromised) {
@@ -1127,19 +1209,21 @@ export class CodexSessionParser {
       track.command = command;
     }
 
-    // A mirrored start (function_call vs. exec_command_begin) is dropped only when its effective
-    // directory (implicit session cwd or explicit workdir) and file were already observed for this
-    // call. A changed session cwd between two implicit starts is therefore a new, emitted directory.
-    const dirSeen = dir === undefined || track.observedDirs.includes(dir);
-    const fileSeen = absFile === undefined || track.observedFiles.includes(absFile);
-    if (dir !== undefined) {
-      recordObserved(track, track.observedDirs, dir);
-      if (track.primaryDir === undefined) track.primaryDir = dir;
+    // A mirrored start (function_call vs. exec_command_begin) is dropped only when every effective
+    // directory (implicit session cwd or explicit workdir/cwd keys) and file were already observed
+    // for this call. A changed session cwd or additional directory key is therefore emitted.
+    const dirSeen = effectiveDirs.every((observedDir) => track.observedDirs.includes(observedDir));
+    const fileSeen = effectiveFiles.every((observedFile) => track.observedFiles.includes(observedFile));
+    for (const observedDir of effectiveDirs) {
+      recordObserved(track, track.observedDirs, observedDir);
+      if (track.primaryDir === undefined) track.primaryDir = observedDir;
     }
-    if (explicitDir && track.firstExplicitDir === undefined) track.firstExplicitDir = dir;
-    if (absFile !== undefined) {
-      recordObserved(track, track.observedFiles, absFile);
-      if (track.primaryFile === undefined) track.primaryFile = absFile;
+    if (explicitDir && !hasMalformedDir && track.firstExplicitDir === undefined) {
+      track.firstExplicitDir = dir;
+    }
+    for (const observedFile of effectiveFiles) {
+      recordObserved(track, track.observedFiles, observedFile);
+      if (track.primaryFile === undefined) track.primaryFile = observedFile;
     }
 
     if (pending) {
@@ -1179,7 +1263,7 @@ export class CodexSessionParser {
         command: effectiveCommand,
         filePath: absFile,
         summary,
-        context: { ...context },
+        context: cloneContext(context),
         track,
       });
       if (this.pendingCalls.has(callId)) {
@@ -1192,9 +1276,19 @@ export class CodexSessionParser {
       }
       this.markCallStarted(callId, track);
     }
-    // The emitted start carries only its own directory and file (O(1)); the completion carries the
+    // The emitted start carries its own directories and files (O(1)); the completion carries the
     // call's full observed set, built once from the track.
     const eventContext = cloneContext(context);
+    const extraStartFiles = effectiveFiles.filter((observed) => observed !== absFile);
+    if (extraStartFiles.length > 0) {
+      const mergedExtras = eventContext.extraPaths ? [...eventContext.extraPaths] : [];
+      for (const extraFile of extraStartFiles) {
+        if (!mergedExtras.includes(extraFile)) {
+          mergedExtras.push(extraFile);
+        }
+      }
+      eventContext.extraPaths = mergedExtras;
+    }
     if (track.overflowed) eventContext.observedPathsOverflowed = true;
     return [
       {
@@ -1317,9 +1411,10 @@ export class CodexSessionParser {
     const command = call.command ?? track.command?.raw;
     const extraPaths = [
       ...[...dirs].filter((observed) => observed !== repoPath),
-      ...track.observedFiles.filter((observed) => observed !== track.primaryFile),
+      ...track.observedFiles.filter((observed) => observed !== filePath),
     ];
     if (extraPaths.length > 0) context.extraPaths = extraPaths;
+    else delete context.extraPaths;
     if (track.overflowed) context.observedPathsOverflowed = true;
     return [
       {
@@ -1441,7 +1536,12 @@ export class CodexSessionParser {
         return finish(
           this.startToolCall(
             id, ts, callId, "exec_command", command, undefined,
-            this.callContext(payload.workdir, payload.cwd),
+            this.callContext(
+              payload.workdir,
+              payload.cwd,
+              payload.working_directory,
+              payload.working_dir,
+            ),
           ),
         );
       }
@@ -1452,27 +1552,48 @@ export class CodexSessionParser {
             ? parseCommand(payload.cmd)
             : undefined;
         const commandParsed = parseCommand(payload.command);
-        const resolveEndDir = (raw: unknown): string | undefined => {
-          const picked = pickString(raw);
-          if (picked === undefined) return undefined;
-          if (this.cwdTainted) {
-            return isValidCodexCwd(picked) && isAbsolute(picked) ? picked : "";
+        const endDirRaws = [
+          payload.workdir,
+          payload.cwd,
+          payload.working_directory,
+          payload.working_dir,
+        ];
+        const endDirs: string[] = [];
+        let hasMalformedEndDir = false;
+        for (const raw of endDirRaws) {
+          if (raw === undefined) continue;
+          if (!isValidCodexCwd(raw)) {
+            hasMalformedEndDir = true;
+            continue;
           }
-          return resolveCallDir(picked, this.context.repoPath);
-        };
-        const workdirExplicit = resolveEndDir(payload.workdir);
-        const cwdExplicit = resolveEndDir(payload.cwd);
+          if (this.cwdTainted) {
+            if (isAbsolute(raw)) {
+              endDirs.push(raw);
+            } else {
+              hasMalformedEndDir = true;
+            }
+          } else {
+            const resolved = resolveCallDir(raw, this.context.repoPath);
+            if (resolved !== undefined) {
+              endDirs.push(resolved);
+            } else {
+              hasMalformedEndDir = true;
+            }
+          }
+        }
+        const hasConflictingEndDirs =
+          endDirs.length > 1 &&
+          endDirs.some((d) => normalizeDirForCompare(d) !== normalizeDirForCompare(endDirs[0]!));
         const hasInternalConflict =
+          hasMalformedEndDir ||
+          hasConflictingEndDirs ||
           (cmdParsed !== undefined &&
             commandParsed !== undefined &&
-            !areCommandsEquivalent(cmdParsed, commandParsed)) ||
-          (workdirExplicit !== undefined &&
-            cwdExplicit !== undefined &&
-            normalizeDirForCompare(workdirExplicit) !== normalizeDirForCompare(cwdExplicit));
+            !areCommandsEquivalent(cmdParsed, commandParsed));
         return finish(
           this.finishToolCall(id, ts, payload.call_id, output, {
             command: commandParsed ?? cmdParsed,
-            explicitDir: workdirExplicit ?? cwdExplicit,
+            explicitDir: endDirs[0],
             hasInternalConflict,
           }),
         );
@@ -1503,7 +1624,16 @@ export class CodexSessionParser {
         return finish(
           this.startToolCall(
             id, ts, callId, "local_shell", parseCommand(action.command), undefined,
-            this.callContext(action.working_directory, action.workdir, payload.workdir, payload.cwd),
+            this.callContext(
+              action.working_directory,
+              action.workdir,
+              action.cwd,
+              action.working_dir,
+              payload.working_directory,
+              payload.workdir,
+              payload.cwd,
+              payload.working_dir,
+            ),
           ),
         );
       }
@@ -1512,7 +1642,16 @@ export class CodexSessionParser {
         const name = pickString(payload.name) ?? "tool";
         const callId = typeof payload.call_id === "string" ? payload.call_id : id;
         const args = parseJsonSafe(payload.arguments ?? payload.input);
-        const call = this.callContext(args?.workdir, args?.cwd, payload.workdir, payload.cwd);
+        const call = this.callContext(
+          args?.workdir,
+          args?.cwd,
+          args?.working_directory,
+          args?.working_dir,
+          payload.workdir,
+          payload.cwd,
+          payload.working_directory,
+          payload.working_dir,
+        );
         const context = call.context;
 
         if (name === "spawn_agent" || name === "subagent") {
@@ -1537,7 +1676,7 @@ export class CodexSessionParser {
             (typeof args?.role === "string" && args.role) ||
             (typeof args?.title === "string" && args.title) ||
             "Codex subagent";
-          this.setPendingSubagent(callId, { title, parentEventId: id, context });
+          this.setPendingSubagent(callId, { title, parentEventId: id, context: cloneContext(context) });
           if (this.pendingSubagents.has(callId)) {
             this.markSubagentStarted(callId);
           }
@@ -1551,7 +1690,7 @@ export class CodexSessionParser {
               title,
               status: "running",
               rawToolLog: typeof args?.task === "string" ? args.task : undefined,
-              context: { ...context },
+              context: cloneContext(context),
             },
           ]);
         }
@@ -1569,8 +1708,18 @@ export class CodexSessionParser {
                 : "";
           const parsed = parseApplyPatch(patchText, context.repoPath);
           const eventContext = cloneContext(context);
-          if (parsed.extraPaths.length > 0) eventContext.extraPaths = parsed.extraPaths;
-          if (parsed.overflowed) eventContext.observedPathsOverflowed = true;
+          const mergedExtras = eventContext.extraPaths ? [...eventContext.extraPaths] : [];
+          let overflowed = parsed.overflowed;
+          for (const extra of parsed.extraPaths) {
+            if (mergedExtras.includes(extra)) continue;
+            if (mergedExtras.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+              overflowed = true;
+              break;
+            }
+            mergedExtras.push(extra);
+          }
+          if (mergedExtras.length > 0) eventContext.extraPaths = mergedExtras;
+          if (overflowed) eventContext.observedPathsOverflowed = true;
           return finish([
             {
               id: `${id}:patch`,
@@ -1630,7 +1779,7 @@ export class CodexSessionParser {
               status: "done",
               summary: output.length > 240 ? `${output.slice(0, 237)}...` : output || "Completed",
               rawTranscript: output || undefined,
-              context: { ...sub.context },
+              context: cloneContext(sub.context),
             },
           ]);
         }

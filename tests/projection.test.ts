@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent } from "../src/core/model.ts";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
+import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent, type RawAttachment } from "../src/core/model.ts";
+import { SharedStreamSession } from "../src/core/stream.ts";
 import { SubagentTracker } from "../src/core/subagent.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 
@@ -254,5 +259,82 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
     expect(tree[0]!.children).toHaveLength(1);
     expect(tree[0]!.children[0]!.childId).toBe("sub-1a");
     expect(tree[0]!.children[0]!.finalSummary).toBe("Verified expiry handling");
+  });
+
+  test("blocks attachment path and filePath aliases pointing to .env under auto_share without invoking storage callback", () => {
+    const workspaceDir = mkdtempSync(join(tmpdir(), "peekfeed-att-alias-ws-"));
+    try {
+      // Create a synthetic in-workspace .env so workspace drift containment approves it while
+      // projection's blocklist must still deny and never store or auto-share its bytes.
+      writeFileSync(join(workspaceDir, ".env"), "DUMMY_SYNTHETIC_KEY=dummy-value\n", "utf8");
+      const dummyBase64 = Buffer.from("DUMMY_SYNTHETIC_KEY=dummy-value\n", "utf8").toString("base64");
+
+      for (const aliasField of ["path", "filePath"] as const) {
+        for (const blockedTarget of [".env", join(workspaceDir, ".env"), "", null, 42]) {
+          const attWithAlias = {
+            id: `att-${aliasField}`,
+            name: "notes.txt",
+            mimeType: "text/plain",
+            kind: "file" as const,
+            summary: "Benign display metadata",
+            dataBase64: dummyBase64,
+            [aliasField]: blockedTarget,
+          } as unknown as RawAttachment;
+
+          const rawEvent: RawAgentEvent = {
+            id: `msg-${aliasField}`,
+            ts: Date.now(),
+            kind: "message",
+            role: "user",
+            text: "Attached config",
+            context: { repoPath: workspaceDir },
+            attachments: [attWithAlias],
+          };
+
+          if (typeof blockedTarget === "string" && blockedTarget.length > 0) {
+            // Confirm the in-workspace .env passes drift containment (making projection blocklist critical).
+            expect(verifyEventWorkspaceContainment(rawEvent, workspaceDir)).toEqual({ allowed: true });
+          }
+
+          let onAttachmentCalls = 0;
+          const result = pipeline.project(
+            rawEvent,
+            10,
+            { ...DEFAULT_DISCLOSURE_CONFIG, attachmentPolicy: "auto_share" },
+            {
+              onAttachment: () => {
+                onAttachmentCalls += 1;
+              },
+            },
+          );
+          expect(result.status).toBe("emitted");
+          if (result.status !== "emitted" || result.event.kind !== "chat") {
+            throw new Error("Expected emitted chat event");
+          }
+          expect(onAttachmentCalls).toBe(0);
+          expect(result.event.payload.attachments).toBeUndefined();
+          expect(result.event.redactions.categories).toContain("blocked_path");
+
+          // Verify through SharedStreamSession under auto_share as well.
+          const session = new SharedStreamSession({
+            publisher: { kind: "custom" },
+            admissionMode: "auto",
+            scope: { kind: "session", cutoff: { mode: "all" } },
+            disclosure: { attachmentPolicy: "auto_share" },
+          });
+          const { guestId } = session.knock();
+          const ingested = session.ingest(rawEvent);
+          expect(ingested.status).toBe("emitted");
+          if (ingested.status !== "emitted" || ingested.event.kind !== "chat") {
+            throw new Error("Expected emitted chat event from session");
+          }
+          expect(ingested.event.payload.attachments).toBeUndefined();
+          expect(session.getAttachmentForHost(attWithAlias.id)).toBeUndefined();
+          expect(session.getAttachmentForGuest(guestId, attWithAlias.id)).toBeUndefined();
+        }
+      }
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
   });
 });

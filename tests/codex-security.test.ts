@@ -860,4 +860,193 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
       rmSync(workspaceDir, { recursive: true, force: true });
     }
   });
+
+  test("conflicting in-workspace workdir and out-of-workspace cwd fail containment on BOTH start and completion stdout", () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-conflict-dir-"));
+    const workspaceDir = join(rootDir, "workspace");
+    const outsideDir = join(rootDir, "outside-repo");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    try {
+      // 1. function_call with in-workspace workdir and out-of-workspace cwd + function_call_output carrying stdout
+      const parser = new CodexSessionParser();
+      const events = feed(
+        parser,
+        { type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "conflict-1",
+            arguments: JSON.stringify({
+              command: ["cat", "README.md"],
+              workdir: workspaceDir,
+              cwd: outsideDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "conflict-1",
+            output: "SYNTHETIC_FOREIGN_STDOUT",
+          },
+        },
+      );
+      expect(events).toHaveLength(2);
+      const [startEv, endEv] = events;
+      expect(startEv!.kind).toBe("tool_call");
+      expect(endEv!.kind).toBe("tool_call");
+      if (endEv!.kind === "tool_call") {
+        expect(endEv.rawStdout).toBe("SYNTHETIC_FOREIGN_STDOUT");
+      }
+      for (const ev of [startEv!, endEv!]) {
+        expect([ev.context?.repoPath, ...(ev.context?.extraPaths ?? [])]).toContain(outsideDir);
+        expect(verifyEventWorkspaceContainment(ev, workspaceDir)).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: outsideDir,
+        });
+        expect(evaluateScope(ev, scope(workspaceDir))).toEqual({
+          allowed: false,
+          reason: "repo_mismatch",
+        });
+      }
+
+      // 2. Malformed secondary dir key alongside valid in-workspace workdir fails closed on both start and completion
+      const malformedEvents = feed(
+        parser,
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "conflict-malformed",
+            arguments: JSON.stringify({
+              command: ["ls"],
+              workdir: workspaceDir,
+              cwd: "",
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "conflict-malformed",
+            output: "SYNTHETIC_MALFORMED_STDOUT",
+          },
+        },
+      );
+      expect(malformedEvents).toHaveLength(2);
+      for (const ev of malformedEvents) {
+        expect(verifyEventWorkspaceContainment(ev, workspaceDir)).toMatchObject({
+          allowed: false,
+          reason: "workspace_drift",
+        });
+        expect(evaluateScope(ev, scope(workspaceDir))).toEqual({
+          allowed: false,
+          reason: "repo_mismatch",
+        });
+        expect(new PathSourceBlocklist().checkEvent(ev)).toEqual({
+          blocked: true,
+          reason: "blocked_path",
+        });
+      }
+
+      // 3. Conflicting dir keys across exec_command_begin, local_shell_call, spawn_agent, and apply_patch
+      const otherFormEvents = feed(
+        parser,
+        {
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "conflict-exec",
+            command: ["ls"],
+            workdir: workspaceDir,
+            cwd: outsideDir,
+          },
+        },
+        {
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "conflict-exec",
+            stdout: "SYNTHETIC_EXEC_STDOUT",
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "local_shell_call",
+            call_id: "conflict-local",
+            action: {
+              type: "exec",
+              command: ["ls"],
+              working_directory: workspaceDir,
+              workdir: outsideDir,
+            },
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "conflict-local",
+            output: "SYNTHETIC_LOCAL_STDOUT",
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "conflict-sub",
+            arguments: JSON.stringify({
+              role: "helper",
+              workdir: workspaceDir,
+              working_dir: outsideDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "conflict-sub",
+            output: "SYNTHETIC_SUB_OUT",
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "apply_patch",
+            call_id: "conflict-patch",
+            arguments: JSON.stringify({
+              workdir: workspaceDir,
+              cwd: outsideDir,
+              patch: "*** Begin Patch\n*** Update File: README.md\n@@\n-a\n+b\n*** End Patch",
+            }),
+          },
+        },
+      );
+      expect(otherFormEvents).toHaveLength(7);
+      for (const ev of otherFormEvents) {
+        expect(verifyEventWorkspaceContainment(ev, workspaceDir)).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: outsideDir,
+        });
+        expect(evaluateScope(ev, scope(workspaceDir))).toEqual({
+          allowed: false,
+          reason: "repo_mismatch",
+        });
+      }
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
 });

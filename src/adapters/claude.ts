@@ -120,9 +120,12 @@ function mergeStartContext(
         continue;
       }
       // Preserve explicitly supplied malformed/empty path values (e.g. "", null, 0, false, objects)
-      // so downstream containment, scope, and blocklist checks fail closed.
+      // so downstream containment, scope, and blocklist checks fail closed. Only deduplicate
+      // against `repoPath` when `path` is absolute — a relative path matching a relative
+      // `repoPath` (e.g. `cwd: "pkg"`, `file_path: "pkg"`) denotes `pkg/pkg`, not `pkg`.
       const isInvalid = typeof path !== "string" || path.length === 0;
-      if ((isInvalid || path !== repoPath) && !seenExtra.has(path)) {
+      const duplicatesRepoPath = !isInvalid && isAbsolute(path) && path === repoPath;
+      if (!duplicatesRepoPath && !seenExtra.has(path)) {
         seenExtra.add(path);
         extraPaths.push(path);
         changed = true;
@@ -137,6 +140,93 @@ function mergeStartContext(
     ...base,
     repoPath,
     ...(extraPaths.length > 0 ? { extraPaths: extraPaths as string[] } : {}),
+  };
+}
+
+function mergeCompletionContext(
+  base: EventContext,
+  startCwd: string | undefined,
+  filePath: string | undefined,
+  anchoredPaths?: readonly unknown[],
+): { context: EventContext; filePath: string | undefined } {
+  const isRelativeStartCwd =
+    typeof startCwd === "string" && startCwd.length > 0 && !isAbsolute(startCwd);
+
+  // When the tool_use ran under a relative cwd (e.g. "pkg"), its relative paths were left
+  // un-prefixed so the start event's `repoPath: "pkg"` only anchors them once. If the later
+  // tool_result carries a DIFFERENT cwd (e.g. "other", "/ws/other", or malformed ""), keeping
+  // the completion's `repoPath` would resolve those start-relative paths under the wrong dir.
+  // Instead, anchor them once against `startCwd` (yielding workspace-relative "pkg/...") and
+  // clear `repoPath` so drift-guard resolves `startCwd`, the completion cwd, and every anchored
+  // path directly against the workspace root without double-prefixing.
+  if (isRelativeStartCwd && base.repoPath !== undefined && base.repoPath !== startCwd) {
+    const anchoredFilePath = filePath !== undefined ? anchorPathToCwd(filePath, startCwd) : undefined;
+    const extraPaths: unknown[] = base.extraPaths ? [...base.extraPaths] : [];
+    const seenExtra = new Set<unknown>(extraPaths);
+    const addExtra = (val: unknown) => {
+      if (val === undefined) return;
+      if (!seenExtra.has(val)) {
+        seenExtra.add(val);
+        extraPaths.push(val);
+      }
+    };
+    addExtra(base.repoPath);
+    addExtra(startCwd);
+    if (anchoredPaths) {
+      for (const path of anchoredPaths) {
+        if (typeof path === "string" && path.length > 0 && !isAbsolute(path)) {
+          addExtra(anchorPathToCwd(path, startCwd));
+        } else {
+          addExtra(path);
+        }
+      }
+    }
+    const { repoPath: _omitRepoPath, ...restBase } = base;
+    return {
+      context: {
+        ...restBase,
+        ...(extraPaths.length > 0 ? { extraPaths: extraPaths as string[] } : {}),
+      },
+      filePath: anchoredFilePath,
+    };
+  }
+
+  // Similarly, if tool_use omitted cwd entirely and carried relative paths, a later tool_result
+  // cwd must not shift those workspace-relative paths into a subdirectory.
+  if (startCwd === undefined && base.repoPath !== undefined) {
+    const hasRelativePath =
+      (typeof filePath === "string" && filePath.length > 0 && !isAbsolute(filePath)) ||
+      (anchoredPaths?.some((p) => typeof p === "string" && p.length > 0 && !isAbsolute(p)) ?? false);
+    if (hasRelativePath) {
+      const extraPaths: unknown[] = base.extraPaths ? [...base.extraPaths] : [];
+      const seenExtra = new Set<unknown>(extraPaths);
+      const addExtra = (val: unknown) => {
+        if (val === undefined) return;
+        if (!seenExtra.has(val)) {
+          seenExtra.add(val);
+          extraPaths.push(val);
+        }
+      };
+      addExtra(base.repoPath);
+      if (anchoredPaths) {
+        for (const path of anchoredPaths) {
+          addExtra(path);
+        }
+      }
+      const { repoPath: _omitRepoPath, ...restBase } = base;
+      return {
+        context: {
+          ...restBase,
+          ...(extraPaths.length > 0 ? { extraPaths: extraPaths as string[] } : {}),
+        },
+        filePath,
+      };
+    }
+  }
+
+  return {
+    context: mergeStartContext(base, startCwd, anchoredPaths),
+    filePath,
   };
 }
 
@@ -396,17 +486,23 @@ function extractAnchoredInputPaths(
   const dirValues = collectPathValues(inputObj, CLAUDE_DIR_KEYS);
   const fileValues = collectPathValues(inputObj, CLAUDE_FILE_KEYS);
 
+  // Only anchor input paths against `recordCwd` when `recordCwd` is absolute. When `recordCwd`
+  // is relative (e.g. "pkg"), the emitted event already carries `context.repoPath = "pkg"`, so
+  // prefixing relative input paths here would cause `verifyEventWorkspaceContainment` to apply
+  // `pkg` a second time (`workspace/pkg/pkg/...`).
+  const absoluteRecordCwd = recordCwd !== undefined && isAbsolute(recordCwd) ? recordCwd : undefined;
+
   const anchoredDirs: string[] = [];
   const seenAnchoredDirs = new Set<string>();
   for (const rawDir of dirValues.valid) {
-    const anchoredDir = anchorPathToCwd(rawDir, recordCwd);
+    const anchoredDir = anchorPathToCwd(rawDir, absoluteRecordCwd);
     if (anchoredDir !== undefined && !seenAnchoredDirs.has(anchoredDir)) {
       seenAnchoredDirs.add(anchoredDir);
       anchoredDirs.push(anchoredDir);
     }
   }
 
-  const primaryBaseDir = anchoredDirs[0] ?? recordCwd;
+  const primaryBaseDir = anchoredDirs[0] ?? absoluteRecordCwd;
   const anchoredFiles: string[] = [];
   const seenAnchoredFiles = new Set<string>();
   const allAnchoredFiles: string[] = [];
@@ -723,6 +819,12 @@ export class ClaudeSessionParser {
               const status: SubagentStatus = block.is_error ? "failed" : "done";
               const shortSummary =
                 resultText.length > 240 ? `${resultText.slice(0, 237)}...` : resultText;
+              const { context: subDoneContext } = mergeCompletionContext(
+                context,
+                sub.cwd,
+                undefined,
+                sub.extraPaths,
+              );
               events.push({
                 id: `${baseId}:subdone:${blockIdx}`,
                 ts,
@@ -733,7 +835,7 @@ export class ClaudeSessionParser {
                 status,
                 summary: shortSummary || (block.is_error ? "Subagent failed" : "Subagent completed"),
                 rawTranscript: resultText || undefined,
-                context: mergeStartContext(context, sub.cwd, sub.extraPaths),
+                context: subDoneContext,
               });
               this.pendingSubagents.delete(toolUseId);
               continue;
@@ -742,20 +844,26 @@ export class ClaudeSessionParser {
             const pendingTool = this.pendingTools.get(toolUseId);
             if (pendingTool) {
               const isReadTool = pendingTool.toolName === "Read" || pendingTool.toolName === "read";
+              const { context: toolResultContext, filePath: resolvedFilePath } = mergeCompletionContext(
+                context,
+                pendingTool.cwd,
+                pendingTool.filePath,
+                pendingTool.extraPaths,
+              );
               events.push({
                 id: `${baseId}:res:${blockIdx}`,
                 ts,
                 kind: "tool_call",
                 toolName: pendingTool.toolName,
                 summary: `${pendingTool.summary} (${block.is_error ? "error" : "completed"})`,
-                filePath: pendingTool.filePath,
+                filePath: resolvedFilePath,
                 command: pendingTool.command,
                 rawStdout: isReadTool ? undefined : resultText || undefined,
                 rawFileContent:
-                  isReadTool && !pendingTool.hasInvalidPath && pendingTool.filePath !== undefined
+                  isReadTool && !pendingTool.hasInvalidPath && resolvedFilePath !== undefined
                     ? resultText || undefined
                     : undefined,
-                context: mergeStartContext(context, pendingTool.cwd, pendingTool.extraPaths),
+                context: toolResultContext,
               });
               this.pendingTools.delete(toolUseId);
             }

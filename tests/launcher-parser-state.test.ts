@@ -6343,7 +6343,9 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(cwdStartEvents).toHaveLength(1);
     expect(cwdStartEvents[0]!.context?.repoPath).toBe("  ");
     if (cwdStartEvents[0]!.kind === "tool_call") {
-      expect(cwdStartEvents[0]!.filePath).toBe(join("  ", "outside-whitespace-target.txt"));
+      // Relative record cwd ("  ") is carried in context.repoPath; filePath stays un-prefixed so
+      // drift-guard anchors it once (`workspace/  /outside-whitespace-target.txt`) instead of twice.
+      expect(cwdStartEvents[0]!.filePath).toBe("outside-whitespace-target.txt");
     }
     expect(verifyEventWorkspaceContainment(cwdStartEvents[0]!, canonicalRoot).allowed).toBe(false);
 
@@ -6360,7 +6362,13 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       }),
     );
     expect(cwdDoneEvents).toHaveLength(1);
+    if (cwdDoneEvents[0]!.kind === "tool_call") {
+      // Completion changed cwd to workspaceDir, so the start-relative path is anchored once
+      // against startCwd ("  ") with repoPath cleared for workspace-root resolution.
+      expect(cwdDoneEvents[0]!.filePath).toBe(join("  ", "outside-whitespace-target.txt"));
+    }
     expect(cwdDoneEvents[0]!.context?.extraPaths).toContain("  ");
+    expect(cwdDoneEvents[0]!.context?.extraPaths).toContain(join("  ", "outside-whitespace-target.txt"));
     expect(verifyEventWorkspaceContainment(cwdDoneEvents[0]!, canonicalRoot).allowed).toBe(false);
   });
 
