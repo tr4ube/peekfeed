@@ -13106,4 +13106,612 @@ describe("Antigravity transcript adapter hardening", () => {
     expect(red2.nextCursor.unresolvedFloor).toBeUndefined();
     expect(red2.nextCursor.unresolvedPositions).toBeUndefined();
   });
+
+  test("Astra re-review 7 (P1): evicted pre-share and settled items reappearing at higher positions never leak across watch(), readHistory()->watch(), reduceT3ThreadPage(), and T3IngestState", async () => {
+    const overCapCount = MAX_REPLAY_WINDOW_REVISIONS + 1; // 10,001
+    const baseMs = Date.parse("2026-01-01T00:00:00.000Z");
+    const tsAt = (offsetSec: number) => new Date(baseMs + offsetSec * 1000).toISOString();
+    const postShareTs = tsAt(overCapCount + 60);
+    const postShareTs2 = tsAt(overCapCount + 120);
+
+    // 1. Exact Astra P1 reproduction: fresh watch() with 10,001 synthetic completed messages on
+    //    Poll 1 (evicting msg-0). On Poll 2, msg-0 reappears at position 10,001 with identical
+    //    ID, text, and timestamp (plus an undated replay at 10,002) -> ZERO live events.
+    //    On Poll 3, a genuinely new post-share message arrives at position 10,003 with a newer
+    //    timestamp -> live callback receives ONLY msg-new.
+    const datedInitialItems: T3ThreadItem[] = Array.from({ length: overCapCount }, (_, idx) =>
+      threadItem(idx, {
+        itemId: `msg-${idx}`,
+        type: "assistant_message",
+        status: "completed",
+        text: idx === 0 ? "SYNTHETIC-PRE-SHARE-EVICTED-SECRET" : `Synthetic pre-share #${idx}`,
+        updatedAt: tsAt(idx),
+      }),
+    );
+
+    const thread1 = { threadId: "synthetic-preshare-evict-watch" };
+    let poll1 = 0;
+    const adapter1 = new T3ThreadAdapter({
+      threadId: thread1.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        poll1 += 1;
+        if (poll1 === 1) {
+          return {
+            thread: thread1,
+            items: datedInitialItems,
+            hasMore: false,
+            nextPosition: overCapCount - 1,
+          };
+        }
+        if (poll1 === 2) {
+          return {
+            thread: thread1,
+            items: [
+              threadItem(overCapCount, {
+                itemId: "msg-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-EVICTED-SECRET",
+                updatedAt: tsAt(0),
+              }),
+              threadItem(overCapCount + 1, {
+                itemId: "msg-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-EVICTED-UNDATED-REPLAY",
+                createdAt: undefined,
+                updatedAt: undefined,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 1,
+          };
+        }
+        if (poll1 === 3) {
+          return {
+            thread: thread1,
+            items: [
+              threadItem(overCapCount + 2, {
+                itemId: "msg-new",
+                type: "assistant_message",
+                status: "completed",
+                text: "Genuinely new post-share message",
+                updatedAt: postShareTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 2,
+          };
+        }
+        return { thread: thread1, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session1] = await adapter1.discoverSessions();
+    const live1: RawAgentEvent[] = [];
+    const errors1: Error[] = [];
+    const stop1 = await adapter1.watch(
+      session1!,
+      (ev) => live1.push(ev),
+      (err) => errors1.push(err),
+    );
+    try {
+      await until(() => poll1 >= 4 && live1.some((ev) => ev.id === "msg-new"), 3000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errors1).toEqual([]);
+      expect(live1).toHaveLength(1);
+      expect(live1[0]).toMatchObject({
+        id: "msg-new",
+        text: "Genuinely new post-share message",
+      });
+    } finally {
+      stop1();
+    }
+
+    // 2. Deferred eviction on Poll 2: Poll 1 has exactly MAX_REPLAY_WINDOW_REVISIONS (10,000)
+    //    pre-share messages (no eviction yet). Poll 2 adds a genuinely new post-share message
+    //    (pushing total to 10,001 and evicting msg-0). Poll 3 replays msg-0 at position 10,001 ->
+    //    must still be suppressed, while Poll 4's newer post-share message emits normally.
+    const threadDeferred = { threadId: "synthetic-preshare-deferred-evict" };
+    let pollDeferred = 0;
+    const adapterDeferred = new T3ThreadAdapter({
+      threadId: threadDeferred.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        pollDeferred += 1;
+        if (pollDeferred === 1) {
+          return {
+            thread: threadDeferred,
+            items: datedInitialItems.slice(0, MAX_REPLAY_WINDOW_REVISIONS),
+            hasMore: false,
+            nextPosition: MAX_REPLAY_WINDOW_REVISIONS - 1,
+          };
+        }
+        if (pollDeferred === 2) {
+          return {
+            thread: threadDeferred,
+            items: [
+              threadItem(MAX_REPLAY_WINDOW_REVISIONS, {
+                itemId: "msg-post-1",
+                type: "assistant_message",
+                status: "completed",
+                text: "First post-share message",
+                updatedAt: postShareTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: MAX_REPLAY_WINDOW_REVISIONS,
+          };
+        }
+        if (pollDeferred === 3) {
+          return {
+            thread: threadDeferred,
+            items: [
+              threadItem(MAX_REPLAY_WINDOW_REVISIONS + 1, {
+                itemId: "msg-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-EVICTED-SECRET",
+                updatedAt: tsAt(0),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: MAX_REPLAY_WINDOW_REVISIONS + 1,
+          };
+        }
+        if (pollDeferred === 4) {
+          return {
+            thread: threadDeferred,
+            items: [
+              threadItem(MAX_REPLAY_WINDOW_REVISIONS + 2, {
+                itemId: "msg-post-2",
+                type: "assistant_message",
+                status: "completed",
+                text: "Second post-share message",
+                updatedAt: postShareTs2,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: MAX_REPLAY_WINDOW_REVISIONS + 2,
+          };
+        }
+        return { thread: threadDeferred, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [sessionDeferred] = await adapterDeferred.discoverSessions();
+    const liveDeferred: RawAgentEvent[] = [];
+    const errorsDeferred: Error[] = [];
+    const stopDeferred = await adapterDeferred.watch(
+      sessionDeferred!,
+      (ev) => liveDeferred.push(ev),
+      (err) => errorsDeferred.push(err),
+    );
+    try {
+      await until(() => pollDeferred >= 5 && liveDeferred.some((ev) => ev.id === "msg-post-2"), 3000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errorsDeferred).toEqual([]);
+      expect(liveDeferred).toMatchObject([
+        { id: "msg-post-1", text: "First post-share message" },
+        { id: "msg-post-2", text: "Second post-share message" },
+      ]);
+    } finally {
+      stopDeferred();
+    }
+
+    // 3. Undated evicted pre-share items: Poll 1 has 10,001 undated completed pre-share messages
+    //    (evicting msg-0 with no timestamp). Poll 2 replays msg-0 undated at position 10,001 ->
+    //    fails closed (ZERO live events). Poll 3 delivers a genuinely new post-share message WITH
+    //    a valid timestamp at position 10,002 -> emitted cleanly.
+    const undatedInitialItems: T3ThreadItem[] = Array.from({ length: overCapCount }, (_, idx) =>
+      threadItem(idx, {
+        itemId: `undated-${idx}`,
+        type: "assistant_message",
+        status: "completed",
+        text: idx === 0 ? "SYNTHETIC-UNDATED-PRE-SHARE-SECRET" : `Synthetic undated #${idx}`,
+        createdAt: undefined,
+        updatedAt: undefined,
+      }),
+    );
+    const threadUndated = { threadId: "synthetic-preshare-evict-undated" };
+    let pollUndated = 0;
+    const adapterUndated = new T3ThreadAdapter({
+      threadId: threadUndated.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        pollUndated += 1;
+        if (pollUndated === 1) {
+          return {
+            thread: threadUndated,
+            items: undatedInitialItems,
+            hasMore: false,
+            nextPosition: overCapCount - 1,
+          };
+        }
+        if (pollUndated === 2) {
+          return {
+            thread: threadUndated,
+            items: [
+              threadItem(overCapCount, {
+                itemId: "undated-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-UNDATED-PRE-SHARE-SECRET",
+                createdAt: undefined,
+                updatedAt: undefined,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount,
+          };
+        }
+        if (pollUndated === 3) {
+          return {
+            thread: threadUndated,
+            items: [
+              threadItem(overCapCount + 1, {
+                itemId: "dated-post-share",
+                type: "assistant_message",
+                status: "completed",
+                text: "New dated post-share message",
+                updatedAt: postShareTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 1,
+          };
+        }
+        return { thread: threadUndated, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [sessionUndated] = await adapterUndated.discoverSessions();
+    const liveUndated: RawAgentEvent[] = [];
+    const errorsUndated: Error[] = [];
+    const stopUndated = await adapterUndated.watch(
+      sessionUndated!,
+      (ev) => liveUndated.push(ev),
+      (err) => errorsUndated.push(err),
+    );
+    try {
+      await until(() => pollUndated >= 4 && liveUndated.some((ev) => ev.id === "dated-post-share"), 3000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errorsUndated).toEqual([]);
+      expect(liveUndated).toHaveLength(1);
+      expect(liveUndated[0]).toMatchObject({
+        id: "dated-post-share",
+        text: "New dated post-share message",
+      });
+    } finally {
+      stopUndated();
+    }
+
+    // 4. Fresh watch() WITH sinceTs after pre-share eviction: reappearing evicted msg-0 (both at
+    //    its original timestamp and at a bumped still-pre-share timestamp < sinceTs) is suppressed,
+    //    while a post-share message >= sinceTs emits cleanly.
+    const sinceTs = Date.parse(tsAt(overCapCount + 30));
+    const threadSince = { threadId: "synthetic-preshare-evict-sincets" };
+    let pollSince = 0;
+    const adapterSince = new T3ThreadAdapter({
+      threadId: threadSince.threadId,
+      pollIntervalMs: POLL_MS,
+      sinceTs,
+      fetcher: async () => {
+        pollSince += 1;
+        if (pollSince === 1) {
+          return {
+            thread: threadSince,
+            items: datedInitialItems,
+            hasMore: false,
+            nextPosition: overCapCount - 1,
+          };
+        }
+        if (pollSince === 2) {
+          return {
+            thread: threadSince,
+            items: [
+              threadItem(overCapCount, {
+                itemId: "msg-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-EVICTED-SECRET",
+                updatedAt: tsAt(0),
+              }),
+              threadItem(overCapCount + 1, {
+                itemId: "msg-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-EVICTED-BUMPED",
+                updatedAt: tsAt(overCapCount + 15), // still < sinceTs
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 1,
+          };
+        }
+        if (pollSince === 3) {
+          return {
+            thread: threadSince,
+            items: [
+              threadItem(overCapCount + 2, {
+                itemId: "msg-after-since",
+                type: "assistant_message",
+                status: "completed",
+                text: "Post-sinceTs message",
+                updatedAt: postShareTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 2,
+          };
+        }
+        return { thread: threadSince, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [sessionSince] = await adapterSince.discoverSessions();
+    const liveSince: RawAgentEvent[] = [];
+    const errorsSince: Error[] = [];
+    const stopSince = await adapterSince.watch(
+      sessionSince!,
+      (ev) => liveSince.push(ev),
+      (err) => errorsSince.push(err),
+    );
+    try {
+      await until(() => pollSince >= 4 && liveSince.some((ev) => ev.id === "msg-after-since"), 3000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errorsSince).toEqual([]);
+      expect(liveSince).toMatchObject([{ id: "msg-after-since", text: "Post-sinceTs message" }]);
+    } finally {
+      stopSince();
+    }
+
+    // 5. Pull-mode readHistory() -> watch(), reduceT3ThreadPage(), and T3IngestState:
+    //    Evicted msg-0 reappearing at position 10,001 is suppressed without duplicate emission,
+    //    while genuinely newer msg-new at position 10,002 emits normally.
+    const pullThread = { threadId: "synthetic-pull-evict-replay" };
+    let pullFetches = 0;
+    const pullAdapter = new T3ThreadAdapter({
+      threadId: pullThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        pullFetches += 1;
+        if (pullFetches === 1) {
+          return {
+            thread: pullThread,
+            items: datedInitialItems,
+            hasMore: false,
+            nextPosition: overCapCount - 1,
+          };
+        }
+        if (pullFetches === 2) {
+          return {
+            thread: pullThread,
+            items: [
+              threadItem(overCapCount, {
+                itemId: "msg-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-EVICTED-SECRET",
+                updatedAt: tsAt(0),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount,
+          };
+        }
+        if (pullFetches === 3) {
+          return {
+            thread: pullThread,
+            items: [
+              threadItem(overCapCount + 1, {
+                itemId: "msg-new-pull",
+                type: "assistant_message",
+                status: "completed",
+                text: "New pull message after eviction",
+                updatedAt: postShareTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 1,
+          };
+        }
+        return { thread: pullThread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [pullSession] = await pullAdapter.discoverSessions();
+    const history = await pullAdapter.readHistory(pullSession!);
+    expect(history).toHaveLength(overCapCount);
+
+    const pullLive: RawAgentEvent[] = [];
+    const pullErrors: Error[] = [];
+    const stopPull = await pullAdapter.watch(
+      pullSession!,
+      (ev) => pullLive.push(ev),
+      (err) => pullErrors.push(err),
+    );
+    try {
+      await until(() => pullFetches >= 4 && pullLive.some((ev) => ev.id === "msg-new-pull"), 3000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(pullErrors).toEqual([]);
+      expect(pullLive).toMatchObject([
+        { id: "msg-new-pull", text: "New pull message after eviction" },
+      ]);
+    } finally {
+      stopPull();
+    }
+
+    // reduceT3ThreadPage()
+    const red1 = reduceT3ThreadPage(
+      { items: datedInitialItems, hasMore: false, nextPosition: overCapCount - 1 },
+      undefined,
+      { threadId: "synthetic-reduce-evict-replay" },
+    );
+    expect(red1.updates).toHaveLength(overCapCount);
+    expect(red1.nextCursor.prunedThroughPosition).toBe(0);
+    expect(red1.nextCursor.prunedMaxTimestamp).toBeDefined();
+
+    const red2 = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(overCapCount, {
+            itemId: "msg-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "SYNTHETIC-PRE-SHARE-EVICTED-SECRET",
+            updatedAt: tsAt(0),
+          }),
+          threadItem(overCapCount + 1, {
+            itemId: "msg-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "SYNTHETIC-PRE-SHARE-EVICTED-UNDATED",
+            createdAt: undefined,
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount + 1,
+      },
+      red1.nextCursor,
+      { threadId: "synthetic-reduce-evict-replay" },
+    );
+    expect(red2.updates).toEqual([]);
+    expect(red2.skipped).toBe(2);
+
+    const red3 = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(overCapCount + 2, {
+            itemId: "msg-new-reduce",
+            type: "assistant_message",
+            status: "completed",
+            text: "New reducer message",
+            updatedAt: postShareTs,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount + 2,
+      },
+      red2.nextCursor,
+      { threadId: "synthetic-reduce-evict-replay" },
+    );
+    expect(red3.updates).toHaveLength(1);
+    expect(red3.updates[0]?.event).toMatchObject({
+      id: "msg-new-reduce",
+      text: "New reducer message",
+    });
+
+    // T3IngestState (dated + undated)
+    const ingest = new T3IngestState();
+    const ingDatedThread = { threadId: "synthetic-ingest-evict-dated" };
+    const ingD1 = ingest.ingestPage(
+      {
+        thread: ingDatedThread,
+        items: datedInitialItems,
+        hasMore: false,
+        nextPosition: overCapCount - 1,
+      },
+      { threadId: ingDatedThread.threadId },
+    );
+    expect(ingD1.updates).toHaveLength(overCapCount);
+
+    const ingD2 = ingest.ingestPage(
+      {
+        thread: ingDatedThread,
+        items: [
+          threadItem(overCapCount, {
+            itemId: "msg-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "SYNTHETIC-PRE-SHARE-EVICTED-SECRET",
+            updatedAt: tsAt(0),
+          }),
+          threadItem(overCapCount + 1, {
+            itemId: "msg-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "SYNTHETIC-PRE-SHARE-EVICTED-UNDATED",
+            createdAt: undefined,
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount + 1,
+      },
+      { threadId: ingDatedThread.threadId },
+    );
+    expect(ingD2.updates).toEqual([]);
+    expect(ingD2.skipped).toBe(2);
+
+    const ingD3 = ingest.ingestPage(
+      {
+        thread: ingDatedThread,
+        items: [
+          threadItem(overCapCount + 2, {
+            itemId: "msg-new-ingest",
+            type: "assistant_message",
+            status: "completed",
+            text: "New ingest message",
+            updatedAt: postShareTs,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount + 2,
+      },
+      { threadId: ingDatedThread.threadId },
+    );
+    expect(ingD3.updates).toMatchObject([{ id: "msg-new-ingest", text: "New ingest message" }]);
+
+    const ingUndatedThread = { threadId: "synthetic-ingest-evict-undated" };
+    const ingU1 = ingest.ingestPage(
+      {
+        thread: ingUndatedThread,
+        items: undatedInitialItems,
+        hasMore: false,
+        nextPosition: overCapCount - 1,
+      },
+      { threadId: ingUndatedThread.threadId },
+    );
+    expect(ingU1.updates).toHaveLength(overCapCount);
+
+    const ingU2 = ingest.ingestPage(
+      {
+        thread: ingUndatedThread,
+        items: [
+          threadItem(overCapCount, {
+            itemId: "undated-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "SYNTHETIC-UNDATED-PRE-SHARE-SECRET",
+            createdAt: undefined,
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount,
+      },
+      { threadId: ingUndatedThread.threadId },
+    );
+    expect(ingU2.updates).toEqual([]);
+    expect(ingU2.skipped).toBe(1);
+
+    const ingU3 = ingest.ingestPage(
+      {
+        thread: ingUndatedThread,
+        items: [
+          threadItem(overCapCount + 1, {
+            itemId: "msg-new-ingest-dated",
+            type: "assistant_message",
+            status: "completed",
+            text: "New dated ingest message",
+            updatedAt: postShareTs,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount + 1,
+      },
+      { threadId: ingUndatedThread.threadId },
+    );
+    expect(ingU3.updates).toMatchObject([
+      { id: "msg-new-ingest-dated", text: "New dated ingest message" },
+    ]);
+  });
 });
