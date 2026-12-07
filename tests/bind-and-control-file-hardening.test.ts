@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync, type execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   chmodSync,
   closeSync,
   constants,
@@ -27,6 +28,8 @@ import { dirname, join } from "node:path";
 import {
   AmbiguousBindNonceError,
   IncompleteBindScanError,
+  captureBindBaseline,
+  captureCandidateBaseline,
   findSessionByBindNonce,
   formatBindCommand,
   generateBindNonce,
@@ -5903,5 +5906,147 @@ describe("control-file.ts hardening", () => {
       await launcher1.close();
     }
     expect(existsSync(ctlPath)).toBe(false);
+  });
+
+  test("refuses to claim uniqueness when a second candidate's bind execution scrolls past maxScanBytes, while allowing large pre-baseline sessions", async () => {
+    const bindRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-scrollout-")));
+    try {
+      const ws = join(bindRoot, "repo");
+      const claudeDir = join(bindRoot, "claude-projects");
+      mkdirSync(ws, { recursive: true });
+      mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+      const quietFile = join(claudeDir, "proj", "quiet.jsonl");
+      const noisyFile = join(claudeDir, "proj", "noisy.jsonl");
+
+      // Seed both sessions before nonce issuance; noisyFile already has pre-existing history
+      // larger than maxScanBytes (2048 bytes).
+      const maxScanBytes = 2048;
+      const seedLine = (id: string, padLen: number) =>
+        JSON.stringify({
+          type: "assistant",
+          uuid: id,
+          cwd: ws,
+          message: { content: "p".repeat(padLen) },
+        }) + "\n";
+
+      writeFileSync(quietFile, seedLine("q0", 64));
+      writeFileSync(noisyFile, seedLine("n0", maxScanBytes * 2));
+      const quietReal = realpathSync(quietFile);
+      const noisyReal = realpathSync(noisyFile);
+
+      const searchOpts = {
+        workspaceDir: ws,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        maxScanBytes,
+      };
+
+      // Capture baseline before issuing the nonce.
+      const baseline = await captureBindBaseline(searchOpts);
+      expect(baseline.size).toBe(2);
+      expect(baseline.get(noisyReal)?.offset).toBeGreaterThan(maxScanBytes);
+
+      const nonce = generateBindNonce();
+      const bindPair = (prefix: string) =>
+        JSON.stringify({
+          type: "assistant",
+          uuid: `${prefix}-exec`,
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_use", id: `${prefix}-tu`, name: "Bash", input: { command: formatBindCommand(nonce) } }],
+          },
+        }) +
+        "\n" +
+        JSON.stringify({
+          type: "user",
+          uuid: `${prefix}-res`,
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_result", tool_use_id: `${prefix}-tu`, content: `${nonce}\n` }],
+          },
+        }) +
+        "\n";
+
+      // 1. Quiet session executes nonce; noisy session stays idle (or appends < maxScanBytes of noise).
+      // With baseline, noisy session's pre-baseline >maxScanBytes history does NOT block binding quietFile.
+      appendFileSync(quietFile, bindPair("q1"));
+      appendFileSync(noisyFile, seedLine("n1", 128));
+      const uniqueWithBaseline = await findSessionByBindNonce(nonce, { ...searchOpts, baseline });
+      expect(uniqueWithBaseline?.sourceLocation).toBe(quietReal);
+
+      // Without baseline, noisyFile has uninspected pre-tail bytes -> refuses to claim quietFile is unique.
+      try {
+        await findSessionByBindNonce(nonce, searchOpts);
+        throw new Error("Expected IncompleteBindScanError without baseline when noisyFile exceeds maxScanBytes");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+
+      // 2. Now noisyFile ALSO executes the nonce and appends > maxScanBytes of noise so its execution
+      // scrolls completely out of the tail window.
+      appendFileSync(noisyFile, bindPair("n2") + seedLine("n3", maxScanBytes + 512));
+
+      // Even WITH baseline, the post-baseline interval now exceeds maxScanBytes without matching in tail ->
+      // MUST fail closed with IncompleteBindScanError instead of claiming quietFile is unique.
+      try {
+        await findSessionByBindNonce(nonce, { ...searchOpts, baseline });
+        throw new Error("Expected IncompleteBindScanError when second execution scrolled past maxScanBytes");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+
+      await expect(
+        waitForBindNonce(nonce, { ...searchOpts, baseline, pollIntervalMs: 10, timeoutMs: 500 }),
+      ).rejects.toBeInstanceOf(IncompleteBindScanError);
+
+      // Direct scanCandidatesForBindNonce with baselineOffset also refuses to claim quietFile is unique.
+      const noisyBase = baseline.get(noisyReal)!;
+      const quietBase = baseline.get(quietReal)!;
+      try {
+        scanCandidatesForBindNonce(
+          nonce,
+          [
+            { sourceLocation: quietReal, agent: "claude", dev: quietBase.dev, ino: quietBase.ino, baselineOffset: quietBase.offset },
+            { sourceLocation: noisyReal, agent: "claude", dev: noisyBase.dev, ino: noisyBase.ino, baselineOffset: noisyBase.offset },
+          ],
+          maxScanBytes,
+        );
+        throw new Error("Expected IncompleteBindScanError in scanCandidatesForBindNonce");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+
+      // 3. Replacing noisyFile's inode after baseline capture also fails closed.
+      const freshNonce = generateBindNonce();
+      const freshQuiet = join(claudeDir, "proj", "fresh-quiet.jsonl");
+      const freshOther = join(claudeDir, "proj", "fresh-other.jsonl");
+      writeFileSync(freshQuiet, seedLine("fq0", 32));
+      writeFileSync(freshOther, seedLine("fo0", 32));
+      const freshQuietReal = realpathSync(freshQuiet);
+      const freshOtherReal = realpathSync(freshOther);
+      const freshBase = captureCandidateBaseline({ sourceLocation: freshOtherReal, agent: "claude" });
+      expect(freshBase).toBeDefined();
+      const freshBaselineMap = new Map([
+        [freshQuietReal, captureCandidateBaseline({ sourceLocation: freshQuietReal, agent: "claude" })!],
+        [freshOtherReal, freshBase!],
+      ]);
+      appendFileSync(freshQuiet, bindPair("fq1").replaceAll(nonce, freshNonce));
+      const replacement = join(claudeDir, "proj", "fresh-other-replacement.jsonl");
+      writeFileSync(replacement, seedLine("fo-new", 32));
+      renameSync(replacement, freshOther);
+      await expect(
+        findSessionByBindNonce(freshNonce, {
+          ...searchOpts,
+          sessionFilter: (s) => s.sourceLocation === freshQuietReal || s.sourceLocation === freshOtherReal,
+          baseline: freshBaselineMap,
+        }),
+      ).rejects.toBeInstanceOf(IncompleteBindScanError);
+    } finally {
+      rmSync(bindRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -7,7 +7,7 @@ import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
-import { formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
+import { captureBindBaseline, formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
 import {
@@ -811,12 +811,7 @@ export async function runShare(
 
   // Zero-Patch Nonce Bind: let the host agent echo a random nonce once to auto-pin its exact session log.
   if (bindMode && !sessionPath && !isDemo && !workspaceLiveOnly) {
-    const nonce = generateBindNonce();
-    const bindCommand = formatBindCommand(nonce);
-    console.error(`[peekfeed] Zero-patch Nonce Bind active (timeout ${Math.ceil(bindTimeoutMs / 1000)}s).`);
-    console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
-    await hooks?.onBindNonceGenerated?.(nonce);
-    const bound = await waitForBindNonce(nonce, {
+    const bindDiscoverOptions = {
       workspaceDir,
       homeDir: hooks?.discoverOptions?.homeDir,
       antigravityBrainDir,
@@ -825,6 +820,16 @@ export async function runShare(
       genericDirs: hooks?.discoverOptions?.genericDirs,
       includeDefaultAgentDirs:
         hooks?.discoverOptions?.includeDefaultAgentDirs ?? flags["no-default-dirs"] !== true,
+    };
+    const baseline = await captureBindBaseline(bindDiscoverOptions);
+    const nonce = generateBindNonce();
+    const bindCommand = formatBindCommand(nonce);
+    console.error(`[peekfeed] Zero-patch Nonce Bind active (timeout ${Math.ceil(bindTimeoutMs / 1000)}s).`);
+    console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
+    await hooks?.onBindNonceGenerated?.(nonce);
+    const bound = await waitForBindNonce(nonce, {
+      ...bindDiscoverOptions,
+      baseline,
       pollIntervalMs: hooks?.bindPollIntervalMs,
       timeoutMs: bindTimeoutMs,
     });

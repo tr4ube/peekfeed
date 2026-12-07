@@ -3201,7 +3201,7 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
     const nonGitA = join(root, "standalone-a");
     const nonGitB = join(root, "standalone-b");
     const brainDir = join(root, "brain");
-    const consentFile = join(root, "consents.json");
+    const configDir = join(root, "config");
 
     mkdirSync(join(monoRepo, ".git"), { recursive: true });
     mkdirSync(join(serviceA, "src"), { recursive: true });
@@ -3216,8 +3216,9 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
     writeFileSync(join(nonGitB, "secret.ts"), "export const standaloneB = 'synthetic';\n", "utf8");
     symlinkSync(serviceB, join(serviceA, "sibling-link"), "dir");
 
-    const consentStore = new DirectoryConsentStore(consentFile);
+    const consentStore = new DirectoryConsentStore({ configDir, homeDir: root });
     consentStore.grant("antigravity", brainDir);
+    expect(existsSync(join(configDir, "consents.json"))).toBe(true);
 
     const makeTranscript = (convId: string, lines: string[]): string => {
       const p = join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
@@ -4405,7 +4406,7 @@ describe("Astra re-review regressions (round 3): workspace_live symlink repointi
     const sibling = join(repoRoot, "sibling");
     const outside = join(root, "outside");
     const brainDir = join(root, "brain");
-    const consentFile = join(root, "consents.json");
+    const configDir = join(root, "config");
 
     mkdirSync(join(repoRoot, ".git"), { recursive: true });
     mkdirSync(sub, { recursive: true });
@@ -4459,8 +4460,9 @@ describe("Astra re-review regressions (round 3): workspace_live symlink repointi
     );
     expect(extractAntigravityRawLinePaths(rawPathsLine)).toEqual([sub, `${sub}/../README.md`]);
 
-    const consentStore = new DirectoryConsentStore(consentFile);
+    const consentStore = new DirectoryConsentStore({ configDir, homeDir: root });
     consentStore.grant("antigravity", brainDir);
+    expect(existsSync(join(configDir, "consents.json"))).toBe(true);
 
     const makeTranscript = (convId: string, lines: string[]): string => {
       const p = join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");

@@ -20,10 +20,12 @@ import {
 import {
   AmbiguousBindNonceError,
   BindConsentRevokedError,
+  captureCandidateBaseline,
   formatBindCommand,
   generateBindNonce,
   IncompleteBindScanError,
   scanCandidatesForBindNonce,
+  type BindCandidateBaseline,
 } from "../adapters/bind.ts";
 import {
   ClaudeSessionParser,
@@ -221,6 +223,7 @@ interface ActiveBindRecord {
   nonce: string;
   command: string;
   candidates: PinnedCandidate[];
+  baselines: Map<string, BindCandidateBaseline>;
   expiresAt: number;
 }
 
@@ -2505,10 +2508,22 @@ export class PeekfeedLauncherServer {
             throw new HttpError(409, "consent_revoked", "consent_revoked");
           }
         }
+        const baselines = new Map<string, BindCandidateBaseline>();
+        for (const c of candidates) {
+          const baseline = captureCandidateBaseline({
+            sourceLocation: c.session.sourceLocation,
+            agent: c.session.agent,
+            dev: c.session.dev,
+            ino: c.session.ino,
+          });
+          if (baseline) {
+            baselines.set(c.session.sourceLocation, baseline);
+          }
+        }
         const nonce = generateBindNonce();
         const command = formatBindCommand(nonce);
         const expiresAt = Date.now() + BIND_TTL_MS;
-        this.activeBinds.set(nonce, { nonce, command, candidates, expiresAt });
+        this.activeBinds.set(nonce, { nonce, command, candidates, baselines, expiresAt });
         sendJson(res, 200, { nonce, command, expiresAt, candidateCount: candidates.length });
         return;
       }
@@ -2537,13 +2552,17 @@ export class PeekfeedLauncherServer {
         try {
           const matched = scanCandidatesForBindNonce(
             nonce,
-            record.candidates.map((c) => ({
-              sourceLocation: c.session.sourceLocation,
-              agent: c.session.agent,
-              dev: c.session.dev,
-              ino: c.session.ino,
-              candidate: c,
-            })),
+            record.candidates.map((c) => {
+              const baseline = record.baselines.get(c.session.sourceLocation);
+              return {
+                sourceLocation: c.session.sourceLocation,
+                agent: c.session.agent,
+                dev: baseline?.dev ?? c.session.dev,
+                ino: baseline?.ino ?? c.session.ino,
+                baselineOffset: baseline?.offset,
+                candidate: c,
+              };
+            }),
             undefined,
             undefined,
             {

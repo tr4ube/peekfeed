@@ -1064,14 +1064,13 @@ export async function discoverSessionsWithMeta(
     antigravityRoots.length +
     extraGenericRoots.length;
   if (sourceCount === 0) {
-    return {
-      sessions: [],
-      truncated:
-        rootResolutionErrored ||
+    return makeDiscoveryResult(
+      [],
+      rootResolutionErrored ||
         consentSnapshotErrored ||
         consentRootsTruncated ||
         extraGenericRootsTruncated,
-    };
+    );
   }
 
   const isFiniteLimit = Number.isFinite(limit);
@@ -1301,6 +1300,13 @@ export async function discoverSessionsWithMeta(
     stoppedWithUnexaminedCandidates ||
     collector.wasTruncated();
 
+  return makeDiscoveryResult(sessions, truncated);
+}
+
+function makeDiscoveryResult(sessions: DiscoveredSession[], truncated: boolean): DiscoverSessionsResult {
+  if (truncated) {
+    TRUNCATED_DISCOVERY_RESULTS.add(sessions);
+  }
   return {
     sessions,
     truncated,
@@ -1308,11 +1314,7 @@ export async function discoverSessionsWithMeta(
 }
 
 export async function discoverSessions(options: DiscoverSessionsOptions = {}): Promise<DiscoveredSession[]> {
-  const result = await discoverSessionsWithMeta(options);
-  if (result.truncated) {
-    TRUNCATED_DISCOVERY_RESULTS.add(result.sessions);
-  }
-  return result.sessions;
+  return (await discoverSessionsWithMeta(options)).sessions;
 }
 
 export function pickBestWorkspaceSession(
@@ -1343,8 +1345,12 @@ export function analyzeDiscoveredSessions(
   const top = candidates[0];
   const recent = top ? candidates.filter((session) => session.updatedAt >= top.updatedAt - normalizedWindowMs) : [];
   const ambiguous = recent.length >= 2;
+  const copiedSessions = [...sessions];
+  if (truncated) {
+    TRUNCATED_DISCOVERY_RESULTS.add(copiedSessions);
+  }
   return {
-    sessions: [...sessions],
+    sessions: copiedSessions,
     ambiguous,
     ambiguousIds: ambiguous ? recent.map((session) => session.id) : [],
     focusId: ambiguous || truncated ? null : top?.id ?? null,

@@ -7,7 +7,8 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import {
-  analyzeDiscoveredSessions, discoverSessions, resolveExplicitSourcePath, type DiscoveredSession,
+  analyzeDiscoveredSessions, discoverSessions, discoverSessionsWithMeta, pickBestWorkspaceSession,
+  resolveExplicitSourcePath, type DiscoveredSession,
 } from "../src/adapters/discover.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
@@ -62,6 +63,14 @@ describe("directory consents", () => {
     expect(store.revoke(replacement.id)).toEqual(replacement);
     expect(new DirectoryConsentStore({ configDir, homeDir }).list()).toEqual([]);
     expect(store.hasValidConsent("antigravity", transcripts)).toBe(false);
+  });
+
+  test("rejects non-object constructor arguments instead of falling back to the default config dir", () => {
+    const root = fixture();
+    const consentFile = join(root, "consents.json");
+    expect(() => new DirectoryConsentStore(consentFile as never)).toThrow(TypeError);
+    expect(() => new DirectoryConsentStore(null as never)).toThrow(TypeError);
+    expect(() => new DirectoryConsentStore(["config"] as never)).toThrow(TypeError);
   });
 
   test("refuses symlinked grant directories, config directories, and consent files", () => {
@@ -315,5 +324,49 @@ describe("discovery analysis and pasted sources", () => {
     await expect(resolveExplicitSourcePath(outside, options)).rejects.toThrow(/outside/i);
     await expect(resolveExplicitSourcePath(falseFile, options)).rejects.toThrow(/regular file/i);
     await expect(resolveExplicitSourcePath(`${workspaceDir}/parent/outside.jsonl`, options)).rejects.toThrow(/symlink/i);
+  });
+
+  test("preserves truncation metadata when discoverSessionsWithMeta().sessions is passed directly to pickBestWorkspaceSession and analyzeDiscoveredSessions", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const claudeDir = join(root, "claude-projects");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+    const s1 = join(claudeDir, "proj", "s1.jsonl");
+    const s2 = join(claudeDir, "proj", "s2.jsonl");
+    writeFileSync(s1, JSON.stringify({ type: "user", cwd: workspaceDir, message: { content: "one" } }) + "\n");
+    writeFileSync(s2, JSON.stringify({ type: "user", cwd: workspaceDir, message: { content: "two" } }) + "\n");
+
+    const baseOpts = {
+      workspaceDir,
+      homeDir: root,
+      claudeProjectsDir: claudeDir,
+      includeDefaultAgentDirs: false,
+    };
+
+    // Truncated discovery (limit: 1 with 2 matching sessions).
+    const truncatedResult = await discoverSessionsWithMeta({ ...baseOpts, limit: 1 });
+    expect(truncatedResult.truncated).toBe(true);
+    expect(truncatedResult.sessions).toHaveLength(1);
+
+    // Passing `.sessions` directly without an explicit `{ truncated }` override must stay fail-closed.
+    expect(pickBestWorkspaceSession(truncatedResult.sessions)).toBeUndefined();
+    const analysis = analyzeDiscoveredSessions(truncatedResult.sessions);
+    expect(analysis.truncated).toBe(true);
+    expect(analysis.focusId).toBeNull();
+    expect(pickBestWorkspaceSession(analysis.sessions)).toBeUndefined();
+
+    // Non-truncated discovery with a single session still selects and focuses normally.
+    rmSync(s2);
+    const fullResult = await discoverSessionsWithMeta({ ...baseOpts, limit: 10 });
+    expect(fullResult.truncated).toBe(false);
+    expect(fullResult.sessions).toHaveLength(1);
+    expect(pickBestWorkspaceSession(fullResult.sessions)?.sourceLocation).toBe(s1);
+    expect(analyzeDiscoveredSessions(fullResult.sessions)).toMatchObject({
+      truncated: false,
+      ambiguous: false,
+      focusId: fullResult.sessions[0]!.id,
+    });
   });
 });

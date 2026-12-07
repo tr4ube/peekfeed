@@ -4668,15 +4668,32 @@ describe("consents.ts hardening", () => {
     // Must discard the partial first line so a mid-line fragment cannot forge a match or trigger false ambiguity.
     const candMidLine = join(root, "cand-midline-fragment.jsonl");
     writeFileSync(candMidLine, `{"type":"user","junk":"${"a".repeat(300)}${bindRecord}\n${bindResultRecord}\n`);
+    const candMidLineSize = lstatSync(candMidLine).size;
     expect(
       scanCandidatesForBindNonce(nonce, [{ sourceLocation: candMidLine, agent: "claude" }], exactBoundaryScanBytes),
     ).toBeUndefined();
-    expect(
+    // Without a baseline, candMidLine has uninspected bytes before the tail window -> fail closed with IncompleteBindScanError (not AmbiguousBindNonceError).
+    expect(() =>
       scanCandidatesForBindNonce(
         nonce,
         [
           { sourceLocation: cand1, agent: "claude" },
           { sourceLocation: candMidLine, agent: "claude" },
+        ],
+        exactBoundaryScanBytes,
+      ),
+    ).toThrow(IncompleteBindScanError);
+    // With a baseline proving bytes before the tail window predated the nonce, the discarded mid-line fragment does not forge a match or false ambiguity.
+    expect(
+      scanCandidatesForBindNonce(
+        nonce,
+        [
+          { sourceLocation: cand1, agent: "claude" },
+          {
+            sourceLocation: candMidLine,
+            agent: "claude",
+            baselineOffset: candMidLineSize - exactBoundaryScanBytes,
+          },
         ],
         exactBoundaryScanBytes,
       )?.sourceLocation,

@@ -680,6 +680,22 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
       watcher = undefined;
     };
 
+    const ensureRootPinned = (): boolean => {
+      if (stopped) return false;
+      if (!rootMatchesPin()) {
+        stopWatch();
+        onError?.(new SourceLostError("Workspace directory identity changed during live watch"));
+        return false;
+      }
+      return true;
+    };
+
+    const emitEvent = (event: RawAgentEvent): boolean => {
+      if (!ensureRootPinned()) return false;
+      onEvent(event);
+      return !stopped;
+    };
+
     const flush = async () => {
       clearTimeout(pending);
       pending = undefined;
@@ -690,27 +706,19 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
       }
       flushing = true;
       try {
-        if (!rootMatchesPin()) {
-          stopWatch();
-          onError?.(new SourceLostError("Workspace directory identity changed during live watch"));
-          return;
-        }
+        if (!ensureRootPinned()) return;
         const next = this.scan(files);
-        if (!rootMatchesPin()) {
-          stopWatch();
-          onError?.(new SourceLostError("Workspace directory identity changed during live watch"));
-          return;
-        }
+        if (!ensureRootPinned()) return;
         files = next.files;
         if (!this.includePaths) {
-          if (next.changes.size) onEvent(this.activityEvent(next.changes));
+          if (next.changes.size) emitEvent(this.activityEvent(next.changes));
           return;
         }
 
         const currentRepo = this.gitRepository();
         const sameRepo = repo && currentRepo?.gitDir === repo.gitDir && currentRepo.top === repo.top ? repo : undefined;
         const nextGit = sameRepo ? await this.gitState(sameRepo, signal) : {};
-        if (stopped) return;
+        if (!ensureRootPinned()) return;
         const context = nextGit.branch ? { branch: nextGit.branch } : {};
         let milestone: string | undefined;
         if (git.branch && nextGit.branch && git.branch !== nextGit.branch) {
@@ -719,7 +727,7 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           const subject = (await this.git(sameRepo, [
             "log", "-1", "--format=%s", "--no-show-signature", "--no-notes", nextGit.head, "--",
           ], signal))?.trim();
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           milestone = `Commit ${nextGit.head}${subject ? `: ${subject}` : ""}`;
         }
 
@@ -730,7 +738,7 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           // Check on every flush, even after a path was released: a pop plus a
           // live edit inside one debounce window looks like an ordinary edit.
           const currentStashState = await this.gitStashState(diffRepo, signal);
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           stashChanged = !currentStashState || !lastStashState ||
             currentStashState.stable !== lastStashState.stable;
           if (stashChanged) {
@@ -743,8 +751,9 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           // Only release a clean path after a stable status check with no new
           // stash that could still restore its pre-existing contents.
           const beforeStatus = await this.gitStashState(diffRepo, signal);
+          if (!ensureRootPinned()) return;
           const status = await this.gitStatus(diffRepo, signal);
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           if (status) {
             let cleanPaths = [...preExistingDirtyPaths].filter((path) =>
               !status.has(path) && preExistingDirtyHashes.has(path)
@@ -755,18 +764,22 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
               const releasable: string[] = [];
               for (const path of cleanPaths) {
                 if (await stashesLeavePathAlone(diffRepo, beforeStatus.entries, [path])) releasable.push(path);
-                if (stopped) return;
+                if (!ensureRootPinned()) return;
               }
               cleanPaths = releasable;
             }
             if (cleanPaths.length && !stashChanged && beforeStatus?.entries.every((entry) => initialStashIds.has(entry)) &&
                 beforeStatus.fingerprint === (await this.gitStashState(diffRepo, signal))?.fingerprint) {
+              if (!ensureRootPinned()) return;
               // A stash round trip can leave identical metadata. Check the
               // worktree and index again before releasing any clean path.
               const hashes = new Map(cleanPaths.map((path) => [path, this.contentHash(path)]));
               const cleanAfterStash = await this.gitStatus(diffRepo, signal);
+              if (!ensureRootPinned()) return;
               const stashAfterCheck = await this.gitStashState(diffRepo, signal);
+              if (!ensureRootPinned()) return;
               const headAfterCheck = (await this.git(diffRepo, ["rev-parse", "--short", "HEAD"], signal))?.trim();
+              if (!ensureRootPinned()) return;
               if (cleanAfterStash && beforeStatus.fingerprint === stashAfterCheck?.fingerprint &&
                   nextGit.head === headAfterCheck) {
                 for (const [path, hash] of hashes) {
@@ -776,25 +789,27 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
                 }
               }
             }
-            if (stopped) return;
+            if (!ensureRootPinned()) return;
           } else {
             diffRepo = undefined;
           }
         }
         if (nextGit.branch || nextGit.head) git = nextGit;
         if (milestone) {
-          onEvent({
+          if (!emitEvent({
             id: randomUUID(),
             ts: Date.now(),
             kind: "tool_call",
             toolName: "git",
             summary: milestone,
             context,
-          });
+          })) {
+            return;
+          }
         }
         const diffQueue: [string, ChangeType][] = [];
         for (const [path, changeType] of next.changes) {
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           let diff: Pick<RawFileChangeEvent, "diffSummary" | "diffPatch"> = {};
           if (preExistingDirtyPaths.has(path) || (diffRepo && protectRestoredContent(path))) {
             diff = { diffSummary: PRE_EXISTING_DIRTY_SUMMARY };
@@ -805,19 +820,19 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
             }
             diff = { diffSummary: "modified (batch diff cap reached)" };
           }
-          onEvent(this.fileEvent(path, changeType, context, diff));
+          if (!emitEvent(this.fileEvent(path, changeType, context, diff))) return;
         }
         if (!diffRepo) return;
         for (const [path, changeType] of diffQueue) {
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           let diff = !protectRestoredContent(path) && this.canDiff(path)
             ? await this.diff(diffRepo, path, signal)
             : {};
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           if (preExistingDirtyHashes.size) {
             // A stash change while the diff ran may have mixed restored WIP into it.
             const afterDiff = await this.gitStashState(diffRepo, signal);
-            if (stopped) return;
+            if (!ensureRootPinned()) return;
             if (!afterDiff || !lastStashState || afterDiff.stable !== lastStashState.stable) {
               for (const hashed of preExistingDirtyHashes.keys()) preExistingDirtyPaths.add(hashed);
               // A stash change or read failure mid-diff invalidates release candidates.
@@ -826,9 +841,11 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
               diff = { diffSummary: PRE_EXISTING_DIRTY_SUMMARY };
             }
           }
-          onEvent(this.fileEvent(path, changeType, context, preExistingDirtyPaths.has(path) || protectRestoredContent(path)
+          if (!emitEvent(this.fileEvent(path, changeType, context, preExistingDirtyPaths.has(path) || protectRestoredContent(path)
             ? { diffSummary: PRE_EXISTING_DIRTY_SUMMARY }
-            : diff));
+            : diff))) {
+            return;
+          }
         }
         // Keep release candidates protected through this batch.
         for (const [path, hash] of cleanHashes) {

@@ -1376,6 +1376,9 @@ export class DirectoryConsentStore {
   private lastReadMeta: ConsentStoreReadMeta | undefined;
 
   constructor(options: ConsentStoreOptions = {}) {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("DirectoryConsentStore options must be an object");
+    }
     if (options.configDir !== undefined && (typeof options.configDir !== "string" || options.configDir.trim().length === 0)) {
       throw new Error("Consent configDir must be a non-empty path");
     }
