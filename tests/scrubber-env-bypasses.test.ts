@@ -528,6 +528,65 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       expect(res.count).toBe(count);
     }
   });
+
+  test("redacts bare Windows usernames with many typographic apostrophes in linear time without backtracking", () => {
+    // Warm up regex compilation/JIT before timing adversarial inputs.
+    scrubSecretsAndPii("C:\\Users\\a\u2019a", { redactPii: false, redactHighEntropy: false });
+
+    const manyLower = "a\u2019".repeat(45) + "a";
+    const manyUpper = "A\u2019".repeat(45) + "A";
+    const manyLong = "a\u2019".repeat(200) + "a";
+    const cases = [
+      {
+        input: `C:\\Users\\${manyLower}`,
+        expected: "[REDACTED:HOME]",
+      },
+      {
+        input: `C:\\Users\\${manyUpper}`,
+        expected: "[REDACTED:HOME]",
+      },
+      {
+        input: `C:\\Users\\${manyLower} wrote code`,
+        expected: "[REDACTED:HOME] wrote code",
+      },
+      {
+        input: `C:\\Users\\${manyLower}/repo/file.ts`,
+        expected: "[REDACTED:HOME]/repo/file.ts",
+      },
+      {
+        input: `C:\\Users\\${manyLower}\\repo\\file.ts`,
+        expected: "[REDACTED:HOME]/repo/file.ts",
+      },
+      {
+        input: `C:\\Users\\${manyLower} ${manyLower} wrote code`,
+        expected: "[REDACTED:HOME] wrote code",
+      },
+      {
+        input: `C:\\Users\\${manyLower} ${manyLower}/repo/file.ts`,
+        expected: "[REDACTED:HOME]/repo/file.ts",
+      },
+      {
+        input: `C:\\Users\\${manyLong}`,
+        expected: "[REDACTED:HOME]",
+      },
+      {
+        input: "\u2018C:\\Users\\Carol Smith\u2019",
+        expected: "\u2018[REDACTED:HOME]\u2019",
+      },
+    ];
+
+    const start = performance.now();
+    for (const { input, expected } of cases) {
+      const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["local_path"]);
+      expect(res.text).not.toContain("a\u2019a");
+      expect(res.text).not.toContain("A\u2019A");
+    }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(250);
+  });
 });
 
 describe("Scrubber regression: high-entropy webhook URL segments and Base64 tokens with slashes", () => {

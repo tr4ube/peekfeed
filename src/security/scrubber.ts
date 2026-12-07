@@ -1365,7 +1365,7 @@ const ALREADY_REDACTED_EXACT_RE = /^\[REDACTED:[A-Z0-9_]+\]$/;
 // Keep relative paths such as src/home/example intact. Also recognize local file URLs.
 const PATH_START = String.raw`(?<![\p{L}\p{N}_.@~/\\-])(?:[Ff][Ii][Ll][Ee]://(?:/(?=[A-Za-z]:))?)?`;
 const PATH_SEPARATOR = String.raw`[/\\]+`;
-const PATH_SEGMENT_CHAR = String.raw`[^\s/\\'"\x60<>()\[\]{},;:|]`;
+const PATH_SEGMENT_CHAR = String.raw`[^\s/\\'"\u2019\x60<>()\[\]{},;:|]`;
 const PATH_TAIL = String.raw`[^\s'"\x60<>()\[\]{},;:|]*`;
 const APOSTROPHE_IN_NAME = String.raw`(?<=\p{L})\\?['\u2019](?=\p{L})`;
 const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|${APOSTROPHE_IN_NAME})+`;
@@ -1385,12 +1385,12 @@ const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|${APOSTROPHE_IN_NAME})+`
 const WINDOWS_BARE_UPPER_STOPWORDS = String.raw`(?:AND|OR|TO|IN|ON|AT|BY|FOR|OF|IS|WAS|ARE|HAS|HAVE|HAD|THE|WITH|FROM|BUT|NOT|NOR|YET|SO|AS)`;
 const WINDOWS_BARE_UPPER_PART = String.raw`(?!${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'\u2019-]))\p{Lu}(?:${APOSTROPHE_IN_NAME}|[\p{Lu}-])+(?<![-])`;
 const WINDOWS_BARE_NAME_PART = String.raw`(?:\p{Lu}\.|\p{Lu}(?:${APOSTROPHE_IN_NAME}|[\p{Lu}\p{N}_-])*\p{Ll}(?:${APOSTROPHE_IN_NAME}|[\p{L}\p{N}_-])*|${WINDOWS_BARE_UPPER_PART})`;
-const WINDOWS_BARE_NAME_BOUNDARY = String.raw`(?=$|[\s'"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|]))`;
+const WINDOWS_BARE_NAME_BOUNDARY = String.raw`(?=$|[\s'"\u2019\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|]))`;
 const WINDOWS_BARE_PROSE_STOPWORDS = String.raw`(?:and|or|to|in|on|at|by|for|of|is|was|are|were|be|been|being|the|a|an|with|from|but|not|nor|yet|so|as|if|then|else|when|where|while|into|onto|over|under|about|after|before|between|through|during|without|within|that|this|these|those|which|who|whom|whose|has|have|had|do|does|did|can|could|will|would|shall|should|may|might|must|wrote|read|reads|edited|ran|run|runs|exited|exit|failed|fail|fails|passed|pass|exists|exist|missing|found|opened|closed|created|deleted|removed|updated|changed|fixed|built|started|stopped|returned|printed|logged|contains|uses|used|needs|wants|says|said|told|asked|checked|tested|pushed|pulled|merged|committed|cloned|installed|configured|worked|works|working|ready|done|here|there|now|today|already|still|also|only|just|true|false)`;
 const WINDOWS_BARE_LOWER_PART = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'\u2019-]))(?:\p{Ll}\.|[\p{Ll}\p{Lo}](?:${APOSTROPHE_IN_NAME}|[\p{L}\p{N}_-])*)`;
-const WINDOWS_BARE_ISOLATED_FIRST = String.raw`(?:\p{L}\.|(?:${PATH_SEGMENT_CHAR}|${APOSTROPHE_IN_NAME})+(?<![.!?]))`;
+const WINDOWS_BARE_ISOLATED_FIRST = String.raw`(?:\p{L}\.|${USER_SEGMENT}(?<![.!?]))`;
 const WINDOWS_BARE_ISOLATED_PART = String.raw`(?:${WINDOWS_BARE_NAME_PART}|${WINDOWS_BARE_LOWER_PART})`;
-const WINDOWS_BARE_ISOLATED_END = String.raw`(?=[ \t]*(?:$|\r\n?|\n)|['"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|])| +(?:[A-Za-z]:[/\\]|(?:${WINDOWS_BARE_PROSE_STOPWORDS}|${WINDOWS_BARE_UPPER_STOPWORDS})(?![\p{L}\p{N}_'\u2019-])))`;
+const WINDOWS_BARE_ISOLATED_END = String.raw`(?=[ \t]*(?:$|\r\n?|\n)|['"\u2019\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|])| +(?:[A-Za-z]:[/\\]|(?:${WINDOWS_BARE_PROSE_STOPWORDS}|${WINDOWS_BARE_UPPER_STOPWORDS})(?![\p{L}\p{N}_'\u2019-])))`;
 const WINDOWS_SLASH_CONT_SEGMENT = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'\u2019/\\-])|${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'\u2019/\\-]))${USER_SEGMENT}`;
 const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${WINDOWS_SLASH_CONT_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+${WINDOWS_BARE_NAME_BOUNDARY}|${WINDOWS_BARE_ISOLATED_FIRST}(?: +${WINDOWS_BARE_ISOLATED_PART}){1,3}${WINDOWS_BARE_ISOLATED_END}|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
