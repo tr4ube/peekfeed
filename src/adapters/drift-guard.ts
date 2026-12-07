@@ -3,12 +3,16 @@ import { posix, win32 } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
   canonicalizePath,
+  isValidWin32CanonicalSegment,
   isWin32LocalDrivePath,
   isWithin,
   joinPreservingSegments,
   MAX_ATTACHMENTS_PER_EVENT,
   type ScopeFsOps,
   type ScopeRuntimeOptions,
+  type Win32HandleStepResult,
+  type Win32HandleTraversalOps,
+  type Win32RootOpenResult,
 } from "../core/scope.ts";
 
 export { canonicalizePath, isWithin };
@@ -30,6 +34,7 @@ function resolveDriftFsOps(overrides?: Partial<ScopeFsOps>): ScopeFsOps {
     realpathSync: overrides.realpathSync ?? DEFAULT_DRIFT_FS_OPS.realpathSync,
     lstatSync: overrides.lstatSync ?? DEFAULT_DRIFT_FS_OPS.lstatSync,
     readlinkSync: overrides.readlinkSync ?? DEFAULT_DRIFT_FS_OPS.readlinkSync,
+    win32HandleOps: overrides.win32HandleOps,
   };
 }
 
@@ -208,7 +213,7 @@ function isWithinOrWorkspaceAncestor(
   return { allowed: false, insideWorkspace: false };
 }
 
-function walkSegmentsContained(
+function walkPosixSegmentsContained(
   initial: WalkState,
   segments: readonly string[],
   canonicalWorkspaceRoot: string,
@@ -217,7 +222,10 @@ function walkSegmentsContained(
   bounds: WalkBounds,
   allowMissing: boolean,
 ): { canonical: string; exists: boolean; state: WalkState } | null {
-  const pathApi = platform === "win32" ? win32 : posix;
+  if (platform === "win32") {
+    return null;
+  }
+  const pathApi = posix;
   let currentCanonical = initial.currentCanonical;
   const missingParts = [...initial.missingParts];
   let enteredWorkspace = initial.enteredWorkspace;
@@ -259,21 +267,13 @@ function walkSegmentsContained(
       if (pathApi.dirname(currentCanonical) === currentCanonical) {
         return null;
       }
-      if (platform === "win32") {
-        const parentCanonical = win32.dirname(currentCanonical);
-        if (!isWin32LocalDrivePath(parentCanonical)) {
-          return null;
-        }
-        currentCanonical = parentCanonical;
-      } else {
-        let parentCanonical: string;
-        try {
-          parentCanonical = fsOps.realpathSync(joinPreservingSegments(currentCanonical, "..", platform));
-        } catch {
-          return null;
-        }
-        currentCanonical = parentCanonical;
+      let parentCanonical: string;
+      try {
+        parentCanonical = fsOps.realpathSync(joinPreservingSegments(currentCanonical, "..", platform));
+      } catch {
+        return null;
       }
+      currentCanonical = parentCanonical;
       if (!checkCurrentPosition()) {
         return null;
       }
@@ -338,13 +338,7 @@ function walkSegmentsContained(
         return null;
       }
 
-      const isTargetAbs =
-        platform === "win32"
-          ? linkTarget.startsWith("/") ||
-            linkTarget.startsWith("\\") ||
-            /^[A-Za-z]:/.test(linkTarget) ||
-            win32.isAbsolute(linkTarget)
-          : linkTarget.startsWith("/");
+      const isTargetAbs = linkTarget.startsWith("/");
 
       let resolvedTarget: { canonical: string; exists: boolean; state: WalkState } | null;
       if (isTargetAbs) {
@@ -358,10 +352,7 @@ function walkSegmentsContained(
         } catch {
           return null;
         }
-        if (platform === "win32" && !isWin32LocalDrivePath(targetRootCanonical)) {
-          return null;
-        }
-        resolvedTarget = walkSegmentsContained(
+        resolvedTarget = walkPosixSegmentsContained(
           {
             currentCanonical: targetRootCanonical,
             missingParts: [],
@@ -375,9 +366,8 @@ function walkSegmentsContained(
           false,
         );
       } else {
-        const relSegments =
-          platform === "win32" ? linkTarget.split(/[\\/]+/) : linkTarget.split("/");
-        resolvedTarget = walkSegmentsContained(
+        const relSegments = linkTarget.split("/");
+        resolvedTarget = walkPosixSegmentsContained(
           {
             currentCanonical,
             missingParts: [],
@@ -411,9 +401,6 @@ function walkSegmentsContained(
     } catch {
       return null;
     }
-    if (platform === "win32" && !isWin32LocalDrivePath(resolvedNext)) {
-      return null;
-    }
     currentCanonical = resolvedNext;
     if (!checkCurrentPosition()) {
       return null;
@@ -427,6 +414,383 @@ function walkSegmentsContained(
     exists: missingParts.length === 0,
     state: { currentCanonical, missingParts, enteredWorkspace },
   };
+}
+
+interface Win32HandleFrame {
+  handle: unknown;
+  canonical: string;
+}
+
+interface Win32WalkState {
+  stack: Win32HandleFrame[];
+  currentCanonical: string;
+  currentIsFile: boolean;
+  missingParts: string[];
+  enteredWorkspace: boolean;
+}
+
+function walkWin32SegmentsContained(
+  initial: Win32WalkState,
+  segments: readonly string[],
+  canonicalWorkspaceRoot: string,
+  handleOps: Win32HandleTraversalOps,
+  trackHandle: (handle: unknown) => unknown,
+  bounds: WalkBounds,
+  allowMissing: boolean,
+): { canonical: string; exists: boolean; state: Win32WalkState } | null {
+  let stack = [...initial.stack];
+  let currentCanonical = initial.currentCanonical;
+  let currentIsFile = initial.currentIsFile;
+  const missingParts = [...initial.missingParts];
+  let enteredWorkspace = initial.enteredWorkspace;
+
+  const checkCurrentPosition = (): boolean => {
+    const logical =
+      missingParts.length === 0 ? currentCanonical : win32.join(currentCanonical, ...missingParts);
+    const check = isWithinOrWorkspaceAncestor(
+      logical,
+      canonicalWorkspaceRoot,
+      enteredWorkspace,
+      "win32",
+    );
+    if (!check.allowed) {
+      return false;
+    }
+    if (check.insideWorkspace) {
+      enteredWorkspace = true;
+    }
+    return true;
+  };
+
+  if (!checkCurrentPosition()) {
+    return null;
+  }
+
+  for (const segment of segments) {
+    bounds.steps += 1;
+    if (bounds.steps > MAX_WALK_STEPS) {
+      return null;
+    }
+    if (segment === "") {
+      continue;
+    }
+    if (segment === ".") {
+      if (currentIsFile) {
+        return null;
+      }
+      continue;
+    }
+    if (segment === "..") {
+      if (missingParts.length > 0 || currentIsFile || stack.length <= 1) {
+        return null;
+      }
+      stack.pop();
+      const parentCanonical = stack[stack.length - 1]!.canonical;
+      if (!isWin32LocalDrivePath(parentCanonical)) {
+        return null;
+      }
+      currentCanonical = parentCanonical;
+      if (!checkCurrentPosition()) {
+        return null;
+      }
+      continue;
+    }
+
+    if (missingParts.length > 0) {
+      if (!allowMissing) {
+        return null;
+      }
+      missingParts.push(segment);
+      if (!checkCurrentPosition()) {
+        return null;
+      }
+      continue;
+    }
+
+    if (currentIsFile || stack.length === 0) {
+      return null;
+    }
+
+    const nextCandidate = win32.join(currentCanonical, segment);
+    const nextCheck = isWithinOrWorkspaceAncestor(
+      nextCandidate,
+      canonicalWorkspaceRoot,
+      enteredWorkspace,
+      "win32",
+    );
+    if (!nextCheck.allowed) {
+      return null;
+    }
+
+    let step: Win32HandleStepResult;
+    try {
+      step = handleOps.stepComponent(stack[stack.length - 1]!.handle, segment);
+    } catch {
+      return null;
+    }
+
+    if (step.kind === "missing") {
+      if (!allowMissing) {
+        return null;
+      }
+      missingParts.push(segment);
+      if (!checkCurrentPosition()) {
+        return null;
+      }
+      continue;
+    }
+
+    if (step.kind === "dir") {
+      trackHandle(step.handle);
+      if (!isValidWin32CanonicalSegment(step.canonicalName)) {
+        return null;
+      }
+      const nextCanonical = win32.join(currentCanonical, step.canonicalName);
+      if (!isWin32LocalDrivePath(nextCanonical)) {
+        return null;
+      }
+      stack.push({ handle: step.handle, canonical: nextCanonical });
+      currentCanonical = nextCanonical;
+      currentIsFile = false;
+      if (!checkCurrentPosition()) {
+        return null;
+      }
+      continue;
+    }
+
+    if (step.kind === "file") {
+      if (!isValidWin32CanonicalSegment(step.canonicalName)) {
+        return null;
+      }
+      const nextCanonical = win32.join(currentCanonical, step.canonicalName);
+      if (!isWin32LocalDrivePath(nextCanonical)) {
+        return null;
+      }
+      currentCanonical = nextCanonical;
+      currentIsFile = true;
+      if (!checkCurrentPosition()) {
+        return null;
+      }
+      continue;
+    }
+
+    if (step.kind === "reparse") {
+      bounds.hops += 1;
+      if (bounds.hops > MAX_SYMLINK_HOPS) {
+        return null;
+      }
+      const linkTarget = step.target;
+      if (typeof linkTarget !== "string" || !linkTarget || linkTarget.includes("\0")) {
+        return null;
+      }
+
+      const isTargetAbs =
+        linkTarget.startsWith("/") ||
+        linkTarget.startsWith("\\") ||
+        /^[A-Za-z]:/.test(linkTarget) ||
+        win32.isAbsolute(linkTarget);
+
+      let resolvedTarget: { canonical: string; exists: boolean; state: Win32WalkState } | null;
+      if (isTargetAbs) {
+        const parsedTarget = parseWin32LocalDrivePath(linkTarget);
+        if (!parsedTarget) {
+          return null;
+        }
+        let targetRootRes: Win32RootOpenResult;
+        try {
+          targetRootRes = handleOps.openRootDir(parsedTarget.root);
+        } catch {
+          return null;
+        }
+        if (targetRootRes.kind !== "dir") {
+          return null;
+        }
+        trackHandle(targetRootRes.handle);
+        if (!isWin32LocalDrivePath(targetRootRes.canonicalPath)) {
+          return null;
+        }
+        resolvedTarget = walkWin32SegmentsContained(
+          {
+            stack: [{ handle: targetRootRes.handle, canonical: targetRootRes.canonicalPath }],
+            currentCanonical: targetRootRes.canonicalPath,
+            currentIsFile: false,
+            missingParts: [],
+            enteredWorkspace: isWithin(canonicalWorkspaceRoot, targetRootRes.canonicalPath, "win32"),
+          },
+          parsedTarget.segments,
+          canonicalWorkspaceRoot,
+          handleOps,
+          trackHandle,
+          bounds,
+          false,
+        );
+      } else {
+        const relSegments = linkTarget.split(/[\\/]+/);
+        resolvedTarget = walkWin32SegmentsContained(
+          {
+            stack: [...stack],
+            currentCanonical,
+            currentIsFile: false,
+            missingParts: [],
+            enteredWorkspace,
+          },
+          relSegments,
+          canonicalWorkspaceRoot,
+          handleOps,
+          trackHandle,
+          bounds,
+          false,
+        );
+      }
+
+      if (!resolvedTarget || !resolvedTarget.exists) {
+        return null;
+      }
+      if (nextCheck.insideWorkspace) {
+        enteredWorkspace = true;
+      }
+      stack = resolvedTarget.state.stack;
+      currentCanonical = resolvedTarget.canonical;
+      currentIsFile = resolvedTarget.state.currentIsFile;
+      if (!checkCurrentPosition()) {
+        return null;
+      }
+      continue;
+    }
+
+    return null;
+  }
+
+  const canonical =
+    missingParts.length === 0 ? currentCanonical : win32.join(currentCanonical, ...missingParts);
+  return {
+    canonical,
+    exists: missingParts.length === 0,
+    state: { stack, currentCanonical, currentIsFile, missingParts, enteredWorkspace },
+  };
+}
+
+function resolveWin32ContainedPath(
+  path: string,
+  relativeBase: string,
+  normalizedWorkspaceRoot: string,
+  handleOps: Win32HandleTraversalOps | undefined,
+): string | null {
+  if (!handleOps) {
+    // Handle-relative no-reparse traversal is unavailable on Win32: fail closed without
+    // calling pathname-based `lstatSync`/`readlinkSync`/`realpathSync`.
+    return null;
+  }
+  const openedHandles: unknown[] = [];
+  const trackHandle = (handle: unknown): unknown => {
+    openedHandles.push(handle);
+    return handle;
+  };
+  try {
+    const bounds: WalkBounds = { hops: 0, steps: 0 };
+    const absolute = win32.isAbsolute(path);
+
+    if (!absolute) {
+      const normalizedRelativeBase = normalizeWorkspaceRootForCheck(relativeBase, "win32");
+      if (!normalizedRelativeBase) {
+        return null;
+      }
+      const baseDepth = getRelativeBaseDepth(normalizedWorkspaceRoot, normalizedRelativeBase, "win32");
+      if (baseDepth === null || escapesWorkspaceRelativeRoot(path, baseDepth, "win32")) {
+        return null;
+      }
+      const target = joinPreservingSegments(normalizedRelativeBase, path, "win32");
+      if (isUnsafeOrCrossPlatformPath(target, "win32")) {
+        return null;
+      }
+
+      const parsedBase = parseWin32LocalDrivePath(normalizedRelativeBase);
+      if (!parsedBase) {
+        return null;
+      }
+      const rootRes = handleOps.openRootDir(parsedBase.root);
+      if (rootRes.kind !== "dir") {
+        return null;
+      }
+      trackHandle(rootRes.handle);
+      if (!isWin32LocalDrivePath(rootRes.canonicalPath)) {
+        return null;
+      }
+      const baseWalk = walkWin32SegmentsContained(
+        {
+          stack: [{ handle: rootRes.handle, canonical: rootRes.canonicalPath }],
+          currentCanonical: rootRes.canonicalPath,
+          currentIsFile: false,
+          missingParts: [],
+          enteredWorkspace: isWithin(normalizedWorkspaceRoot, rootRes.canonicalPath, "win32"),
+        },
+        parsedBase.segments,
+        normalizedWorkspaceRoot,
+        handleOps,
+        trackHandle,
+        bounds,
+        true,
+      );
+      if (!baseWalk || !isWithin(normalizedWorkspaceRoot, baseWalk.canonical, "win32")) {
+        return null;
+      }
+
+      const relSegments = path.split(/[/\\]/);
+      const walked = walkWin32SegmentsContained(
+        { ...baseWalk.state, enteredWorkspace: true },
+        relSegments,
+        normalizedWorkspaceRoot,
+        handleOps,
+        trackHandle,
+        bounds,
+        true,
+      );
+      if (!walked || !isWithin(normalizedWorkspaceRoot, walked.canonical, "win32")) {
+        return null;
+      }
+      return walked.canonical;
+    }
+
+    const parsedPath = parseWin32LocalDrivePath(path);
+    if (!parsedPath) {
+      return null;
+    }
+    const rootRes = handleOps.openRootDir(parsedPath.root);
+    if (rootRes.kind !== "dir") {
+      return null;
+    }
+    trackHandle(rootRes.handle);
+    if (!isWin32LocalDrivePath(rootRes.canonicalPath)) {
+      return null;
+    }
+    const walked = walkWin32SegmentsContained(
+      {
+        stack: [{ handle: rootRes.handle, canonical: rootRes.canonicalPath }],
+        currentCanonical: rootRes.canonicalPath,
+        currentIsFile: false,
+        missingParts: [],
+        enteredWorkspace: isWithin(normalizedWorkspaceRoot, rootRes.canonicalPath, "win32"),
+      },
+      parsedPath.segments,
+      normalizedWorkspaceRoot,
+      handleOps,
+      trackHandle,
+      bounds,
+      true,
+    );
+    if (!walked || !isWithin(normalizedWorkspaceRoot, walked.canonical, "win32")) {
+      return null;
+    }
+    return walked.canonical;
+  } finally {
+    for (let i = openedHandles.length - 1; i >= 0; i -= 1) {
+      try {
+        handleOps.closeHandle(openedHandles[i]);
+      } catch {
+        // Best-effort cleanup of remaining handles.
+      }
+    }
+  }
 }
 
 function resolveContainedPath(
@@ -447,12 +811,16 @@ function resolveContainedPath(
     return null;
   }
   try {
-    const pathApi = platform === "win32" ? win32 : posix;
     const normalizedWorkspaceRoot = normalizeWorkspaceRootForCheck(canonicalWorkspaceRoot, platform);
     if (!normalizedWorkspaceRoot) {
       return null;
     }
     const fsOps = resolveDriftFsOps(options?.fsOps);
+    if (platform === "win32") {
+      return resolveWin32ContainedPath(path, relativeBase, normalizedWorkspaceRoot, fsOps.win32HandleOps);
+    }
+
+    const pathApi = posix;
     const bounds: WalkBounds = { hops: 0, steps: 0 };
     const absolute = pathApi.isAbsolute(path);
 
@@ -475,10 +843,7 @@ function resolveContainedPath(
         return null;
       }
       const rootCanonical = fsOps.realpathSync(parsedBase.root);
-      if (platform === "win32" && !isWin32LocalDrivePath(rootCanonical)) {
-        return null;
-      }
-      const baseWalk = walkSegmentsContained(
+      const baseWalk = walkPosixSegmentsContained(
         {
           currentCanonical: rootCanonical,
           missingParts: [],
@@ -495,8 +860,8 @@ function resolveContainedPath(
         return null;
       }
 
-      const relSegments = platform === "win32" ? path.split(/[/\\]/) : path.split("/");
-      const walked = walkSegmentsContained(
+      const relSegments = path.split("/");
+      const walked = walkPosixSegmentsContained(
         { ...baseWalk.state, enteredWorkspace: true },
         relSegments,
         normalizedWorkspaceRoot,
@@ -516,10 +881,7 @@ function resolveContainedPath(
       return null;
     }
     const rootCanonical = fsOps.realpathSync(parsedPath.root);
-    if (platform === "win32" && !isWin32LocalDrivePath(rootCanonical)) {
-      return null;
-    }
-    const walked = walkSegmentsContained(
+    const walked = walkPosixSegmentsContained(
       {
         currentCanonical: rootCanonical,
         missingParts: [],

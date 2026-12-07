@@ -5,11 +5,41 @@ import { isValidDateTimestamp, type RawAgentEvent, type StreamScope } from "./mo
 export const MAX_ATTACHMENTS_PER_EVENT = 16;
 
 const MAX_SYMLINK_HOPS = 40;
+const MAX_WIN32_WALK_STEPS = 4096;
+
+export type Win32RootOpenResult =
+  | { kind: "dir"; handle: unknown; canonicalPath: string }
+  | { kind: "missing" }
+  | { kind: "error"; code?: string };
+
+export type Win32HandleStepResult =
+  | { kind: "dir"; handle: unknown; canonicalName: string }
+  | { kind: "file"; canonicalName: string }
+  | { kind: "reparse"; target: string }
+  | { kind: "missing" }
+  | { kind: "not_dir" }
+  | { kind: "error"; code?: string };
+
+/**
+ * Handle-relative Win32 filesystem traversal operations that keep parent directories pinned
+ * by handle and open each child component with reparse-point following disabled (equivalent
+ * to `NtCreateFile` with `RootDirectory` + `FILE_OPEN_REPARSE_POINT`).
+ *
+ * When omitted on Win32 (including default `node:fs`), Win32 local-path walkers fail closed
+ * without calling pathname-based `lstatSync`/`readlinkSync`/`realpathSync`.
+ */
+export interface Win32HandleTraversalOps {
+  openRootDir: (driveRoot: string) => Win32RootOpenResult;
+  stepComponent: (dirHandle: unknown, segment: string) => Win32HandleStepResult;
+  closeHandle: (handle: unknown) => void;
+}
 
 export interface ScopeFsOps {
   realpathSync: (path: string) => string;
   lstatSync: (path: string) => { isSymbolicLink(): boolean } | undefined;
   readlinkSync: (path: string) => string;
+  /** Optional handle-relative no-reparse traversal ops for Win32 (fails closed when absent). */
+  win32HandleOps?: Win32HandleTraversalOps;
 }
 
 export interface ScopeRuntimeOptions {
@@ -33,6 +63,7 @@ function resolveScopeFsOps(overrides?: Partial<ScopeFsOps>): ScopeFsOps {
     realpathSync: overrides.realpathSync ?? DEFAULT_SCOPE_FS_OPS.realpathSync,
     lstatSync: overrides.lstatSync ?? DEFAULT_SCOPE_FS_OPS.lstatSync,
     readlinkSync: overrides.readlinkSync ?? DEFAULT_SCOPE_FS_OPS.readlinkSync,
+    win32HandleOps: overrides.win32HandleOps,
   };
 }
 
@@ -53,6 +84,19 @@ export function isWin32LocalDrivePath(rawPath: string): boolean {
 
 export function isWin32UncOrDevicePath(rawPath: string): boolean {
   return /^[\\/]{2}/.test(rawPath) && !isWin32LocalDrivePath(rawPath);
+}
+
+export function isValidWin32CanonicalSegment(name: string): boolean {
+  return (
+    typeof name === "string" &&
+    name.length > 0 &&
+    name !== "." &&
+    name !== ".." &&
+    !name.includes("\0") &&
+    !name.includes("\\") &&
+    !name.includes("/") &&
+    !name.includes(":")
+  );
 }
 
 function parseWin32LocalDrivePath(rawPath: string): { root: string; segments: string[] } | null {
@@ -98,37 +142,63 @@ export function joinPreservingSegments(
   return endsWithSep ? `${base}${rel}` : `${base}${pathSep}${rel}`;
 }
 
-function walkWin32Canonical(
-  initialCanonical: string,
-  initialRootExists: boolean,
+interface Win32HandleFrame {
+  handle: unknown;
+  canonical: string;
+}
+
+interface Win32WalkState {
+  stack: Win32HandleFrame[];
+  currentCanonical: string;
+  currentIsFile: boolean;
+  rootExists: boolean;
+  missingParts: string[];
+}
+
+function walkWin32CanonicalHandle(
+  initial: Win32WalkState,
   segments: readonly string[],
-  fsOps: ScopeFsOps,
-  hops: { count: number },
+  handleOps: Win32HandleTraversalOps,
+  trackHandle: (handle: unknown) => unknown,
+  bounds: { hops: number; steps: number },
   allowMissing: boolean,
   rejectDotDotAfterMissing: boolean,
-): CanonicalLocalPathResult {
-  let currentCanonical = initialCanonical;
-  const rootExists = initialRootExists;
-  const missingParts: string[] = [];
+): Win32WalkState | null {
+  let stack = [...initial.stack];
+  let currentCanonical = initial.currentCanonical;
+  let currentIsFile = initial.currentIsFile;
+  const rootExists = initial.rootExists;
+  const missingParts = [...initial.missingParts];
 
   for (const segment of segments) {
-    if (segment === "" || segment === ".") {
+    bounds.steps += 1;
+    if (bounds.steps > MAX_WIN32_WALK_STEPS) {
+      return null;
+    }
+    if (segment === "") {
+      continue;
+    }
+    if (segment === ".") {
+      if (currentIsFile) {
+        return null;
+      }
       continue;
     }
     if (segment === "..") {
       if (missingParts.length > 0) {
         if (rejectDotDotAfterMissing) {
-          return { status: "error" };
+          return null;
         }
         missingParts.pop();
         continue;
       }
-      if (!rootExists || win32.dirname(currentCanonical) === currentCanonical) {
-        return { status: "error" };
+      if (!rootExists || currentIsFile || stack.length <= 1) {
+        return null;
       }
-      const parentCanonical = win32.dirname(currentCanonical);
+      stack.pop();
+      const parentCanonical = stack[stack.length - 1]!.canonical;
       if (!isWin32LocalDrivePath(parentCanonical)) {
-        return { status: "error" };
+        return null;
       }
       currentCanonical = parentCanonical;
       continue;
@@ -136,45 +206,68 @@ function walkWin32Canonical(
 
     if (!rootExists || missingParts.length > 0) {
       if (!allowMissing) {
-        return { status: "error" };
+        return null;
       }
       missingParts.push(segment);
       continue;
     }
 
-    const nextCandidate = win32.join(currentCanonical, segment);
-    let stat: { isSymbolicLink(): boolean } | undefined;
+    if (currentIsFile || stack.length === 0) {
+      return null;
+    }
+
+    const parentHandle = stack[stack.length - 1]!.handle;
+    let step: Win32HandleStepResult;
     try {
-      stat = fsOps.lstatSync(nextCandidate);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-        stat = undefined;
-      } else {
-        return { status: "error" };
-      }
+      step = handleOps.stepComponent(parentHandle, segment);
+    } catch {
+      return null;
     }
 
-    if (!stat) {
+    if (step.kind === "missing") {
       if (!allowMissing) {
-        return { status: "error" };
+        return null;
       }
       missingParts.push(segment);
       continue;
     }
 
-    if (stat.isSymbolicLink()) {
-      hops.count += 1;
-      if (hops.count > MAX_SYMLINK_HOPS) {
-        return { status: "error" };
+    if (step.kind === "dir") {
+      trackHandle(step.handle);
+      if (!isValidWin32CanonicalSegment(step.canonicalName)) {
+        return null;
       }
-      let linkTarget: string;
-      try {
-        linkTarget = fsOps.readlinkSync(nextCandidate);
-      } catch {
-        return { status: "error" };
+      const nextCanonical = win32.join(currentCanonical, step.canonicalName);
+      if (!isWin32LocalDrivePath(nextCanonical)) {
+        return null;
       }
-      if (!linkTarget || linkTarget.includes("\0")) {
-        return { status: "error" };
+      stack.push({ handle: step.handle, canonical: nextCanonical });
+      currentCanonical = nextCanonical;
+      currentIsFile = false;
+      continue;
+    }
+
+    if (step.kind === "file") {
+      if (!isValidWin32CanonicalSegment(step.canonicalName)) {
+        return null;
+      }
+      const nextCanonical = win32.join(currentCanonical, step.canonicalName);
+      if (!isWin32LocalDrivePath(nextCanonical)) {
+        return null;
+      }
+      currentCanonical = nextCanonical;
+      currentIsFile = true;
+      continue;
+    }
+
+    if (step.kind === "reparse") {
+      bounds.hops += 1;
+      if (bounds.hops > MAX_SYMLINK_HOPS) {
+        return null;
+      }
+      const linkTarget = step.target;
+      if (typeof linkTarget !== "string" || !linkTarget || linkTarget.includes("\0")) {
+        return null;
       }
 
       const isTargetAbs =
@@ -186,66 +279,161 @@ function walkWin32Canonical(
       if (isTargetAbs) {
         const parsedTarget = parseWin32LocalDrivePath(linkTarget);
         if (!parsedTarget) {
-          // Symlink targets a UNC/device/ambiguous path: fail closed with zero further FS calls.
-          return { status: "error" };
+          // Reparse point targets a UNC/device/ambiguous path: fail closed with zero further FS calls.
+          return null;
         }
-        let targetRootCanonical: string;
+        let targetRootRes: Win32RootOpenResult;
         try {
-          targetRootCanonical = fsOps.realpathSync(parsedTarget.root);
+          targetRootRes = handleOps.openRootDir(parsedTarget.root);
         } catch {
-          return { status: "error" };
+          return null;
         }
-        if (!isWin32LocalDrivePath(targetRootCanonical)) {
-          return { status: "error" };
+        if (targetRootRes.kind !== "dir") {
+          return null;
         }
-        const resolved = walkWin32Canonical(
-          targetRootCanonical,
-          true,
+        trackHandle(targetRootRes.handle);
+        if (!isWin32LocalDrivePath(targetRootRes.canonicalPath)) {
+          return null;
+        }
+        const resolved = walkWin32CanonicalHandle(
+          {
+            stack: [{ handle: targetRootRes.handle, canonical: targetRootRes.canonicalPath }],
+            currentCanonical: targetRootRes.canonicalPath,
+            currentIsFile: false,
+            rootExists: true,
+            missingParts: [],
+          },
           parsedTarget.segments,
-          fsOps,
-          hops,
+          handleOps,
+          trackHandle,
+          bounds,
           false,
           true,
         );
-        if (resolved.status === "error" || !resolved.exists) {
-          return { status: "error" };
+        if (!resolved || !resolved.rootExists || resolved.missingParts.length > 0) {
+          return null;
         }
-        currentCanonical = resolved.canonical;
+        stack = resolved.stack;
+        currentCanonical = resolved.currentCanonical;
+        currentIsFile = resolved.currentIsFile;
       } else {
         const relSegments = linkTarget.split(/[\\/]+/);
-        const resolved = walkWin32Canonical(
-          currentCanonical,
-          true,
+        const resolved = walkWin32CanonicalHandle(
+          {
+            stack: [...stack],
+            currentCanonical,
+            currentIsFile: false,
+            rootExists: true,
+            missingParts: [],
+          },
           relSegments,
-          fsOps,
-          hops,
+          handleOps,
+          trackHandle,
+          bounds,
           false,
           true,
         );
-        if (resolved.status === "error" || !resolved.exists) {
-          return { status: "error" };
+        if (!resolved || !resolved.rootExists || resolved.missingParts.length > 0) {
+          return null;
         }
-        currentCanonical = resolved.canonical;
+        stack = resolved.stack;
+        currentCanonical = resolved.currentCanonical;
+        currentIsFile = resolved.currentIsFile;
       }
       continue;
     }
 
-    // Verified non-symlink local component on a symlink-free local ancestor: safe to canonicalize.
-    let resolvedNext: string;
+    return null;
+  }
+
+  return {
+    stack,
+    currentCanonical,
+    currentIsFile,
+    rootExists,
+    missingParts,
+  };
+}
+
+function runWin32CanonicalWalk(
+  parsed: { root: string; segments: string[] },
+  handleOps: Win32HandleTraversalOps | undefined,
+  allowMissingRoot: boolean,
+  allowMissing: boolean,
+  rejectDotDotAfterMissing: boolean,
+): CanonicalLocalPathResult {
+  if (!handleOps) {
+    // Handle-relative no-reparse traversal is unavailable on Win32: fail closed without
+    // calling pathname-based `lstatSync`/`readlinkSync`/`realpathSync`.
+    return { status: "error" };
+  }
+  const openedHandles: unknown[] = [];
+  const trackHandle = (handle: unknown): unknown => {
+    openedHandles.push(handle);
+    return handle;
+  };
+  try {
+    let rootRes: Win32RootOpenResult;
     try {
-      resolvedNext = fsOps.realpathSync(nextCandidate);
+      rootRes = handleOps.openRootDir(parsed.root);
     } catch {
       return { status: "error" };
     }
-    if (!isWin32LocalDrivePath(resolvedNext)) {
+    let initialState: Win32WalkState;
+    if (rootRes.kind === "dir") {
+      trackHandle(rootRes.handle);
+      if (!isWin32LocalDrivePath(rootRes.canonicalPath)) {
+        return { status: "error" };
+      }
+      initialState = {
+        stack: [{ handle: rootRes.handle, canonical: rootRes.canonicalPath }],
+        currentCanonical: rootRes.canonicalPath,
+        currentIsFile: false,
+        rootExists: true,
+        missingParts: [],
+      };
+    } else if (rootRes.kind === "missing" && allowMissingRoot) {
+      initialState = {
+        stack: [],
+        currentCanonical: parsed.root,
+        currentIsFile: false,
+        rootExists: false,
+        missingParts: [],
+      };
+    } else {
       return { status: "error" };
     }
-    currentCanonical = resolvedNext;
-  }
 
-  const canonical =
-    missingParts.length === 0 ? currentCanonical : win32.join(currentCanonical, ...missingParts);
-  return { status: "ok", canonical, exists: rootExists && missingParts.length === 0 };
+    const walked = walkWin32CanonicalHandle(
+      initialState,
+      parsed.segments,
+      handleOps,
+      trackHandle,
+      { hops: 0, steps: 0 },
+      allowMissing,
+      rejectDotDotAfterMissing,
+    );
+    if (!walked) {
+      return { status: "error" };
+    }
+    const canonical =
+      walked.missingParts.length === 0
+        ? walked.currentCanonical
+        : win32.join(walked.currentCanonical, ...walked.missingParts);
+    return {
+      status: "ok",
+      canonical,
+      exists: walked.rootExists && walked.missingParts.length === 0,
+    };
+  } finally {
+    for (let i = openedHandles.length - 1; i >= 0; i -= 1) {
+      try {
+        handleOps.closeHandle(openedHandles[i]);
+      } catch {
+        // Best-effort cleanup of remaining handles.
+      }
+    }
+  }
 }
 
 /** Resolve a prospective or deleted path without hiding dangling symlinks or inaccessible ancestors. */
@@ -258,19 +446,7 @@ export function canonicalizePath(path: string, options?: ScopeRuntimeOptions): s
     if (!parsed) {
       throw new Error(`Unsafe or non-local Win32 path: ${path}`);
     }
-    const rootCanonical = fsOps.realpathSync(parsed.root);
-    if (!isWin32LocalDrivePath(rootCanonical)) {
-      throw new Error(`Unsafe canonical Win32 root: ${rootCanonical}`);
-    }
-    const result = walkWin32Canonical(
-      rootCanonical,
-      true,
-      parsed.segments,
-      fsOps,
-      { count: 0 },
-      true,
-      true,
-    );
+    const result = runWin32CanonicalWalk(parsed, fsOps.win32HandleOps, false, true, true);
     if (result.status === "error") {
       throw new Error(`Failed to canonicalize Win32 path: ${path}`);
     }
@@ -625,8 +801,9 @@ type CanonicalLocalPathResult =
 /**
  * Resolve a local absolute filesystem path to its canonical form by resolving the nearest
  * existing ancestor with `realpathSync.native` and preserving the remaining missing tail.
- * On Win32, walks components and validates every symlink target before calling `realpathSync`
- * so a local path containing a UNC/device-targeting link never triggers outbound SMB/device I/O.
+ * On Win32, uses handle-relative traversal with reparse-point following disabled (or fails
+ * closed when unavailable) so a concurrently swapped junction/reparse point can never trigger
+ * outbound SMB/device I/O.
  * Fails closed (`"error"`) on dangling symlinks, symlink loops, non-directory prefixes,
  * permission errors, or climbing above the filesystem root.
  */
@@ -646,30 +823,7 @@ function canonicalizeLocalPath(
     if (!parsed) {
       return { status: "error" };
     }
-    let currentCanonical: string;
-    let rootExists = true;
-    try {
-      currentCanonical = fsOps.realpathSync(parsed.root);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-        currentCanonical = parsed.root;
-        rootExists = false;
-      } else {
-        return { status: "error" };
-      }
-    }
-    if (!isWin32LocalDrivePath(currentCanonical)) {
-      return { status: "error" };
-    }
-    return walkWin32Canonical(
-      currentCanonical,
-      rootExists,
-      parsed.segments,
-      fsOps,
-      { count: 0 },
-      true,
-      false,
-    );
+    return runWin32CanonicalWalk(parsed, fsOps.win32HandleOps, true, true, false);
   }
 
   const candidate = normalizeLocalFsPath(rawFsPath, platform);

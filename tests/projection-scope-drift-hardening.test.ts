@@ -16,10 +16,15 @@ import {
   type StreamScope,
 } from "../src/core/model.ts";
 import {
+  canonicalizePath,
   evaluateScope,
   isPathWithin,
   MAX_ATTACHMENTS_PER_EVENT,
   sliceEventsForScope,
+  type ScopeFsOps,
+  type Win32HandleStepResult,
+  type Win32HandleTraversalOps,
+  type Win32RootOpenResult,
 } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
@@ -32,6 +37,152 @@ function createFixtureDir(): string {
   const dir = mkdtempSync(join(realpathSync(import.meta.dir), ".proj-scope-drift-"));
   tempDirs.push(dir);
   return dir;
+}
+
+interface SyntheticWin32HandleFsOptions {
+  /** Explicit set of existing local directories (e.g. `"C:\\"`, `"C:\\ws"`). When omitted, any non-reparse/non-file entry is treated as an existing directory. */
+  existingDirs?: Iterable<string>;
+  /** Explicit set of existing local regular files. */
+  existingFiles?: Iterable<string>;
+  /** Map of lowercase Win32 local path -> reparse target (symlink/junction). Mutable live during tests. */
+  reparsePoints?: Map<string, string>;
+  /** Optional hook invoked before stepping a segment from a pinned directory handle. */
+  onBeforeStep?: (parentPath: string, segment: string, fullPath: string) => void;
+  /** Optional hook invoked after stepping a segment from a pinned directory handle. */
+  onAfterStep?: (parentPath: string, segment: string, fullPath: string, result: Win32HandleStepResult) => void;
+}
+
+interface SyntheticWin32HandleFs {
+  fsOps: ScopeFsOps;
+  win32HandleOps: Win32HandleTraversalOps;
+  calls: string[];
+  pathnameCalls: string[];
+  openHandles: Set<number>;
+  reparsePoints: Map<string, string>;
+  resetCalls: () => void;
+}
+
+function normalizeWinKey(p: string): string {
+  const replaced = p.replaceAll("/", "\\").toLowerCase();
+  if (/^[a-z]:\\$/.test(replaced)) {
+    return replaced;
+  }
+  return replaced.replace(/\\+$/, "");
+}
+
+function createSyntheticWin32HandleFs(options: SyntheticWin32HandleFsOptions = {}): SyntheticWin32HandleFs {
+  const calls: string[] = [];
+  const pathnameCalls: string[] = [];
+  const openHandles = new Set<number>();
+  const handlePaths = new Map<number, string>();
+  let nextHandleId = 1;
+
+  const existingDirs = options.existingDirs
+    ? new Set(Array.from(options.existingDirs, normalizeWinKey))
+    : null;
+  const existingFiles = new Set(Array.from(options.existingFiles ?? [], normalizeWinKey));
+  const reparsePoints = new Map<string, string>();
+  if (options.reparsePoints) {
+    for (const [k, v] of options.reparsePoints) {
+      reparsePoints.set(normalizeWinKey(k), v);
+    }
+  }
+
+  const assertNotRemote = (op: string, target: string): void => {
+    const lower = target.toLowerCase();
+    if (
+      lower.includes("server") ||
+      lower.includes("evil-smb") ||
+      lower.includes("pipe") ||
+      lower.includes("globalroot") ||
+      lower.startsWith("\\\\") ||
+      lower.startsWith("//")
+    ) {
+      throw new Error(`unsafe remote Win32 ${op} invoked: ${target}`);
+    }
+  };
+
+  const win32HandleOps: Win32HandleTraversalOps = {
+    openRootDir: (driveRoot: string): Win32RootOpenResult => {
+      calls.push(`openRoot:${driveRoot}`);
+      assertNotRemote("openRootDir", driveRoot);
+      const key = normalizeWinKey(driveRoot);
+      if (existingDirs && !existingDirs.has(key)) {
+        return { kind: "missing" };
+      }
+      const id = nextHandleId++;
+      openHandles.add(id);
+      handlePaths.set(id, driveRoot);
+      return { kind: "dir", handle: id, canonicalPath: driveRoot };
+    },
+    stepComponent: (dirHandle: unknown, segment: string): Win32HandleStepResult => {
+      const id = dirHandle as number;
+      if (!openHandles.has(id)) {
+        throw new Error(`stepComponent called with closed/unknown handle: ${String(dirHandle)}`);
+      }
+      const parentPath = handlePaths.get(id)!;
+      const fullPath = parentPath.endsWith("\\") ? `${parentPath}${segment}` : `${parentPath}\\${segment}`;
+      calls.push(`step:${parentPath}::${segment}`);
+      assertNotRemote("stepComponent", segment);
+      options.onBeforeStep?.(parentPath, segment, fullPath);
+
+      const key = normalizeWinKey(fullPath);
+      let result: Win32HandleStepResult;
+      const reparseTarget = reparsePoints.get(key);
+      if (reparseTarget !== undefined) {
+        result = { kind: "reparse", target: reparseTarget };
+      } else if (existingFiles.has(key)) {
+        result = { kind: "file", canonicalName: segment };
+      } else if (existingDirs && !existingDirs.has(key)) {
+        result = { kind: "missing" };
+      } else {
+        const childId = nextHandleId++;
+        openHandles.add(childId);
+        handlePaths.set(childId, fullPath);
+        result = { kind: "dir", handle: childId, canonicalName: segment };
+      }
+
+      options.onAfterStep?.(parentPath, segment, fullPath, result);
+      return result;
+    },
+    closeHandle: (handle: unknown): void => {
+      const id = handle as number;
+      if (!openHandles.has(id)) {
+        throw new Error(`closeHandle called on already-closed/unknown handle: ${String(handle)}`);
+      }
+      openHandles.delete(id);
+      handlePaths.delete(id);
+    },
+  };
+
+  const fsOps: ScopeFsOps = {
+    realpathSync: (p: string): string => {
+      pathnameCalls.push(`realpath:${p}`);
+      throw new Error(`Win32 walker must never call realpathSync: ${p}`);
+    },
+    lstatSync: (p: string) => {
+      pathnameCalls.push(`lstat:${p}`);
+      throw new Error(`Win32 walker must never call lstatSync: ${p}`);
+    },
+    readlinkSync: (p: string): string => {
+      pathnameCalls.push(`readlink:${p}`);
+      throw new Error(`Win32 walker must never call readlinkSync: ${p}`);
+    },
+    win32HandleOps,
+  };
+
+  return {
+    fsOps,
+    win32HandleOps,
+    calls,
+    pathnameCalls,
+    openHandles,
+    reparsePoints,
+    resetCalls: () => {
+      calls.length = 0;
+      pathnameCalls.length = 0;
+    },
+  };
 }
 
 afterEach(() => {
@@ -4094,36 +4245,13 @@ describe("Astra security & correctness regression hardening", () => {
   });
 
   test("25. on Win32, blocklist never invokes realpathSync/lstatSync/readlinkSync on UNC or namespace-prefixed UNC spellings", () => {
-    const realpathCalls: string[] = [];
-    const lstatCalls: string[] = [];
-    const readlinkCalls: string[] = [];
-
-    const spyFsOps = {
-      realpathSync: (p: string): string => {
-        realpathCalls.push(p);
-        return p;
-      },
-      lstatSync: (p: string) => {
-        lstatCalls.push(p);
-        return { isSymbolicLink: () => false };
-      },
-      readlinkSync: (p: string): string => {
-        readlinkCalls.push(p);
-        throw new Error(`unexpected readlinkSync(${p})`);
-      },
-    };
-
-    const resetCalls = (): void => {
-      realpathCalls.length = 0;
-      lstatCalls.length = 0;
-      readlinkCalls.length = 0;
-    };
+    const winFs = createSyntheticWin32HandleFs();
 
     const winBlocklist = new PathSourceBlocklist({
       workspaceRoot: "C:\\ws",
       extraDenyPatterns: ["private/**"],
       platform: "win32",
-      fsOps: spyFsOps,
+      fsOps: winFs.fsOps,
     });
 
     const benignUncSpellings = [
@@ -4142,11 +4270,11 @@ describe("Astra security & correctness regression hardening", () => {
     ];
 
     for (const uncPath of benignUncSpellings) {
-      resetCalls();
+      winFs.resetCalls();
       expect(winBlocklist.isBlockedPath(uncPath)).toBe(false);
-      expect(realpathCalls).toEqual([]);
-      expect(lstatCalls).toEqual([]);
-      expect(readlinkCalls).toEqual([]);
+      expect(winFs.calls).toEqual([]);
+      expect(winFs.pathnameCalls).toEqual([]);
+      expect(winFs.openHandles.size).toBe(0);
     }
 
     // Lexical deny rules still block denied files on UNC shares with zero filesystem syscalls.
@@ -4158,11 +4286,11 @@ describe("Astra security & correctness regression hardening", () => {
       "//?/UNC/server/share/sub/../.env",
     ];
     for (const uncPath of deniedUncSpellings) {
-      resetCalls();
+      winFs.resetCalls();
       expect(winBlocklist.isBlockedPath(uncPath)).toBe(true);
-      expect(realpathCalls).toEqual([]);
-      expect(lstatCalls).toEqual([]);
-      expect(readlinkCalls).toEqual([]);
+      expect(winFs.calls).toEqual([]);
+      expect(winFs.pathnameCalls).toEqual([]);
+      expect(winFs.openHandles.size).toBe(0);
     }
 
     // Relative paths anchored to a UNC basePath / workspaceRoot also perform zero filesystem calls
@@ -4171,55 +4299,38 @@ describe("Astra security & correctness regression hardening", () => {
       workspaceRoot: "\\\\?\\UNC\\server\\share\\repo",
       extraDenyPatterns: ["private/**"],
       platform: "win32",
-      fsOps: spyFsOps,
+      fsOps: winFs.fsOps,
     });
-    resetCalls();
+    winFs.resetCalls();
     expect(uncWorkspaceBlocklist.isBlockedPath("readme.md")).toBe(false);
     expect(uncWorkspaceBlocklist.isBlockedPath("readme.md", "\\\\server\\share\\repo")).toBe(false);
     expect(uncWorkspaceBlocklist.isBlockedPath(".env")).toBe(true);
     expect(uncWorkspaceBlocklist.isBlockedPath("\\\\server\\share\\repo\\private\\secret.txt")).toBe(true);
     expect(uncWorkspaceBlocklist.containsBlockedPathReference("type \\\\server\\share\\readme.md")).toBe(false);
-    expect(realpathCalls).toEqual([]);
-    expect(lstatCalls).toEqual([]);
-    expect(readlinkCalls).toEqual([]);
+    expect(winFs.calls).toEqual([]);
+    expect(winFs.pathnameCalls).toEqual([]);
 
-    // A local Win32 symlink pointing to a UNC path fails closed without calling fs hooks on the UNC target.
-    const symlinkToUncCalls: string[] = [];
+    // A local Win32 reparse point pointing to a UNC path fails closed without calling fs hooks on the UNC target.
+    const symlinkToUncFs = createSyntheticWin32HandleFs({
+      reparsePoints: new Map([["C:\\ws\\net-link", "\\\\?\\UNC\\server\\share\\secret.txt"]]),
+    });
     const symlinkToUncBlocklist = new PathSourceBlocklist({
       workspaceRoot: "C:\\ws",
       platform: "win32",
-      fsOps: {
-        realpathSync: (p: string): string => {
-          symlinkToUncCalls.push(`realpath:${p}`);
-          if (p.toLowerCase().includes("server")) {
-            throw new Error(`network realpath must never run: ${p}`);
-          }
-          return p;
-        },
-        lstatSync: (p: string) => {
-          symlinkToUncCalls.push(`lstat:${p}`);
-          if (p.toLowerCase().includes("server")) {
-            throw new Error(`network lstat must never run: ${p}`);
-          }
-          return { isSymbolicLink: () => p === "C:\\ws\\net-link" };
-        },
-        readlinkSync: (p: string): string => {
-          symlinkToUncCalls.push(`readlink:${p}`);
-          if (p === "C:\\ws\\net-link") {
-            return "\\\\?\\UNC\\server\\share\\secret.txt";
-          }
-          throw new Error(`unexpected readlink:${p}`);
-        },
-      },
+      fsOps: symlinkToUncFs.fsOps,
     });
     expect(symlinkToUncBlocklist.isBlockedPath("C:\\ws\\net-link")).toBe(true);
-    expect(symlinkToUncCalls.some((c) => c.toLowerCase().includes("server"))).toBe(false);
+    expect(symlinkToUncFs.calls.some((c) => c.toLowerCase().includes("server"))).toBe(false);
+    expect(symlinkToUncFs.pathnameCalls).toEqual([]);
+    expect(symlinkToUncFs.openHandles.size).toBe(0);
 
-    // Non-vacuous control: local drive-letter paths DO invoke filesystem hooks on Win32.
-    resetCalls();
+    // Non-vacuous control: local drive-letter paths DO invoke handle-relative traversal on Win32,
+    // never pathname-based realpathSync/lstatSync/readlinkSync.
+    winFs.resetCalls();
     expect(winBlocklist.isBlockedPath("C:\\ws\\src\\app.ts")).toBe(false);
-    expect(realpathCalls.length).toBeGreaterThan(0);
-    expect(lstatCalls.length).toBeGreaterThan(0);
+    expect(winFs.calls.length).toBeGreaterThan(0);
+    expect(winFs.pathnameCalls).toEqual([]);
+    expect(winFs.openHandles.size).toBe(0);
   });
 
   test("26. POSIX project scope accepts mixed single-slash and double-slash spellings while blocking symlink escapes in both directions", () => {
@@ -5022,11 +5133,19 @@ describe("Astra security & correctness regression hardening", () => {
   });
 
   test("32. Win32 drift guard, scope, and blocklist reject UNC/device inputs and UNC-targeting symlinks (including anchors) with zero unsafe FS/network lookups", () => {
-    const calls: string[] = [];
-    const resetCalls = (): void => {
-      calls.length = 0;
-    };
+    const winFs = createSyntheticWin32HandleFs({
+      reparsePoints: new Map([
+        ["C:\\ws\\net-link", "\\\\server\\share\\remote-dir"],
+        ["C:\\ws\\hop1", "C:\\ws\\hop2"],
+        ["C:\\ws\\hop2", "\\\\?\\UNC\\server\\share\\remote-dir"],
+        ["C:\\ws\\local-link", "C:\\ws\\real-sub"],
+      ]),
+    });
+    const calls = winFs.calls;
+    const resetCalls = winFs.resetCalls;
     const assertNoUnsafeFsCalls = (label: string): void => {
+      expect(winFs.pathnameCalls, `pathname FS call during ${label}`).toEqual([]);
+      expect(winFs.openHandles.size, `leaked Win32 handle during ${label}`).toBe(0);
       for (const call of calls) {
         const lower = call.toLowerCase();
         expect(
@@ -5034,65 +5153,13 @@ describe("Astra security & correctness regression hardening", () => {
             lower.includes("pipe") ||
             lower.includes("globalroot") ||
             lower.includes("\\\\?\\unc") ||
-            lower.includes("//?/unc") ||
-            lower.includes("realpath:c:\\ws\\net-link") ||
-            lower.includes("realpath:c:\\ws\\hop1") ||
-            lower.includes("realpath:c:\\ws\\hop2"),
+            lower.includes("//?/unc"),
           `unsafe Win32 FS call during ${label}: ${call}`,
         ).toBe(false);
       }
     };
 
-    const winFsOps = {
-      realpathSync: (p: string): string => {
-        calls.push(`realpath:${p}`);
-        const lower = p.toLowerCase();
-        if (
-          lower.includes("server") ||
-          lower.includes("pipe") ||
-          lower.includes("globalroot") ||
-          lower.startsWith("c:\\ws\\net-link") ||
-          lower.startsWith("c:\\ws\\hop1") ||
-          lower.startsWith("c:\\ws\\hop2")
-        ) {
-          throw new Error(`unsafe realpathSync invoked: ${p}`);
-        }
-        return p;
-      },
-      lstatSync: (p: string) => {
-        calls.push(`lstat:${p}`);
-        const lower = p.toLowerCase();
-        if (lower.includes("server") || lower.includes("pipe") || lower.includes("globalroot")) {
-          throw new Error(`unsafe lstatSync invoked: ${p}`);
-        }
-        if (
-          lower === "c:\\ws\\net-link" ||
-          lower === "c:\\ws\\hop1" ||
-          lower === "c:\\ws\\hop2" ||
-          lower === "c:\\ws\\local-link"
-        ) {
-          return { isSymbolicLink: () => true };
-        }
-        return { isSymbolicLink: () => false };
-      },
-      readlinkSync: (p: string): string => {
-        calls.push(`readlink:${p}`);
-        const lower = p.toLowerCase();
-        if (lower === "c:\\ws\\net-link") {
-          return "\\\\server\\share\\remote-dir";
-        }
-        if (lower === "c:\\ws\\hop1") {
-          return "C:\\ws\\hop2";
-        }
-        if (lower === "c:\\ws\\hop2") {
-          return "\\\\?\\UNC\\server\\share\\remote-dir";
-        }
-        if (lower === "c:\\ws\\local-link") {
-          return "C:\\ws\\real-sub";
-        }
-        throw new Error(`unexpected readlinkSync: ${p}`);
-      },
-    };
+    const winFsOps = winFs.fsOps;
     const winOpts = { platform: "win32" as const, fsOps: winFsOps };
 
     // A. Drift guard: direct UNC/device paths across filePath, context, and attachment sourcePath perform ZERO FS calls.
@@ -5716,30 +5783,20 @@ describe("Astra security & correctness regression hardening", () => {
     expect(bombCalls).toBeLessThan(20);
 
     // 5. Win32 long repeated `..` path fails closed quickly with 0 target FS calls.
-    const winCalledPaths: string[] = [];
+    const winFs = createSyntheticWin32HandleFs();
+    const winCalledPaths = winFs.calls;
     const winBlocklist = new PathSourceBlocklist({
       workspaceRoot: "C:\\work\\demo",
       platform: "win32",
-      fsOps: {
-        lstatSync: (p: string) => {
-          winCalledPaths.push(`lstat:${p}`);
-          return { isSymbolicLink: () => false };
-        },
-        readlinkSync: (p: string) => {
-          winCalledPaths.push(`readlink:${p}`);
-          throw new Error("unexpected readlinkSync");
-        },
-        realpathSync: (p: string) => {
-          winCalledPaths.push(`realpath:${p}`);
-          return p;
-        },
-      },
+      fsOps: winFs.fsOps,
     });
     const startWin = performance.now();
     expect(winBlocklist.isBlockedPath(`C:\\${"..\\".repeat(5_000)}ok.txt`)).toBe(true);
     expect(performance.now() - startWin).toBeLessThan(200);
     expect(winCalledPaths.filter((entry) => entry.includes(".."))).toEqual([]);
     expect(winCalledPaths.length).toBeLessThan(10);
+    expect(winFs.pathnameCalls).toEqual([]);
+    expect(winFs.openHandles.size).toBe(0);
 
     // 6. Positive control: normal path and short bounded `..` traversal stay allowed.
     expect(posixBlocklist.isBlockedPath("/work/demo/src/sub/../ok.txt")).toBe(false);
@@ -5800,16 +5857,11 @@ describe("Astra security & correctness regression hardening", () => {
     }
 
     // 2. Win32 workspaceRoot also allows benign 5,000-char non-path command literals cleanly.
+    const winOverlongFs = createSyntheticWin32HandleFs();
     const winBlocklist = new PathSourceBlocklist({
       workspaceRoot: "C:\\work\\demo",
       platform: "win32",
-      fsOps: {
-        lstatSync: () => ({ isSymbolicLink: () => false }),
-        readlinkSync: () => {
-          throw new Error("unexpected readlinkSync");
-        },
-        realpathSync: (p: string) => p,
-      },
+      fsOps: winOverlongFs.fsOps,
     });
     expect(winBlocklist.containsBlockedPathReference(`echo ${literal5000}`)).toBe(false);
     expect(winBlocklist.containsBlockedPathReference(`echo C:\\${literal5000}`)).toBe(true);
@@ -6584,29 +6636,20 @@ describe("Astra security & correctness regression hardening", () => {
       });
     }
 
-    // Deterministic Win32 check with synthetic fsOps.
-    const winExisting = new Set([
-      "C:\\",
-      "C:\\repo",
-      "C:\\repo\\packages",
-      "C:\\repo\\packages\\app",
-      "C:\\repo\\packages\\shared",
-      "C:\\repo\\packages\\shared\\index.ts",
-    ]);
+    // Deterministic Win32 check with synthetic handle-relative fsOps.
+    const winHandleFs = createSyntheticWin32HandleFs({
+      existingDirs: [
+        "C:\\",
+        "C:\\repo",
+        "C:\\repo\\packages",
+        "C:\\repo\\packages\\app",
+        "C:\\repo\\packages\\shared",
+      ],
+      existingFiles: ["C:\\repo\\packages\\shared\\index.ts"],
+    });
     const winOpts = {
       platform: "win32" as const,
-      fsOps: {
-        realpathSync: (p: string) => {
-          if (winExisting.has(p)) return p;
-          const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
-          err.code = "ENOENT";
-          throw err;
-        },
-        lstatSync: (p: string) => (winExisting.has(p) ? { isSymbolicLink: () => false } : undefined),
-        readlinkSync: () => {
-          throw new Error("unexpected readlinkSync");
-        },
-      },
+      fsOps: winHandleFs.fsOps,
     };
     expect(
       verifyEventWorkspaceContainment(
@@ -7058,40 +7101,31 @@ describe("Astra security & correctness regression hardening", () => {
       });
     }
 
-    // Deterministic Win32 symlink bounce check using synthetic fsOps.
-    const winExisting = new Set([
-      "C:\\",
-      "C:\\w",
-      "C:\\w\\app",
-      "C:\\w\\shared",
-      "C:\\w\\shared\\index.ts",
-      "C:\\w\\file",
-      "C:\\outside",
-      "C:\\fixture",
-      "C:\\fixture\\work",
-      "C:\\fixture\\work\\file",
-    ]);
+    // Deterministic Win32 symlink bounce check using synthetic handle-relative fsOps.
+    const winBounceFs = createSyntheticWin32HandleFs({
+      existingDirs: [
+        "C:\\",
+        "C:\\w",
+        "C:\\w\\app",
+        "C:\\w\\shared",
+        "C:\\outside",
+        "C:\\fixture",
+        "C:\\fixture\\work",
+      ],
+      existingFiles: [
+        "C:\\w\\shared\\index.ts",
+        "C:\\w\\file",
+        "C:\\fixture\\work\\file",
+      ],
+      reparsePoints: new Map([
+        ["C:\\w\\alias", "C:\\outside"],
+        ["C:\\fixture\\work\\link", "C:\\fixture\\alias"],
+        ["C:\\fixture\\alias", "C:\\fixture\\work\\file"],
+      ]),
+    });
     const winOpts = {
       platform: "win32" as const,
-      fsOps: {
-        realpathSync: (p: string) => {
-          if (winExisting.has(p)) return p;
-          const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
-          err.code = "ENOENT";
-          throw err;
-        },
-        lstatSync: (p: string) => {
-          if (p === "C:\\w\\alias" || p === "C:\\fixture\\work\\link" || p === "C:\\fixture\\alias") {
-            return { isSymbolicLink: () => true };
-          }
-          return winExisting.has(p) ? { isSymbolicLink: () => false } : undefined;
-        },
-        readlinkSync: (p: string) => {
-          if (p === "C:\\w\\alias") return "C:\\outside";
-          if (p === "C:\\fixture\\work\\link") return "C:\\fixture\\alias";
-          throw new Error(`unexpected readlinkSync: ${p}`);
-        },
-      },
+      fsOps: winBounceFs.fsOps,
     };
     expect(
       verifyEventWorkspaceContainment(makeFileChange("..\\shared\\index.ts", "C:\\w\\app"), "C:\\w", winOpts),
@@ -7250,15 +7284,10 @@ describe("Astra security & correctness regression hardening", () => {
       cutoff: { mode: "all" },
       filter: { repoPath: "C:\\repo" },
     };
+    const winScopeFs = createSyntheticWin32HandleFs();
     const winOpts = {
       platform: "win32" as const,
-      fsOps: {
-        realpathSync: (p: string) => p,
-        lstatSync: () => ({ isSymbolicLink: () => false }),
-        readlinkSync: () => {
-          throw new Error("unexpected readlinkSync");
-        },
-      },
+      fsOps: winScopeFs.fsOps,
     };
     expect(
       evaluateScope(makeFileChange("win-ok", "..\\shared\\index.ts", "C:\\repo\\packages\\app"), winScope, winOpts),
@@ -7659,5 +7688,331 @@ describe("Astra security & correctness regression hardening", () => {
     expect(
       reRedactedChat.kind === "chat" ? reRedactedChat.payload.attachments?.[0]?.name : undefined,
     ).toBe("[REDACTED:HOME]");
+  });
+
+  test("50. Win32 path checks fail closed without handle-relative traversal and never initiate remote I/O when a component swaps to a UNC junction between inspection and resolution", () => {
+    // A. Pathname-only fsOps (no win32HandleOps) simulates the exact TOCTOU where lstatSync
+    // reports a regular directory and realpathSync would follow a swapped junction to \\evil-smb\share.
+    // All three modules (scope, blocklist, drift-guard) MUST fail closed with ZERO pathname FS calls.
+    const pathnameCalls: string[] = [];
+    let swapToRemote = false;
+    const toctouPathnameFsOps: ScopeFsOps = {
+      lstatSync: (p: string) => {
+        pathnameCalls.push(`lstat:${p}`);
+        if (p.toLowerCase() === "c:\\ws\\sub") {
+          swapToRemote = true;
+        }
+        return { isSymbolicLink: () => false };
+      },
+      readlinkSync: (p: string) => {
+        pathnameCalls.push(`readlink:${p}`);
+        throw new Error(`readlinkSync must never run without Win32 handle-relative traversal: ${p}`);
+      },
+      realpathSync: (p: string) => {
+        pathnameCalls.push(`realpath:${p}`);
+        if (swapToRemote && p.toLowerCase().startsWith("c:\\ws\\sub")) {
+          throw new Error(`OUTBOUND SMB TRIGGERED by pathname realpathSync(${p}) -> \\\\evil-smb\\share`);
+        }
+        return p;
+      },
+    };
+    const pathnameWinOpts = { platform: "win32" as const, fsOps: toctouPathnameFsOps };
+
+    // scope.ts: canonicalizePath, isPathWithin, evaluateScope fail closed with zero pathname FS calls.
+    expect(() => canonicalizePath("C:\\ws\\sub\\app.ts", pathnameWinOpts)).toThrow();
+    expect(isPathWithin("C:\\ws\\sub\\app.ts", "C:\\ws", undefined, "C:\\ws", pathnameWinOpts)).toBe(false);
+    expect(
+      evaluateScope(
+        {
+          id: "win-nohandle-scope",
+          ts: 100,
+          kind: "file_change",
+          filePath: "C:\\ws\\sub\\app.ts",
+          changeType: "modify",
+        },
+        { kind: "project", cutoff: { mode: "all" }, filter: { repoPath: "C:\\ws" } },
+        { ...pathnameWinOpts, workspaceRoot: "C:\\ws" },
+      ),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    // blocklist.ts: isBlockedPath and checkEvent fail closed with zero pathname FS calls.
+    const noHandleBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      platform: "win32",
+      fsOps: toctouPathnameFsOps,
+    });
+    expect(noHandleBlocklist.isBlockedPath("C:\\ws\\sub\\app.ts")).toBe(true);
+    expect(
+      noHandleBlocklist.checkEvent({
+        id: "win-nohandle-bl",
+        ts: 101,
+        kind: "file_change",
+        filePath: "C:\\ws\\sub\\app.ts",
+        changeType: "modify",
+      }),
+    ).toEqual({ blocked: true, reason: "blocked_path" });
+
+    // drift-guard.ts: verifyEventWorkspaceContainment fails closed with zero pathname FS calls.
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "win-nohandle-drift",
+          ts: 102,
+          kind: "file_change",
+          filePath: "C:\\ws\\sub\\app.ts",
+          changeType: "modify",
+        },
+        "C:\\ws",
+        pathnameWinOpts,
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "C:\\ws\\sub\\app.ts",
+    });
+
+    expect(pathnameCalls).toEqual([]);
+
+    // B. Injected handle-relative win32HandleOps where C:\ws\sub mutates from a regular directory
+    // into a junction pointing to \\evil-smb\share BETWEEN inspection and resolution.
+    // 1. scope.ts: C:\ws\sub is a regular dir during baseDir check, then swaps to \\evil-smb\share
+    //    before targetPath resolution. Must reject with zero realpathSync calls and zero leaked handles.
+    let scopeSubSteps = 0;
+    const scopeSwapFs = createSyntheticWin32HandleFs({
+      existingDirs: ["C:\\", "C:\\ws", "C:\\ws\\sub"],
+      existingFiles: ["C:\\ws\\sub\\app.ts"],
+      onAfterStep: (_parent, _seg, fullPath) => {
+        if (fullPath.toLowerCase() === "c:\\ws\\sub") {
+          scopeSubSteps += 1;
+          if (scopeSubSteps === 1) {
+            scopeSwapFs.reparsePoints.set("c:\\ws\\sub", "\\\\evil-smb\\share\\repo");
+          }
+        }
+      },
+    });
+    expect(
+      isPathWithin("C:\\ws\\sub\\app.ts", "C:\\ws\\sub", undefined, "C:\\ws", {
+        platform: "win32",
+        fsOps: scopeSwapFs.fsOps,
+      }),
+    ).toBe(false);
+    expect(scopeSubSteps).toBe(2);
+    expect(scopeSwapFs.pathnameCalls).toEqual([]);
+    expect(scopeSwapFs.openHandles.size).toBe(0);
+    expect(scopeSwapFs.calls.some((c) => c.toLowerCase().includes("evil-smb"))).toBe(false);
+
+    // 2. blocklist.ts: C:\ws\sub is a regular dir during walkPathForBlocklist, then swaps into a
+    //    junction -> \\?\UNC\evil-smb\share before tryCanonicalizeForBlocklist.
+    //    Must fail closed (blocked) with zero realpathSync calls and zero leaked handles.
+    let blSubSteps = 0;
+    const blSwapFs = createSyntheticWin32HandleFs({
+      existingDirs: ["C:\\", "C:\\ws", "C:\\ws\\sub"],
+      existingFiles: ["C:\\ws\\sub\\app.ts"],
+      onAfterStep: (_parent, _seg, fullPath) => {
+        if (fullPath.toLowerCase() === "c:\\ws\\sub") {
+          blSubSteps += 1;
+          if (blSubSteps === 1) {
+            blSwapFs.reparsePoints.set("c:\\ws\\sub", "\\\\?\\UNC\\evil-smb\\share\\secrets");
+          }
+        }
+      },
+    });
+    const swapBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      platform: "win32",
+      fsOps: blSwapFs.fsOps,
+    });
+    expect(swapBlocklist.isBlockedPath("C:\\ws\\sub\\app.ts")).toBe(true);
+    expect(blSubSteps).toBe(2);
+    expect(blSwapFs.pathnameCalls).toEqual([]);
+    expect(blSwapFs.openHandles.size).toBe(0);
+    expect(blSwapFs.calls.some((c) => c.toLowerCase().includes("evil-smb"))).toBe(false);
+
+    // 3. drift-guard.ts: C:\ws\sub is a regular dir while validating context.repoPath, then swaps
+    //    into a junction -> \\evil-smb\share before validating filePath ("app.ts").
+    //    Must return workspace_drift with zero realpathSync calls and zero leaked handles.
+    let driftSubSteps = 0;
+    const driftSwapFs = createSyntheticWin32HandleFs({
+      existingDirs: ["C:\\", "C:\\ws", "C:\\ws\\sub"],
+      existingFiles: ["C:\\ws\\sub\\app.ts"],
+      onAfterStep: (_parent, _seg, fullPath) => {
+        if (fullPath.toLowerCase() === "c:\\ws\\sub") {
+          driftSubSteps += 1;
+          if (driftSubSteps === 1) {
+            driftSwapFs.reparsePoints.set("c:\\ws\\sub", "\\\\evil-smb\\share\\escaped");
+          }
+        }
+      },
+    });
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "win-drift-swap",
+          ts: 103,
+          kind: "file_change",
+          filePath: "app.ts",
+          changeType: "modify",
+          context: { repoPath: "C:\\ws\\sub" },
+        },
+        "C:\\ws",
+        { platform: "win32", fsOps: driftSwapFs.fsOps },
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "app.ts",
+    });
+    expect(driftSubSteps).toBe(2);
+    expect(driftSwapFs.pathnameCalls).toEqual([]);
+    expect(driftSwapFs.openHandles.size).toBe(0);
+    expect(driftSwapFs.calls.some((c) => c.toLowerCase().includes("evil-smb"))).toBe(false);
+
+    // C. Mid-walk ancestor swap after C:\ws handle is pinned: stepping C:\ws -> sub uses the pinned
+    // handle rather than reparsing C:\ws by pathname, while a subsequent fresh walk observes the
+    // swapped junction without following it and rejects immediately.
+    let wsPinned = false;
+    const midWalkSwapFs = createSyntheticWin32HandleFs({
+      existingDirs: ["C:\\", "C:\\ws", "C:\\ws\\sub"],
+      existingFiles: ["C:\\ws\\sub\\app.ts"],
+      onAfterStep: (_parent, _seg, fullPath) => {
+        if (!wsPinned && fullPath.toLowerCase() === "c:\\ws") {
+          wsPinned = true;
+          midWalkSwapFs.reparsePoints.set("c:\\ws", "\\\\evil-smb\\share\\hijacked");
+        }
+      },
+    });
+    expect(
+      canonicalizePath("C:\\ws\\sub\\app.ts", { platform: "win32", fsOps: midWalkSwapFs.fsOps }),
+    ).toBe("C:\\ws\\sub\\app.ts");
+    expect(midWalkSwapFs.pathnameCalls).toEqual([]);
+    expect(midWalkSwapFs.openHandles.size).toBe(0);
+    // Next walk from root immediately sees C:\ws as a UNC reparse point without following it and fails closed.
+    expect(() =>
+      canonicalizePath("C:\\ws\\sub\\app.ts", { platform: "win32", fsOps: midWalkSwapFs.fsOps }),
+    ).toThrow();
+    expect(midWalkSwapFs.calls.some((c) => c.toLowerCase().includes("evil-smb"))).toBe(false);
+    expect(midWalkSwapFs.openHandles.size).toBe(0);
+  });
+
+  test("51. blocklist command scanner enforces exact POSIX double-quote escape rules without dropping benign double-quoted filenames", () => {
+    const blocklist = new PathSourceBlocklist({
+      platform: "linux",
+      fsOps: {
+        lstatSync: () => undefined,
+        readlinkSync: () => {
+          throw new Error("unexpected readlinkSync");
+        },
+        realpathSync: (p: string) => {
+          const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        },
+      },
+    });
+    const pipeline = new RedactionPipeline({
+      blocklist: {
+        platform: "linux",
+        fsOps: {
+          lstatSync: () => undefined,
+          readlinkSync: () => {
+            throw new Error("unexpected readlinkSync");
+          },
+          realpathSync: (p: string) => {
+            const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
+            err.code = "ENOENT";
+            throw err;
+          },
+        },
+      },
+    });
+
+    // Benign POSIX double-quoted filenames where `\` does NOT escape `v` (or escapes `"`, `\`, `$`, `` ` ``).
+    const benignCommands = [
+      'cat ".en\\v"',
+      'cat ".en\\"v"',
+      'cat ".en\\\\v"',
+      'cat ".en\\$v"',
+      'cat ".en\\`v"',
+      'cat "dir/.en\\v"',
+      'reader --input=".en\\v"',
+      "cat '.en\\v'",
+    ];
+    for (const [idx, cmd] of benignCommands.entries()) {
+      expect(
+        blocklist.containsBlockedPathReference(cmd),
+        `double-quoted POSIX benign should NOT be blocked: ${JSON.stringify(cmd)}`,
+      ).toBe(false);
+      const res = pipeline.project(
+        {
+          id: `posix-dq-ok-${idx}`,
+          ts: 5_000 + idx,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Inspect benign double-quoted literal filename",
+          command: cmd,
+        },
+        idx + 1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(res.status, `pipeline emit for ${JSON.stringify(cmd)}`).toBe("emitted");
+    }
+
+    // Genuine POSIX `.env` references via unquoted backslash escape, double-quoted line continuation,
+    // adjacent quoted+unquoted words, and proper quote closing after `\"` or `\\`.
+    const blockedCommands = [
+      "cat .en\\v",
+      'cat ".en\\\nv"',
+      'cat ".en\\\r\nv"',
+      'cat ".en"\\v',
+      'cat "a\\"b" .en\\v',
+      'cat "a\\\\" .en\\v',
+      'cat "foo\\"/.env"',
+      'cat "foo\\\\.env"',
+      'cat "dir/\\$/.env"',
+      'cat "dir/\\`/.env"',
+    ];
+    for (const [idx, cmd] of blockedCommands.entries()) {
+      expect(
+        blocklist.containsBlockedPathReference(cmd),
+        `POSIX blocked command must be caught: ${JSON.stringify(cmd)}`,
+      ).toBe(true);
+      const res = pipeline.project(
+        {
+          id: `posix-dq-blocked-${idx}`,
+          ts: 6_000 + idx,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Blocked POSIX .env reference",
+          command: cmd,
+        },
+        idx + 1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(res, `pipeline drop for ${JSON.stringify(cmd)}`).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+
+    // Real POSIX on-disk control: literal filename `.en\v` is allowed when regular, blocked when symlinked to `.env`.
+    if (process.platform !== "win32") {
+      const ws = createFixtureDir();
+      writeFileSync(join(ws, ".env"), "DUMMY_SECRET=synthetic_dq_test\n", "utf8");
+      const literalBackslashName = ".en\\v";
+      writeFileSync(join(ws, literalBackslashName), "benign literal content\n", "utf8");
+      const diskBlocklist = new PathSourceBlocklist({ workspaceRoot: ws });
+
+      expect(diskBlocklist.containsBlockedPathReference('cat ".en\\v"')).toBe(false);
+      expect(diskBlocklist.containsBlockedPathReference('cat ".en\\\\v"')).toBe(false);
+      expect(diskBlocklist.containsBlockedPathReference("cat .en\\v")).toBe(true);
+      expect(diskBlocklist.containsBlockedPathReference('cat ".en\\\nv"')).toBe(true);
+
+      // Replace literal `.en\v` with a symlink pointing to `.env`: both `".en\v"` and `".en\\v"` resolve
+      // to `.en\v` in POSIX shells and must now be blocked via canonical symlink resolution!
+      rmSync(join(ws, literalBackslashName));
+      symlinkSync(".env", join(ws, literalBackslashName));
+      expect(diskBlocklist.containsBlockedPathReference('cat ".en\\v"')).toBe(true);
+      expect(diskBlocklist.containsBlockedPathReference('cat ".en\\\\v"')).toBe(true);
+    }
   });
 });

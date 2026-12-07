@@ -2,16 +2,22 @@ import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
+  isValidWin32CanonicalSegment,
   isWin32LocalDrivePath,
   isWin32UncOrDevicePath,
   normalizePathForMatch,
   resolvePathForMatch,
+  type Win32HandleStepResult,
+  type Win32HandleTraversalOps,
+  type Win32RootOpenResult,
 } from "../core/scope.ts";
 
 export interface BlocklistFsOps {
   realpathSync: (path: string) => string;
   lstatSync: (path: string) => { isSymbolicLink(): boolean } | undefined;
   readlinkSync: (path: string) => string;
+  /** Optional handle-relative no-reparse traversal ops for Win32 (fails closed when absent). */
+  win32HandleOps?: Win32HandleTraversalOps;
 }
 
 export interface BlocklistOptions {
@@ -323,6 +329,321 @@ interface BlocklistWalkOptions {
   ignoreNameTooLong?: boolean;
 }
 
+interface Win32HandleFrame {
+  handle: unknown;
+  canonical: string;
+}
+
+function walkWin32PathForBlocklist(
+  fsPath: string,
+  handleOps: Win32HandleTraversalOps | undefined,
+  options?: BlocklistWalkOptions,
+): { traversed: TraversedCandidate[]; blockedByError: boolean } {
+  if (!handleOps) {
+    // Handle-relative no-reparse traversal is unavailable on Win32: fail closed without
+    // calling pathname-based `lstatSync`/`readlinkSync`/`realpathSync`.
+    return { traversed: [], blockedByError: true };
+  }
+  const parsedRoot = splitRootAndSegments(fsPath, "win32");
+  if (!parsedRoot || parsedRoot.segments.length > MAX_WALK_COMPONENTS) {
+    return { traversed: [], blockedByError: true };
+  }
+
+  const openedHandles: unknown[] = [];
+  const trackHandle = (handle: unknown): unknown => {
+    openedHandles.push(handle);
+    return handle;
+  };
+
+  try {
+    let rootRes: Win32RootOpenResult;
+    try {
+      rootRes = handleOps.openRootDir(parsedRoot.root);
+    } catch {
+      return { traversed: [], blockedByError: true };
+    }
+    if (rootRes.kind !== "dir") {
+      return { traversed: [], blockedByError: true };
+    }
+    trackHandle(rootRes.handle);
+    if (!isWin32LocalDrivePath(rootRes.canonicalPath)) {
+      return { traversed: [], blockedByError: true };
+    }
+
+    let stack: Win32HandleFrame[] = [{ handle: rootRes.handle, canonical: rootRes.canonicalPath }];
+    let current = rootRes.canonicalPath;
+    let currentIsFile = false;
+    let queue: Array<{ seg: string; fromSymlink: boolean }> = parsedRoot.segments
+      .filter((seg) => seg !== "" && seg !== ".")
+      .map((seg) => ({
+        seg,
+        fromSymlink: false,
+      }));
+    let queueIdx = 0;
+    const traversed: TraversedCandidate[] = [];
+    const seen = new Set<string>();
+    const record = (candidatePath: string, fullPath: string): void => {
+      const key = `${candidatePath}\0${fullPath}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        traversed.push({ path: candidatePath, fullPath });
+      }
+    };
+    const joinRemaining = (
+      base: string,
+      items: ReadonlyArray<{ seg: string; fromSymlink: boolean }>,
+      startIdx: number,
+    ): string => {
+      if (startIdx >= items.length) {
+        return base;
+      }
+      const parts: string[] = [];
+      for (let i = startIdx; i < items.length; i += 1) {
+        parts.push(items[i]!.seg);
+      }
+      return joinPreservingSegmentsForPlatform(base, parts.join(win32.sep), "win32");
+    };
+
+    let currentFullPath = joinRemaining(current, queue, queueIdx);
+    if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+      return { traversed: [], blockedByError: true };
+    }
+
+    let symlinkHops = 0;
+    let walkSteps = 0;
+    const ignoreNameTooLong = options?.ignoreNameTooLong === true;
+
+    while (queueIdx < queue.length) {
+      walkSteps += 1;
+      if (walkSteps > MAX_WALK_COMPONENTS) {
+        return { traversed: [], blockedByError: true };
+      }
+      const item = queue[queueIdx]!;
+      queueIdx += 1;
+      const seg = item.seg;
+      if (seg === "" || seg === ".") {
+        if (seg === "." && currentIsFile) {
+          return { traversed: [], blockedByError: true };
+        }
+        continue;
+      }
+      if (seg === "..") {
+        if (currentIsFile) {
+          return { traversed: [], blockedByError: true };
+        }
+        if (stack.length > 1) {
+          stack.pop();
+          const nextParent = stack[stack.length - 1]!.canonical;
+          if (!isWin32LocalDrivePath(nextParent)) {
+            return { traversed: [], blockedByError: true };
+          }
+          current = nextParent;
+        }
+        if (queueIdx < queue.length && queue[queueIdx]!.seg === "..") {
+          record(current, current);
+        } else {
+          currentFullPath = joinRemaining(current, queue, queueIdx);
+          if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+            return { traversed: [], blockedByError: true };
+          }
+          record(current, currentFullPath);
+        }
+        continue;
+      }
+
+      const next = win32.join(current, seg);
+      if (next.length > MAX_WALK_PATH_LENGTH) {
+        return { traversed: [], blockedByError: true };
+      }
+      const fullNext = currentFullPath;
+      if (currentIsFile || stack.length === 0) {
+        record(current, current);
+        record(fullNext, fullNext);
+        break;
+      }
+
+      let step: Win32HandleStepResult;
+      try {
+        step = handleOps.stepComponent(stack[stack.length - 1]!.handle, seg);
+      } catch {
+        return { traversed: [], blockedByError: true };
+      }
+
+      if (step.kind === "missing") {
+        record(fullNext, fullNext);
+        break;
+      }
+      if (step.kind === "not_dir") {
+        record(current, current);
+        record(fullNext, fullNext);
+        break;
+      }
+      if (step.kind === "error") {
+        if (step.code === "ENAMETOOLONG" && ignoreNameTooLong && !item.fromSymlink) {
+          record(fullNext, fullNext);
+          break;
+        }
+        return { traversed: [], blockedByError: true };
+      }
+
+      if (step.kind === "reparse") {
+        symlinkHops += 1;
+        if (symlinkHops > MAX_SYMLINK_HOPS) {
+          return { traversed: [], blockedByError: true };
+        }
+        record(next, fullNext);
+        if (fullNext !== next) {
+          record(fullNext, fullNext);
+        }
+
+        const linkTarget = step.target;
+        if (
+          typeof linkTarget !== "string" ||
+          !linkTarget ||
+          linkTarget.includes("\0") ||
+          linkTarget.length > MAX_WALK_PATH_LENGTH
+        ) {
+          return { traversed: [], blockedByError: true };
+        }
+
+        const isTargetAbs = isAbsolutePathSpelling(linkTarget) || win32.isAbsolute(linkTarget);
+        const remainingCount = queue.length - queueIdx;
+        if (isTargetAbs) {
+          if (!isLocalAbsoluteFsPath(linkTarget, "win32")) {
+            // Local reparse point targeting a UNC/device path: fail closed with zero further FS calls.
+            return { traversed: [], blockedByError: true };
+          }
+          const fullTarget = joinRemaining(linkTarget, queue, queueIdx);
+          if (fullTarget.length > MAX_WALK_PATH_LENGTH) {
+            return { traversed: [], blockedByError: true };
+          }
+          record(linkTarget, fullTarget);
+          if (fullTarget !== linkTarget) {
+            record(fullTarget, fullTarget);
+          }
+          const targetParts = splitRootAndSegments(linkTarget, "win32");
+          if (
+            !targetParts ||
+            walkSteps + targetParts.segments.length + remainingCount > MAX_WALK_COMPONENTS
+          ) {
+            return { traversed: [], blockedByError: true };
+          }
+          let targetRootRes: Win32RootOpenResult;
+          try {
+            targetRootRes = handleOps.openRootDir(targetParts.root);
+          } catch {
+            return { traversed: [], blockedByError: true };
+          }
+          if (targetRootRes.kind !== "dir") {
+            return { traversed: [], blockedByError: true };
+          }
+          trackHandle(targetRootRes.handle);
+          if (!isWin32LocalDrivePath(targetRootRes.canonicalPath)) {
+            return { traversed: [], blockedByError: true };
+          }
+          stack = [{ handle: targetRootRes.handle, canonical: targetRootRes.canonicalPath }];
+          current = targetRootRes.canonicalPath;
+          currentIsFile = false;
+          const filteredTargetSegments = targetParts.segments.filter((s) => s !== "" && s !== ".");
+          queue = [
+            ...filteredTargetSegments.map((targetSeg) => ({ seg: targetSeg, fromSymlink: true })),
+            ...queue.slice(queueIdx),
+          ];
+          queueIdx = 0;
+          currentFullPath = joinRemaining(current, queue, 0);
+          if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+            return { traversed: [], blockedByError: true };
+          }
+        } else {
+          const rawTarget = joinPreservingSegmentsForPlatform(current, linkTarget, "win32");
+          const fullTarget = joinRemaining(rawTarget, queue, queueIdx);
+          if (rawTarget.length > MAX_WALK_PATH_LENGTH || fullTarget.length > MAX_WALK_PATH_LENGTH) {
+            return { traversed: [], blockedByError: true };
+          }
+          record(rawTarget, fullTarget);
+          if (fullTarget !== rawTarget) {
+            record(fullTarget, fullTarget);
+          }
+          const rawRelSegments = splitRelativeSegments(linkTarget, "win32");
+          if (walkSteps + rawRelSegments.length + remainingCount > MAX_WALK_COMPONENTS) {
+            return { traversed: [], blockedByError: true };
+          }
+          const filteredRelSegments = rawRelSegments.filter((s) => s !== "" && s !== ".");
+          queue = [
+            ...filteredRelSegments.map((targetSeg) => ({
+              seg: targetSeg,
+              fromSymlink: true,
+            })),
+            ...queue.slice(queueIdx),
+          ];
+          queueIdx = 0;
+          currentFullPath = joinRemaining(current, queue, 0);
+          if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+            return { traversed: [], blockedByError: true };
+          }
+        }
+        continue;
+      }
+
+      if (step.kind === "dir") {
+        trackHandle(step.handle);
+        if (!isValidWin32CanonicalSegment(step.canonicalName)) {
+          return { traversed: [], blockedByError: true };
+        }
+        const nextCanonical = win32.join(current, step.canonicalName);
+        if (nextCanonical.length > MAX_WALK_PATH_LENGTH || !isWin32LocalDrivePath(nextCanonical)) {
+          return { traversed: [], blockedByError: true };
+        }
+        stack.push({ handle: step.handle, canonical: nextCanonical });
+        current = nextCanonical;
+        currentIsFile = false;
+        currentFullPath = joinRemaining(current, queue, queueIdx);
+        if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+          return { traversed: [], blockedByError: true };
+        }
+        record(current, currentFullPath);
+        if (next !== current) {
+          record(next, fullNext);
+        }
+        continue;
+      }
+
+      if (step.kind === "file") {
+        if (!isValidWin32CanonicalSegment(step.canonicalName)) {
+          return { traversed: [], blockedByError: true };
+        }
+        const nextCanonical = win32.join(current, step.canonicalName);
+        if (nextCanonical.length > MAX_WALK_PATH_LENGTH || !isWin32LocalDrivePath(nextCanonical)) {
+          return { traversed: [], blockedByError: true };
+        }
+        current = nextCanonical;
+        currentIsFile = true;
+        currentFullPath = joinRemaining(current, queue, queueIdx);
+        if (currentFullPath.length > MAX_WALK_PATH_LENGTH) {
+          return { traversed: [], blockedByError: true };
+        }
+        record(current, currentFullPath);
+        if (next !== current) {
+          record(next, fullNext);
+        }
+        continue;
+      }
+
+      return { traversed: [], blockedByError: true };
+    }
+
+    return { traversed, blockedByError: false };
+  } finally {
+    for (let i = openedHandles.length - 1; i >= 0; i -= 1) {
+      try {
+        handleOps.closeHandle(openedHandles[i]);
+      } catch {
+        // Best-effort cleanup of remaining handles.
+      }
+    }
+  }
+}
+
 /**
  * Walks a local absolute filesystem path component-by-component with bounded symlink expansion,
  * recording every intermediate traversed path and resolved symlink target so workspace-relative
@@ -339,6 +660,9 @@ function walkPathForBlocklist(
   }
   if (fsPath.length > MAX_WALK_PATH_LENGTH) {
     return { traversed: [], blockedByError: true };
+  }
+  if (platform === "win32") {
+    return walkWin32PathForBlocklist(fsPath, fsOps.win32HandleOps, options);
   }
   const pathApi = getPathApi(platform);
   const normalized = normalizeLocalFsPath(fsPath, platform);
@@ -542,28 +866,47 @@ function walkPathForBlocklist(
   return { traversed, blockedByError: false };
 }
 
-function walkWin32BlocklistCanonical(
+interface Win32CanonicalWalkResult {
+  stack: Win32HandleFrame[];
+  current: string;
+  currentIsFile: boolean;
+  canonicalPaths: string[];
+  blockedByError: boolean;
+}
+
+function walkWin32BlocklistCanonicalHandle(
+  initialStack: readonly Win32HandleFrame[],
   initialCanonical: string,
+  initialIsFile: boolean,
   segments: readonly string[],
-  fsOps: BlocklistFsOps,
+  handleOps: Win32HandleTraversalOps,
+  trackHandle: (handle: unknown) => unknown,
   hops: { count: number },
   steps: { count: number },
   allowMissing: boolean,
   ignoreNameTooLong: boolean,
-): { canonicalPaths: string[]; blockedByError: boolean } {
+): Win32CanonicalWalkResult {
   if (segments.length > MAX_WALK_COMPONENTS) {
-    return { canonicalPaths: [], blockedByError: true };
+    return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
   }
+  let stack = [...initialStack];
   let current = initialCanonical;
+  let currentIsFile = initialIsFile;
   const missingParts: string[] = [];
   let sawNotDir = false;
 
   for (const seg of segments) {
     steps.count += 1;
     if (steps.count > MAX_WALK_COMPONENTS) {
-      return { canonicalPaths: [], blockedByError: true };
+      return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
     }
-    if (seg === "" || seg === ".") {
+    if (seg === "") {
+      continue;
+    }
+    if (seg === ".") {
+      if (currentIsFile) {
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+      }
       continue;
     }
     if (seg === "..") {
@@ -571,10 +914,14 @@ function walkWin32BlocklistCanonical(
         missingParts.pop();
         continue;
       }
-      const parent = win32.dirname(current);
-      if (parent !== current) {
+      if (currentIsFile) {
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+      }
+      if (stack.length > 1) {
+        stack.pop();
+        const parent = stack[stack.length - 1]!.canonical;
         if (!isWin32LocalDrivePath(parent)) {
-          return { canonicalPaths: [], blockedByError: true };
+          return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
         }
         current = parent;
       }
@@ -583,131 +930,178 @@ function walkWin32BlocklistCanonical(
 
     if (missingParts.length > 0) {
       if (!allowMissing) {
-        return { canonicalPaths: [], blockedByError: true };
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
       }
       missingParts.push(seg);
       continue;
+    }
+
+    if (currentIsFile) {
+      if (!allowMissing) {
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+      }
+      sawNotDir = true;
+      missingParts.push(seg);
+      continue;
+    }
+
+    if (stack.length === 0) {
+      return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
     }
 
     const next = win32.join(current, seg);
     if (next.length > MAX_WALK_PATH_LENGTH) {
-      return { canonicalPaths: [], blockedByError: true };
+      return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
     }
-    let stat: { isSymbolicLink(): boolean } | undefined;
+    let step: Win32HandleStepResult;
     try {
-      stat = fsOps.lstatSync(next);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT") {
-        stat = undefined;
-      } else if (code === "ENOTDIR") {
-        if (!allowMissing) {
-          return { canonicalPaths: [], blockedByError: true };
-        }
-        sawNotDir = true;
-        missingParts.push(seg);
-        continue;
-      } else if (code === "ENAMETOOLONG" && ignoreNameTooLong && allowMissing) {
-        missingParts.push(seg);
-        continue;
-      } else {
-        return { canonicalPaths: [], blockedByError: true };
-      }
+      step = handleOps.stepComponent(stack[stack.length - 1]!.handle, seg);
+    } catch {
+      return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
     }
 
-    if (!stat) {
+    if (step.kind === "missing") {
       if (!allowMissing) {
-        return { canonicalPaths: [], blockedByError: true };
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
       }
       missingParts.push(seg);
       continue;
     }
 
-    if (stat.isSymbolicLink()) {
+    if (step.kind === "not_dir") {
+      if (!allowMissing) {
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+      }
+      sawNotDir = true;
+      missingParts.push(seg);
+      continue;
+    }
+
+    if (step.kind === "error") {
+      if (step.code === "ENAMETOOLONG" && ignoreNameTooLong && allowMissing) {
+        missingParts.push(seg);
+        continue;
+      }
+      return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+    }
+
+    if (step.kind === "reparse") {
       hops.count += 1;
       if (hops.count > MAX_SYMLINK_HOPS) {
-        return { canonicalPaths: [], blockedByError: true };
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
       }
-      let linkTarget: string;
-      try {
-        linkTarget = fsOps.readlinkSync(next);
-      } catch {
-        return { canonicalPaths: [], blockedByError: true };
-      }
-      if (!linkTarget || linkTarget.includes("\0") || linkTarget.length > MAX_WALK_PATH_LENGTH) {
-        return { canonicalPaths: [], blockedByError: true };
+      const linkTarget = step.target;
+      if (
+        typeof linkTarget !== "string" ||
+        !linkTarget ||
+        linkTarget.includes("\0") ||
+        linkTarget.length > MAX_WALK_PATH_LENGTH
+      ) {
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
       }
 
       const isTargetAbs = isAbsolutePathSpelling(linkTarget) || win32.isAbsolute(linkTarget);
       if (isTargetAbs) {
         if (!isWin32LocalDrivePath(linkTarget)) {
-          // Local symlink targets a UNC/device/ambiguous path: fail closed with zero further FS calls.
-          return { canonicalPaths: [], blockedByError: true };
+          // Local reparse point targets a UNC/device/ambiguous path: fail closed with zero further FS calls.
+          return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
         }
         const targetParts = splitRootAndSegments(linkTarget, "win32");
         if (!targetParts || targetParts.segments.length > MAX_WALK_COMPONENTS) {
-          return { canonicalPaths: [], blockedByError: true };
+          return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
         }
-        let targetRootCanonical: string;
+        let targetRootRes: Win32RootOpenResult;
         try {
-          targetRootCanonical = fsOps.realpathSync(targetParts.root);
+          targetRootRes = handleOps.openRootDir(targetParts.root);
         } catch {
-          return { canonicalPaths: [], blockedByError: true };
+          return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
         }
-        if (!isWin32LocalDrivePath(targetRootCanonical)) {
-          return { canonicalPaths: [], blockedByError: true };
+        if (targetRootRes.kind !== "dir") {
+          return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
         }
-        const resolved = walkWin32BlocklistCanonical(
-          targetRootCanonical,
+        trackHandle(targetRootRes.handle);
+        if (!isWin32LocalDrivePath(targetRootRes.canonicalPath)) {
+          return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+        }
+        const resolved = walkWin32BlocklistCanonicalHandle(
+          [{ handle: targetRootRes.handle, canonical: targetRootRes.canonicalPath }],
+          targetRootRes.canonicalPath,
+          false,
           targetParts.segments,
-          fsOps,
+          handleOps,
+          trackHandle,
           hops,
           steps,
           false,
           false,
         );
         if (resolved.blockedByError || resolved.canonicalPaths.length === 0) {
-          return { canonicalPaths: [], blockedByError: true };
+          return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
         }
-        current = resolved.canonicalPaths[0]!;
+        stack = resolved.stack;
+        current = resolved.current;
+        currentIsFile = resolved.currentIsFile;
       } else {
         const relSegments = splitRelativeSegments(linkTarget, "win32");
         if (relSegments.length > MAX_WALK_COMPONENTS) {
-          return { canonicalPaths: [], blockedByError: true };
+          return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
         }
-        const resolved = walkWin32BlocklistCanonical(
+        const resolved = walkWin32BlocklistCanonicalHandle(
+          stack,
           current,
+          false,
           relSegments,
-          fsOps,
+          handleOps,
+          trackHandle,
           hops,
           steps,
           false,
           false,
         );
         if (resolved.blockedByError || resolved.canonicalPaths.length === 0) {
-          return { canonicalPaths: [], blockedByError: true };
+          return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
         }
-        current = resolved.canonicalPaths[0]!;
+        stack = resolved.stack;
+        current = resolved.current;
+        currentIsFile = resolved.currentIsFile;
       }
       continue;
     }
 
-    // Verified non-symlink local component on a symlink-free ancestor: safe to canonicalize.
-    let resolvedNext: string;
-    try {
-      resolvedNext = fsOps.realpathSync(next);
-    } catch {
-      return { canonicalPaths: [], blockedByError: true };
+    if (step.kind === "dir") {
+      trackHandle(step.handle);
+      if (!isValidWin32CanonicalSegment(step.canonicalName)) {
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+      }
+      const nextCanonical = win32.join(current, step.canonicalName);
+      if (nextCanonical.length > MAX_WALK_PATH_LENGTH || !isWin32LocalDrivePath(nextCanonical)) {
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+      }
+      stack.push({ handle: step.handle, canonical: nextCanonical });
+      current = nextCanonical;
+      currentIsFile = false;
+      continue;
     }
-    if (!isWin32LocalDrivePath(resolvedNext)) {
-      return { canonicalPaths: [], blockedByError: true };
+
+    if (step.kind === "file") {
+      if (!isValidWin32CanonicalSegment(step.canonicalName)) {
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+      }
+      const nextCanonical = win32.join(current, step.canonicalName);
+      if (nextCanonical.length > MAX_WALK_PATH_LENGTH || !isWin32LocalDrivePath(nextCanonical)) {
+        return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
+      }
+      current = nextCanonical;
+      currentIsFile = true;
+      continue;
     }
-    current = resolvedNext;
+
+    return { stack: [], current: "", currentIsFile: false, canonicalPaths: [], blockedByError: true };
   }
 
   const full = missingParts.length === 0 ? current : win32.join(current, ...missingParts);
   const canonicalPaths = sawNotDir && full !== current ? [current, full] : [full];
-  return { canonicalPaths, blockedByError: false };
+  return { stack, current, currentIsFile, canonicalPaths, blockedByError: false };
 }
 
 function tryCanonicalizeForBlocklist(
@@ -725,28 +1119,57 @@ function tryCanonicalizeForBlocklist(
   const ignoreNameTooLong = options?.ignoreNameTooLong === true;
 
   if (platform === "win32") {
+    const handleOps = fsOps.win32HandleOps;
+    if (!handleOps) {
+      // Handle-relative no-reparse traversal is unavailable on Win32: fail closed without
+      // calling pathname-based `lstatSync`/`readlinkSync`/`realpathSync`.
+      return { canonicalPaths: [], blockedByError: true };
+    }
     const parsedRoot = splitRootAndSegments(fsPath, "win32");
     if (!parsedRoot || parsedRoot.segments.length > MAX_WALK_COMPONENTS) {
       return { canonicalPaths: [], blockedByError: true };
     }
-    let rootCanonical: string;
+    const openedHandles: unknown[] = [];
+    const trackHandle = (handle: unknown): unknown => {
+      openedHandles.push(handle);
+      return handle;
+    };
     try {
-      rootCanonical = fsOps.realpathSync(parsedRoot.root);
-    } catch {
-      return { canonicalPaths: [], blockedByError: true };
+      let rootRes: Win32RootOpenResult;
+      try {
+        rootRes = handleOps.openRootDir(parsedRoot.root);
+      } catch {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+      if (rootRes.kind !== "dir") {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+      trackHandle(rootRes.handle);
+      if (!isWin32LocalDrivePath(rootRes.canonicalPath)) {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+      const walked = walkWin32BlocklistCanonicalHandle(
+        [{ handle: rootRes.handle, canonical: rootRes.canonicalPath }],
+        rootRes.canonicalPath,
+        false,
+        parsedRoot.segments,
+        handleOps,
+        trackHandle,
+        { count: 0 },
+        { count: 0 },
+        true,
+        ignoreNameTooLong,
+      );
+      return { canonicalPaths: walked.canonicalPaths, blockedByError: walked.blockedByError };
+    } finally {
+      for (let i = openedHandles.length - 1; i >= 0; i -= 1) {
+        try {
+          handleOps.closeHandle(openedHandles[i]);
+        } catch {
+          // Best-effort cleanup of remaining handles.
+        }
+      }
     }
-    if (!isWin32LocalDrivePath(rootCanonical)) {
-      return { canonicalPaths: [], blockedByError: true };
-    }
-    return walkWin32BlocklistCanonical(
-      rootCanonical,
-      parsedRoot.segments,
-      fsOps,
-      { count: 0 },
-      { count: 0 },
-      true,
-      ignoreNameTooLong,
-    );
   }
 
   const pathApi = getPathApi(platform);
@@ -859,7 +1282,7 @@ function findClosingDoubleQuote(text: string, openIdx: number, platform: NodeJS.
         j += 3;
         continue;
       }
-      if (next === '"' || (platform !== "win32" && next === "\\")) {
+      if (next === '"' || next === "\\") {
         j += 2;
         continue;
       }
@@ -961,12 +1384,31 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
           i += 3;
           continue;
         }
-        if (inDoubleQuote && next === '"') {
-          raw += '\\"';
-          unescaped += '"';
-          hasEscape = true;
+        if (inDoubleQuote) {
+          // Per POSIX double-quote rules, `\` only escapes `"`, `\`, `$`, `` ` ``, and `<newline>`
+          // (line continuations are handled above); any other character preserves `\` literally.
+          if (
+            next === '"' ||
+            (platform !== "win32" && (next === "\\" || next === "$" || next === "`"))
+          ) {
+            raw += "\\" + next;
+            unescaped += next;
+            hasEscape = true;
+            atWordStart = false;
+            i += 2;
+            continue;
+          }
+          if (!isCommandDelimiter(next)) {
+            raw += "\\" + next;
+            unescaped += "\\" + next;
+            atWordStart = false;
+            i += 2;
+            continue;
+          }
+          raw += "\\";
+          unescaped += "\\";
           atWordStart = false;
-          i += 2;
+          i += 1;
           continue;
         }
         if (isHorizontalWhitespace(next)) {
@@ -1185,6 +1627,7 @@ export class PathSourceBlocklist {
       realpathSync: options.fsOps?.realpathSync ?? DEFAULT_BLOCKLIST_FS_OPS.realpathSync,
       lstatSync: options.fsOps?.lstatSync ?? DEFAULT_BLOCKLIST_FS_OPS.lstatSync,
       readlinkSync: options.fsOps?.readlinkSync ?? DEFAULT_BLOCKLIST_FS_OPS.readlinkSync,
+      win32HandleOps: options.fsOps?.win32HandleOps,
     };
     this.platform = options.platform ?? process.platform;
     this.compiledEnvPatterns = ENV_DENY_PATTERNS.map(globToRegExp);
