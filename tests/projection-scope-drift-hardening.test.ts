@@ -6994,6 +6994,68 @@ describe("Astra security & correctness regression hardening", () => {
         reason: "workspace_drift",
         offendingPath: "alias/../w/app",
       });
+
+      // Regression: second symlink directly in workspace parent (/fixture/alias -> /fixture/work/file)
+      // must be rejected BEFORE following /fixture/alias.
+      const parentFixture = createFixtureDir();
+      const parentWork = join(parentFixture, "work");
+      mkdirSync(parentWork, { recursive: true });
+      writeFileSync(join(parentWork, "file"), "synthetic work file\n", "utf8");
+      symlinkSync(join(parentWork, "file"), join(parentFixture, "alias"), "file");
+      symlinkSync(join(parentFixture, "alias"), join(parentWork, "link"), "file");
+      symlinkSync(parentWork, join(parentFixture, "dir-alias"), "dir");
+      symlinkSync(join(parentFixture, "dir-alias"), join(parentWork, "dir-link"), "dir");
+
+      for (const escapingPath of [
+        "link",
+        join(parentWork, "link"),
+        "dir-link/file",
+        join(parentWork, "dir-link", "file"),
+        join(parentFixture, "alias"),
+      ]) {
+        expect(
+          verifyEventWorkspaceContainment(makeFileChange(escapingPath, parentWork), parentWork),
+          `expected workspace_drift for parent-symlink bounce ${escapingPath}`,
+        ).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: escapingPath,
+        });
+      }
+    }
+
+    // Deterministic POSIX check for exact /fixture/work -> /fixture/alias -> /fixture/work/file path
+    // verifying containment rejects /fixture/alias before ever reading or following it.
+    const posixParentExisting = new Set(["/", "/fixture", "/fixture/work", "/fixture/work/file"]);
+    const posixParentOpts = {
+      platform: "linux" as const,
+      fsOps: {
+        realpathSync: (p: string) => {
+          if (posixParentExisting.has(p)) return p;
+          const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        },
+        lstatSync: (p: string) => {
+          if (p === "/fixture/work/link" || p === "/fixture/alias") {
+            return { isSymbolicLink: () => true };
+          }
+          return posixParentExisting.has(p) ? { isSymbolicLink: () => false } : undefined;
+        },
+        readlinkSync: (p: string) => {
+          if (p === "/fixture/work/link") return "/fixture/alias";
+          throw new Error(`readlinkSync must not follow outside-workspace symlink: ${p}`);
+        },
+      },
+    };
+    for (const badPath of ["link", "/fixture/work/link"]) {
+      expect(
+        verifyEventWorkspaceContainment(makeFileChange(badPath, "/fixture/work"), "/fixture/work", posixParentOpts),
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: badPath,
+      });
     }
 
     // Deterministic Win32 symlink bounce check using synthetic fsOps.
@@ -7005,6 +7067,9 @@ describe("Astra security & correctness regression hardening", () => {
       "C:\\w\\shared\\index.ts",
       "C:\\w\\file",
       "C:\\outside",
+      "C:\\fixture",
+      "C:\\fixture\\work",
+      "C:\\fixture\\work\\file",
     ]);
     const winOpts = {
       platform: "win32" as const,
@@ -7016,11 +7081,14 @@ describe("Astra security & correctness regression hardening", () => {
           throw err;
         },
         lstatSync: (p: string) => {
-          if (p === "C:\\w\\alias") return { isSymbolicLink: () => true };
+          if (p === "C:\\w\\alias" || p === "C:\\fixture\\work\\link" || p === "C:\\fixture\\alias") {
+            return { isSymbolicLink: () => true };
+          }
           return winExisting.has(p) ? { isSymbolicLink: () => false } : undefined;
         },
         readlinkSync: (p: string) => {
           if (p === "C:\\w\\alias") return "C:\\outside";
+          if (p === "C:\\fixture\\work\\link") return "C:\\fixture\\alias";
           throw new Error(`unexpected readlinkSync: ${p}`);
         },
       },
@@ -7038,6 +7106,28 @@ describe("Astra security & correctness regression hardening", () => {
       allowed: false,
       reason: "workspace_drift",
       offendingPath: "..\\alias\\..\\w\\file",
+    });
+    expect(
+      verifyEventWorkspaceContainment(
+        makeFileChange("link", "C:\\fixture\\work"),
+        "C:\\fixture\\work",
+        winOpts,
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "link",
+    });
+    expect(
+      verifyEventWorkspaceContainment(
+        makeFileChange("C:\\fixture\\work\\link", "C:\\fixture\\work"),
+        "C:\\fixture\\work",
+        winOpts,
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "C:\\fixture\\work\\link",
     });
   });
 
@@ -7293,5 +7383,97 @@ describe("Astra security & correctness regression hardening", () => {
     const publishedOmitted = last1OmittedSession.getHostPreviewEvents();
     expect(publishedOmitted.map((e) => e.id)).toEqual(["m-omitted"]);
     expect(publishedOmitted[0]!.ts).toBe(fixedNow);
+  });
+
+  test("49. blocklist command scanner ignores quotes and apostrophes inside POSIX shell comments without breaking single-quoted literal controls", () => {
+    const ws = createFixtureDir();
+    mkdirSync(join(ws, "private dir"), { recursive: true });
+    mkdirSync(join(ws, "src"), { recursive: true });
+    writeFileSync(join(ws, ".env"), "DUMMY_SECRET=synthetic_comment_token\n", "utf8");
+    writeFileSync(join(ws, "private dir", "note.txt"), "synthetic private note\n", "utf8");
+    writeFileSync(join(ws, "src", "readme.md"), "# readme\n", "utf8");
+
+    const extraDenyPatterns = ["private dir/**"];
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns,
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns },
+    });
+
+    const blockedCommands = [
+      // Exact regression: apostrophes in surrounding `#` comments must not pair and mask the command between them.
+      "# don't forget\ncat .en\\\nv\n# won't fail",
+      "# don't forget\r\ncat .en\\\r\nv\r\n# won't fail",
+      // Inline comments after whitespace and shell metacharacters.
+      "echo ok # don't forget\ncat .en\\\nv\necho done # won't fail",
+      "echo ok;# don't\ncat .en\\\nv\n# won't",
+      "echo ok | # don't\ncat .en\\\nv\n# won't",
+      "echo ok && # don't\ncat .en\\\nv\n# won't",
+      "(# don't\ncat .en\\\nv\n# won't)",
+      // Composite/quoted arguments between comment apostrophes.
+      "# don't forget\ncat '.en'\\\n'v'\n# won't fail",
+      '# don\'t forget\ncat "private dir/note.txt"\n# won\'t fail',
+      "# don't forget\ncat 'private dir/note.txt'\n# won't fail",
+      // Double quotes inside comments must not shift double-quote state across lines.
+      '# say "hi\ncat "path/.en\\\nv"\n# say "bye',
+      // Backslash at end of a POSIX comment does not continue the comment onto the next line.
+      "# don't continue \\\ncat .en\\\nv\n# won't fail",
+      // Line continuation before a comment at word start.
+      "\\\n# don't\ncat .en\\\nv\n# won't",
+      // `#` inside quotes or mid-word is NOT a comment, so subsequent arguments on the same line are still scanned.
+      'echo "foo # don\'t" .en\\\nv',
+      'echo "a"#bar .en\\\nv',
+      "echo 'a'#bar .en\\\nv",
+      "echo foo#bar .en\\\nv",
+      'cat "#/.env"',
+      "cat '#/.env'",
+      'cat "#/.en\\\nv"',
+    ];
+
+    for (const [idx, cmd] of blockedCommands.entries()) {
+      expect(blocklist.containsBlockedPathReference(cmd), `comment-hardened blocked: ${JSON.stringify(cmd)}`).toBe(true);
+      const ev: RawAgentEvent = {
+        id: `cmd-comment-blocked-${idx}`,
+        ts: 6_000 + idx,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Run multiline shell command",
+        command: cmd,
+      };
+      expect(
+        pipeline.project(ev, idx + 1, DEFAULT_DISCLOSURE_CONFIG),
+        `pipeline drop: ${JSON.stringify(cmd)}`,
+      ).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+
+    const benignCommands = [
+      // Literal single-quote control: POSIX single quotes do not expand backslash-newline continuations.
+      "echo '.en\\\nv'",
+      "# don't forget\necho '.en\\\nv'\n# won't fail",
+      "# don't forget\ncat src/re\\\nadme.md\n# won't fail",
+    ];
+    for (const [idx, cmd] of benignCommands.entries()) {
+      expect(blocklist.containsBlockedPathReference(cmd), `comment-hardened allowed: ${JSON.stringify(cmd)}`).toBe(
+        false,
+      );
+      const ev: RawAgentEvent = {
+        id: `cmd-comment-ok-${idx}`,
+        ts: 7_000 + idx,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Run benign multiline shell command",
+        command: cmd,
+      };
+      expect(
+        pipeline.project(ev, idx + 1, DEFAULT_DISCLOSURE_CONFIG).status,
+        `pipeline emit: ${JSON.stringify(cmd)}`,
+      ).toBe("emitted");
+    }
   });
 });

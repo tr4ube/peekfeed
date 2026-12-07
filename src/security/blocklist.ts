@@ -879,21 +879,34 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
   let inDoubleQuote = false;
   let noMoreSingleQuote = false;
   let noMoreDoubleQuote = false;
+  let atWordStart = true;
 
   while (i < len) {
     while (i < len) {
       const ch = text[i]!;
-      if (ch === "'" && !inDoubleQuote && !noMoreSingleQuote) {
-        const closeIdx = text.indexOf("'", i + 1);
-        if (closeIdx !== -1) {
-          // Single-quoted spans are literal in POSIX shells (no backslash-newline
-          // continuation or backslash unescaping); quotedRe and
-          // extractCompositeQuotedTokens inspect their verbatim contents.
-          i = closeIdx + 1;
-          continue;
+      if (ch === "#" && !inDoubleQuote && atWordStart) {
+        // POSIX shell comment: skip to end-of-line so apostrophes/quotes inside
+        // comments cannot pair across lines and hide subsequent commands.
+        while (i < len && text[i] !== "\n") {
+          i += 1;
         }
-        noMoreSingleQuote = true;
+        continue;
+      }
+      if (ch === "'" && !inDoubleQuote) {
+        if (!noMoreSingleQuote) {
+          const closeIdx = text.indexOf("'", i + 1);
+          if (closeIdx !== -1) {
+            // Single-quoted spans are literal in POSIX shells (no backslash-newline
+            // continuation or backslash unescaping); quotedRe and
+            // extractCompositeQuotedTokens inspect their verbatim contents.
+            i = closeIdx + 1;
+            atWordStart = false;
+            continue;
+          }
+          noMoreSingleQuote = true;
+        }
         i += 1;
+        atWordStart = false;
         continue;
       }
       if (ch === '"') {
@@ -907,11 +920,13 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
           }
         }
         i += 1;
+        atWordStart = false;
         continue;
       }
       if (!isCommandDelimiter(ch)) {
         break;
       }
+      atWordStart = isCompositeWordDelimiter(ch);
       i += 1;
     }
     if (i >= len) {
@@ -924,6 +939,12 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
 
     while (i < len) {
       const ch = text[i]!;
+      if (ch === "#" && !inDoubleQuote && atWordStart && unescaped.length === 0) {
+        while (i < len && text[i] !== "\n") {
+          i += 1;
+        }
+        break;
+      }
       if (ch === "\\" && i + 1 < len) {
         const next = text[i + 1]!;
         if (next === "\n") {
@@ -944,6 +965,7 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
           raw += '\\"';
           unescaped += '"';
           hasEscape = true;
+          atWordStart = false;
           i += 2;
           continue;
         }
@@ -951,6 +973,7 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
           raw += "\\" + next;
           unescaped += next;
           hasEscape = true;
+          atWordStart = false;
           i += 2;
           continue;
         }
@@ -964,6 +987,7 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
           } else {
             unescaped += "\\\\";
           }
+          atWordStart = false;
           i += 2;
           continue;
         }
@@ -971,6 +995,7 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
           raw += "\\" + next;
           unescaped += next;
           hasEscape = true;
+          atWordStart = false;
           i += 2;
           continue;
         }
@@ -980,6 +1005,7 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
       }
       raw += ch;
       unescaped += ch;
+      atWordStart = false;
       i += 1;
     }
 
@@ -997,9 +1023,21 @@ function extractCompositeQuotedTokens(text: string, platform: NodeJS.Platform): 
   const len = text.length;
   let noMoreSingleQuote = false;
   let noMoreDoubleQuote = false;
+  let atWordStart = true;
 
   while (i < len) {
-    while (i < len && isCompositeWordDelimiter(text[i]!)) {
+    while (i < len) {
+      const ch = text[i]!;
+      if (ch === "#" && atWordStart) {
+        while (i < len && text[i] !== "\n") {
+          i += 1;
+        }
+        continue;
+      }
+      if (!isCompositeWordDelimiter(ch)) {
+        break;
+      }
+      atWordStart = true;
       i += 1;
     }
     if (i >= len) {
@@ -1011,15 +1049,23 @@ function extractCompositeQuotedTokens(text: string, platform: NodeJS.Platform): 
 
     while (i < len) {
       const ch = text[i]!;
+      if (ch === "#" && atWordStart && word.length === 0 && !sawQuote) {
+        while (i < len && text[i] !== "\n") {
+          i += 1;
+        }
+        break;
+      }
       if (ch === "'" && !noMoreSingleQuote) {
         const closeIdx = text.indexOf("'", i + 1);
         if (closeIdx === -1) {
           noMoreSingleQuote = true;
+          atWordStart = false;
           i += 1;
           break;
         }
         word += text.slice(i + 1, closeIdx);
         sawQuote = true;
+        atWordStart = false;
         i = closeIdx + 1;
         continue;
       }
@@ -1062,11 +1108,13 @@ function extractCompositeQuotedTokens(text: string, platform: NodeJS.Platform): 
         }
         if (!closed) {
           noMoreDoubleQuote = true;
+          atWordStart = false;
           i += 1;
           break;
         }
         word += segment;
         sawQuote = true;
+        atWordStart = false;
         i = j;
         continue;
       }
@@ -1082,27 +1130,32 @@ function extractCompositeQuotedTokens(text: string, platform: NodeJS.Platform): 
         }
         if (isHorizontalWhitespace(next)) {
           word += next;
+          atWordStart = false;
           i += 2;
           continue;
         }
         if (next === "\\") {
           word += platform !== "win32" ? "\\" : "\\\\";
+          atWordStart = false;
           i += 2;
           continue;
         }
         if (platform !== "win32" && next !== "\n" && next !== "\r") {
           word += next;
+          atWordStart = false;
           i += 2;
           continue;
         }
       }
       if (isCompositeWordDelimiter(ch) || ch === "'" || ch === '"') {
         if (ch === "'" || ch === '"') {
+          atWordStart = false;
           i += 1;
         }
         break;
       }
       word += ch;
+      atWordStart = false;
       i += 1;
     }
 

@@ -292,6 +292,15 @@ function walkSegmentsContained(
     }
 
     const nextCandidate = pathApi.join(currentCanonical, segment);
+    const nextCheck = isWithinOrWorkspaceAncestor(
+      nextCandidate,
+      canonicalWorkspaceRoot,
+      enteredWorkspace,
+      platform,
+    );
+    if (!nextCheck.allowed) {
+      return null;
+    }
     let stat: { isSymbolicLink(): boolean } | undefined;
     try {
       stat = fsOps.lstatSync(nextCandidate);
@@ -385,6 +394,9 @@ function walkSegmentsContained(
 
       if (!resolvedTarget || !resolvedTarget.exists) {
         return null;
+      }
+      if (nextCheck.insideWorkspace) {
+        enteredWorkspace = true;
       }
       currentCanonical = resolvedTarget.canonical;
       if (!checkCurrentPosition()) {
