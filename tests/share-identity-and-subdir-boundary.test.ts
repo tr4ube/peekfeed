@@ -1484,3 +1484,740 @@ describe("Astra re-review regressions: first-drain source loss, 64-bit inode pre
     }
   });
 });
+
+describe("Astra PR #32 review regressions: Codex from-now context, Antigravity raw path evidence, CLI live workspace pin, and Claude projectPath", () => {
+  test("Finding 1: Codex from-now sharing recovers active turn_context working directory through tail-start offset and blocks sibling drift", async () => {
+    const root = createTempDir("peekfeed-codex-fromnow-drift-");
+    const repoDir = join(root, "repo");
+    const serviceA = join(repoDir, "service-a");
+    const serviceB = join(repoDir, "service-b");
+    const codexSessionsDir = join(root, "codex-sessions", "2026", "12", "07");
+    mkdirSync(serviceA, { recursive: true });
+    mkdirSync(serviceB, { recursive: true });
+    mkdirSync(codexSessionsDir, { recursive: true });
+
+    const rolloutPath = join(codexSessionsDir, "rollout-fromnow-drift.jsonl");
+    const sessionMetaA = `${JSON.stringify({
+      timestamp: "2026-12-07T10:00:00.000Z",
+      type: "session_meta",
+      payload: { cwd: serviceA, git: { branch: "main" } },
+    })}\n`;
+    const turnContextB = `${JSON.stringify({
+      timestamp: "2026-12-07T10:00:01.000Z",
+      type: "turn_context",
+      payload: { cwd: serviceB, approval_policy: "never" },
+    })}\n`;
+    const ordinaryAfterAttach = `${JSON.stringify({
+      timestamp: new Date(Date.now() + 60_000).toISOString(),
+      type: "event_msg",
+      payload: { type: "agent_message", message: "LEAKED ORDINARY MESSAGE IN SIBLING SERVICE-B" },
+    })}\n`;
+
+    // 1. Pre-attachment turn_context switch to sibling service-b:
+    //    Discovery selects via initial session_meta (service-a), then from-now runShare MUST
+    //    recover the active turn_context (service-b) through EOF and reject with WorkspaceDriftError
+    //    so a subsequent ordinary message can never leak to guests.
+    writeFileSync(rolloutPath, sessionMetaA + turnContextB, "utf8");
+    let readyCalled = false;
+    let driftErr: unknown;
+    try {
+      await runShare(
+        {
+          workspace: serviceA,
+          agent: "codex",
+          all: false,
+          auto: true,
+          "no-tui": true,
+          "no-default-dirs": true,
+          port: "0",
+          "poll-ms": "20",
+        },
+        {
+          discoverOptions: {
+            homeDir: root,
+            codexSessionsDir: join(root, "codex-sessions"),
+            includeDefaultAgentDirs: false,
+          },
+          hostMetaBaseDir: root,
+          onSessionSelected: (selected) => {
+            expect(selected.agent).toBe("codex");
+            expect(selected.sourceLocation).toBe(rolloutPath);
+          },
+          onShareReady: () => {
+            readyCalled = true;
+          },
+        },
+      );
+    } catch (err) {
+      driftErr = err;
+    }
+    expect(readyCalled).toBe(false);
+    expect(driftErr).toBeInstanceOf(WorkspaceDriftError);
+
+    // Direct attachTranscriptShareSource in from-now mode also rejects before emitting any event.
+    const driftedStat = statSync(rolloutPath, { bigint: true });
+    const wsStatA = statSync(serviceA, { bigint: true });
+    const receivedFromNow: RawAgentEvent[] = [];
+    await expect(
+      attachTranscriptShareSource(
+        {
+          agent: "codex",
+          sessionPath: rolloutPath,
+          pinnedDev: driftedStat.dev,
+          pinnedIno: driftedStat.ino,
+          requireCanonicalPath: true,
+          boundWorkspaceDir: serviceA,
+          pinnedWsDev: wsStatA.dev,
+          pinnedWsIno: wsStatA.ino,
+          pollIntervalMs: 20,
+        },
+        {
+          shareAll: false,
+          onEvent: (ev) => receivedFromNow.push(ev),
+        },
+      ),
+    ).rejects.toThrow(WorkspaceDriftError);
+    expect(receivedFromNow).toEqual([]);
+
+    // 2. Pending call started in sibling service-b before EOF, followed by turn_context back to service-a
+    //    before EOF: from-now watch recovers pendingCalls state through EOF and blocks completion when
+    //    exec_command_end arrives after attachment!
+    const pendingInB =
+      sessionMetaA +
+      turnContextB +
+      `${JSON.stringify({
+        timestamp: "2026-12-07T10:00:02.000Z",
+        type: "event_msg",
+        payload: { type: "exec_command_begin", call_id: "call-b-1", command: ["cat", "secret.txt"] },
+      })}\n` +
+      `${JSON.stringify({
+        timestamp: "2026-12-07T10:00:03.000Z",
+        type: "turn_context",
+        payload: { cwd: serviceA },
+      })}\n`;
+    writeFileSync(rolloutPath, pendingInB, "utf8");
+    const pendingStat = statSync(rolloutPath, { bigint: true });
+    const pendingEvents: RawAgentEvent[] = [];
+    const pendingErrors: Error[] = [];
+    const stopPending = await attachTranscriptShareSource(
+      {
+        agent: "codex",
+        sessionPath: rolloutPath,
+        pinnedDev: pendingStat.dev,
+        pinnedIno: pendingStat.ino,
+        requireCanonicalPath: true,
+        boundWorkspaceDir: serviceA,
+        pinnedWsDev: wsStatA.dev,
+        pinnedWsIno: wsStatA.ino,
+        pollIntervalMs: 20,
+      },
+      {
+        shareAll: false,
+        onEvent: (ev) => pendingEvents.push(ev),
+        onError: (err) => pendingErrors.push(err),
+      },
+    );
+    try {
+      appendFileSync(
+        rolloutPath,
+        `${JSON.stringify({
+          timestamp: "2026-12-07T10:00:04.000Z",
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-b-1",
+            stdout: "SERVICE-B SECRET OUTPUT",
+          },
+        })}\n`,
+        "utf8",
+      );
+      await waitFor(() => pendingErrors.length > 0);
+      expect(pendingErrors[0]).toBeInstanceOf(WorkspaceDriftError);
+      expect(pendingEvents).toEqual([]);
+    } finally {
+      await stopPending();
+    }
+
+    // 3. Positive control + live turn_context switch via runShare (from-now):
+    //    in-workspace message inherits recovered service-a cwd and reaches approved guest,
+    //    then live turn_context -> service-b + ordinary message stops share before leaking to guest.
+    writeFileSync(rolloutPath, sessionMetaA, "utf8");
+    const liveErrors: Error[] = [];
+    await runShare(
+      {
+        workspace: serviceA,
+        agent: "codex",
+        all: false,
+        auto: true,
+        "no-tui": true,
+        "no-default-dirs": true,
+        port: "0",
+        "poll-ms": "20",
+      },
+      {
+        discoverOptions: {
+          homeDir: root,
+          codexSessionsDir: join(root, "codex-sessions"),
+          includeDefaultAgentDirs: false,
+        },
+        hostMetaBaseDir: root,
+        onAdapterError: (err) => liveErrors.push(err),
+        onShareReady: async ({ session, shareUrl }) => {
+          const knockRes = await fetch(`${shareUrl}/api/knock`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ guestName: "CodexGuest", agentName: "test-agent" }),
+          });
+          expect(knockRes.status).toBe(201);
+          const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+          appendFileSync(
+            rolloutPath,
+            `${JSON.stringify({
+              timestamp: new Date(Date.now() + 1_000).toISOString(),
+              type: "event_msg",
+              payload: { type: "agent_message", message: "Safe message inside service-a" },
+            })}\n`,
+            "utf8",
+          );
+          await waitFor(async () => {
+            const res = await fetch(`${shareUrl}/api/stream/events`, {
+              headers: { Authorization: `Bearer ${guestToken}` },
+            });
+            if (res.status !== 200) return false;
+            const data = (await res.json()) as { events: unknown[] };
+            return JSON.stringify(data.events).includes("Safe message inside service-a");
+          });
+
+          appendFileSync(rolloutPath, turnContextB + ordinaryAfterAttach, "utf8");
+          await waitFor(
+            () =>
+              session.getState() === "stopped" &&
+              liveErrors.some((err) => err instanceof WorkspaceDriftError),
+          );
+
+          const serialized = JSON.stringify(session.getHostPreviewEvents());
+          expect(serialized).toContain("Safe message inside service-a");
+          expect(serialized).not.toContain("LEAKED ORDINARY MESSAGE IN SIBLING SERVICE-B");
+          const postRes = await fetch(`${shareUrl}/api/stream/events`, {
+            headers: { Authorization: `Bearer ${guestToken}` },
+          });
+          expect(postRes.status).not.toBe(200);
+        },
+      },
+    );
+    expect(liveErrors.some((err) => err instanceof WorkspaceDriftError)).toBe(true);
+  });
+
+  test("Finding 2: Antigravity validates ALL raw planner record path evidence (run_command Path, edit_file without Path + sibling Cwd/cwd) in history and live modes without leaking assistant text", async () => {
+    const root = createTempDir("peekfeed-agy-raw-paths-");
+    const repoDir = join(root, "repo");
+    const serviceA = join(repoDir, "service-a");
+    const serviceB = join(repoDir, "service-b");
+    const brainDir = join(root, "brain");
+    mkdirSync(join(repoDir, ".git"), { recursive: true });
+    mkdirSync(join(serviceA, "src"), { recursive: true });
+    mkdirSync(join(serviceB, "src"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const fileInA = join(serviceA, "src", "a.ts");
+    const fileInB = join(serviceB, "src", "secret.ts");
+    writeFileSync(fileInA, "export const ok = true;\n", "utf8");
+    writeFileSync(fileInB, "export const secret = 'b';\n", "utf8");
+
+    const transcriptPath = join(
+      brainDir,
+      "conv-agy-path-evidence",
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    mkdirSync(dirname(transcriptPath), { recursive: true });
+
+    const initialLine = antigravityPlannerLine(
+      { Cwd: serviceA, Path: fileInA },
+      "Initial safe service-a work",
+    );
+
+    const driftedCases = [
+      {
+        label: "run_command with outside Path and in-workspace Cwd",
+        secretText: "LEAKED RUN_COMMAND ASSISTANT TEXT WITH OUTSIDE PATH",
+        line: `${JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          content: "LEAKED RUN_COMMAND ASSISTANT TEXT WITH OUTSIDE PATH",
+          tool_calls: [
+            {
+              name: "run_command",
+              args: { Cwd: serviceA, Path: fileInB, CommandLine: "echo running" },
+            },
+          ],
+        })}\n`,
+      },
+      {
+        label: "run_command with outside Path only (no Cwd)",
+        secretText: "LEAKED RUN_COMMAND PATH ONLY TEXT",
+        line: `${JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          content: "LEAKED RUN_COMMAND PATH ONLY TEXT",
+          tool_calls: [
+            {
+              name: "run_command",
+              args: { Path: fileInB, CommandLine: "echo running" },
+            },
+          ],
+        })}\n`,
+      },
+      {
+        label: "edit_file without Path but with sibling Cwd plus assistant text",
+        secretText: "LEAKED EDIT_FILE ASSISTANT TEXT WITH SIBLING CWD",
+        line: `${JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          content: "LEAKED EDIT_FILE ASSISTANT TEXT WITH SIBLING CWD",
+          tool_calls: [
+            {
+              name: "edit_file",
+              args: { Cwd: serviceB },
+            },
+          ],
+        })}\n`,
+      },
+      {
+        label: "edit_file without Path with lowercase sibling cwd plus assistant text",
+        secretText: "LEAKED EDIT_FILE LOWERCASE CWD TEXT",
+        line: `${JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          content: "LEAKED EDIT_FILE LOWERCASE CWD TEXT",
+          tool_calls: [
+            {
+              name: "edit_file",
+              args: { cwd: serviceB },
+            },
+          ],
+        })}\n`,
+      },
+      {
+        label: "read_file with in-workspace Cwd + Path but sibling lowercase cwd",
+        secretText: "LEAKED MIXED CWD CASE ASSISTANT TEXT",
+        line: `${JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          content: "LEAKED MIXED CWD CASE ASSISTANT TEXT",
+          tool_calls: [
+            {
+              name: "read_file",
+              args: { Cwd: serviceA, cwd: serviceB, Path: fileInA },
+            },
+          ],
+        })}\n`,
+      },
+    ];
+
+    for (const tc of driftedCases) {
+      // History mode (--all): must reject with WorkspaceDriftError and leak ZERO events.
+      writeFileSync(transcriptPath, initialLine + tc.line, "utf8");
+      const historyStat = statSync(transcriptPath, { bigint: true });
+      const wsStatA = statSync(serviceA, { bigint: true });
+      const historyReceived: RawAgentEvent[] = [];
+      await expect(
+        attachTranscriptShareSource(
+          {
+            agent: "antigravity",
+            sessionPath: transcriptPath,
+            pinnedDev: historyStat.dev,
+            pinnedIno: historyStat.ino,
+            requireCanonicalPath: true,
+            boundWorkspaceDir: serviceA,
+            pinnedWsDev: wsStatA.dev,
+            pinnedWsIno: wsStatA.ino,
+            antigravityBrainDir: brainDir,
+            pollIntervalMs: 20,
+          },
+          {
+            shareAll: true,
+            onEvent: (ev) => historyReceived.push(ev),
+          },
+        ),
+      ).rejects.toThrow(WorkspaceDriftError);
+      expect(historyReceived).toEqual([]);
+
+      // Live mode (runShare with approved guest): must stop BEFORE publishing assistant text or tool event.
+      writeFileSync(transcriptPath, initialLine, "utf8");
+      const liveErrors: Error[] = [];
+      await runShare(
+        {
+          workspace: serviceA,
+          "antigravity-dir": brainDir,
+          all: false,
+          auto: true,
+          "no-tui": true,
+          "no-default-dirs": true,
+          port: "0",
+          "poll-ms": "20",
+        },
+        {
+          discoverOptions: {
+            homeDir: root,
+            includeDefaultAgentDirs: false,
+          },
+          hostMetaBaseDir: root,
+          onAdapterError: (err) => liveErrors.push(err),
+          onShareReady: async ({ session, shareUrl }) => {
+            const knockRes = await fetch(`${shareUrl}/api/knock`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ guestName: "AgyGuest", agentName: "test-agent" }),
+            });
+            expect(knockRes.status).toBe(201);
+            const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+            appendFileSync(transcriptPath, tc.line, "utf8");
+            await waitFor(
+              () =>
+                session.getState() === "stopped" &&
+                liveErrors.some((err) => err instanceof WorkspaceDriftError),
+            );
+
+            const serialized = JSON.stringify(session.getHostPreviewEvents());
+            expect(serialized).not.toContain(tc.secretText);
+            expect(serialized).not.toContain("service-b");
+            const postRes = await fetch(`${shareUrl}/api/stream/events`, {
+              headers: { Authorization: `Bearer ${guestToken}` },
+            });
+            expect(postRes.status).not.toBe(200);
+          },
+        },
+      );
+      expect(liveErrors.some((err) => err instanceof WorkspaceDriftError)).toBe(true);
+    }
+
+    // Zero-event drifted planner record (edit_file without Path and NO assistant content) must also fail closed.
+    const emptyContentDriftedLine = `${JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "edit_file", args: { Cwd: serviceB } }],
+    })}\n`;
+    writeFileSync(transcriptPath, initialLine + emptyContentDriftedLine, "utf8");
+    const adapter = new AntigravityTranscriptAdapter({ brainDir, pollIntervalMs: 20 });
+    await expect(
+      adapter.readHistory({
+        ...AntigravityTranscriptAdapter.descriptorForFile(transcriptPath),
+        workspaceRoot: serviceA,
+      }),
+    ).rejects.toThrow(WorkspaceDriftError);
+  });
+
+  test("Finding 3: CLI re-verifies workspace (dev, ino) pin on live events and stops before publishing after workspace directory replacement at the same pathname", async () => {
+    const root = createTempDir("peekfeed-cli-live-ws-swap-");
+    const claudeProjectsDir = join(root, "claude-projects");
+    const projectBucket = join(claudeProjectsDir, "proj-swap");
+    mkdirSync(projectBucket, { recursive: true });
+
+    const transcriptPath = join(projectBucket, "sess-ws-swap.jsonl");
+
+    // Test both auto-discovered (boundWorkspaceDir + wsDev/wsIno) AND explicit --session (workspaceRoot only).
+    for (const mode of ["auto", "explicit"] as const) {
+      const wsPath = join(root, `workspace-${mode}`);
+      const wsReplacement = join(root, `workspace-${mode}-replacement`);
+      const wsDisplaced = join(root, `workspace-${mode}-old`);
+      mkdirSync(wsPath, { recursive: true });
+      mkdirSync(wsReplacement, { recursive: true });
+
+      const origWsStat = statSync(wsPath, { bigint: true });
+      const replacementWsStat = statSync(wsReplacement, { bigint: true });
+      expect(
+        origWsStat.dev === replacementWsStat.dev && origWsStat.ino === replacementWsStat.ino,
+      ).toBe(false);
+
+      writeFileSync(
+        transcriptPath,
+        claudeLine({
+          type: "user",
+          cwd: wsPath,
+          timestamp: "2026-12-07T11:00:00.000Z",
+          message: { content: `Initial prompt (${mode})` },
+        }),
+        "utf8",
+      );
+      const origTranscriptIno = statSync(transcriptPath, { bigint: true }).ino;
+
+      const adapterErrors: Error[] = [];
+      let readyCalled = false;
+
+      const flags: Record<string, string | boolean> =
+        mode === "auto"
+          ? {
+              workspace: wsPath,
+              all: false,
+              auto: true,
+              "no-tui": true,
+              "no-default-dirs": true,
+              port: "0",
+              "poll-ms": "20",
+            }
+          : {
+              workspace: wsPath,
+              agent: "claude",
+              session: transcriptPath,
+              all: false,
+              auto: true,
+              "no-tui": true,
+              "no-default-dirs": true,
+              port: "0",
+              "poll-ms": "20",
+            };
+
+      await runShare(flags, {
+        discoverOptions: {
+          homeDir: root,
+          claudeProjectsDir,
+          includeDefaultAgentDirs: false,
+        },
+        hostMetaBaseDir: root,
+        onAdapterError: (err) => adapterErrors.push(err),
+        onShareReady: async ({ session, shareUrl }) => {
+          readyCalled = true;
+          const knockRes = await fetch(`${shareUrl}/api/knock`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ guestName: `SwapGuest-${mode}`, agentName: "test-agent" }),
+          });
+          expect(knockRes.status).toBe(201);
+          const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+          // Positive control before directory swap: live event referencing wsPath reaches guest.
+          appendFileSync(
+            transcriptPath,
+            claudeLine({
+              type: "assistant",
+              cwd: wsPath,
+              timestamp: new Date(Date.now() + 1_000).toISOString(),
+              message: { content: [{ type: "text", text: `Safe pre-swap reply (${mode})` }] },
+            }),
+            "utf8",
+          );
+          await waitFor(async () => {
+            const res = await fetch(`${shareUrl}/api/stream/events`, {
+              headers: { Authorization: `Bearer ${guestToken}` },
+            });
+            if (res.status !== 200) return false;
+            const data = (await res.json()) as { events: unknown[] };
+            return JSON.stringify(data.events).includes(`Safe pre-swap reply (${mode})`);
+          });
+
+          // Replace the workspace directory at the EXACT same pathname with a different directory.
+          // The transcript file inode stays completely valid and unchanged.
+          renameSync(wsPath, wsDisplaced);
+          renameSync(wsReplacement, wsPath);
+          const swappedWsStat = statSync(wsPath, { bigint: true });
+          expect(swappedWsStat.ino).toBe(replacementWsStat.ino);
+          expect(swappedWsStat.ino).not.toBe(origWsStat.ino);
+          expect(statSync(transcriptPath, { bigint: true }).ino).toBe(origTranscriptIno);
+
+          // Append a live event referencing the SAME pathname wsPath: MUST stop before publishing!
+          appendFileSync(
+            transcriptPath,
+            claudeLine({
+              type: "assistant",
+              cwd: wsPath,
+              timestamp: new Date(Date.now() + 2_000).toISOString(),
+              message: {
+                content: [{ type: "text", text: `LEAKED POST-SWAP WORKSPACE EVENT (${mode})` }],
+              },
+            }),
+            "utf8",
+          );
+
+          await waitFor(
+            () =>
+              session.getState() === "stopped" &&
+              adapterErrors.some((err) => err instanceof SourceLostError),
+          );
+
+          // Give any stray poll tick time to settle, then verify ZERO post-swap events leaked.
+          await new Promise((r) => setTimeout(r, 80));
+          const serialized = JSON.stringify(session.getHostPreviewEvents());
+          expect(serialized).toContain(`Safe pre-swap reply (${mode})`);
+          expect(serialized).not.toContain(`LEAKED POST-SWAP WORKSPACE EVENT (${mode})`);
+
+          const postSwapRes = await fetch(`${shareUrl}/api/stream/events`, {
+            headers: { Authorization: `Bearer ${guestToken}` },
+          });
+          expect(postSwapRes.status).not.toBe(200);
+        },
+      });
+
+      expect(readyCalled).toBe(true);
+      expect(adapterErrors.some((err) => err instanceof SourceLostError)).toBe(true);
+    }
+  });
+
+  test("Finding 4: Claude parser and drift containment preserve and validate projectPath (both projectPath-only and mixed cwd + sibling projectPath) in history and live modes", async () => {
+    const root = createTempDir("peekfeed-claude-projectpath-drift-");
+    const repoDir = join(root, "repo");
+    const serviceA = join(repoDir, "service-a");
+    const serviceB = join(repoDir, "service-b");
+    const claudeProjectsDir = join(root, "claude-projects");
+    const projectBucket = join(claudeProjectsDir, "proj-pp");
+    mkdirSync(serviceA, { recursive: true });
+    mkdirSync(serviceB, { recursive: true });
+    mkdirSync(projectBucket, { recursive: true });
+
+    const transcriptPath = join(projectBucket, "sess-projectpath.jsonl");
+    const initialLine = claudeLine({
+      type: "user",
+      projectPath: serviceA,
+      timestamp: "2026-12-07T12:00:00.000Z",
+      message: { content: "Initial Claude prompt with projectPath only" },
+    });
+    const safeLiveLine = claudeLine({
+      type: "assistant",
+      projectPath: serviceA,
+      timestamp: new Date(Date.now() + 60_000).toISOString(),
+      message: { content: [{ type: "text", text: "Safe reply inside service-a projectPath" }] },
+    });
+
+    const driftedCases = [
+      {
+        label: "sibling projectPath with no cwd",
+        secretText: "LEAKED VIA SIBLING PROJECTPATH WITHOUT CWD",
+        line: claudeLine({
+          type: "assistant",
+          projectPath: serviceB,
+          timestamp: new Date(Date.now() + 61_000).toISOString(),
+          message: {
+            content: [{ type: "text", text: "LEAKED VIA SIBLING PROJECTPATH WITHOUT CWD" }],
+          },
+        }),
+      },
+      {
+        label: "in-workspace cwd plus sibling projectPath",
+        secretText: "LEAKED VIA IN-WORKSPACE CWD PLUS SIBLING PROJECTPATH",
+        line: claudeLine({
+          type: "assistant",
+          cwd: serviceA,
+          projectPath: serviceB,
+          timestamp: new Date(Date.now() + 62_000).toISOString(),
+          message: {
+            content: [
+              { type: "text", text: "LEAKED VIA IN-WORKSPACE CWD PLUS SIBLING PROJECTPATH" },
+            ],
+          },
+        }),
+      },
+      {
+        label: "sibling cwd plus in-workspace projectPath",
+        secretText: "LEAKED VIA SIBLING CWD PLUS IN-WORKSPACE PROJECTPATH",
+        line: claudeLine({
+          type: "assistant",
+          cwd: serviceB,
+          projectPath: serviceA,
+          timestamp: new Date(Date.now() + 63_000).toISOString(),
+          message: {
+            content: [
+              { type: "text", text: "LEAKED VIA SIBLING CWD PLUS IN-WORKSPACE PROJECTPATH" },
+            ],
+          },
+        }),
+      },
+    ];
+
+    for (const tc of driftedCases) {
+      // History mode (--all): runShare must reject with WorkspaceDriftError and never reach onShareReady.
+      writeFileSync(transcriptPath, initialLine + tc.line, "utf8");
+      let historyReadyCalled = false;
+      let historyErr: unknown;
+      try {
+        await runShare(
+          {
+            workspace: serviceA,
+            all: true,
+            "no-tui": true,
+            "no-default-dirs": true,
+            port: "0",
+            "poll-ms": "20",
+          },
+          {
+            discoverOptions: {
+              homeDir: root,
+              claudeProjectsDir,
+              includeDefaultAgentDirs: false,
+            },
+            hostMetaBaseDir: root,
+            onShareReady: () => {
+              historyReadyCalled = true;
+            },
+          },
+        );
+      } catch (err) {
+        historyErr = err;
+      }
+      expect(historyReadyCalled).toBe(false);
+      expect(historyErr).toBeInstanceOf(WorkspaceDriftError);
+
+      // Live mode (from-now via runShare with approved guest): safe service-a projectPath message
+      // streams cleanly, then drifted record stops share with WorkspaceDriftError and never leaks.
+      writeFileSync(transcriptPath, initialLine, "utf8");
+      const liveErrors: Error[] = [];
+      await runShare(
+        {
+          workspace: serviceA,
+          all: false,
+          auto: true,
+          "no-tui": true,
+          "no-default-dirs": true,
+          port: "0",
+          "poll-ms": "20",
+        },
+        {
+          discoverOptions: {
+            homeDir: root,
+            claudeProjectsDir,
+            includeDefaultAgentDirs: false,
+          },
+          hostMetaBaseDir: root,
+          onSessionSelected: (selected) => {
+            expect(selected.agent).toBe("claude");
+            expect(selected.resolvedWorkspaceDir).toBe(serviceA);
+          },
+          onAdapterError: (err) => liveErrors.push(err),
+          onShareReady: async ({ session, shareUrl }) => {
+            const knockRes = await fetch(`${shareUrl}/api/knock`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ guestName: "ClaudePPGuest", agentName: "test-agent" }),
+            });
+            expect(knockRes.status).toBe(201);
+            const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+            appendFileSync(transcriptPath, safeLiveLine, "utf8");
+            await waitFor(async () => {
+              const res = await fetch(`${shareUrl}/api/stream/events`, {
+                headers: { Authorization: `Bearer ${guestToken}` },
+              });
+              if (res.status !== 200) return false;
+              const data = (await res.json()) as { events: unknown[] };
+              return JSON.stringify(data.events).includes(
+                "Safe reply inside service-a projectPath",
+              );
+            });
+
+            appendFileSync(transcriptPath, tc.line, "utf8");
+            await waitFor(
+              () =>
+                session.getState() === "stopped" &&
+                liveErrors.some((err) => err instanceof WorkspaceDriftError),
+            );
+
+            const serialized = JSON.stringify(session.getHostPreviewEvents());
+            expect(serialized).toContain("Safe reply inside service-a projectPath");
+            expect(serialized).not.toContain(tc.secretText);
+            const postRes = await fetch(`${shareUrl}/api/stream/events`, {
+              headers: { Authorization: `Bearer ${guestToken}` },
+            });
+            expect(postRes.status).not.toBe(200);
+          },
+        },
+      );
+      expect(liveErrors.some((err) => err instanceof WorkspaceDriftError)).toBe(true);
+    }
+  });
+});

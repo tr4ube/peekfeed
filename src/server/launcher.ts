@@ -1,9 +1,12 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AntigravitySessionParser } from "../adapters/antigravity.ts";
+import {
+  AntigravitySessionParser,
+  extractAntigravityRawLinePaths,
+} from "../adapters/antigravity.ts";
 import {
   AmbiguousBindNonceError,
   BindConsentRevokedError,
@@ -12,7 +15,10 @@ import {
   IncompleteBindScanError,
   scanCandidatesForBindNonce,
 } from "../adapters/bind.ts";
-import { ClaudeSessionParser } from "../adapters/claude.ts";
+import {
+  ClaudeSessionParser,
+  extractClaudeRawLineWorkspacePaths,
+} from "../adapters/claude.ts";
 import { CodexSessionParser } from "../adapters/codex.ts";
 import { DirectoryConsentStore } from "../adapters/consents.ts";
 import {
@@ -26,10 +32,17 @@ import {
 import {
   checkRecordBatchContainment,
   isWithin,
+  verifyContextWorkspaceContainment,
   verifyEventWorkspaceContainment,
+  verifyPathsWorkspaceContainment,
+  type DriftCheckResult,
 } from "../adapters/drift-guard.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
-import { JsonlFileTailer, SourceLostError } from "../adapters/jsonl-tailer.ts";
+import {
+  JsonlFileTailer,
+  parseJsonlBufferForHandoff,
+  SourceLostError,
+} from "../adapters/jsonl-tailer.ts";
 import { parseExactStatSize, sameStatId } from "../adapters/stat-id.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
@@ -414,25 +427,113 @@ function parseStartBody(body: Record<string, unknown>): StartRequest {
   };
 }
 
-function createRecordParser(agent: DiscoveredAgentKind): (line: string) => RawAgentEvent[] {
+interface LauncherRecordParser {
+  parseLine: (line: string) => RawAgentEvent[];
+  checkRecordContainment: (
+    rawLine: string,
+    recordEvents: readonly RawAgentEvent[],
+    canonicalWorkspaceRoot: string,
+  ) => DriftCheckResult;
+  checkActiveContext: (canonicalWorkspaceRoot: string) => DriftCheckResult;
+}
+
+function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
   if (agent === "claude") {
     const parser = new ClaudeSessionParser();
-    return (line: string) => parser.parseLine(line);
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
+        const rawPaths = extractClaudeRawLineWorkspacePaths(rawLine);
+        if (rawPaths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          if (!rawCheck.allowed) return rawCheck;
+        }
+        return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+      },
+      checkActiveContext: () => ({ allowed: true }),
+    };
   }
   if (agent === "codex") {
     const parser = new CodexSessionParser();
-    return (line: string) => parser.parseLine(line);
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      checkRecordContainment: (_rawLine, recordEvents, canonicalWorkspaceRoot) => {
+        const ctxCheck = verifyContextWorkspaceContainment(
+          parser.currentContext,
+          canonicalWorkspaceRoot,
+        );
+        if (!ctxCheck.allowed) return ctxCheck;
+        return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+      },
+      checkActiveContext: (canonicalWorkspaceRoot) =>
+        verifyContextWorkspaceContainment(parser.currentContext, canonicalWorkspaceRoot),
+    };
   }
   if (agent === "antigravity") {
     const parser = new AntigravitySessionParser();
-    return (line: string) => parser.parseLine(line);
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
+        const rawPaths = extractAntigravityRawLinePaths(rawLine);
+        if (rawPaths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          if (!rawCheck.allowed) return rawCheck;
+        }
+        return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+      },
+      checkActiveContext: () => ({ allowed: true }),
+    };
   }
   let seq = 0;
-  return (line: string) => {
-    seq += 1;
-    const ev = parseGenericEventLine(line, seq);
-    return ev ? [ev] : [];
+  return {
+    parseLine: (line: string) => {
+      seq += 1;
+      const ev = parseGenericEventLine(line, seq);
+      return ev ? [ev] : [];
+    },
+    checkRecordContainment: (_rawLine, recordEvents, canonicalWorkspaceRoot) =>
+      checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot),
+    checkActiveContext: () => ({ allowed: true }),
   };
+}
+
+function readExactBufferFromOpenFd(fd: number, byteLength: number): Buffer {
+  if (byteLength <= 0) return Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const chunkSize = Math.min(64 * 1024, byteLength);
+  while (total < byteLength) {
+    const toRead = Math.min(chunkSize, byteLength - total);
+    const buf = Buffer.allocUnsafe(toRead);
+    const n = readSync(fd, buf, 0, toRead, total);
+    if (n <= 0) break;
+    chunks.push(n === toRead ? buf : buf.subarray(0, n));
+    total += n;
+  }
+  return chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
+}
+
+function workspaceMatchesPin(
+  canonicalWorkspaceRoot: string,
+  expectedDev: bigint,
+  expectedIno: bigint,
+): boolean {
+  try {
+    const real = realpathSync.native(canonicalWorkspaceRoot);
+    if (real !== canonicalWorkspaceRoot) return false;
+    const lstat = lstatSync(canonicalWorkspaceRoot, { bigint: true });
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) return false;
+    const st = statSync(real, { bigint: true });
+    return (
+      st.isDirectory() &&
+      lstat.dev === st.dev &&
+      lstat.ino === st.ino &&
+      st.dev === expectedDev &&
+      st.ino === expectedIno
+    );
+  } catch {
+    return false;
+  }
 }
 
 function readBoundedFromOpenFd(
@@ -1016,6 +1117,8 @@ export class PeekfeedLauncherServer {
         dev: st.dev,
         ino: st.ino,
         canonicalWorkspaceRoot: wsReal,
+        wsDev: wsStat.dev,
+        wsIno: wsStat.ino,
       };
     } catch (err) {
       try {
@@ -1084,7 +1187,14 @@ export class PeekfeedLauncherServer {
 
     let pinnedCandidate: PinnedCandidate | undefined;
     let verifiedInfo:
-      | { size: number; dev: bigint; ino: bigint; canonicalWorkspaceRoot: string }
+      | {
+          size: number;
+          dev: bigint;
+          ino: bigint;
+          canonicalWorkspaceRoot: string;
+          wsDev: bigint;
+          wsIno: bigint;
+        }
       | undefined;
     let openFd: number | undefined;
     const closeOpenFd = () => {
@@ -1125,6 +1235,8 @@ export class PeekfeedLauncherServer {
         dev: opened.dev,
         ino: opened.ino,
         canonicalWorkspaceRoot: opened.canonicalWorkspaceRoot,
+        wsDev: opened.wsDev,
+        wsIno: opened.wsIno,
       };
     }
 
@@ -1230,6 +1342,7 @@ export class PeekfeedLauncherServer {
     try {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
+        let handoffParser: LauncherRecordParser | undefined;
         try {
           if (shareAll && boundPreview) {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
@@ -1242,20 +1355,25 @@ export class PeekfeedLauncherServer {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
             initialOffset = bytesRead;
-            const parseLine = createRecordParser(discovered.agent);
+            const recordParser = createRecordParser(discovered.agent);
+            handoffParser = recordParser;
             let ingested = 0;
             for (const rawLine of raw.split(/\r?\n/)) {
               const trimmed = rawLine.trim();
               if (!trimmed) continue;
-              const recordEvents = parseLine(trimmed);
-              if (recordEvents.length === 0) continue;
+              const recordEvents = recordParser.parseLine(trimmed);
               // Record-level drift guard BEFORE emitting any event from this record (H3).
-              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+              const batchCheck = recordParser.checkRecordContainment(
+                trimmed,
+                recordEvents,
+                redactionWorkspace,
+              );
               if (!batchCheck.allowed) {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
                 break;
               }
+              if (recordEvents.length === 0) continue;
               for (const ev of recordEvents) {
                 if (ingested >= boundPreview.maxEventCount) break;
                 session.ingest(ev);
@@ -1264,6 +1382,19 @@ export class PeekfeedLauncherServer {
               // Continue scanning all remaining records in the bounded history buffer
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
             }
+          } else if (discovered.agent === "codex" && initialOffset > 0) {
+            const recordParser = createRecordParser(discovered.agent);
+            const prefixBuf = readExactBufferFromOpenFd(openFd, initialOffset);
+            initialOffset = parseJsonlBufferForHandoff(prefixBuf, (trimmed) => {
+              recordParser.parseLine(trimmed);
+            });
+            const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
+            if (!ctxCheck.allowed) {
+              prepared.paused = true;
+              prepared.pauseReason = "workspace_drift";
+            } else {
+              handoffParser = recordParser;
+            }
           }
         } finally {
           // Single-owner fd release: clears openFd immediately so outer catch can never double-close (H5).
@@ -1271,7 +1402,7 @@ export class PeekfeedLauncherServer {
         }
 
         if (!prepared.paused) {
-          const liveParser = createRecordParser(discovered.agent);
+          const liveParser = handoffParser ?? createRecordParser(discovered.agent);
           const tailer = new JsonlFileTailer(discovered.sourceLocation, {
             startFrom: "end",
             pollIntervalMs: 100,
@@ -1282,16 +1413,26 @@ export class PeekfeedLauncherServer {
           const stopTailer = tailer.start(
             (line) => {
               if (prepared.paused) return;
-              const recordEvents = liveParser(line);
-              if (recordEvents.length === 0) return;
-              // Validate ALL events from the complete record BEFORE emitting its first event (H3).
-              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+              if (!workspaceMatchesPin(redactionWorkspace, verifiedInfo.wsDev, verifiedInfo.wsIno)) {
+                prepared.paused = true;
+                prepared.pauseReason = "source_lost";
+                tailer.stop();
+                return;
+              }
+              const recordEvents = liveParser.parseLine(line);
+              // Validate ALL events and raw path evidence from the complete record BEFORE emitting its first event (H3).
+              const batchCheck = liveParser.checkRecordContainment(
+                line,
+                recordEvents,
+                redactionWorkspace,
+              );
               if (!batchCheck.allowed) {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
                 tailer.stop();
                 return;
               }
+              if (recordEvents.length === 0) return;
               for (const ev of recordEvents) {
                 if (prepared.paused) break;
                 session.ingest(ev);
@@ -1480,14 +1621,17 @@ export class PeekfeedLauncherServer {
       workspaceRoot: opened.canonicalWorkspaceRoot,
     });
 
-    const parseLine = createRecordParser(candidate.session.agent);
+    const recordParser = createRecordParser(candidate.session.agent);
     let safeEventCount = 0;
     for (const rawLine of raw.split(/\r?\n/)) {
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
-      const recordEvents = parseLine(trimmed);
-      if (recordEvents.length === 0) continue;
-      const batchCheck = checkRecordBatchContainment(recordEvents, opened.canonicalWorkspaceRoot);
+      const recordEvents = recordParser.parseLine(trimmed);
+      const batchCheck = recordParser.checkRecordContainment(
+        trimmed,
+        recordEvents,
+        opened.canonicalWorkspaceRoot,
+      );
       if (!batchCheck.allowed) {
         throw new HttpError(
           422,
@@ -1495,6 +1639,7 @@ export class PeekfeedLauncherServer {
           "workspace_drift",
         );
       }
+      if (recordEvents.length === 0) continue;
       for (const ev of recordEvents) {
         tempSession.ingest(ev);
         safeEventCount += 1;

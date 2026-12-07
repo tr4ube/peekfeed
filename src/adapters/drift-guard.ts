@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { RawAgentEvent } from "../core/model.ts";
+import type { EventContext, RawAgentEvent } from "../core/model.ts";
 
 export type DriftCheckResult =
   | { allowed: true }
@@ -67,18 +67,10 @@ function escapesRelativeRoot(path: string): boolean {
   return false;
 }
 
-export function verifyEventWorkspaceContainment(
-  event: RawAgentEvent,
+export function verifyPathsWorkspaceContainment(
+  paths: readonly (string | undefined)[],
   canonicalWorkspaceRoot: string,
 ): DriftCheckResult {
-  if (event.context?.observedPathsOverflowed) {
-    // The retained observed-path list is incomplete, so containment cannot be proven.
-    return { allowed: false, reason: "workspace_drift", offendingPath: OVERFLOW_OFFENDING_PATH };
-  }
-  let paths = [event.context?.repoPath, event.context?.sourcePath, ...(event.context?.extraPaths ?? [])];
-  if (event.kind === "file_change" || event.kind === "tool_call") paths.push(event.filePath);
-  if (event.kind === "subagent_event" && event.touchedFiles) paths = paths.concat(event.touchedFiles);
-
   for (const path of paths) {
     if (path === undefined) continue;
     try {
@@ -93,6 +85,40 @@ export function verifyEventWorkspaceContainment(
     return { allowed: false, reason: "workspace_drift", offendingPath: path };
   }
   return { allowed: true };
+}
+
+export function verifyContextWorkspaceContainment(
+  context: EventContext | undefined,
+  canonicalWorkspaceRoot: string,
+): DriftCheckResult {
+  if (!context) return { allowed: true };
+  if (context.observedPathsOverflowed) {
+    // The retained observed-path list is incomplete, so containment cannot be proven.
+    return { allowed: false, reason: "workspace_drift", offendingPath: OVERFLOW_OFFENDING_PATH };
+  }
+  return verifyPathsWorkspaceContainment(
+    [context.repoPath, context.sourcePath, ...(context.extraPaths ?? [])],
+    canonicalWorkspaceRoot,
+  );
+}
+
+export function verifyEventWorkspaceContainment(
+  event: RawAgentEvent,
+  canonicalWorkspaceRoot: string,
+): DriftCheckResult {
+  if (event.context?.observedPathsOverflowed) {
+    // The retained observed-path list is incomplete, so containment cannot be proven.
+    return { allowed: false, reason: "workspace_drift", offendingPath: OVERFLOW_OFFENDING_PATH };
+  }
+  let paths: Array<string | undefined> = [
+    event.context?.repoPath,
+    event.context?.sourcePath,
+    ...(event.context?.extraPaths ?? []),
+  ];
+  if (event.kind === "file_change" || event.kind === "tool_call") paths.push(event.filePath);
+  if (event.kind === "subagent_event" && event.touchedFiles) paths = paths.concat(event.touchedFiles);
+
+  return verifyPathsWorkspaceContainment(paths, canonicalWorkspaceRoot);
 }
 
 export function checkRecordBatchContainment(

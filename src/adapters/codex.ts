@@ -6,6 +6,7 @@ import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import {
   canonicalizeWorkspaceRoot,
   checkRecordBatchContainment,
+  verifyContextWorkspaceContainment,
   WorkspaceDriftError,
 } from "./drift-guard.ts";
 import {
@@ -341,11 +342,16 @@ export class CodexSessionParser {
   private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
   private seq = 0;
 
+  get currentContext(): EventContext {
+    return cloneContext(this.context);
+  }
+
   private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
     const dir = resolveCallDir(pickString(...dirs), this.context.repoPath);
+    const base = cloneContext(this.context);
     return dir
-      ? { context: { ...this.context, repoPath: dir }, explicitDir: true }
-      : { context: { ...this.context }, explicitDir: false };
+      ? { context: { ...base, repoPath: dir }, explicitDir: true }
+      : { context: base, explicitDir: false };
   }
 
   private markCallStarted(callId: string, track: CallTrack): void {
@@ -401,7 +407,7 @@ export class CodexSessionParser {
       return [];
     }
     if (this.isMirroredMessage(source, role, text)) return [];
-    return [{ id, ts, kind: "message", role, text, context: { ...this.context } }];
+    return [{ id, ts, kind: "message", role, text, context: cloneContext(this.context) }];
   }
 
   private startToolCall(
@@ -494,11 +500,16 @@ export class CodexSessionParser {
     if (repoPath !== undefined) context.repoPath = repoPath;
     // The primary file was anchored to its own start's directory when that start was parsed.
     const filePath = call.filePath ?? track.primaryFile;
-    const extraPaths = [
-      ...[...dirs].filter((observed) => observed !== repoPath),
-      ...track.observedFiles.filter((observed) => observed !== track.primaryFile),
-    ];
+    const extraPathSet = new Set<string>(context.extraPaths ?? []);
+    for (const observed of dirs) {
+      if (observed !== repoPath) extraPathSet.add(observed);
+    }
+    for (const observed of track.observedFiles) {
+      if (observed !== track.primaryFile) extraPathSet.add(observed);
+    }
+    const extraPaths = [...extraPathSet];
     if (extraPaths.length > 0) context.extraPaths = extraPaths;
+    else delete context.extraPaths;
     if (track.overflowed) context.observedPathsOverflowed = true;
     return [
       {
@@ -544,16 +555,28 @@ export class CodexSessionParser {
 
     if (record.type === "session_meta" || record.type === "turn_context") {
       const cwd = pickString(payload.cwd);
+      const projectPath = pickString(payload.projectPath);
+      const effectiveDir = cwd ?? projectPath;
       const git =
         payload.git && typeof payload.git === "object"
           ? (payload.git as Record<string, unknown>)
           : undefined;
       const branch = typeof git?.branch === "string" ? git.branch : undefined;
-      this.context = {
+      const nextContext: EventContext = {
         ...this.context,
-        repoPath: cwd ?? this.context.repoPath,
         branch: branch ?? this.context.branch,
       };
+      if (effectiveDir !== undefined) {
+        nextContext.repoPath = effectiveDir;
+        if (cwd !== undefined && projectPath !== undefined && projectPath !== cwd) {
+          nextContext.extraPaths = [projectPath];
+        } else {
+          delete nextContext.extraPaths;
+        }
+      } else if (this.context.extraPaths) {
+        nextContext.extraPaths = [...this.context.extraPaths];
+      }
+      this.context = nextContext;
       return [];
     }
 
@@ -572,7 +595,7 @@ export class CodexSessionParser {
             ts,
             kind: "goal_update",
             goal: payload.goal.trim(),
-            context: { ...this.context },
+            context: cloneContext(this.context),
           },
         ];
       }
@@ -638,7 +661,7 @@ export class CodexSessionParser {
               title,
               status: "running",
               rawToolLog: typeof args?.task === "string" ? args.task : undefined,
-              context: { ...context },
+              context: cloneContext(context),
             },
           ];
         }
@@ -696,7 +719,7 @@ export class CodexSessionParser {
               status: "done",
               summary: output.length > 240 ? `${output.slice(0, 237)}...` : output || "Completed",
               rawTranscript: output || undefined,
-              context: { ...sub.context },
+              context: cloneContext(sub.context),
             },
           ];
         }
@@ -818,13 +841,22 @@ export class CodexCliAdapter implements PublisherAdapter {
     const events: RawAgentEvent[] = [];
     const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
       const recordEvents = parser.parseLine(trimmed);
-      if (recordEvents.length === 0) return;
       if (canonicalWorkspaceRoot !== undefined) {
-        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-        if (!check.allowed) {
-          throw new WorkspaceDriftError(check.offendingPath);
+        const ctxCheck = verifyContextWorkspaceContainment(
+          parser.currentContext,
+          canonicalWorkspaceRoot,
+        );
+        if (!ctxCheck.allowed) {
+          throw new WorkspaceDriftError(ctxCheck.offendingPath);
+        }
+        if (recordEvents.length > 0) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            throw new WorkspaceDriftError(check.offendingPath);
+          }
         }
       }
+      if (recordEvents.length === 0) return;
       events.push(...recordEvents);
     });
 
@@ -867,12 +899,60 @@ export class CodexCliAdapter implements PublisherAdapter {
         : undefined;
 
     const parser = handoff?.parser ?? new CodexSessionParser();
+    let primedDev: bigint | undefined;
+    let primedIno: bigint | undefined;
+    let primedOffset: number | undefined;
+    if (!handoff && canonicalWorkspaceRoot !== undefined) {
+      try {
+        const { content, dev, ino } = readPinnedJsonlFile(session.sourceLocation, {
+          pinnedDev: session.pinnedDev,
+          pinnedIno: session.pinnedIno,
+        });
+        if (session.startOffset !== undefined) {
+          if (session.startOffset > content.length) {
+            throw new SourceLostError("Source file shrunk before live tailing started");
+          }
+          const safeOffset = Math.max(0, session.startOffset);
+          parseJsonlBufferForHandoff(content.subarray(0, safeOffset), (trimmed) => {
+            parser.parseLine(trimmed);
+          });
+          primedOffset = safeOffset;
+        } else {
+          primedOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
+            parser.parseLine(trimmed);
+          });
+        }
+        primedDev = dev;
+        primedIno = ino;
+      } catch (err) {
+        const isDeferredMissing =
+          session.pinnedDev === undefined &&
+          session.pinnedIno === undefined &&
+          session.startOffset === undefined &&
+          !(err instanceof SourceLostError) &&
+          (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+        if (!isDeferredMissing) {
+          throw err;
+        }
+      }
+    }
+
+    if (canonicalWorkspaceRoot !== undefined) {
+      const initialCtxCheck = verifyContextWorkspaceContainment(
+        parser.currentContext,
+        canonicalWorkspaceRoot,
+      );
+      if (!initialCtxCheck.allowed) {
+        throw new WorkspaceDriftError(initialCtxCheck.offendingPath);
+      }
+    }
+
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev ?? handoff?.dev,
-      pinnedIno: session.pinnedIno ?? handoff?.ino,
-      startOffset: session.startOffset ?? handoff?.offset,
+      pinnedDev: session.pinnedDev ?? handoff?.dev ?? primedDev,
+      pinnedIno: session.pinnedIno ?? handoff?.ino ?? primedIno,
+      startOffset: session.startOffset ?? handoff?.offset ?? primedOffset,
     });
     let stopped = false;
     let starting = true;
@@ -890,14 +970,24 @@ export class CodexCliAdapter implements PublisherAdapter {
     const stop = tailer.start((line) => {
       if (stopped) return;
       const recordEvents = parser.parseLine(line);
-      if (recordEvents.length === 0) return;
       if (canonicalWorkspaceRoot !== undefined) {
-        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-        if (!check.allowed) {
-          fail(new WorkspaceDriftError(check.offendingPath));
+        const ctxCheck = verifyContextWorkspaceContainment(
+          parser.currentContext,
+          canonicalWorkspaceRoot,
+        );
+        if (!ctxCheck.allowed) {
+          fail(new WorkspaceDriftError(ctxCheck.offendingPath));
           return;
         }
+        if (recordEvents.length > 0) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            fail(new WorkspaceDriftError(check.offendingPath));
+            return;
+          }
+        }
       }
+      if (recordEvents.length === 0) return;
       for (const ev of recordEvents) {
         if (stopped) break;
         onEvent(ev);

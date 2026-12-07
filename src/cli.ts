@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { realpathSync, statSync, type BigIntStats } from "node:fs";
+import { lstatSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
@@ -408,15 +408,24 @@ export function verifyPinnedWorkspaceIdentity(
     throw new SourceLostError("Selected workspace directory inode pin is invalid or lost precision");
   }
   let realPath: string;
+  let lstat: BigIntStats;
   let st: BigIntStats;
   try {
     realPath = realpathSync.native(workspaceDir);
+    lstat = lstatSync(workspaceDir, { bigint: true });
     st = statSync(realPath, { bigint: true });
   } catch {
     throw new SourceLostError("Selected workspace directory is no longer accessible");
   }
-  if (realPath !== workspaceDir || !st.isDirectory()) {
-    throw new SourceLostError("Selected workspace directory changed before sharing started");
+  if (
+    realPath !== workspaceDir ||
+    lstat.isSymbolicLink() ||
+    !lstat.isDirectory() ||
+    !st.isDirectory() ||
+    lstat.dev !== st.dev ||
+    lstat.ino !== st.ino
+  ) {
+    throw new SourceLostError("Selected workspace directory changed");
   }
   if (parsedExpectedDev !== undefined && st.dev !== parsedExpectedDev) {
     throw new SourceLostError("Selected workspace directory device does not match pin");
@@ -443,13 +452,40 @@ export async function attachTranscriptShareSource(
   }
   const rawWorkspaceRoot = target.boundWorkspaceDir ?? target.workspaceRoot;
   let canonicalWorkspaceRoot: string | undefined;
+  let pinnedWorkspace: { path: string; dev: bigint; ino: bigint } | undefined;
   if (rawWorkspaceRoot !== undefined) {
+    let wsStat: BigIntStats;
     try {
       canonicalWorkspaceRoot = canonicalizeWorkspaceRoot(rawWorkspaceRoot);
+      wsStat = lstatSync(canonicalWorkspaceRoot, { bigint: true });
     } catch {
       throw new SourceLostError("Selected workspace directory is no longer accessible");
     }
+    if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+    if (target.pinnedWsDev !== undefined || target.pinnedWsIno !== undefined) {
+      verifyPinnedWorkspaceIdentity(
+        canonicalWorkspaceRoot,
+        target.pinnedWsDev,
+        target.pinnedWsIno,
+      );
+    }
+    pinnedWorkspace = {
+      path: canonicalWorkspaceRoot,
+      dev: wsStat.dev,
+      ino: wsStat.ino,
+    };
   }
+  const ensureWorkspaceIdentity = () => {
+    if (pinnedWorkspace !== undefined) {
+      verifyPinnedWorkspaceIdentity(
+        pinnedWorkspace.path,
+        pinnedWorkspace.dev,
+        pinnedWorkspace.ino,
+      );
+    }
+  };
   if (target.requireCanonicalPath) {
     let realPath: string;
     try {
@@ -494,6 +530,7 @@ export async function attachTranscriptShareSource(
   let history: RawAgentEvent[] = [];
   if (options.shareAll) {
     history = await adapter.readHistory(descriptor);
+    ensureWorkspaceIdentity();
     if (canonicalWorkspaceRoot !== undefined && history.length > 0) {
       const historyCheck = checkRecordBatchContainment(history, canonicalWorkspaceRoot);
       if (!historyCheck.allowed) {
@@ -541,6 +578,12 @@ export async function attachTranscriptShareSource(
       descriptor,
       (ev) => {
         if (stopped) return;
+        try {
+          ensureWorkspaceIdentity();
+        } catch (err) {
+          handleAdapterError(err instanceof Error ? err : new SourceLostError(String(err)));
+          return;
+        }
         if (canonicalWorkspaceRoot !== undefined) {
           const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot);
           if (!check.allowed) {
@@ -567,6 +610,17 @@ export async function attachTranscriptShareSource(
       // Ignore cleanup errors while aborting failed startup.
     }
     throw startupError;
+  }
+  try {
+    ensureWorkspaceIdentity();
+  } catch (err) {
+    stopped = true;
+    try {
+      await stop();
+    } catch {
+      // Ignore cleanup errors while aborting failed startup.
+    }
+    throw err;
   }
   if (canonicalWorkspaceRoot !== undefined && bufferedLive.length > 0) {
     const bufferedCheck = checkRecordBatchContainment(bufferedLive, canonicalWorkspaceRoot);
@@ -997,9 +1051,14 @@ export async function runShare(
 
     if (withWorkspace && !isDemo) {
       let canonicalSensorRoot: string;
+      let sensorWsStat: BigIntStats;
       try {
         canonicalSensorRoot = canonicalizeWorkspaceRoot(workspaceDir);
+        sensorWsStat = lstatSync(canonicalSensorRoot, { bigint: true });
       } catch {
+        throw new SourceLostError("Selected workspace directory is no longer accessible");
+      }
+      if (sensorWsStat.isSymbolicLink() || !sensorWsStat.isDirectory()) {
         throw new SourceLostError("Selected workspace directory is no longer accessible");
       }
       const sensor = new WorkspaceSensorAdapter({
@@ -1009,6 +1068,7 @@ export async function runShare(
       const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(workspaceDir);
       if (shareAll) {
         const dirty = await sensor.readHistory(sensorDescriptor);
+        verifyPinnedWorkspaceIdentity(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino);
         const dirtyCheck = checkRecordBatchContainment(dirty, canonicalSensorRoot);
         if (!dirtyCheck.allowed) {
           throw new WorkspaceDriftError(dirtyCheck.offendingPath);
@@ -1019,6 +1079,12 @@ export async function runShare(
         sensorDescriptor,
         (ev) => {
           if (fatalAdapterError) return;
+          try {
+            verifyPinnedWorkspaceIdentity(canonicalSensorRoot, sensorWsStat.dev, sensorWsStat.ino);
+          } catch (err) {
+            stopShareForFatalError(err instanceof Error ? err : new SourceLostError(String(err)));
+            return;
+          }
           const check = verifyEventWorkspaceContainment(ev, canonicalSensorRoot);
           if (!check.allowed) {
             stopShareForFatalError(new WorkspaceDriftError(check.offendingPath));

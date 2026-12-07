@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readdirSync, realpathSync, type BigIntStats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
+import type { EventContext, RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import {
   canonicalizeWorkspaceRoot,
   checkRecordBatchContainment,
+  verifyPathsWorkspaceContainment,
   WorkspaceDriftError,
 } from "./drift-guard.ts";
 import {
@@ -115,6 +116,76 @@ function childIdForTask(taskId: string): string {
   return `agy-task-${createHash("sha256").update(taskId).digest("hex").slice(0, 32)}`;
 }
 
+function extractToolCallPaths(args: Record<string, unknown> | undefined): string[] {
+  if (!args) return [];
+  const cwdPrimary = nonEmptyString(args.Cwd);
+  const cwdAlt = nonEmptyString(args.cwd);
+  const filePath = nonEmptyString(args.Path);
+  const paths: string[] = [];
+  const add = (candidate: string | undefined) => {
+    if (candidate !== undefined && !paths.includes(candidate)) {
+      paths.push(candidate);
+    }
+  };
+  add(cwdPrimary);
+  add(cwdAlt);
+  add(filePath);
+  if (filePath !== undefined && !isAbsolute(filePath)) {
+    for (const base of [cwdPrimary, cwdAlt]) {
+      if (base !== undefined && isAbsolute(base)) {
+        add(`${base}${base.endsWith(sep) ? "" : sep}${filePath}`);
+      }
+    }
+  }
+  return paths;
+}
+
+function extractAntigravityRecordPaths(record: Record<string, unknown>): string[] {
+  if (record.type !== "PLANNER_RESPONSE" || !Array.isArray(record.tool_calls)) {
+    return [];
+  }
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const call of record.tool_calls) {
+    const args = asRecord(asRecord(call)?.args);
+    for (const path of extractToolCallPaths(args)) {
+      if (!seen.has(path)) {
+        seen.add(path);
+        paths.push(path);
+      }
+    }
+  }
+  return paths;
+}
+
+export function extractAntigravityRawLinePaths(rawLine: string): string[] {
+  let record: Record<string, unknown> | undefined;
+  try {
+    record = asRecord(JSON.parse(rawLine));
+  } catch {
+    return [];
+  }
+  return record ? extractAntigravityRecordPaths(record) : [];
+}
+
+function mergeExtraPaths(
+  context: EventContext | undefined,
+  extra: readonly string[],
+): EventContext | undefined {
+  if (extra.length === 0) return context;
+  const merged: string[] = context?.extraPaths ? [...context.extraPaths] : [];
+  for (const path of extra) {
+    if (path !== context?.repoPath && !merged.includes(path)) {
+      merged.push(path);
+    }
+  }
+  if (merged.length === 0) return context;
+  return {
+    ...(context ?? {}),
+    extraPaths: merged,
+  };
+}
+
 function parseToolCall(
   call: unknown,
   id: string,
@@ -126,35 +197,52 @@ function parseToolCall(
   if (!name) return undefined;
   const args = asRecord(tool?.args);
   const filePath = nonEmptyString(args?.Path);
-  const cwd = nonEmptyString(args?.Cwd ?? args?.cwd);
+  const cwdPrimary = nonEmptyString(args?.Cwd);
+  const cwdAlt = nonEmptyString(args?.cwd);
+  const cwd = cwdPrimary ?? cwdAlt;
+  const allCallPaths = extractToolCallPaths(args);
   const summary = scrubText(unwrapArgString(args?.toolSummary));
-  const context = cwd ? { repoPath: cwd } : undefined;
+  const buildContext = (emittedFilePath?: string): EventContext | undefined => {
+    const extraPaths = allCallPaths.filter(
+      (path) => path !== cwd && path !== emittedFilePath,
+    );
+    if (!cwd && extraPaths.length === 0) return undefined;
+    return {
+      ...(cwd ? { repoPath: cwd } : {}),
+      ...(extraPaths.length > 0 ? { extraPaths } : {}),
+    };
+  };
 
   switch (name) {
     case "edit_file":
-    case "write_file":
+    case "write_file": {
       if (!filePath) return undefined;
+      const context = buildContext(filePath);
       return {
         id, ts, kind: "file_change", filePath,
         ...(context ? { context } : {}),
         changeType: name === "write_file" ? "create" : "modify",
         diffSummary: name,
       };
+    }
     case "run_command": {
       const command = nonEmptyString(args?.CommandLine);
       const shortCommand = scrubText(command).slice(0, 80);
+      const context = buildContext(undefined);
       return {
         id, ts, kind: "tool_call", toolName: name, command,
         ...(context ? { context } : {}),
         summary: summary || shortCommand || "run_command call",
       };
     }
-    case "read_file":
+    case "read_file": {
+      const context = buildContext(filePath);
       return {
         id, ts, kind: "tool_call", toolName: name, filePath,
         ...(context ? { context } : {}),
         summary: filePath ? `Read ${filePath}` : "read_file call",
       };
+    }
     case "update_steps": {
       let rawSteps: unknown = args?.steps;
       if (typeof rawSteps === "string") {
@@ -162,6 +250,7 @@ function parseToolCall(
       }
       if (!Array.isArray(rawSteps)) break;
       const steps = rawSteps.map(asRecord);
+      const context = buildContext(undefined);
       const goal = scrubText(steps.find((step) => step?.status === "in_progress")?.title);
       if (goal) return { id, ts, kind: "goal_update", goal, ...(context ? { context } : {}) };
       const done = steps.filter((step) => step?.status === "done" || step?.status === "completed").length;
@@ -171,6 +260,7 @@ function parseToolCall(
     case "invoke_subagent": {
       const role = scrubText(unwrapArgString(args?.Role));
       const taskId = nonEmptyString(args?.taskId);
+      const context = buildContext(undefined);
       return {
         id, ts, kind: "subagent_event", parentEventId,
         childId: taskId ? childIdForTask(taskId) : id,
@@ -181,6 +271,7 @@ function parseToolCall(
       };
     }
   }
+  const context = buildContext(filePath);
   return { id, ts, kind: "tool_call", toolName: name, summary: summary || `${name} call`, filePath, ...(context ? { context } : {}) };
 }
 
@@ -226,12 +317,30 @@ export class AntigravitySessionParser {
     const text = scrubText(record.content);
     const messageId = `${baseId}-assistant`;
     if (text) events.push({ id: messageId, ts, kind: "message", role: "assistant", text });
+    const droppedPaths: string[] = [];
+    const seenDropped = new Set<string>();
     if (Array.isArray(record.tool_calls)) {
       record.tool_calls.forEach((call, i) => {
         const id = `${baseId}-${i}`;
         const event = parseToolCall(call, id, ts, text ? messageId : id);
-        if (event) events.push(event);
+        if (event) {
+          events.push(event);
+        } else {
+          const args = asRecord(asRecord(call)?.args);
+          for (const path of extractToolCallPaths(args)) {
+            if (!seenDropped.has(path)) {
+              seenDropped.add(path);
+              droppedPaths.push(path);
+            }
+          }
+        }
       });
+    }
+    if (droppedPaths.length > 0 && events.length > 0) {
+      for (const event of events) {
+        const merged = mergeExtraPaths(event.context, droppedPaths);
+        if (merged) event.context = merged;
+      }
     }
     return events;
   }
@@ -372,6 +481,15 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const parser = new AntigravitySessionParser();
     const events: RawAgentEvent[] = [];
     const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
+      if (canonicalWorkspaceRoot !== undefined) {
+        const rawPaths = extractAntigravityRawLinePaths(trimmed);
+        if (rawPaths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          if (!rawCheck.allowed) {
+            throw new WorkspaceDriftError(rawCheck.offendingPath);
+          }
+        }
+      }
       const recordEvents = parser.parseLine(trimmed);
       if (recordEvents.length === 0) return;
       if (canonicalWorkspaceRoot !== undefined) {
@@ -463,6 +581,16 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)));
         return;
+      }
+      if (canonicalWorkspaceRoot !== undefined) {
+        const rawPaths = extractAntigravityRawLinePaths(line);
+        if (rawPaths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          if (!rawCheck.allowed) {
+            fail(new WorkspaceDriftError(rawCheck.offendingPath));
+            return;
+          }
+        }
       }
       const recordEvents = parser.parseLine(line);
       if (recordEvents.length === 0) return;

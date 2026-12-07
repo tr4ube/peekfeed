@@ -5,6 +5,7 @@ import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import {
   canonicalizeWorkspaceRoot,
   checkRecordBatchContainment,
+  verifyPathsWorkspaceContainment,
   WorkspaceDriftError,
 } from "./drift-guard.ts";
 import {
@@ -44,6 +45,7 @@ interface ClaudeRawLine {
   sessionId?: string;
   timestamp?: string | number;
   cwd?: string;
+  projectPath?: string;
   gitBranch?: string;
   isSidechain?: boolean;
   agentId?: string;
@@ -52,6 +54,40 @@ interface ClaudeRawLine {
     role?: string;
     content?: string | ClaudeContentBlock[];
   };
+}
+
+function extractClaudeWorkspacePaths(parsed: Record<string, unknown>): {
+  repoPath?: string;
+  extraPaths?: string[];
+  allPaths: string[];
+} {
+  const cwd = typeof parsed.cwd === "string" && parsed.cwd.trim() ? parsed.cwd : undefined;
+  const projectPath =
+    typeof parsed.projectPath === "string" && parsed.projectPath.trim()
+      ? parsed.projectPath
+      : undefined;
+  const repoPath = cwd ?? projectPath;
+  const extraPaths =
+    cwd !== undefined && projectPath !== undefined && projectPath !== cwd
+      ? [projectPath]
+      : undefined;
+  const allPaths: string[] = [];
+  if (cwd !== undefined) allPaths.push(cwd);
+  if (projectPath !== undefined && projectPath !== cwd) allPaths.push(projectPath);
+  return { repoPath, extraPaths, allPaths };
+}
+
+export function extractClaudeRawLineWorkspacePaths(rawLine: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawLine);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return [];
+  }
+  return extractClaudeWorkspacePaths(parsed as Record<string, unknown>).allPaths;
 }
 
 interface PendingSubagentCall {
@@ -292,10 +328,14 @@ export class ClaudeSessionParser {
     this.lineSeq += 1;
     const baseId = parsed.uuid ?? `claude-${this.lineSeq}`;
     const ts = parseTimestamp(parsed.timestamp, fallbackTs);
-    const context: EventContext = {
-      repoPath: parsed.cwd,
+    const { repoPath, extraPaths } = extractClaudeWorkspacePaths(
+      parsed as Record<string, unknown>,
+    );
+    const makeContext = (): EventContext => ({
+      repoPath,
       branch: parsed.gitBranch,
-    };
+      ...(extraPaths ? { extraPaths: [...extraPaths] } : {}),
+    });
 
     const events: RawAgentEvent[] = [];
 
@@ -307,7 +347,7 @@ export class ClaudeSessionParser {
           ts,
           kind: "goal_update",
           goal,
-          context,
+          context: makeContext(),
         });
       }
       return events;
@@ -338,7 +378,7 @@ export class ClaudeSessionParser {
         status: "running",
         touchedFiles,
         rawTranscript: text || undefined,
-        context,
+        context: makeContext(),
       });
       return events;
     }
@@ -352,7 +392,7 @@ export class ClaudeSessionParser {
           kind: "message",
           role: "system",
           text,
-          context,
+          context: makeContext(),
         });
       }
       return events;
@@ -370,7 +410,7 @@ export class ClaudeSessionParser {
             kind: "message",
             role: "user",
             text,
-            context,
+            context: makeContext(),
           });
         }
         return events;
@@ -394,7 +434,7 @@ export class ClaudeSessionParser {
                 kind: "message",
                 role: "user",
                 text,
-                context,
+                context: makeContext(),
               });
             }
           } else if (block.type === "tool_result" && block.tool_use_id) {
@@ -414,7 +454,7 @@ export class ClaudeSessionParser {
                 status,
                 summary: shortSummary || (block.is_error ? "Subagent failed" : "Subagent completed"),
                 rawTranscript: resultText || undefined,
-                context,
+                context: makeContext(),
               });
               this.pendingSubagents.delete(block.tool_use_id);
               continue;
@@ -433,7 +473,7 @@ export class ClaudeSessionParser {
                 command: pendingTool.command,
                 rawStdout: isReadTool ? undefined : resultText || undefined,
                 rawFileContent: isReadTool ? resultText || undefined : undefined,
-                context,
+                context: makeContext(),
               });
               this.pendingTools.delete(block.tool_use_id);
             }
@@ -453,7 +493,7 @@ export class ClaudeSessionParser {
             kind: "message",
             role: "assistant",
             text,
-            context,
+            context: makeContext(),
           });
         }
         return events;
@@ -477,7 +517,7 @@ export class ClaudeSessionParser {
                 kind: "message",
                 role: "assistant",
                 text,
-                context,
+                context: makeContext(),
               });
             }
           } else if (block.type === "tool_use" && block.name) {
@@ -505,7 +545,7 @@ export class ClaudeSessionParser {
                 title: shortTitle,
                 status: "running",
                 rawToolLog: pickScrubbedString(input, ["prompt"]),
-                context,
+                context: makeContext(),
               });
               continue;
             }
@@ -526,7 +566,7 @@ export class ClaudeSessionParser {
                 changeType,
                 diffSummary: summary,
                 rawFileContent: newContent,
-                context,
+                context: makeContext(),
               });
             } else {
               this.pendingTools.set(toolUseId, { toolName, filePath, command, summary });
@@ -538,7 +578,7 @@ export class ClaudeSessionParser {
                 summary,
                 filePath,
                 command,
-                context,
+                context: makeContext(),
               });
             }
           }
@@ -660,6 +700,15 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     const parser = new ClaudeSessionParser();
     const events: RawAgentEvent[] = [];
     const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
+      if (canonicalWorkspaceRoot !== undefined) {
+        const rawPaths = extractClaudeRawLineWorkspacePaths(trimmed);
+        if (rawPaths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          if (!rawCheck.allowed) {
+            throw new WorkspaceDriftError(rawCheck.offendingPath);
+          }
+        }
+      }
       const recordEvents = parser.parseLine(trimmed);
       if (recordEvents.length === 0) return;
       if (canonicalWorkspaceRoot !== undefined) {
@@ -731,6 +780,16 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     };
     const stop = tailer.start((line) => {
       if (stopped) return;
+      if (canonicalWorkspaceRoot !== undefined) {
+        const rawPaths = extractClaudeRawLineWorkspacePaths(line);
+        if (rawPaths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          if (!rawCheck.allowed) {
+            fail(new WorkspaceDriftError(rawCheck.offendingPath));
+            return;
+          }
+        }
+      }
       const recordEvents = parser.parseLine(line);
       if (recordEvents.length === 0) return;
       if (canonicalWorkspaceRoot !== undefined) {
