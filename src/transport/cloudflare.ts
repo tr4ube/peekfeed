@@ -365,20 +365,102 @@ function pathTouchesAnyExcludedRoot(
   return false;
 }
 
-function isSafeLocalCloudflaredDirChain(installRoot: string): boolean {
+function isTrustedLocalCloudflaredBinary(installRoot: string, localBin: string): boolean {
   const peekfeedDir = join(installRoot, ".peekfeed");
   const binDir = join(peekfeedDir, "bin");
-  for (const dir of [installRoot, peekfeedDir, binDir]) {
+  let pinnedChain: PinnedEntryIdentity[];
+  try {
+    pinnedChain = [
+      verifyInstallDirectoryNoFollow(installRoot, {
+        allowStickyWorldWritable: false,
+      }),
+      verifyInstallDirectoryNoFollow(peekfeedDir, {
+        requireOwnedByCurrentUser: true,
+      }),
+      verifyInstallDirectoryNoFollow(binDir, {
+        requireOwnedByCurrentUser: true,
+      }),
+    ];
+  } catch {
+    return false;
+  }
+
+  if (process.platform === "win32") {
     try {
-      const stat = lstatSync(dir);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      const stat = lstatSync(localBin);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
         return false;
       }
+      return hasMatchingPinnedChain(pinnedChain) && hasMatchingPinnedIdentity(localBin, stat, "file");
     } catch {
       return false;
     }
   }
-  return true;
+
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  let fd: number | undefined;
+  let binStat: ReturnType<typeof lstatSync>;
+  try {
+    try {
+      fd = openSync(
+        localBin,
+        constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+      );
+      binStat = fstatSync(fd);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EACCES") {
+        // Support execute-only (e.g. 0o111) regular binaries owned by current user without
+        // following symlinks.
+        binStat = lstatSync(localBin);
+        if (binStat.isSymbolicLink()) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+        fd = undefined;
+      }
+    }
+
+    if (binStat.isSymbolicLink() || !binStat.isFile()) {
+      return false;
+    }
+    if (currentUid !== undefined && binStat.uid !== currentUid) {
+      return false;
+    }
+    // Reject world-writable executables (matches installer permission policy).
+    if ((binStat.mode & 0o002) !== 0) {
+      return false;
+    }
+
+    accessSync(localBin, constants.X_OK);
+
+    if (!hasMatchingPinnedChain(pinnedChain)) {
+      return false;
+    }
+    const pathStat = lstatSync(localBin);
+    if (
+      pathStat.isSymbolicLink() ||
+      !pathStat.isFile() ||
+      pathStat.dev !== binStat.dev ||
+      pathStat.ino !== binStat.ino ||
+      (currentUid !== undefined && pathStat.uid !== currentUid) ||
+      (pathStat.mode & 0o002) !== 0
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function verifyInstallDirectoryNoFollow(
@@ -665,7 +747,7 @@ export function resolveCloudflaredBinary(
 
   const installRoot = resolve(options.workspaceDir ?? process.cwd());
   const localBin = getLocalCloudflaredPath(installRoot);
-  if (isSafeLocalCloudflaredDirChain(installRoot) && isExecutableFile(localBin)) {
+  if (isTrustedLocalCloudflaredBinary(installRoot, localBin)) {
     return localBin;
   }
 

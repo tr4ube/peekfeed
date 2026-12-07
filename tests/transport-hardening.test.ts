@@ -56,7 +56,11 @@ import {
   quotePowerShellArg,
 } from "../src/core/url.ts";
 import { handleMcpJsonRpcRequest, RemoteHttpStreamClient } from "../src/mcp/server.ts";
-import { EnvLiteralMasker, loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
+import {
+  EnvLiteralMasker,
+  loadEnvLiteralsFromDirectory,
+  parseEnvLiterals,
+} from "../src/security/env-masker.ts";
 import { handleHostControlRoute, PeekfeedSidecarServer } from "../src/server/http.ts";
 import { publishHostMetadata } from "../src/server/host-meta.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
@@ -6893,7 +6897,6 @@ describe("Tunnel startup error diagnostic redaction (synthetic)", () => {
     collector.push("Running tunnel --password 'concat_sq,head'concat_sq_tail --after-csq\n");
     collector.push('Running tunnel --password "concat_dq,head"concat_dq_tail --after-cdq\n');
     collector.push("Running tunnel --password escaped\\ space_pw,esc_tail --after-bs\n");
-    collector.push('Running tunnel --password "unterminated_pw,unterm_tail\n');
     collector.push(
       '{"cmd":"tunnel --password json_pw,json_tail --token=jtok_a,jtok_b:jtok_c+jtok_d/jtok_e=","status":"failed"}\n',
     );
@@ -6901,6 +6904,7 @@ describe("Tunnel startup error diagnostic redaction (synthetic)", () => {
     collector.push(
       '{"msg":"failed: --password \\"jesc_pw,jesc_tail with spaces\\" --region ap","code":1}\n',
     );
+    collector.push('Running tunnel --password "unterminated_pw,unterm_tail\n');
 
     const formatted = log.format();
     const forbidden = [
@@ -15199,5 +15203,646 @@ describe("Astra PR #26 sixth re-review regression tests (multiline quoted env va
     }
     expect(msg).toContain("credentials:");
     expect(msg).toContain("sibling: visible_yaml_eq_seq_e2e");
+  });
+});
+
+describe("Astra PR #26 seventh re-review regression tests (cached cloudflared trust, multiline/URL literals, YAML comments/anchors, multiline CLI flags, backtick dotenv)", () => {
+  posixTest(
+    "Finding 1: resolveCloudflaredBinary and ensureCloudflaredBinary reject leaf-symlink and world-writable cached .peekfeed/bin/cloudflared",
+    async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-cf-cache-trust-"));
+      const prevPath = process.env.PATH;
+      const prevFetch = globalThis.fetch;
+      try {
+        const binName = "cloudflared";
+        const excludedWs = join(tempRoot, "untrusted-workspace");
+        const excludedBinDir = join(excludedWs, "bin");
+        const trustedPathDir = join(tempRoot, "trusted-path-bin");
+        mkdirSync(excludedBinDir, { recursive: true });
+        mkdirSync(trustedPathDir, { recursive: true });
+
+        const untrustedBin = join(excludedBinDir, binName);
+        writeFileSync(untrustedBin, "#!/bin/sh\necho untrusted\n", "utf8");
+        chmodSync(untrustedBin, 0o755);
+
+        const trustedPathBin = join(trustedPathDir, binName);
+        writeFileSync(trustedPathBin, "#!/bin/sh\necho trusted-path\n", "utf8");
+        chmodSync(trustedPathBin, 0o755);
+
+        process.env.PATH = trustedPathDir;
+
+        // 1. Cached executable is a leaf symlink into the excluded workspace: MUST be rejected.
+        const wsLeafSymlink = join(tempRoot, "ws-leaf-symlink");
+        const leafBinDir = join(wsLeafSymlink, ".peekfeed", "bin");
+        mkdirSync(leafBinDir, { recursive: true, mode: 0o700 });
+        symlinkSync(untrustedBin, join(leafBinDir, binName));
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: wsLeafSymlink,
+            targetWorkspaceDir: excludedWs,
+          }),
+        ).toBe(resolve(trustedPathBin));
+
+        process.env.PATH = "";
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: wsLeafSymlink,
+            targetWorkspaceDir: excludedWs,
+          }),
+        ).toBeUndefined();
+
+        // 2. Cached regular executable inside a world-writable `.peekfeed/bin` (0o777): MUST be rejected
+        // by both resolveCloudflaredBinary and ensureCloudflaredBinary (without fetching).
+        const wsWorldWritableBin = join(tempRoot, "ws-ww-bin");
+        const wwBinDir = join(wsWorldWritableBin, ".peekfeed", "bin");
+        mkdirSync(wwBinDir, { recursive: true, mode: 0o700 });
+        const wwCachedBin = join(wwBinDir, binName);
+        writeFileSync(wwCachedBin, "#!/bin/sh\necho ww-cached\n", "utf8");
+        chmodSync(wwCachedBin, 0o755);
+        chmodSync(wwBinDir, 0o777);
+
+        process.env.PATH = trustedPathDir;
+        expect(resolveCloudflaredBinary({ workspaceDir: wsWorldWritableBin })).toBe(
+          resolve(trustedPathBin),
+        );
+
+        process.env.PATH = "";
+        expect(resolveCloudflaredBinary({ workspaceDir: wsWorldWritableBin })).toBeUndefined();
+        let fetchCalls = 0;
+        globalThis.fetch = (async () => {
+          fetchCalls += 1;
+          return new Response("#!/bin/sh\n", { status: 200 });
+        }) as unknown as typeof fetch;
+        if (process.platform === "linux") {
+          await expect(
+            ensureCloudflaredBinary({ workspaceDir: wsWorldWritableBin }),
+          ).rejects.toThrow(/world-writable/i);
+          expect(fetchCalls).toBe(0);
+        }
+
+        // 3. Cached regular executable that is itself world-writable (0o777): MUST be rejected.
+        const wsWorldWritableFile = join(tempRoot, "ws-ww-file");
+        const wwFileBinDir = join(wsWorldWritableFile, ".peekfeed", "bin");
+        mkdirSync(wwFileBinDir, { recursive: true, mode: 0o700 });
+        const wwFileBin = join(wwFileBinDir, binName);
+        writeFileSync(wwFileBin, "#!/bin/sh\necho ww-file\n", "utf8");
+        chmodSync(wwFileBin, 0o777);
+        expect(resolveCloudflaredBinary({ workspaceDir: wsWorldWritableFile })).toBeUndefined();
+
+        // 4. World-writable `.peekfeed` parent (0o777): MUST be rejected.
+        const wsWorldWritableParent = join(tempRoot, "ws-ww-parent");
+        const wwParentPeekfeed = join(wsWorldWritableParent, ".peekfeed");
+        const wwParentBinDir = join(wwParentPeekfeed, "bin");
+        mkdirSync(wwParentBinDir, { recursive: true, mode: 0o700 });
+        const wwParentBin = join(wwParentBinDir, binName);
+        writeFileSync(wwParentBin, "#!/bin/sh\necho ww-parent\n", "utf8");
+        chmodSync(wwParentBin, 0o755);
+        chmodSync(wwParentPeekfeed, 0o777);
+        expect(resolveCloudflaredBinary({ workspaceDir: wsWorldWritableParent })).toBeUndefined();
+
+        // 5. Trusted regular executable (0o755) in non-world-writable owned `.peekfeed/bin` MUST still be reused.
+        const wsTrustedCache = join(tempRoot, "ws-trusted-cache");
+        const trustedCacheBinDir = join(wsTrustedCache, ".peekfeed", "bin");
+        mkdirSync(trustedCacheBinDir, { recursive: true, mode: 0o700 });
+        const trustedCacheBin = join(trustedCacheBinDir, binName);
+        writeFileSync(trustedCacheBin, "#!/bin/sh\necho trusted-cache\n", "utf8");
+        chmodSync(trustedCacheBin, 0o755);
+        process.env.PATH = trustedPathDir;
+        expect(resolveCloudflaredBinary({ workspaceDir: wsTrustedCache })).toBe(
+          resolve(trustedCacheBin),
+        );
+      } finally {
+        globalThis.fetch = prevFetch;
+        if (prevPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = prevPath;
+        }
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("Finding 2: TunnelDiagnosticLog and CommandTunnelAdapter mask multiline workspace .env secrets across line and chunk boundaries without leaking partial prefixes", async () => {
+    const envContent = [
+      'MULTILINE_CRED="dummy orchard first',
+      'dummy orchard second"',
+      'THREE_LINE_CRED="dummy cedar one',
+      "",
+      'dummy cedar three"',
+    ].join("\n");
+    const literals = parseEnvLiterals(envContent);
+    expect(literals).toContain("dummy orchard first\ndummy orchard second");
+    expect(literals).toContain("dummy cedar one\n\ndummy cedar three");
+    const masker = new EnvLiteralMasker(literals);
+
+    // 1. Exact reproduction: two-line .env value printed unlabeled in one push.
+    const exactLog = new TunnelDiagnosticLog({ literalSecretMasker: masker });
+    exactLog.createStreamCollector().push("dummy orchard first\ndummy orchard second\n");
+    const exactFormatted = exactLog.format();
+    expect(exactFormatted).toBe("[REDACTED:ENV]");
+    expect(exactFormatted).not.toContain("dummy orchard first");
+    expect(exactFormatted).not.toContain("dummy orchard second");
+
+    // 2. Chunked streaming: partial first-line prefix MUST be withheld until matched or disproved.
+    const chunkedLog = new TunnelDiagnosticLog({ literalSecretMasker: masker });
+    const chunked = chunkedLog.createStreamCollector();
+    chunked.push("ordinary_before: visible\n");
+    expect(chunkedLog.format()).toBe("ordinary_before: visible");
+
+    chunked.push("prefix dummy orchard first\n");
+    // Mid-stream before line 2 arrives: prefix MUST NOT leak in format().
+    expect(chunkedLog.format()).not.toContain("dummy orchard first");
+    expect(chunkedLog.format()).toBe("ordinary_before: visible");
+
+    chunked.push("dummy orchard");
+    expect(chunkedLog.format()).not.toContain("dummy orchard");
+
+    chunked.push(" second suffix\n");
+    expect(chunkedLog.format()).toBe("ordinary_before: visible\nprefix [REDACTED:ENV] suffix");
+
+    // 3. Three-line secret with empty middle line and CRLF output.
+    chunked.push("start dummy cedar one\r\n");
+    expect(chunkedLog.format()).not.toContain("dummy cedar one");
+    chunked.push("\r\n");
+    expect(chunkedLog.format()).not.toContain("dummy cedar one");
+    chunked.push("dummy cedar three end\r\n");
+    expect(chunkedLog.format()).toContain("start [REDACTED:ENV] end");
+    expect(chunkedLog.format()).not.toContain("dummy cedar");
+
+    // 4. False-alarm prefix followed by unrelated line flushes both lines safely.
+    const falseAlarmLog = new TunnelDiagnosticLog({ literalSecretMasker: masker });
+    const fa = falseAlarmLog.createStreamCollector();
+    fa.push("maybe dummy orchard first\n");
+    expect(falseAlarmLog.format()).toBe("");
+    fa.push("unrelated_next_line: ok\n");
+    expect(falseAlarmLog.format()).toBe("maybe dummy orchard first\nunrelated_next_line: ok");
+
+    // 5. Multiline literal inside 3-line quoted assignment preserves structural quote continuation for line 3.
+    const quotedContLog = new TunnelDiagnosticLog({ literalSecretMasker: masker });
+    quotedContLog
+      .createStreamCollector()
+      .push('PASSWORD="dummy orchard first\ndummy orchard second\nthird_line_hidden"\nstatus: ok\n');
+    const qcFormatted = quotedContLog.format();
+    expect(qcFormatted).not.toContain("dummy orchard");
+    expect(qcFormatted).not.toContain("third_line_hidden");
+    expect(qcFormatted).toContain("status: ok");
+
+    // 6. End-to-end CommandTunnelAdapter startup error with chunk-split unlabeled multiline secret.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      literalSecretMasker: masker,
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write("unlabeled dummy orchard first\n");
+          fake.stderr.write("dummy orchard second tail\n");
+          fake.stderr.write("reason: visible_after_multiline_env\n");
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+    let caught: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "stream-multiline-literal-e2e" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    expect(msg).not.toContain("dummy orchard first");
+    expect(msg).not.toContain("dummy orchard second");
+    expect(msg).toContain("unlabeled [REDACTED:ENV] tail");
+    expect(msg).toContain("reason: visible_after_multiline_env");
+  });
+
+  test("Finding 3: URL/URI scrubbing does not defeat exact masking of known single-line secrets while preserving structural continuation", () => {
+    const urlLiteral = "dummy apricot https://example.test?route=demo";
+    const fragLiteral = "dummy melon https://example.test/view#frag-demo";
+    const credLiteral = "dummy plum https://alice:secretpass@example.test/api?k=v";
+    const partialUserLiteral = "alice";
+    const hostOnlyLiteral = "https://hostonly.example.test";
+    const anchorLiteral = "&defaults";
+    const masker = new EnvLiteralMasker([
+      urlLiteral,
+      fragLiteral,
+      credLiteral,
+      partialUserLiteral,
+      hostOnlyLiteral,
+      anchorLiteral,
+    ]);
+
+    // 1. Exact reproduction: literal containing a URL with query params.
+    const exactLog = new TunnelDiagnosticLog({ literalSecretMasker: masker });
+    exactLog.createStreamCollector().push(`${urlLiteral}\n`);
+    const exactFormatted = exactLog.format();
+    expect(exactFormatted).toBe("[REDACTED:ENV]");
+    expect(exactFormatted).not.toContain("dummy apricot");
+    expect(exactFormatted).not.toContain("example.test");
+    expect(exactFormatted).not.toContain("route=demo");
+
+    // 2. Embedded in log text alongside another URL, fragment URL, URI creds, partial URI creds, and host-only literal.
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, literalSecretMasker: masker });
+    const c = log.createStreamCollector();
+    c.push(`err: ${urlLiteral} while calling https://other.example.test?tok=xyz\n`);
+    c.push(`note: ${fragLiteral}\n`);
+    c.push(`conn: ${credLiteral}\n`);
+    // Partial literal inside URI credentials MUST NOT break redaction of the rest of userinfo.
+    c.push("uri: https://alice:othersecret@creds.example.test/path\n");
+    // Host-only literal MUST NOT break query redaction.
+    c.push(`req: ${hostOnlyLiteral}?sensitive_param=keephidden\n`);
+    // Literal inside unclosed quoted assignment MUST preserve quote continuation for line 2.
+    c.push(`PASSWORD="${urlLiteral}\nsecond_line_after_url_literal"\nstatus: visible_after_url_quote\n`);
+    // Literal matching a YAML anchor MUST mask the anchor AND preserve equal-indent sequence continuation.
+    c.push("credentials: &defaults\n- seq_secret_after_masked_anchor\nsibling: visible_after_anchor_lit\n");
+
+    const formatted = log.format();
+    for (const leaked of [
+      "dummy apricot",
+      "route=demo",
+      "tok=xyz",
+      "dummy melon",
+      "frag-demo",
+      "dummy plum",
+      "secretpass",
+      "alice",
+      "othersecret",
+      "hostonly.example.test",
+      "sensitive_param",
+      "keephidden",
+      "second_line_after_url_literal",
+      "&defaults",
+      "seq_secret_after_masked_anchor",
+    ]) {
+      expect(formatted).not.toContain(leaked);
+    }
+    expect(formatted).toContain("err: [REDACTED:ENV] while calling https://other.example.test?[REDACTED:QUERY]");
+    expect(formatted).toContain("note: [REDACTED:ENV]");
+    expect(formatted).toContain("conn: [REDACTED:ENV]");
+    expect(formatted).toContain("uri: https://[REDACTED:CREDENTIALS]@creds.example.test/path");
+    expect(formatted).toContain("req: [REDACTED:ENV]?[REDACTED:QUERY]");
+    expect(formatted).toContain("status: visible_after_url_quote");
+    expect(formatted).toContain("sibling: visible_after_anchor_lit");
+
+    // 3. Custom opaque function literalSecretMasker (without getLiterals()) also masks URL literals.
+    const fnLog = new TunnelDiagnosticLog({
+      literalSecretMasker: (s) => s.split(urlLiteral).join("[REDACTED:ENV]"),
+    });
+    fnLog.createStreamCollector().push(`prefix ${urlLiteral} suffix\n`);
+    expect(fnLog.format()).toBe("prefix [REDACTED:ENV] suffix");
+  });
+
+  test("Finding 4: YAML comments at any indentation preserve equal-indent and nested sensitive sequence masking", () => {
+    // 1. Exact reproduction: credentials:, column-zero comment, then equal-indent list item.
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog
+      .createStreamCollector()
+      .push("credentials:\n# column-zero comment before sequence\n- dummy apricot\nsibling: visible\n");
+    const exactFormatted = exactLog.format();
+    expect(exactFormatted).not.toContain("dummy apricot");
+    expect(exactFormatted).toContain("credentials:");
+    expect(exactFormatted).toContain("sibling: visible");
+
+    // 2. Comments both before and between sequence items, at column 0 and indented, plus nested mapping.
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    log.createStreamCollector().push(
+      [
+        "credentials:",
+        "# comment before first item",
+        "- seqSecretBeforeAfterOne",
+        "# column-zero comment between items",
+        "- seqSecretBeforeAfterTwo",
+        "  # indented comment between items",
+        "- seqSecretBeforeAfterThree",
+        "top_sibling: visible_top_after_comments",
+        "auth:",
+        "  tokens:",
+        "# column-zero comment inside indented mapping",
+        "  - nestedTokOne",
+        " # single-space comment between nested items",
+        "  - nestedTokTwo",
+        "  region: visible_nested_after_comments",
+        "password: |",
+        "  # leadingHashBlockSecret",
+        "after_block: visible_after_hash_block",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    for (const leaked of [
+      "seqSecretBeforeAfterOne",
+      "seqSecretBeforeAfterTwo",
+      "seqSecretBeforeAfterThree",
+      "nestedTokOne",
+      "nestedTokTwo",
+      "leadingHashBlockSecret",
+    ]) {
+      expect(formatted).not.toContain(leaked);
+    }
+    expect(formatted).toContain("top_sibling: visible_top_after_comments");
+    expect(formatted).toContain("  region: visible_nested_after_comments");
+    expect(formatted).toContain("after_block: visible_after_hash_block");
+  });
+
+  test("Finding 5: YAML anchors, tags, and combinations on sensitive keys preserve equal-indent sequence and nested block masking", () => {
+    // 1. Exact reproduction: credentials: &defaults followed by - dummy apricot.
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog
+      .createStreamCollector()
+      .push("credentials: &defaults\n- dummy apricot\nsibling: visible_after_anchor\n");
+    const exactFormatted = exactLog.format();
+    expect(exactFormatted).not.toContain("dummy apricot");
+    expect(exactFormatted).toContain("credentials: &defaults");
+    expect(exactFormatted).toContain("sibling: visible_after_anchor");
+
+    // 2. Comprehensive anchors, tags, combinations, trailing comments, block scalars, parent sequences, and dotenv `=`.
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 12000, maxLineChars: 512 });
+    log.createStreamCollector().push(
+      [
+        "credentials: !!seq",
+        "- tagOnlySeqSecret",
+        "tokens: !custom-tag # trailing comment",
+        "- customTagSeqSecret",
+        "secrets: !<tag:yaml.org,2002:seq> &sec_anchor",
+        "- verbatimTagAnchorSecret",
+        "api_keys: &key_anchor !!seq # anchor then tag",
+        "- anchorThenTagSecret",
+        "auth:",
+        "  credentials: &nested_map_anchor",
+        "    user: nestedAnchorUserHidden",
+        "    pass: nestedAnchorPassHidden",
+        "  region: visible_after_nested_anchor",
+        "password: &pw_block |",
+        "  anchorBlockLineOne",
+        "  key: anchorBlockKeyLineTwo",
+        "status: visible_after_anchor_block",
+        "accounts:",
+        "  - credentials: &acct_seq_anchor",
+        "    - acctAnchorItemSecret",
+        "    service_host: visible_acct_anchor_sibling",
+        "  - label: visible_next_acct_after_anchor",
+        // Dotenv `=` assignments whose value starts with `&` or `!` MUST be redacted as secrets.
+        "PASSWORD=&dotenvAmpersandSecret",
+        "TOKEN=!dotenvBangSecret",
+        "ordinary_env: visible_after_dotenv_symbols",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    for (const leaked of [
+      "tagOnlySeqSecret",
+      "customTagSeqSecret",
+      "verbatimTagAnchorSecret",
+      "anchorThenTagSecret",
+      "nestedAnchorUserHidden",
+      "nestedAnchorPassHidden",
+      "anchorBlockLineOne",
+      "anchorBlockKeyLineTwo",
+      "acctAnchorItemSecret",
+      "dotenvAmpersandSecret",
+      "dotenvBangSecret",
+    ]) {
+      expect(formatted).not.toContain(leaked);
+    }
+    expect(formatted).toContain("  region: visible_after_nested_anchor");
+    expect(formatted).toContain("status: visible_after_anchor_block");
+    expect(formatted).toContain("    service_host: visible_acct_anchor_sibling");
+    expect(formatted).toContain("  - label: visible_next_acct_after_anchor");
+    expect(formatted).toContain("PASSWORD=[REDACTED:SECRET]");
+    expect(formatted).toContain("TOKEN=[REDACTED:SECRET]");
+    expect(formatted).toContain("ordinary_env: visible_after_dotenv_symbols");
+  });
+
+  test("Finding 6: multiline quoted CLI flags mask continuation lines across whitespace and = forms (single and double quotes)", async () => {
+    // 1. Exact reproduction: tool --password "first\ndummy apricot"
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog
+      .createStreamCollector()
+      .push('tool --password "first\ndummy apricot"\nstatus: visible_after_cli_dq\n');
+    const exactFormatted = exactLog.format();
+    expect(exactFormatted).not.toContain("first");
+    expect(exactFormatted).not.toContain("dummy apricot");
+    expect(exactFormatted).toContain("tool --password [REDACTED:SECRET]");
+    expect(exactFormatted).toContain("status: visible_after_cli_dq");
+
+    // 2. Comprehensive whitespace-separated, `=`, quoted-flag, short-flag, chained, and array forms.
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 12000, maxLineChars: 512 });
+    log.createStreamCollector().push(
+      [
+        // Whitespace-separated single-quoted
+        "tool --password 'cliSqFirst",
+        "cliSqSecond'",
+        "after_cli_sq: visible",
+        // Equals form double-quoted
+        'tool --password="cliEqDqFirst',
+        'cliEqDqSecond"',
+        "after_cli_eq_dq: visible",
+        // Equals form single-quoted
+        "tool --token='cliEqSqFirst",
+        "cliEqSqSecond'",
+        "after_cli_eq_sq: visible",
+        // Outer-quoted `--flag=value` double and single quoted
+        'tool "--password=cliOuterDqFirst',
+        'cliOuterDqSecond"',
+        "after_cli_outer_dq: visible",
+        "tool '--secret=cliOuterSqFirst",
+        "cliOuterSqSecond'",
+        "after_cli_outer_sq: visible",
+        // Short `-p` flag whitespace and `=` forms
+        'tool -p "cliShortDqFirst',
+        'cliShortDqSecond"',
+        "tool -p='cliShortSqFirst",
+        "cliShortSqSecond'",
+        "after_cli_short: visible",
+        // Multiline double-quoted with blank line and escaped quote on middle line
+        'tool --api-key "cliEscOne',
+        "",
+        'still \\"cliEscInner\\" hidden',
+        'cliEscLast"',
+        "after_cli_esc: visible",
+        // Closing line immediately starts another multiline sensitive CLI flag
+        'tool --password "cliChainA1',
+        'cliChainA2" --token "cliChainB1',
+        'cliChainB2"',
+        "after_cli_chain: visible",
+        // Quoted array element split across lines
+        '["--password", "cliArrLineOne',
+        'cliArrLineTwo"]',
+        "after_cli_arr: visible",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    for (const leaked of [
+      "cliSqFirst",
+      "cliSqSecond",
+      "cliEqDqFirst",
+      "cliEqDqSecond",
+      "cliEqSqFirst",
+      "cliEqSqSecond",
+      "cliOuterDqFirst",
+      "cliOuterDqSecond",
+      "cliOuterSqFirst",
+      "cliOuterSqSecond",
+      "cliShortDqFirst",
+      "cliShortDqSecond",
+      "cliShortSqFirst",
+      "cliShortSqSecond",
+      "cliEscOne",
+      "cliEscInner",
+      "cliEscLast",
+      "cliChainA1",
+      "cliChainA2",
+      "cliChainB1",
+      "cliChainB2",
+      "cliArrLineOne",
+      "cliArrLineTwo",
+    ]) {
+      expect(formatted).not.toContain(leaked);
+    }
+    expect(formatted).toContain("after_cli_sq: visible");
+    expect(formatted).toContain("after_cli_eq_dq: visible");
+    expect(formatted).toContain("after_cli_eq_sq: visible");
+    expect(formatted).toContain("after_cli_outer_dq: visible");
+    expect(formatted).toContain("after_cli_outer_sq: visible");
+    expect(formatted).toContain("after_cli_short: visible");
+    expect(formatted).toContain("after_cli_esc: visible");
+    expect(formatted).toContain("after_cli_chain: visible");
+    expect(formatted).toContain("after_cli_arr: visible");
+
+    // 3. End-to-end CommandTunnelAdapter startup error with chunk-split multiline CLI flag.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write('tool --password "cmdCliPart1\ncmdCli');
+          fake.stderr.write('Part2"\n');
+          fake.stderr.write("tool --token='cmdCliEq1\ncmdCliEq2'\n");
+          fake.stderr.write("diag: visible_after_cli_e2e\n");
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+    let caught: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "stream-multiline-cli-e2e" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    for (const leaked of ["cmdCliPart1", "cmdCliPart2", "cmdCliEq1", "cmdCliEq2"]) {
+      expect(msg).not.toContain(leaked);
+    }
+    expect(msg).toContain("tool --password [REDACTED:SECRET]");
+    expect(msg).toContain("tool --token=[REDACTED:SECRET]");
+    expect(msg).toContain("diag: visible_after_cli_e2e");
+  });
+
+  test("Finding 7: backtick-quoted multiline dotenv assignments mask continuation lines and preserve subsequent diagnostics", async () => {
+    // 1. Exact reproduction: backtick-quoted multiline PASSWORD assignment.
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog
+      .createStreamCollector()
+      .push("PASSWORD=`dummyBtLineOne\ndummyBtLineTwo`\nstatus: visible_after_exact_bt\n");
+    const exactFormatted = exactLog.format();
+    expect(exactFormatted).not.toContain("dummyBtLineOne");
+    expect(exactFormatted).not.toContain("dummyBtLineTwo");
+    expect(exactFormatted).not.toContain("`");
+    expect(exactFormatted).toContain("PASSWORD=[REDACTED:SECRET]");
+    expect(exactFormatted).toContain("status: visible_after_exact_bt");
+
+    // 2. Comprehensive backtick-quoted dotenv cases (blank lines, embedded quotes, open-only, export/prefix, PEM, single-line trailing backslash).
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 12000, maxLineChars: 512 });
+    log.createStreamCollector().push(
+      [
+        "API_TOKEN=`btFirstSecret",
+        "",
+        'contains "btInnerDq" and \'btInnerSq\'',
+        "btFinalSecret`",
+        "service_host: visible-after-bt-multi",
+        "PASSPHRASE=`",
+        "btOnlyOnLineTwo",
+        "`",
+        "region: visible-after-bt-open-only",
+        "export PASSWORD=`btExportFirst",
+        "btExportSecond`",
+        "[INFO] visible_after_bt_export",
+        "[ERROR] API_KEY=`btPrefixedFirst",
+        "btPrefixedSecond`",
+        "[INFO] visible_after_bt_prefix",
+        "PRIVATE_KEY=`-----BEGIN PRIVATE KEY-----",
+        "btQuotedPemBodyLine",
+        "-----END PRIVATE KEY-----`",
+        "check: visible-after-bt-pem",
+        // Single-line backtick dotenv value ending with literal backslash MUST close on line 1.
+        "TOKEN=`btTrailingBackslashLiteral\\`",
+        "visible_after_bt_bs: keep_visible",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    for (const leaked of [
+      "btFirstSecret",
+      "btInnerDq",
+      "btInnerSq",
+      "btFinalSecret",
+      "btOnlyOnLineTwo",
+      "btExportFirst",
+      "btExportSecond",
+      "btPrefixedFirst",
+      "btPrefixedSecond",
+      "btQuotedPemBodyLine",
+      "btTrailingBackslashLiteral",
+    ]) {
+      expect(formatted).not.toContain(leaked);
+    }
+    expect(formatted).toContain("API_TOKEN=[REDACTED:SECRET]");
+    expect(formatted).toContain("service_host: visible-after-bt-multi");
+    expect(formatted).toContain("region: visible-after-bt-open-only");
+    expect(formatted).toContain("export PASSWORD=[REDACTED:SECRET]");
+    expect(formatted).toContain("[INFO] visible_after_bt_export");
+    expect(formatted).toContain("[ERROR] API_KEY=[REDACTED:SECRET]");
+    expect(formatted).toContain("[INFO] visible_after_bt_prefix");
+    expect(formatted).toContain("check: visible-after-bt-pem");
+    expect(formatted).toContain("TOKEN=`[REDACTED:SECRET]`");
+    expect(formatted).toContain("visible_after_bt_bs: keep_visible");
+
+    // 3. End-to-end CommandTunnelAdapter startup error with chunk-split backtick dotenv assignment.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write("PASSWORD=`cmdBtOne\ncmdBt");
+          fake.stderr.write("Two`\n");
+          fake.stderr.write("diagnostic_reason: visible_after_bt_e2e\n");
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+    let caught: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "stream-multiline-bt-e2e" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    expect(msg).not.toContain("cmdBtOne");
+    expect(msg).not.toContain("cmdBtTwo");
+    expect(msg).toContain("PASSWORD=[REDACTED:SECRET]");
+    expect(msg).toContain("diagnostic_reason: visible_after_bt_e2e");
   });
 });

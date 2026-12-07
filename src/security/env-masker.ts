@@ -243,6 +243,10 @@ export class EnvLiteralMasker {
     return this.literals.length;
   }
 
+  getLiterals(): readonly string[] {
+    return this.literals;
+  }
+
   mask(input: string): EnvMaskResult {
     if (!input || this.literals.length === 0) {
       return { text: input, count: 0 };
