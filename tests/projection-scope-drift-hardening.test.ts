@@ -14039,6 +14039,528 @@ describe("scope repoPath/sourcePath mismatch and adapter historical timestamp ha
     }
   });
 
+  test("Codex history omitted-timestamp mirror never suppresses a paired dated mirror while dated-first still dedupes undated mirrors", async () => {
+    const dir = createFixtureDir();
+    const sinceTs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const validTs1 = Date.UTC(2026, 5, 1, 13, 0, 0);
+    const validTs2 = Date.UTC(2026, 5, 1, 13, 1, 0);
+    const validTs3 = Date.UTC(2026, 5, 1, 13, 2, 0);
+    const validTs4 = Date.UTC(2026, 5, 1, 13, 3, 0);
+    const displayClock = Date.UTC(2026, 5, 1, 14, 0, 0);
+
+    // 1. Undated event_msg -> dated response_item (user & assistant) and undated response_item -> dated event_msg (user & assistant).
+    const undatedThenDatedFile = join(dir, "rollout-undated-then-dated-mirrors.jsonl");
+    writeFileSync(
+      undatedThenDatedFile,
+      `${[
+        JSON.stringify({ type: "session_meta", timestamp: new Date(validTs1).toISOString(), payload: { cwd: dir } }),
+        // event_msg (omitted) -> response_item (dated)
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "user_message", message: "undated event then dated response" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs1).toISOString(),
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "undated event then dated response" }] },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "agent_message", message: "undated agent then dated response" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs2).toISOString(),
+          payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "undated agent then dated response" }] },
+        }),
+        // response_item (omitted) -> event_msg (dated)
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "undated response then dated event" }] },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs3).toISOString(),
+          payload: { type: "user_message", message: "undated response then dated event" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "undated response then dated agent" }] },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs4).toISOString(),
+          payload: { type: "agent_message", message: "undated response then dated agent" },
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const adapter = new CodexCliAdapter({ sessionsDir: dir, pollIntervalMs: 25 });
+    const undatedThenDatedDesc = CodexCliAdapter.descriptorForFile(undatedThenDatedFile);
+    const undatedThenDatedHistory = await adapter.readHistory(undatedThenDatedDesc);
+    expect(undatedThenDatedHistory).toHaveLength(8);
+    expect(undatedThenDatedHistory[0]!.tsOmitted).toBe(true);
+    expect(undatedThenDatedHistory[1]!.ts).toBe(validTs1);
+    expect(undatedThenDatedHistory[2]!.tsOmitted).toBe(true);
+    expect(undatedThenDatedHistory[3]!.ts).toBe(validTs2);
+    expect(undatedThenDatedHistory[4]!.tsOmitted).toBe(true);
+    expect(undatedThenDatedHistory[5]!.ts).toBe(validTs3);
+    expect(undatedThenDatedHistory[6]!.tsOmitted).toBe(true);
+    expect(undatedThenDatedHistory[7]!.ts).toBe(validTs4);
+
+    // Under time-based cutoffs, every undated copy fails closed (before_cutoff) while every dated mirror survives!
+    for (const cutoff of [
+      { mode: "from_now" as const, sinceTs },
+      { mode: "time_window" as const, sinceTs, untilTs: displayClock },
+    ]) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: undatedThenDatedDesc.sessionId },
+        scope: { kind: "session", cutoff },
+        clock: () => displayClock,
+      });
+      const results = undatedThenDatedHistory.map((ev) => session.ingest(ev));
+      expect(results[0]).toEqual({ status: "dropped", reason: "before_cutoff" });
+      expect(results[1]?.status).toBe("emitted");
+      expect(results[2]).toEqual({ status: "dropped", reason: "before_cutoff" });
+      expect(results[3]?.status).toBe("emitted");
+      expect(results[4]).toEqual({ status: "dropped", reason: "before_cutoff" });
+      expect(results[5]?.status).toBe("emitted");
+      expect(results[6]).toEqual({ status: "dropped", reason: "before_cutoff" });
+      expect(results[7]?.status).toBe("emitted");
+      const preview = session.getHostPreviewEvents();
+      expect(preview.map((e) => ({ text: e.payload.text, ts: e.ts }))).toEqual([
+        { text: "undated event then dated response", ts: validTs1 },
+        { text: "undated agent then dated response", ts: validTs2 },
+        { text: "undated response then dated event", ts: validTs3 },
+        { text: "undated response then dated agent", ts: validTs4 },
+      ]);
+    }
+
+    // Under `all`, the dated copies are still preserved with their concrete timestamps.
+    const allSession = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: undatedThenDatedDesc.sessionId },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => displayClock,
+    });
+    allSession.ingestBatch(undatedThenDatedHistory);
+    const allDated = allSession
+      .getHostPreviewEvents()
+      .filter((e) => e.ts !== displayClock)
+      .map((e) => ({ text: e.payload.text, ts: e.ts }));
+    expect(allDated).toEqual([
+      { text: "undated event then dated response", ts: validTs1 },
+      { text: "undated agent then dated response", ts: validTs2 },
+      { text: "undated response then dated event", ts: validTs3 },
+      { text: "undated response then dated agent", ts: validTs4 },
+    ]);
+
+    // 2. Dated-first suppresses undated-second; undated-first suppresses undated-second; repeats stay aligned.
+    const dedupFile = join(dir, "rollout-dated-first-and-undated-dedup.jsonl");
+    writeFileSync(
+      dedupFile,
+      `${[
+        JSON.stringify({ type: "session_meta", timestamp: new Date(validTs1).toISOString(), payload: { cwd: dir } }),
+        // Dated event_msg -> undated response_item (undated duplicate suppressed)
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs1).toISOString(),
+          payload: { type: "user_message", message: "dated event then undated response" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "dated event then undated response" }] },
+        }),
+        // Dated response_item -> undated event_msg (undated duplicate suppressed)
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs2).toISOString(),
+          payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "dated response then undated event" }] },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "agent_message", message: "dated response then undated event" },
+        }),
+        // Undated event_msg -> undated response_item (second undated suppressed)
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "user_message", message: "both undated" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "both undated" }] },
+        }),
+        // Repeated text across turns: undated+dated turn 1 followed by dated+dated turn 2
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "user_message", message: "yes" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs3).toISOString(),
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "yes" }] },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs4).toISOString(),
+          payload: { type: "user_message", message: "yes" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs4).toISOString(),
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "yes" }] },
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const dedupDesc = CodexCliAdapter.descriptorForFile(dedupFile);
+    const dedupHistory = await adapter.readHistory(dedupDesc);
+    // Dated-first pairs emit once; undated+undated emits once; undated+dated emits both; second dated+dated emits once.
+    expect(dedupHistory).toHaveLength(6);
+    expect(dedupHistory.map((e) => (e.kind === "message" ? { text: e.text, ts: Number.isNaN(e.ts) ? "omitted" : e.ts } : null))).toEqual([
+      { text: "dated event then undated response", ts: validTs1 },
+      { text: "dated response then undated event", ts: validTs2 },
+      { text: "both undated", ts: "omitted" },
+      { text: "yes", ts: "omitted" },
+      { text: "yes", ts: validTs3 },
+      { text: "yes", ts: validTs4 },
+    ]);
+
+    for (const cutoff of [
+      { mode: "from_now" as const, sinceTs },
+      { mode: "time_window" as const, sinceTs, untilTs: displayClock },
+    ]) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: dedupDesc.sessionId },
+        scope: { kind: "session", cutoff },
+        clock: () => displayClock,
+      });
+      session.ingestBatch(dedupHistory);
+      expect(session.getHostPreviewEvents().map((e) => ({ text: e.payload.text, ts: e.ts }))).toEqual([
+        { text: "dated event then undated response", ts: validTs1 },
+        { text: "dated response then undated event", ts: validTs2 },
+        { text: "yes", ts: validTs3 },
+        { text: "yes", ts: validTs4 },
+      ]);
+    }
+  });
+
+  test("Codex malformed or omitted-timestamp tool starts never suppress valid mirrored starts while preserving observed paths and blocklist checks", async () => {
+    const root = createFixtureDir();
+    const workspaceDir = join(root, "ws");
+    const outsideDir = join(root, "outside");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const sinceTs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const validTs1 = Date.UTC(2026, 5, 1, 13, 0, 0);
+    const validTs2 = Date.UTC(2026, 5, 1, 13, 1, 0);
+    const validTs3 = Date.UTC(2026, 5, 1, 13, 2, 0);
+    const validTs4 = Date.UTC(2026, 5, 1, 13, 3, 0);
+    const displayClock = Date.UTC(2026, 5, 1, 14, 0, 0);
+
+    // 1. Malformed function_call -> valid exec_command_begin (same call_id & dir) -> duplicate valid exec_command_begin -> valid exec_command_end,
+    //    plus reverse direction (malformed exec_command_begin -> valid function_call) and omitted-timestamp start -> dated start.
+    const startRecoveryFile = join(root, "rollout-tool-start-recovery.jsonl");
+    writeFileSync(
+      startRecoveryFile,
+      `${[
+        JSON.stringify({ type: "session_meta", timestamp: new Date(validTs1).toISOString(), payload: { cwd: workspaceDir } }),
+        // Call c1: malformed function_call -> valid exec_command_begin (same dir) -> duplicate valid exec_command_begin -> valid end
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "not-a-timestamp",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "c1",
+            arguments: JSON.stringify({ command: ["ls", "-la"], workdir: workspaceDir }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs1).toISOString(),
+          payload: { type: "exec_command_begin", call_id: "c1", command: ["ls", "-la"], cwd: workspaceDir },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs1).toISOString(),
+          payload: { type: "exec_command_begin", call_id: "c1", command: ["ls", "-la"], cwd: workspaceDir },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs2).toISOString(),
+          payload: { type: "exec_command_end", call_id: "c1", stdout: "README.md" },
+        }),
+        // Call c2: malformed exec_command_begin -> valid function_call (same dir) -> valid output
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "",
+          payload: { type: "exec_command_begin", call_id: "c2", command: ["pwd"], cwd: workspaceDir },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs3).toISOString(),
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "c2",
+            arguments: JSON.stringify({ command: ["pwd"], workdir: workspaceDir }),
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs4).toISOString(),
+          payload: { type: "function_call_output", call_id: "c2", output: workspaceDir },
+        }),
+        // Call c3: omitted-timestamp function_call -> dated exec_command_begin (same dir) -> omitted duplicate (suppressed)
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "c3",
+            arguments: JSON.stringify({ command: ["echo", "ok"], workdir: workspaceDir }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs4).toISOString(),
+          payload: { type: "exec_command_begin", call_id: "c3", command: ["echo", "ok"], cwd: workspaceDir },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "exec_command_begin", call_id: "c3", command: ["echo", "ok"], cwd: workspaceDir },
+        }),
+        // Call c4: dated function_call -> omitted exec_command_begin (same dir) -> omitted duplicate suppressed
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs4).toISOString(),
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "c4",
+            arguments: JSON.stringify({ command: ["true"], workdir: workspaceDir }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "exec_command_begin", call_id: "c4", command: ["true"], cwd: workspaceDir },
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const adapter = new CodexCliAdapter({ sessionsDir: root, pollIntervalMs: 25 });
+    const recoveryDesc = CodexCliAdapter.descriptorForFile(startRecoveryFile);
+    const recoveryHistory = await adapter.readHistory(recoveryDesc);
+
+    for (const cutoff of [
+      { mode: "from_now" as const, sinceTs },
+      { mode: "time_window" as const, sinceTs, untilTs: displayClock },
+    ]) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: recoveryDesc.sessionId },
+        scope: { kind: "session", cutoff },
+        clock: () => displayClock,
+      });
+      session.ingestBatch(recoveryHistory);
+      const preview = session.getHostPreviewEvents();
+      expect(
+        preview.map((e) => (e.kind === "activity" ? { summary: e.payload.summary, ts: e.ts } : e.kind)),
+      ).toEqual([
+        { summary: "shell: ls -la", ts: validTs1 },
+        { summary: "shell: ls -la (completed)", ts: validTs2 },
+        { summary: "exec_command: pwd", ts: validTs3 },
+        { summary: "exec_command: pwd (completed)", ts: validTs4 },
+        { summary: "shell: echo ok", ts: validTs4 },
+        { summary: "shell: true", ts: validTs4 },
+      ]);
+    }
+
+    // Under `all`, malformed starts still drop (`invalid_timestamp`), while every valid start & completion emits,
+    // and dated-first c4 suppresses its undated duplicate.
+    const allRecoverySession = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: recoveryDesc.sessionId },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => displayClock,
+    });
+    const allResults = recoveryHistory.map((ev) => allRecoverySession.ingest(ev));
+    expect(allResults[0]).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(allResults[1]?.status).toBe("emitted");
+    const allSummaries = allRecoverySession
+      .getHostPreviewEvents()
+      .map((e) => (e.kind === "activity" ? { summary: e.payload.summary, ts: e.ts } : e.kind));
+    expect(allSummaries).toContainEqual({ summary: "shell: ls -la", ts: validTs1 });
+    expect(allSummaries).toContainEqual({ summary: "shell: ls -la (completed)", ts: validTs2 });
+    expect(allSummaries).toContainEqual({ summary: "exec_command: pwd", ts: validTs3 });
+    expect(allSummaries).toContainEqual({ summary: "exec_command: pwd (completed)", ts: validTs4 });
+    expect(allSummaries).toContainEqual({ summary: "shell: echo ok", ts: validTs4 });
+    expect(allSummaries.filter((e) => typeof e === "object" && e.summary === "shell: true")).toEqual([
+      { summary: "shell: true", ts: validTs4 },
+    ]);
+
+    // 2. Security invariants: observed paths & blocklist checks from a malformed-timestamp first start
+    //    are STILL enforced on the valid completion (outside dir, blocked .env file, blocked .ssh dir, and overflow cap).
+    const securityFile = join(root, "rollout-malformed-start-security.jsonl");
+    const overflowRecords = Array.from({ length: 70 }, (_, idx) =>
+      JSON.stringify({
+        type: "response_item",
+        timestamp: "bad-ts",
+        payload: {
+          type: "function_call",
+          name: "shell",
+          call_id: "sec-overflow",
+          arguments: JSON.stringify({ command: ["ls"], workdir: join(workspaceDir, `d${idx}`) }),
+        },
+      }),
+    );
+    writeFileSync(
+      securityFile,
+      `${[
+        JSON.stringify({ type: "session_meta", timestamp: new Date(validTs1).toISOString(), payload: { cwd: workspaceDir } }),
+        // Outside-workspace dir on malformed function_call, in-workspace dir on valid exec_command_begin & end.
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "bad-ts",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "sec-outside",
+            arguments: JSON.stringify({ command: ["cat", "note.txt"], workdir: outsideDir }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs1).toISOString(),
+          payload: { type: "exec_command_begin", call_id: "sec-outside", command: ["cat", "note.txt"], cwd: workspaceDir },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs2).toISOString(),
+          payload: { type: "exec_command_end", call_id: "sec-outside", stdout: "foreign data" },
+        }),
+        // Blocked .env file path on malformed function_call (same dir), benign exec_command_begin & end.
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "bad-ts",
+          payload: {
+            type: "function_call",
+            name: "read",
+            call_id: "sec-env-file",
+            arguments: JSON.stringify({ path: join(workspaceDir, ".env"), workdir: workspaceDir }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs1).toISOString(),
+          payload: { type: "exec_command_begin", call_id: "sec-env-file", command: ["echo", "ok"], cwd: workspaceDir },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs2).toISOString(),
+          payload: { type: "exec_command_end", call_id: "sec-env-file", stdout: "SYNTHETIC_SECRET_SHOULD_BLOCK" },
+        }),
+        // Blocked .ssh directory on malformed function_call, in-workspace dir on valid exec_command_begin & end.
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "bad-ts",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "sec-ssh-dir",
+            arguments: JSON.stringify({ command: ["ls"], workdir: join(workspaceDir, ".ssh") }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs1).toISOString(),
+          payload: { type: "exec_command_begin", call_id: "sec-ssh-dir", command: ["ls"], cwd: workspaceDir },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs2).toISOString(),
+          payload: { type: "exec_command_end", call_id: "sec-ssh-dir", stdout: "id_ed25519" },
+        }),
+        // Overflow cap tripped by >64 malformed starts still fails closed on subsequent valid start & completion.
+        ...overflowRecords,
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs3).toISOString(),
+          payload: { type: "exec_command_begin", call_id: "sec-overflow", command: ["ls"], cwd: workspaceDir },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs4).toISOString(),
+          payload: { type: "exec_command_end", call_id: "sec-overflow", stdout: "overflowed" },
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const secDesc = CodexCliAdapter.descriptorForFile(securityFile);
+    const secHistory = await adapter.readHistory(secDesc);
+    const completions = secHistory.filter(
+      (ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)"),
+    );
+    expect(completions).toHaveLength(4);
+
+    // sec-outside completion fails containment & repoPath scope because malformed start's outsideDir was preserved.
+    const outsideCompletion = completions[0]!;
+    expect([outsideCompletion.context?.repoPath, ...(outsideCompletion.context?.extraPaths ?? [])]).toContain(outsideDir);
+    expect(verifyEventWorkspaceContainment(outsideCompletion, workspaceDir)).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: outsideDir,
+    });
+    expect(evaluateScope(outsideCompletion, { cutoff: { mode: "all" }, filter: { repoPath: workspaceDir } })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+
+    // sec-env-file completion carries the .env filePath from the malformed start and is blocked by PathSourceBlocklist.
+    const envCompletion = completions[1]!;
+    expect(envCompletion.kind === "tool_call" && envCompletion.filePath).toBe(join(workspaceDir, ".env"));
+    const blocklist = new PathSourceBlocklist();
+    expect(blocklist.checkEvent(envCompletion)).toEqual({ blocked: true, reason: "blocked_path" });
+
+    // sec-ssh-dir completion carries the .ssh directory from the malformed start and is blocked by PathSourceBlocklist.
+    const sshCompletion = completions[2]!;
+    expect([sshCompletion.context?.repoPath, ...(sshCompletion.context?.extraPaths ?? [])]).toContain(
+      join(workspaceDir, ".ssh"),
+    );
+    expect(blocklist.checkEvent(sshCompletion)).toEqual({ blocked: true, reason: "blocked_path" });
+
+    // sec-overflow valid start & completion both carry observedPathsOverflowed = true and fail closed.
+    const overflowValidStart = secHistory.at(-2)!;
+    const overflowCompletion = completions[3]!;
+    expect(overflowValidStart.ts).toBe(validTs3);
+    expect(overflowValidStart.context?.observedPathsOverflowed).toBe(true);
+    expect(overflowCompletion.context?.observedPathsOverflowed).toBe(true);
+    expect(verifyEventWorkspaceContainment(overflowCompletion, workspaceDir)).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+    });
+    expect(blocklist.checkEvent(overflowCompletion)).toEqual({ blocked: true, reason: "blocked_path" });
+
+    // End-to-end SharedStreamSession check with repoPath filter and raw stdout enabled: none of the 4 blocked/drifted completions leak!
+    const secSession = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: secDesc.sessionId },
+      scope: { kind: "project", cutoff: { mode: "all" }, filter: { repoPath: workspaceDir } },
+      disclosure: { includeRawStdout: true },
+      workspaceRoot: workspaceDir,
+      clock: () => displayClock,
+    });
+    secSession.ingestBatch(secHistory);
+    const secPreview = secSession.getHostPreviewEvents();
+    expect(secPreview.every((e) => !(e.kind === "activity" && e.payload.summary.endsWith("(completed)")))).toBe(true);
+    expect(JSON.stringify(secPreview)).not.toContain("SYNTHETIC_SECRET_SHOULD_BLOCK");
+    expect(JSON.stringify(secPreview)).not.toContain("foreign data");
+    expect(JSON.stringify(secPreview)).not.toContain("id_ed25519");
+    expect(JSON.stringify(secPreview)).not.toContain("overflowed");
+  });
+
   test("T3ThreadAdapter.readHistory never fabricates Date.now() for undated/malformed items and rejects them under from_now and time_window", async () => {
     const now = Date.now();
     const beforeTs = now - 60_000;

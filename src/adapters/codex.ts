@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
-import type { EventContext, RawAgentEvent } from "../core/model.ts";
+import { isValidDateTimestamp, type EventContext, type RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import { JsonlFileTailer, SourceLostError } from "./jsonl-tailer.ts";
@@ -173,6 +173,18 @@ interface CallTrack {
   observedFiles: string[];
   /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named; the lists are incomplete. */
   overflowed: boolean;
+  /** Whether at least one eligible-timestamp start (dated or `tsOmitted`) has been emitted. */
+  emittedEligibleStart: boolean;
+  /** Whether at least one concrete dated start has been emitted. */
+  emittedDatedStart: boolean;
+  /** Subset of `observedDirs` already emitted on an eligible start (bounded by `observedDirs`). */
+  emittedEligibleDirs: Set<string>;
+  /** Subset of `observedFiles` already emitted on an eligible start (bounded by `observedFiles`). */
+  emittedEligibleFiles: Set<string>;
+  /** Subset of `observedDirs` already emitted on a concrete dated start (bounded by `observedDirs`). */
+  emittedDatedDirs: Set<string>;
+  /** Subset of `observedFiles` already emitted on a concrete dated start (bounded by `observedFiles`). */
+  emittedDatedFiles: Set<string>;
 }
 
 interface PendingCall {
@@ -332,8 +344,12 @@ export class CodexSessionParser {
   /**
    * The current run of identical emitted messages still awaiting their mirror from the other
    * record source. Scoped to the current turn: cleared by any turn/tool boundary or other message.
+   * Tracks dated and undated (`tsOmitted`) counts separately so an undated copy never suppresses a
+   * paired dated mirror that time-based cutoffs (`from_now`, `time_window`) require.
    */
-  private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
+  private pendingMirror:
+    | { source: MessageSource; role: string; text: string; datedCount: number; undatedCount: number }
+    | undefined;
   private seq = 0;
   private defaultTimestampPolicy: RecordTimestampPolicy;
   private readonly requireKnownCwd: boolean;
@@ -391,19 +407,66 @@ export class CodexSessionParser {
    * source, but only within the same turn: a mirror must match the pending run's role and text and
    * arrive before any turn/tool boundary or other message. Repeats from the same source (a user
    * genuinely saying "yes" twice) are kept and pair up one-to-one with their mirrors.
+   *
+   * An undated (`tsOmitted`) pending entry must NOT suppress a paired dated mirror from the other
+   * source, because time-based cutoffs (`from_now`, `time_window`) reject the undated copy; a
+   * dated pending entry CAN suppress a subsequent undated mirror since the dated copy was already
+   * emitted.
    */
-  private isMirroredMessage(source: MessageSource, role: string, text: string): boolean {
+  private isMirroredMessage(
+    source: MessageSource,
+    role: string,
+    text: string,
+    hasConcreteTs: boolean,
+  ): boolean {
     const pending = this.pendingMirror;
     if (pending && pending.role === role && pending.text === text) {
       if (pending.source !== source) {
-        pending.count -= 1;
-        if (pending.count === 0) this.pendingMirror = undefined;
+        if (hasConcreteTs) {
+          if (pending.datedCount > 0) {
+            pending.datedCount -= 1;
+            if (pending.datedCount === 0 && pending.undatedCount === 0) {
+              this.pendingMirror = undefined;
+            }
+            return true;
+          }
+          // Only undated (`tsOmitted`) entries are pending from the other source: pair one off
+          // without suppressing this dated mirror so time-based cutoffs keep the concrete timestamp.
+          if (pending.undatedCount > 0) {
+            pending.undatedCount -= 1;
+            if (pending.datedCount === 0 && pending.undatedCount === 0) {
+              this.pendingMirror = undefined;
+            }
+          }
+          return false;
+        }
+        // Incoming mirror is undated (`tsOmitted`): either an undated or a dated copy was already
+        // emitted from the other source, so suppress this undated duplicate. Prefer pairing against
+        // an undated entry first so remaining dated entries can still dedupe dated mirrors.
+        if (pending.undatedCount > 0) {
+          pending.undatedCount -= 1;
+        } else {
+          pending.datedCount -= 1;
+        }
+        if (pending.datedCount === 0 && pending.undatedCount === 0) {
+          this.pendingMirror = undefined;
+        }
         return true;
       }
-      pending.count += 1;
+      if (hasConcreteTs) {
+        pending.datedCount += 1;
+      } else {
+        pending.undatedCount += 1;
+      }
       return false;
     }
-    this.pendingMirror = { source, role, text, count: 1 };
+    this.pendingMirror = {
+      source,
+      role,
+      text,
+      datedCount: hasConcreteTs ? 1 : 0,
+      undatedCount: hasConcreteTs ? 0 : 1,
+    };
     return false;
   }
 
@@ -428,19 +491,23 @@ export class CodexSessionParser {
       // update or consume `pendingMirror` and suppress a valid mirror from the other source.
       return [{ id, ts: parsedTs.ts, kind: "message", role, text, context: { ...this.context } }];
     }
-    if (this.isMirroredMessage(source, role, text)) return [];
+    const hasConcreteTs = isValidDateTimestamp(parsedTs.ts);
+    if (this.isMirroredMessage(source, role, text, hasConcreteTs)) return [];
     return [{ id, ts: parsedTs.ts, kind: "message", role, text, context: { ...this.context } }];
   }
 
   private startToolCall(
     id: string,
-    ts: number,
+    parsedTs: ParsedRecordTimestamp,
     callId: string,
     name: string,
     command: string | undefined,
     filePath: string | undefined,
     call: { context: EventContext; explicitDir: boolean },
   ): RawAgentEvent[] {
+    const ts = parsedTs.ts;
+    const eligibleTs = isEligibleParsedTimestamp(parsedTs);
+    const hasConcreteTs = isValidDateTimestamp(ts);
     const { context, explicitDir } = call;
     const dir = context.repoPath;
     // A relative file belongs to THIS start's directory: resolve it there (keeping dot segments and
@@ -455,17 +522,37 @@ export class CodexSessionParser {
       observedDirs: [],
       observedFiles: [],
       overflowed: false,
+      emittedEligibleStart: false,
+      emittedDatedStart: false,
+      emittedEligibleDirs: new Set(),
+      emittedEligibleFiles: new Set(),
+      emittedDatedDirs: new Set(),
+      emittedDatedFiles: new Set(),
     };
 
-    // A mirrored start (function_call vs. exec_command_begin) is dropped only when its effective
-    // directory (implicit session cwd or explicit workdir) and file were already observed for this
-    // call. A changed session cwd between two implicit starts is therefore a new, emitted directory.
-    const dirSeen = dir === undefined || track.observedDirs.includes(dir);
-    const fileSeen = absFile === undefined || track.observedFiles.includes(absFile);
+    // Always record observed directories and files (even when this start has an ineligible
+    // timestamp) so the call's completion and overflow guards fail closed across every path.
     if (dir !== undefined) recordObserved(track, track.observedDirs, dir);
     if (explicitDir && track.firstExplicitDir === undefined) track.firstExplicitDir = dir;
     if (absFile !== undefined) recordObserved(track, track.observedFiles, absFile);
-    if (prior && dirSeen && fileSeen) return [];
+
+    // A mirrored start (function_call vs. exec_command_begin) is dropped only when its effective
+    // directory (implicit session cwd or explicit workdir) and file were already emitted for this
+    // call with at least as strong timestamp eligibility:
+    // - Malformed-timestamp starts (`!eligibleTs`) are always rejected by ingestion, so they never
+    //   mark a start as emitted and never suppress a subsequent valid start.
+    // - Omitted-timestamp starts (`tsOmitted`) suppress duplicate undated starts, but never suppress
+    //   a subsequent dated start that time-based cutoffs (`from_now`, `time_window`) require.
+    // - Concrete dated starts suppress both subsequent dated and undated duplicates of the same
+    //   directory and file.
+    const dirEmitted =
+      dir === undefined ||
+      (hasConcreteTs ? track.emittedDatedDirs.has(dir) : track.emittedEligibleDirs.has(dir));
+    const fileEmitted =
+      absFile === undefined ||
+      (hasConcreteTs ? track.emittedDatedFiles.has(absFile) : track.emittedEligibleFiles.has(absFile));
+    const priorEmitted = hasConcreteTs ? track.emittedDatedStart : track.emittedEligibleStart;
+    if (eligibleTs && priorEmitted && dirEmitted && fileEmitted) return [];
 
     name = pending?.name ?? name;
     command = command ?? pending?.command;
@@ -485,6 +572,24 @@ export class CodexSessionParser {
       if (absFile !== undefined && track.primaryFile === undefined) {
         track.primaryFile = absFile;
         pending.filePath = absFile;
+      }
+    }
+    if (eligibleTs) {
+      track.emittedEligibleStart = true;
+      if (dir !== undefined && track.observedDirs.includes(dir)) {
+        track.emittedEligibleDirs.add(dir);
+      }
+      if (absFile !== undefined && track.observedFiles.includes(absFile)) {
+        track.emittedEligibleFiles.add(absFile);
+      }
+      if (hasConcreteTs) {
+        track.emittedDatedStart = true;
+        if (dir !== undefined && track.observedDirs.includes(dir)) {
+          track.emittedDatedDirs.add(dir);
+        }
+        if (absFile !== undefined && track.observedFiles.includes(absFile)) {
+          track.emittedDatedFiles.add(absFile);
+        }
       }
     }
     this.markCallStarted(callId, track);
@@ -623,7 +728,7 @@ export class CodexSessionParser {
         const callId = typeof payload.call_id === "string" ? payload.call_id : id;
         const command = commandToString(payload.command);
         return this.startToolCall(
-          id, ts, callId, "exec_command", command, undefined,
+          id, parsedTs, callId, "exec_command", command, undefined,
           this.callContext(payload.workdir, payload.cwd),
         );
       }
@@ -653,7 +758,7 @@ export class CodexSessionParser {
             : {};
         const callId = pickString(payload.call_id, payload.id) ?? id;
         return this.startToolCall(
-          id, ts, callId, "local_shell", commandToString(action.command), undefined,
+          id, parsedTs, callId, "local_shell", commandToString(action.command), undefined,
           this.callContext(action.working_directory, action.workdir, payload.workdir, payload.cwd),
         );
       }
@@ -718,7 +823,7 @@ export class CodexSessionParser {
             : typeof args?.file_path === "string"
               ? args.file_path
               : undefined;
-        return this.startToolCall(id, ts, callId, name, command, filePath, call);
+        return this.startToolCall(id, parsedTs, callId, name, command, filePath, call);
       }
 
       if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
