@@ -36,6 +36,7 @@ import {
 import {
   DEFAULT_HOST_FILE,
   publishHostMetadata,
+  resolveHostMetadataPath,
 } from "./server/host-meta.ts";
 import {
   parseFlexibleDurationMs,
@@ -714,6 +715,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       closeHostServer: () => hostServer.close(),
     });
 
+  let publishedHostMetaPath = resolveHostMetadataPath(workspaceDir);
   try {
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
@@ -826,7 +828,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       );
       adapterStops.push(stopSensor);
     }
-    removeHostMetadata = publishHostMetadata(
+    const hostMetadataCleanup = publishHostMetadata(
       {
         localUrl: hostStarted.localUrl,
         hostToken: hostServer.hostToken,
@@ -837,6 +839,8 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       },
       workspaceDir,
     );
+    publishedHostMetaPath = hostMetadataCleanup.hostMetaPath;
+    removeHostMetadata = hostMetadataCleanup;
   } catch (err) {
     try {
       await cleanupResources();
@@ -955,7 +959,10 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         hostControlUrl: `${hostStarted.localUrl}/api/host`,
         ingestUrl,
         t3IngestUrl,
-        hostMetaPath: DEFAULT_HOST_FILE,
+        hostMetaPath:
+          workspaceFlag !== undefined || workspaceDir !== resolve(process.cwd())
+            ? publishedHostMetaPath
+            : DEFAULT_HOST_FILE,
         admissionMode,
         disclosureLevel: level,
         freshness: session.getHostPreviewStatus().freshness,

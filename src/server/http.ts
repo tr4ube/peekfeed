@@ -1073,7 +1073,7 @@ export class PeekfeedSidecarServer {
           admissionMode: st.admissionMode,
           state: st.state,
         });
-        sendHtml(res, 200, renderGuestUiHtml({ shareUrl: this.shareUrl, ogMetaTags }));
+        sendHtml(res, 200, renderGuestUiHtml({ shareUrl: this.shareUrl, ogMetaTags, pagePath: pathname }));
         return;
       }
 

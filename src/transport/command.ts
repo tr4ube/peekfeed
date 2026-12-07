@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { normalizeBaseUrl } from "../core/url.ts";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
@@ -233,8 +234,15 @@ export async function terminate(
             throw new Error("Failed to terminate tunnel process: leader did not exit");
           }
         }
+      } else if (leaderGoneAtStart) {
+        // Once the shell child has exited on Windows, its numeric PID can be reassigned to an
+        // unrelated process, so calling taskkill /T /F against that PID is unsafe. Fail closed
+        // without invoking taskkill because descendant termination cannot be confirmed.
+        throw new Error(
+          "Failed to confirm tunnel process tree termination: shell leader already exited on Windows, refusing to signal potentially reassigned PID via taskkill",
+        );
       } else {
-        // Always attempt the tree kill: the leader may have exited while descendants survive.
+        // Leader is still alive and owns `pid`: attempt the tree kill.
         // Only taskkill exit code 0 confirms the entire process tree was terminated;
         // code 128 ("not found") only proves the shell PID is gone, not any spawned descendants.
         const res = await taskkill(pid);
@@ -460,12 +468,12 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
       const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
         if (!stream) return;
+        const decoder = new StringDecoder("utf8");
         let streamLogs = "";
         let pendingUrl: string | undefined;
 
-        const onData = (chunk: Buffer | string) => {
-          if (settled) return;
-          const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        const processText = (text: string) => {
+          if (settled || text.length === 0) return;
           logs = (logs + text).slice(-MAX_LOG_CHARS);
           // Search the retained tail plus the full incoming chunk before truncating so a
           // complete URL followed by >MAX_STREAM_CARRY_CHARS of diagnostics in one chunk is not lost,
@@ -496,8 +504,22 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           pendingUrl = endOfStreamCandidate;
         };
 
+        const onData = (chunk: Buffer | Uint8Array | string) => {
+          if (settled) return;
+          const text =
+            typeof chunk === "string"
+              ? chunk
+              : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          processText(text);
+        };
+
         const onStreamEnd = () => {
           if (settled) return;
+          const flushed = decoder.end();
+          if (flushed.length > 0) {
+            processText(flushed);
+            if (settled) return;
+          }
           if (pendingUrl) {
             finish(null, pendingUrl);
           }

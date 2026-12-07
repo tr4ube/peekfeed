@@ -24,8 +24,12 @@ const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.tryclo
  * can never match.
  */
 const CF_LEFT_DELIMITER_RE = /[\s"'`|<(\[{\x00-\x1f\x7f]/;
+const CF_ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const CF_ANSI_CSI_SUFFIX_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]$/;
-const CF_PRIOR_PREFIX_CHARS = 32;
+const CF_HARD_LEFT_BREAK_RE = /[\s\x00-\x1f\x7f]/;
+const CF_TOKEN_BREAK_RE = /[\s"'`\x00-\x1f\x7f]/;
+const CF_OUTER_URL_SCHEME_RE = /https?:\/\//i;
+const CF_PRIOR_PREFIX_CHARS = 64;
 const CF_HARD_DELIMITER_RE =
   /^(?:[\s"'`<>\{\}|\/?#\x00-\x1f\x7f]|[.!?:,;)\]]+(?=[\s"'`<>\{\}|\/?#\x00-\x1f\x7f]))/;
 const CF_TRAILING_SOFT_PUNCT_RE = /^[.!?:,;)\]]+$/;
@@ -191,27 +195,78 @@ export async function ensureCloudflaredBinary(options: {
   return dest;
 }
 
+function findLastTokenBreak(text: string): number {
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    if (CF_TOKEN_BREAK_RE.test(text[i]!)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function computeTrailingActiveOuterUrl(
+  droppedSegment: string,
+  priorPrefix: string,
+  priorActiveOuterUrl: boolean,
+): boolean {
+  const cleanSegment = droppedSegment.replace(CF_ANSI_CSI_RE, "");
+  const lastBreak = findLastTokenBreak(cleanSegment);
+  if (lastBreak !== -1) {
+    return CF_OUTER_URL_SCHEME_RE.test(cleanSegment.slice(lastBreak + 1));
+  }
+  if (priorActiveOuterUrl) {
+    return true;
+  }
+  const cleanPrior = priorPrefix.replace(CF_ANSI_CSI_RE, "");
+  const priorBreak = findLastTokenBreak(cleanPrior);
+  const combined =
+    (priorBreak === -1 ? cleanPrior : cleanPrior.slice(priorBreak + 1)) + cleanSegment;
+  return CF_OUTER_URL_SCHEME_RE.test(combined);
+}
+
 function hasValidTryCloudflareLeftBoundary(
   text: string,
   matchIndex: number,
   priorPrefix: string,
+  priorActiveOuterUrl = false,
 ): boolean {
   if (matchIndex === 0 && priorPrefix.length === 0) {
+    return !priorActiveOuterUrl;
+  }
+  const rawBefore = priorPrefix + text.slice(0, matchIndex);
+  if (rawBefore.length === 0) {
+    return !priorActiveOuterUrl;
+  }
+  const endsWithAnsi = CF_ANSI_CSI_SUFFIX_RE.test(rawBefore);
+  if (!CF_LEFT_DELIMITER_RE.test(rawBefore[rawBefore.length - 1]!) && !endsWithAnsi) {
+    return false;
+  }
+  const cleanBefore = rawBefore.replace(CF_ANSI_CSI_RE, "");
+  if (cleanBefore.length === 0) {
+    return !priorActiveOuterUrl;
+  }
+  // Immediately preceded by whitespace or a control character: always a standalone token.
+  if (CF_HARD_LEFT_BREAK_RE.test(cleanBefore[cleanBefore.length - 1]!)) {
     return true;
   }
-  const before =
-    matchIndex >= CF_PRIOR_PREFIX_CHARS
-      ? text.slice(matchIndex - CF_PRIOR_PREFIX_CHARS, matchIndex)
-      : (priorPrefix + text.slice(0, matchIndex)).slice(-CF_PRIOR_PREFIX_CHARS);
-  if (before.length === 0) {
-    return true;
+  // Preceded by non-whitespace framing (e.g. `(`, `[`, `{`, `"`, `|`, `<`, or ANSI):
+  // reject if embedded inside an active outer http(s):// URL token without an intervening break.
+  const checkPrefix = endsWithAnsi ? cleanBefore : cleanBefore.slice(0, -1);
+  const lastBreak = findLastTokenBreak(checkPrefix);
+  const tokenHead = lastBreak === -1 ? checkPrefix : checkPrefix.slice(lastBreak + 1);
+  if (CF_OUTER_URL_SCHEME_RE.test(tokenHead)) {
+    return false;
   }
-  return CF_LEFT_DELIMITER_RE.test(before[before.length - 1]!) || CF_ANSI_CSI_SUFFIX_RE.test(before);
+  if (lastBreak === -1 && priorActiveOuterUrl) {
+    return false;
+  }
+  return true;
 }
 
 function scanTryCloudflareUrl(
   text: string,
   priorPrefix = "",
+  priorActiveOuterUrl = false,
 ): {
   delimited?: string;
   pendingAtEnd?: string;
@@ -220,7 +275,7 @@ function scanTryCloudflareUrl(
   let pendingAtEnd: string | undefined;
   for (const m of text.matchAll(TRY_CLOUDFLARE_URL_RE)) {
     if (!m[0] || m.index === undefined) continue;
-    if (!hasValidTryCloudflareLeftBoundary(text, m.index, priorPrefix)) continue;
+    if (!hasValidTryCloudflareLeftBoundary(text, m.index, priorPrefix, priorActiveOuterUrl)) continue;
     const candidate = m[0];
     const trailing = text.slice(m.index + candidate.length);
     if (CF_HARD_DELIMITER_RE.test(trailing)) {
@@ -486,6 +541,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         if (!stream) return;
         let streamLogs = "";
         let priorPrefix = "";
+        let priorActiveOuterUrl = false;
         let pendingUrl: string | undefined;
 
         const onChunk = (chunk: Buffer | string) => {
@@ -496,14 +552,25 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           // a standalone, delimited hostname before resolving.
           const searchText = streamLogs + text;
           const activePriorPrefix = priorPrefix;
+          const activePriorOuterUrl = priorActiveOuterUrl;
           if (searchText.length > MAX_LOG_CHARS) {
             const cutIndex = searchText.length - MAX_LOG_CHARS;
-            priorPrefix = (priorPrefix + searchText.slice(0, cutIndex)).slice(-CF_PRIOR_PREFIX_CHARS);
+            const dropped = searchText.slice(0, cutIndex);
+            priorActiveOuterUrl = computeTrailingActiveOuterUrl(
+              dropped,
+              priorPrefix,
+              priorActiveOuterUrl,
+            );
+            priorPrefix = (priorPrefix + dropped).slice(-CF_PRIOR_PREFIX_CHARS);
             streamLogs = searchText.slice(cutIndex);
           } else {
             streamLogs = searchText;
           }
-          const { delimited, pendingAtEnd } = scanTryCloudflareUrl(searchText, activePriorPrefix);
+          const { delimited, pendingAtEnd } = scanTryCloudflareUrl(
+            searchText,
+            activePriorPrefix,
+            activePriorOuterUrl,
+          );
           if (delimited) {
             finish(null, delimited);
             return;

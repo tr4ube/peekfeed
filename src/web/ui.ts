@@ -2230,8 +2230,13 @@ ${SHARED_VIEWER_JS}
 </html>`;
 }
 
-export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: string }): string {
+export function renderGuestUiHtml(options: {
+  shareUrl: string;
+  ogMetaTags?: string;
+  pagePath?: string;
+}): string {
   const shareAttr = escapeAttr(options.shareUrl);
+  const pagePathAttr = options.pagePath ? ` data-page-path="${escapeAttr(options.pagePath)}"` : "";
   const ogBlock = options.ogMetaTags?.trim()
     ? `\n  ${options.ogMetaTags.trim().replaceAll("\n", "\n  ")}`
     : "";
@@ -2778,7 +2783,7 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     }
   </style>
 </head>
-<body data-share-url="${shareAttr}">
+<body data-share-url="${shareAttr}"${pagePathAttr}>
   <header class="topbar">
     <div class="topbar-in">
       <div class="brand-row">
@@ -3144,13 +3149,38 @@ ${SHARED_VIEWER_JS}
       const locHref =
         (loc && (loc.href || (loc.origin ? loc.origin + (loc.pathname || "/") + (loc.search || "") : ""))) ||
         baseUrl;
+      const renderedPagePath =
+        typeof document !== "undefined" && document.body && document.body.dataset
+          ? document.body.dataset.pagePath
+          : undefined;
       try {
         const u = new URL(locHref);
         let p = u.pathname.replace(/\\/+$/, "");
-        if (p === "/guest" || p.endsWith("/guest")) {
-          p = p.slice(0, -"/guest".length);
-        } else if (p === "/live" || p.endsWith("/live")) {
-          p = p.slice(0, -"/live".length);
+        if (renderedPagePath === "/") {
+          // Sidecar served the mount root directly: keep the entire external mount path intact.
+        } else if (renderedPagePath === "/guest" || renderedPagePath === "/live") {
+          if (p === renderedPagePath || p.endsWith(renderedPagePath)) {
+            p = p.slice(0, -renderedPagePath.length);
+          }
+        } else {
+          let shareMountPath = null;
+          try {
+            const shareParsed = new URL(baseUrl);
+            if (shareParsed.protocol === "http:" || shareParsed.protocol === "https:") {
+              shareMountPath = shareParsed.pathname.replace(/\\/+$/, "");
+            }
+          } catch {}
+          if (shareMountPath !== null && p === shareMountPath) {
+            // Page path matches the advertised share mount itself (e.g. /team/live or /team/guest).
+          } else if (shareMountPath !== null && p === shareMountPath + "/guest") {
+            p = shareMountPath;
+          } else if (shareMountPath !== null && p === shareMountPath + "/live") {
+            p = shareMountPath;
+          } else if (p === "/guest" || p.endsWith("/guest")) {
+            p = p.slice(0, -"/guest".length);
+          } else if (p === "/live" || p.endsWith("/live")) {
+            p = p.slice(0, -"/live".length);
+          }
         }
         u.pathname = p || "/";
         u.hash = "";
@@ -3161,13 +3191,17 @@ ${SHARED_VIEWER_JS}
     }
 
     function buildGuestApiUrl(endpointPath, extraQuery) {
-      const full = appendSharePath(resolveGuestApiBaseUrl(), endpointPath, extraQuery);
+      const base = resolveGuestApiBaseUrl();
+      const full = appendSharePath(base, endpointPath, extraQuery);
       try {
+        const baseParsed = new URL(base);
         const u = new URL(full);
-        return u.pathname + u.search;
-      } catch {
-        return full;
-      }
+        if ((u.protocol === "http:" || u.protocol === "https:") && u.origin === baseParsed.origin) {
+          u.hash = "";
+          return u.origin + u.pathname + u.search;
+        }
+      } catch {}
+      return full;
     }
 
     function buildGuestAgentCopyText() {

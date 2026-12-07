@@ -1343,6 +1343,7 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
             const payload = JSON.parse(firstLine) as {
               shareUrl: string;
               contextUrl: string;
+              hostMetaPath: string;
               discordShareText: string;
               guestAgentPrompt: string;
               mcpCommand: string;
@@ -1351,6 +1352,7 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
             };
             expect(payload.shareUrl).toBe(tunnelUrl);
             expect(payload.contextUrl).toBe(expectedContextUrl);
+            expect(payload.hostMetaPath).toBe(join(fakeWorkspace, ".peekfeed", "host.json"));
             expect(payload.guestAgentPrompt).toContain(expectedContextUrl);
             expect(payload.discordShareText).toContain(expectedContextUrl);
             expect(payload.contextUrl).not.toContain("?mode=live/context.md");
@@ -1640,35 +1642,66 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
     expect(fake.hasExited()).toBe(true);
     expect(handle.close()).toBe(retryPromise);
 
-    // Case B: Windows taskkill failure -> rejects (even after leader fallback) and evicts cache for retry.
-    let taskkillCalls = 0;
-    const fakeWin = createControlledFakeChild({ pid: 7777, exitOnTermDelayMs: 0 });
-    const winAdapter = new CommandTunnelAdapter({
+    // Case B: Windows taskkill failure when leader stays alive (fallback kill did not exit it) ->
+    // rejects and evicts cache so retry can safely re-invoke taskkill while leader still owns the PID.
+    let liveTaskkillCalls = 0;
+    const fakeWinLive = createControlledFakeChild({ pid: 7777, exitOnTermDelayMs: null });
+    const winLiveAdapter = new CommandTunnelAdapter({
       commandTemplate: "synthetic-tunnel --port {port}",
       startupTimeoutMs: 2000,
       spawnImpl: (() => {
-        queueMicrotask(() => fakeWin.stdout.write("https://win-retry.example.test\n"));
-        return fakeWin.proc;
+        queueMicrotask(() => fakeWinLive.stdout.write("https://win-retry-live.example.test\n"));
+        return fakeWinLive.proc;
       }) as unknown as typeof spawn,
       terminateOptions: {
         isWindows: true,
-        termGraceMs: 50,
+        termGraceMs: 25,
         taskkill: async () => {
-          taskkillCalls += 1;
-          if (taskkillCalls === 1) {
+          liveTaskkillCalls += 1;
+          if (liveTaskkillCalls === 1) {
             return { code: 1 };
           }
           return { code: 0 };
         },
       },
     });
-    const winHandle = await winAdapter.start({ localPort: 4173, streamId: "s-win-retry" });
-    await expect(winHandle.close()).rejects.toThrow(/process tree.*descendants may still be running/i);
-    expect(taskkillCalls).toBe(1);
-    expect(fakeWin.signals).toEqual(["SIGTERM"]);
+    const winLiveHandle = await winLiveAdapter.start({ localPort: 4173, streamId: "s-win-retry-live" });
+    await expect(winLiveHandle.close()).rejects.toThrow(/fallback leader kill did not confirm exit/i);
+    expect(liveTaskkillCalls).toBe(1);
+    expect(fakeWinLive.signals).toEqual(["SIGTERM"]);
+    expect(fakeWinLive.hasExited()).toBe(false);
 
-    await winHandle.close();
-    expect(taskkillCalls).toBe(2);
+    await winLiveHandle.close();
+    expect(liveTaskkillCalls).toBe(2);
+
+    // Case C: Windows taskkill failure where fallback child.kill() exits the shell leader ->
+    // rejects, and subsequent retry MUST NOT invoke taskkill a second time against a potentially reassigned PID.
+    let exitedTaskkillCalls = 0;
+    const fakeWinExited = createControlledFakeChild({ pid: 7778, exitOnTermDelayMs: 0 });
+    const winExitedAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fakeWinExited.stdout.write("https://win-retry-exited.example.test\n"));
+        return fakeWinExited.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: true,
+        termGraceMs: 50,
+        taskkill: async () => {
+          exitedTaskkillCalls += 1;
+          return { code: 1 };
+        },
+      },
+    });
+    const winExitedHandle = await winExitedAdapter.start({ localPort: 4173, streamId: "s-win-retry-exited" });
+    await expect(winExitedHandle.close()).rejects.toThrow(/process tree.*descendants may still be running/i);
+    expect(exitedTaskkillCalls).toBe(1);
+    expect(fakeWinExited.signals).toEqual(["SIGTERM"]);
+    expect(fakeWinExited.hasExited()).toBe(true);
+
+    await expect(winExitedHandle.close()).rejects.toThrow(/already exited on Windows.*reassigned PID/i);
+    expect(exitedTaskkillCalls).toBe(1);
   });
 
   test("PeekfeedLauncherServer surfaces transport teardown failures, still closes listeners, and retries cleanly", async () => {
@@ -2587,11 +2620,15 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       admissionMode: "auto",
       guestToken: "tok-routed-1",
     });
-    expect(autoRun.fetchCalls).toContain("/prefix/api/info?route=blue");
-    expect(autoRun.fetchCalls).toContain("/prefix/api/knock?route=blue");
-    expect(autoRun.fetchCalls).toContain("/prefix/api/stream/status?route=blue");
-    expect(autoRun.fetchCalls).toContain("/prefix/api/stream/events?route=blue&afterSeq=0&limit=500");
-    expect(autoRun.eventSourceUrls).toEqual(["/prefix/api/stream/sse?route=blue&token=tok-routed-1"]);
+    expect(autoRun.fetchCalls).toContain("https://proxy.example.test/prefix/api/info?route=blue");
+    expect(autoRun.fetchCalls).toContain("https://proxy.example.test/prefix/api/knock?route=blue");
+    expect(autoRun.fetchCalls).toContain("https://proxy.example.test/prefix/api/stream/status?route=blue");
+    expect(autoRun.fetchCalls).toContain(
+      "https://proxy.example.test/prefix/api/stream/events?route=blue&afterSeq=0&limit=500",
+    );
+    expect(autoRun.eventSourceUrls).toEqual([
+      "https://proxy.example.test/prefix/api/stream/sse?route=blue&token=tok-routed-1",
+    ]);
 
     // Case 2: Mounted at /prefix/live?route=blue&token=stale&afterSeq=99 (manual knock -> approval poll -> live)
     // Verifies /live leaf stripping AND endpoint query param precedence over colliding base routing params!
@@ -2603,15 +2640,17 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     });
     await manualRun.api.sendKnock("Alice");
     await new Promise((r) => setTimeout(r, 20));
-    expect(manualRun.fetchCalls).toContain("/prefix/api/knock?route=blue&token=stale&afterSeq=99");
     expect(manualRun.fetchCalls).toContain(
-      "/prefix/api/knock/g-route-1/status?route=blue&token=stale&afterSeq=99",
+      "https://proxy.example.test/prefix/api/knock?route=blue&token=stale&afterSeq=99",
     );
     expect(manualRun.fetchCalls).toContain(
-      "/prefix/api/stream/events?route=blue&token=stale&afterSeq=0&limit=500",
+      "https://proxy.example.test/prefix/api/knock/g-route-1/status?route=blue&token=stale&afterSeq=99",
+    );
+    expect(manualRun.fetchCalls).toContain(
+      "https://proxy.example.test/prefix/api/stream/events?route=blue&token=stale&afterSeq=0&limit=500",
     );
     expect(manualRun.eventSourceUrls).toEqual([
-      "/prefix/api/stream/sse?route=blue&afterSeq=99&token=tok%27special%261",
+      "https://proxy.example.test/prefix/api/stream/sse?route=blue&afterSeq=99&token=tok%27special%261",
     ]);
 
     // Case 3: Generated shell commands in Guest UI POSIX single-quote multi-param URLs and tokens.
@@ -2728,4 +2767,365 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       "'https://demo.example.test/share?team=o'\\''reilly&route=blue'",
     );
   });
+
+  test("buildGuestApiUrl preserves page origin on //-prefixed paths and preserves /team/live and /team/guest mounts", () => {
+    const evalGuestApiUrl = (opts: {
+      locationHref: string;
+      shareUrl: string;
+      pagePath?: string;
+      endpointPath: string;
+      extraQuery?: string;
+    }): string => {
+      const html = renderGuestUiHtml({ shareUrl: opts.shareUrl, pagePath: opts.pagePath });
+      const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+      const normMatch = scriptBody.match(/function normalizeBaseUrl\(urlStr\) \{[\s\S]*?\n    \}/);
+      const appendMatch = scriptBody.match(
+        /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
+      );
+      const resolveMatch = scriptBody.match(/function resolveGuestApiBaseUrl\(\) \{[\s\S]*?\n    \}/);
+      const buildMatch = scriptBody.match(
+        /function buildGuestApiUrl\(endpointPath, extraQuery\) \{[\s\S]*?\n    \}/,
+      );
+      expect(normMatch).not.toBeNull();
+      expect(appendMatch).not.toBeNull();
+      expect(resolveMatch).not.toBeNull();
+      expect(buildMatch).not.toBeNull();
+
+      const locUrl = new URL(opts.locationHref);
+      const fakeLocation = {
+        href: locUrl.href,
+        origin: locUrl.origin,
+        pathname: locUrl.pathname,
+        search: locUrl.search,
+      };
+      const fakeDoc = {
+        body: {
+          dataset: {
+            shareUrl: opts.shareUrl,
+            ...(opts.pagePath ? { pagePath: opts.pagePath } : {}),
+          },
+        },
+      };
+      const fn = new Function(
+        "window",
+        "location",
+        "document",
+        `const baseUrl = "${opts.shareUrl.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}";
+        ${normMatch![0]}
+        ${appendMatch![0]}
+        ${resolveMatch![0]}
+        ${buildMatch![0]}
+        return buildGuestApiUrl;`,
+      )({ location: fakeLocation }, fakeLocation, fakeDoc) as (
+        endpointPath: string,
+        extraQuery?: string,
+      ) => string;
+      return fn(opts.endpointPath, opts.extraQuery);
+    };
+
+    // Finding 1: //-prefixed paths must NEVER become protocol-relative cross-origin URLs.
+    const protoRelInfo = evalGuestApiUrl({
+      locationHref: "https://proxy.example.test//attacker.test/guest?route=blue",
+      shareUrl: "https://proxy.example.test",
+      endpointPath: "/api/info",
+    });
+    expect(protoRelInfo).toBe("https://proxy.example.test//attacker.test/api/info?route=blue");
+    expect(new URL(protoRelInfo, "https://proxy.example.test//attacker.test/guest").origin).toBe(
+      "https://proxy.example.test",
+    );
+
+    const protoRelSse = evalGuestApiUrl({
+      locationHref: "https://proxy.example.test//attacker.test",
+      shareUrl: "https://proxy.example.test//attacker.test",
+      endpointPath: "/api/stream/sse",
+      extraQuery: "token=synthetic-guest-tok",
+    });
+    expect(protoRelSse).toBe(
+      "https://proxy.example.test//attacker.test/api/stream/sse?token=synthetic-guest-tok",
+    );
+    expect(new URL(protoRelSse, "https://proxy.example.test//attacker.test").origin).toBe(
+      "https://proxy.example.test",
+    );
+
+    // Finding 2: Tunnels mounted at /team/live and /team/guest keep their mount segment,
+    // while stripping only an appended viewer leaf (/guest or /live).
+    expect(
+      evalGuestApiUrl({
+        locationHref: "https://proxy.example.test/team/live",
+        shareUrl: "https://proxy.example.test/team/live",
+        endpointPath: "/api/info",
+      }),
+    ).toBe("https://proxy.example.test/team/live/api/info");
+
+    expect(
+      evalGuestApiUrl({
+        locationHref: "https://proxy.example.test/team/live/guest",
+        shareUrl: "https://proxy.example.test/team/live",
+        endpointPath: "/api/info",
+      }),
+    ).toBe("https://proxy.example.test/team/live/api/info");
+
+    expect(
+      evalGuestApiUrl({
+        locationHref: "https://proxy.example.test/team/live/live",
+        shareUrl: "https://proxy.example.test/team/live",
+        endpointPath: "/api/info",
+      }),
+    ).toBe("https://proxy.example.test/team/live/api/info");
+
+    expect(
+      evalGuestApiUrl({
+        locationHref: "https://proxy.example.test/team/guest",
+        shareUrl: "https://proxy.example.test/team/guest",
+        endpointPath: "/api/info",
+      }),
+    ).toBe("https://proxy.example.test/team/guest/api/info");
+
+    expect(
+      evalGuestApiUrl({
+        locationHref: "https://proxy.example.test/team/guest/guest",
+        shareUrl: "https://proxy.example.test/team/guest",
+        endpointPath: "/api/info",
+      }),
+    ).toBe("https://proxy.example.test/team/guest/api/info");
+
+    expect(
+      evalGuestApiUrl({
+        locationHref: "https://proxy.example.test/team/guest/live",
+        shareUrl: "https://proxy.example.test/team/guest",
+        endpointPath: "/api/info",
+      }),
+    ).toBe("https://proxy.example.test/team/guest/api/info");
+
+    // Also verify server-injected pagePath (from http.ts) works even when shareUrl is loopback.
+    expect(
+      evalGuestApiUrl({
+        locationHref: "https://proxy.example.test/team/guest",
+        shareUrl: "http://127.0.0.1:4173",
+        pagePath: "/",
+        endpointPath: "/api/info",
+      }),
+    ).toBe("https://proxy.example.test/team/guest/api/info");
+
+    expect(
+      evalGuestApiUrl({
+        locationHref: "https://proxy.example.test/team/guest/guest",
+        shareUrl: "http://127.0.0.1:4173",
+        pagePath: "/guest",
+        endpointPath: "/api/info",
+      }),
+    ).toBe("https://proxy.example.test/team/guest/api/info");
+  });
+
+  test("Cloudflare URL detection rejects trycloudflare URLs inside diagnostic URL parens/brackets while accepting standalone framing", async () => {
+    // Finding 4: embedded inside outer diagnostic URL path/query with (, [, {, or quotes.
+    expect(
+      extractTryCloudflareUrl("https://diag.example/check?ref=(https://fake.trycloudflare.com)"),
+    ).toBeUndefined();
+    expect(
+      extractTryCloudflareUrl("https://diag.example/check?ref=[https://fake.trycloudflare.com]"),
+    ).toBeUndefined();
+    expect(
+      extractTryCloudflareUrl("https://diag.example/check?ref={https://fake.trycloudflare.com}"),
+    ).toBeUndefined();
+    expect(
+      extractTryCloudflareUrl("http://diag.example/path/(https://fake.trycloudflare.com)"),
+    ).toBeUndefined();
+    expect(
+      extractTryCloudflareUrl(
+        "https://diag.example/check?ref=(https://fake.trycloudflare.com)\nINF | https://real-diag-ok.trycloudflare.com |",
+      ),
+    ).toBe("https://real-diag-ok.trycloudflare.com");
+    expect(
+      extractTryCloudflareUrl(
+        '{"diag":"https://diag.example/check?ref=(https://fake.trycloudflare.com)","url":"https://real-json-ok.trycloudflare.com"}',
+      ),
+    ).toBe("https://real-json-ok.trycloudflare.com");
+    // Standalone log framing remains accepted.
+    expect(extractTryCloudflareUrl("Tunnel ready (https://standalone-paren.trycloudflare.com)")).toBe(
+      "https://standalone-paren.trycloudflare.com",
+    );
+
+    // Streaming regression: diagnostic URL with embedded (https://fake.trycloudflare.com) followed by real URL,
+    // plus a >4000-char diagnostic URL split across chunk truncation boundaries.
+    const fakeStream = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeStream.stderr.write(
+            "WRN probe https://diag.example/check?ref=(https://fake.trycloudflare.com)\n",
+          );
+          fakeStream.stderr.write(`WRN long https://diag.example/${"a".repeat(4100)}?ref=(`);
+        }, 5);
+        setTimeout(() => {
+          fakeStream.stderr.write("https://fake-long.trycloudflare.com)\n");
+        }, 20);
+        setTimeout(() => {
+          fakeStream.stderr.write("INF |  https://real-stream-ok.trycloudflare.com  |\n");
+        }, 35);
+        return fakeStream.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handle = await adapter.start({ localPort: 4173, streamId: "s-cf-diag-paren" });
+    expect(handle.publicUrl).toBe("https://real-stream-ok.trycloudflare.com");
+    await handle.close();
+  });
+
+  test("CommandTunnelAdapter decodes multi-byte UTF-8 URLs split mid-character across Buffer chunks without U+FFFD", async () => {
+    // Finding 5: split a 3-byte UTF-8 Japanese character and 4-byte emoji across Buffer chunks.
+    const expectedUrl = new URL("https://utf8.example.test/ライブ/🚀?tag=共有").toString();
+
+    // Case A: newline-delimited split mid-UTF-8 byte sequence.
+    const fullLineBuf = Buffer.from("Forwarding https://utf8.example.test/ライブ/🚀?tag=共有\n", "utf8");
+    const firstNonAscii = fullLineBuf.indexOf(0xe3); // start of 'ラ' (0xe3 0x83 0xa9)
+    expect(firstNonAscii).toBeGreaterThan(0);
+    const chunk1 = fullLineBuf.subarray(0, firstNonAscii + 1); // split after 1st byte of 3-byte char
+    const chunk2 = fullLineBuf.subarray(firstNonAscii + 1);
+
+    const fakeNl = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterNl = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeNl.stdout.write(chunk1), 5);
+        setTimeout(() => fakeNl.stdout.write(chunk2), 20);
+        return fakeNl.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleNl = await adapterNl.start({ localPort: 4173, streamId: "s-utf8-nl" });
+    expect(handleNl.publicUrl).toBe(expectedUrl);
+    expect(handleNl.publicUrl).not.toContain("%EF%BF%BD");
+    expect(handleNl.publicUrl).not.toContain("\uFFFD");
+    await handleNl.close();
+
+    // Case B: EOF-terminated stream split mid-4-byte emoji (🚀 = f0 9f 9a 80).
+    const eofBuf = Buffer.from("https://utf8.example.test/ライブ/🚀?tag=共有", "utf8");
+    const emojiStart = eofBuf.indexOf(Buffer.from("🚀", "utf8"));
+    expect(emojiStart).toBeGreaterThan(0);
+    const eofChunk1 = eofBuf.subarray(0, emojiStart + 2); // split halfway through 4-byte emoji
+    const eofChunk2 = eofBuf.subarray(emojiStart + 2);
+
+    const fakeEof = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterEof = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeEof.stdout.write(eofChunk1), 5);
+        setTimeout(() => {
+          fakeEof.stdout.write(eofChunk2);
+          fakeEof.stdout.end();
+        }, 20);
+        return fakeEof.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleEof = await adapterEof.start({ localPort: 4173, streamId: "s-utf8-eof" });
+    expect(handleEof.publicUrl).toBe(expectedUrl);
+    expect(handleEof.publicUrl).not.toContain("%EF%BF%BD");
+    expect(handleEof.publicUrl).not.toContain("\uFFFD");
+    await handleEof.close();
+  });
+
+  posixTest(
+    "CLI share --workspace <dir> --json reports the exact published hostMetaPath inside <dir>",
+    async () => {
+      const repoRoot = resolve(import.meta.dir, "..");
+      const cliPath = resolve(repoRoot, "src", "cli.ts");
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-cli-hostmeta-"));
+      const fakeHome = join(tempRoot, "home");
+      const fakeWorkspace = join(tempRoot, "target-workspace");
+      const invokeCwd = join(tempRoot, "invoke-cwd");
+      mkdirSync(fakeHome, { recursive: true });
+      mkdirSync(fakeWorkspace, { recursive: true });
+      mkdirSync(invokeCwd, { recursive: true });
+
+      const expectedHostMetaPath = join(fakeWorkspace, ".peekfeed", "host.json");
+      const cleanEnv: Record<string, string> = {
+        HOME: fakeHome,
+        TMPDIR: tmpdir(),
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      };
+
+      const proc = realSpawn(
+        process.execPath,
+        [
+          "run",
+          cliPath,
+          "share",
+          "--demo",
+          "--no-tui",
+          "--json",
+          "--workspace",
+          fakeWorkspace,
+        ],
+        {
+          cwd: invokeCwd,
+          env: cleanEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+
+      try {
+        const firstLine = await new Promise<string>((resolveLine, rejectLine) => {
+          let buf = "";
+          let errBuf = "";
+          const timer = setTimeout(() => {
+            rejectLine(new Error(`CLI timed out. stdout=${buf} stderr=${errBuf}`));
+          }, 10_000);
+          proc.stdout?.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            const nl = buf.indexOf("\n");
+            if (nl !== -1) {
+              clearTimeout(timer);
+              resolveLine(buf.slice(0, nl));
+            }
+          });
+          proc.stderr?.on("data", (chunk: Buffer) => {
+            errBuf += chunk.toString("utf8");
+          });
+          proc.once("exit", (code) => {
+            clearTimeout(timer);
+            rejectLine(new Error(`CLI exited early (${code}). stdout=${buf} stderr=${errBuf}`));
+          });
+        });
+
+        const payload = JSON.parse(firstLine) as {
+          hostMetaPath: string;
+          localUrl: string;
+          shareUrl: string;
+        };
+        expect(payload.hostMetaPath).toBe(expectedHostMetaPath);
+        expect(existsSync(payload.hostMetaPath)).toBe(true);
+        expect(existsSync(join(invokeCwd, ".peekfeed", "host.json"))).toBe(false);
+        const written = JSON.parse(readFileSync(payload.hostMetaPath, "utf8")) as {
+          localUrl: string;
+          shareUrl: string;
+        };
+        expect(written.localUrl).toBe(payload.localUrl);
+        expect(written.shareUrl).toBe(payload.shareUrl);
+      } finally {
+        proc.kill("SIGTERM");
+        await new Promise<void>((resolveExit) => {
+          if (proc.exitCode !== null || proc.signalCode !== null) {
+            resolveExit();
+            return;
+          }
+          const killTimer = setTimeout(() => {
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            resolveExit();
+          }, 2000);
+          proc.once("exit", () => {
+            clearTimeout(killTimer);
+            resolveExit();
+          });
+        });
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
 });

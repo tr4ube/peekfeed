@@ -12,6 +12,14 @@ import { resolve } from "node:path";
 
 export const DEFAULT_HOST_FILE = ".peekfeed/host.json";
 
+export function resolveHostMetadataPath(baseDir: string = process.cwd()): string {
+  return resolve(baseDir, DEFAULT_HOST_FILE);
+}
+
+export type HostMetadataCleanup = (() => void) & {
+  readonly hostMetaPath: string;
+};
+
 export interface HostMetadata {
   localUrl: string;
   hostToken: string;
@@ -29,9 +37,9 @@ export interface HostMetadata {
 export function publishHostMetadata(
   metadata: HostMetadata,
   baseDir: string = process.cwd(),
-): () => void {
+): HostMetadataCleanup {
   const directory = resolve(baseDir, ".peekfeed");
-  const hostMetaPath = resolve(baseDir, DEFAULT_HOST_FILE);
+  const hostMetaPath = resolveHostMetadataPath(baseDir);
   try {
     const existingDir = lstatSync(directory);
     if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
@@ -54,7 +62,7 @@ export function publishHostMetadata(
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
-  return () => {
+  const cleanup = () => {
     try {
       const stat = lstatSync(hostMetaPath);
       if (publishedIno !== undefined && stat.ino !== publishedIno) {
@@ -66,4 +74,5 @@ export function publishHostMetadata(
       // A removed, replaced, or unreadable file is no longer managed by this share.
     }
   };
+  return Object.assign(cleanup, { hostMetaPath });
 }

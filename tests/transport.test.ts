@@ -329,16 +329,37 @@ describe("terminate() Windows branch (injected taskkill)", () => {
   };
   const win = (taskkill: any) => ({ isWindows: true, taskkill });
 
-  test("leader gone (exit 0) + taskkill not-found (128) rejects because descendants are unconfirmed", async () => {
+  test("leader already exited (exit 0) fails closed without invoking taskkill on potentially reassigned PID", async () => {
     const { child } = fakeChild(true);
-    await expect(terminate(child, () => false, win(async () => ({ code: 128 })))).rejects.toThrow(
-      /Failed to confirm tunnel process tree termination \(taskkill exit code 128\)/,
-    );
+    let taskkillCalls = 0;
+    await expect(
+      terminate(
+        child,
+        () => false,
+        win(async () => {
+          taskkillCalls += 1;
+          return { code: 0 };
+        }),
+      ),
+    ).rejects.toThrow(/already exited on Windows.*reassigned PID/i);
+    expect(taskkillCalls).toBe(0);
   });
 
-  test("leader gone + other taskkill failure rejects", async () => {
+  test("leader already exited with non-zero code fails closed without invoking taskkill", async () => {
     const { child } = fakeChild(true);
-    await expect(terminate(child, () => false, win(async () => ({ code: 1 })))).rejects.toThrow(/taskkill/);
+    (child as any).exitCode = 3;
+    let taskkillCalls = 0;
+    await expect(
+      terminate(
+        child,
+        () => false,
+        win(async () => {
+          taskkillCalls += 1;
+          return { code: 0 };
+        }),
+      ),
+    ).rejects.toThrow(/already exited on Windows.*reassigned PID/i);
+    expect(taskkillCalls).toBe(0);
   });
 
   test("leader exits DURING a failing taskkill: tree-kill failure still rejects", async () => {
@@ -377,12 +398,21 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     expect(killed).toEqual([]);
   });
 
-  test("leader already exited with non-zero code + taskkill not-found (128) rejects", async () => {
-    const { child } = fakeChild(true);
-    (child as any).exitCode = 3;
-    await expect(terminate(child, () => false, win(async () => ({ code: 128 })))).rejects.toThrow(
-      /taskkill exit code 128/,
-    );
+  test("leader already exited with signalCode fails closed without invoking taskkill", async () => {
+    const { child } = fakeChild(false);
+    (child as any).signalCode = "SIGTERM";
+    let taskkillCalls = 0;
+    await expect(
+      terminate(
+        child,
+        () => false,
+        win(async () => {
+          taskkillCalls += 1;
+          return { code: 0 };
+        }),
+      ),
+    ).rejects.toThrow(/already exited on Windows.*reassigned PID/i);
+    expect(taskkillCalls).toBe(0);
   });
 
   test("taskkill exit code 0 confirms tree termination and resolves without leader fallback", async () => {

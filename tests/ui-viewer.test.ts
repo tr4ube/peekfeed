@@ -441,23 +441,24 @@ describe("Web UI Viewer (Guest & Host)", () => {
     }
 
     const fetchCalls: string[] = [];
+    const origin = "https://tunnel.trycloudflare.com";
     const fakeFetch = async (url: string) => {
       fetchCalls.push(url);
-      if (url === "/api/info") {
+      if (url === `${origin}/api/info`) {
         return {
           ok: true,
           status: 200,
           json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
         };
       }
-      if (url === "/api/knock") {
+      if (url === `${origin}/api/knock`) {
         return {
           ok: true,
           status: 200,
           json: async () => ({ guestId: "g1", guestToken: "tok1", state: "approved" }),
         };
       }
-      if (url === "/api/stream/status") {
+      if (url === `${origin}/api/stream/status`) {
         return {
           ok: true,
           status: 200,
@@ -474,7 +475,7 @@ describe("Web UI Viewer (Guest & Host)", () => {
           }),
         };
       }
-      if (url.startsWith("/api/stream/events")) {
+      if (url.startsWith(`${origin}/api/stream/events`)) {
         return {
           ok: true,
           status: 200,
@@ -716,8 +717,8 @@ describe("Web UI Viewer (Guest & Host)", () => {
     expect(api.isSseStale(nowMs)).toBe(true);
     const beforePollCount = fetchCalls.length;
     await api.pollIncrementalEvents();
-    const pollCall = fetchCalls.slice(beforePollCount).find((u) => u.startsWith("/api/stream/events"));
-    expect(pollCall).toBe("/api/stream/events?afterSeq=12&limit=200");
+    const pollCall = fetchCalls.slice(beforePollCount).find((u) => u.startsWith(`${origin}/api/stream/events`));
+    expect(pollCall).toBe(`${origin}/api/stream/events?afterSeq=12&limit=200`);
 
     // Named SSE "ping" clears sseErrored and updates lastSseMessageAt so 15s heartbeat avoids unnecessary polls
     nowMs += 15_000;
