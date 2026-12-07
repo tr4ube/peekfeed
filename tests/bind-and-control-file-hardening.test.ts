@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { execFileSync } from "node:child_process";
 import {
   chmodSync,
   closeSync,
@@ -9,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -24,6 +26,7 @@ import {
   readLauncherControlFile,
   removeLauncherControlFile,
   writeLauncherControlFile,
+  type ControlFileFsDeps,
   type LauncherControlRecord,
 } from "../src/server/control-file.ts";
 
@@ -263,9 +266,11 @@ describe("control-file.ts hardening", () => {
     const record = makeRecord();
     const release = writeLauncherControlFile(ctlPath, record);
     try {
-      expect(statSync(preExistingParent).mode & 0o777).toBe(0o755);
-      expect(lstatSync(dirname(ctlPath)).mode & 0o777).toBe(0o700);
-      expect(lstatSync(ctlPath).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") {
+        expect(statSync(preExistingParent).mode & 0o777).toBe(0o755);
+        expect(lstatSync(dirname(ctlPath)).mode & 0o777).toBe(0o700);
+        expect(lstatSync(ctlPath).mode & 0o777).toBe(0o600);
+      }
       expect(readLauncherControlFile(ctlPath)).toEqual(record);
     } finally {
       release();
@@ -387,8 +392,8 @@ describe("control-file.ts hardening", () => {
     });
 
     expect(st.isDirectory()).toBe(true);
-    expect(statSync(ctlDir).mode & 0o777).toBe(0o700);
     if (process.platform !== "win32") {
+      expect(statSync(ctlDir).mode & 0o777).toBe(0o700);
       expect(openCalls).toHaveLength(1);
       const flags = Number(openCalls[0]!.flags);
       if (constants.O_DIRECTORY) {
@@ -516,5 +521,301 @@ describe("control-file.ts hardening", () => {
     expect(statSync(movedDir).mode & 0o777).toBe(0o700);
     expect(openedFd).toBeDefined();
     expect(closedFds).toEqual([openedFd!]);
+  });
+
+  describe("Windows (win32) ACL enforcement", () => {
+    const syntheticAccount = "SYNTHHOST\\alice";
+    const syntheticSid = "S-1-5-21-1000-2000-3000-1001";
+
+    const createMockWindowsExecFile = (options: {
+      whoamiOutput?: string;
+      whoamiError?: Error;
+      icaclsGrantError?: Error;
+      icaclsQueryOutput?: (targetPath: string, isDir: boolean) => string;
+      calls?: Array<{ file: string; args: string[] }>;
+    } = {}): typeof execFileSync => {
+      const granted = new Map<string, boolean>();
+      return ((file: string, args: readonly string[] = []) => {
+        const argList = [...args];
+        options.calls?.push({ file, args: argList });
+        const lowerFile = file.toLowerCase();
+        if (lowerFile.endsWith("whoami") || lowerFile.endsWith("whoami.exe")) {
+          if (options.whoamiError) throw options.whoamiError;
+          return options.whoamiOutput ?? `"${syntheticAccount}","${syntheticSid}"\r\n`;
+        }
+        if (lowerFile.endsWith("icacls") || lowerFile.endsWith("icacls.exe")) {
+          const targetPath = argList[0] ?? "";
+          if (argList.includes("/inheritance:r")) {
+            if (options.icaclsGrantError) throw options.icaclsGrantError;
+            const grantSpec = argList[argList.indexOf("/grant:r") + 1] ?? "";
+            granted.set(targetPath, grantSpec.includes("(OI)(CI)F"));
+            return `processed file: ${targetPath}\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
+          }
+          const isDir = granted.get(targetPath) ?? false;
+          if (options.icaclsQueryOutput) {
+            return options.icaclsQueryOutput(targetPath, isDir);
+          }
+          const perms = isDir ? "(OI)(CI)(F)" : "(F)";
+          return `${targetPath} ${syntheticAccount}:${perms}\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
+        }
+        throw new Error(`Unexpected Windows tool invocation: ${file}`);
+      }) as typeof execFileSync;
+    };
+
+    test("win32 locks down dir and staging file ACLs via icacls BEFORE writing controlSecret", () => {
+      const ctlDir = join(root, "win-acl-ok", "peekfeed");
+      const ctlPath = join(ctlDir, "launcher.json");
+      const record = makeRecord({ controlSecret: "w".repeat(48) });
+      const events: string[] = [];
+      const execCalls: Array<{ file: string; args: string[] }> = [];
+      let fchmodCalled = false;
+
+      const baseExec = createMockWindowsExecFile({ calls: execCalls });
+      const winOps: ControlFileFsDeps = {
+        platform: "win32",
+        execFileSync: ((file: string, args?: readonly string[], opts?: unknown) => {
+          const argList = [...(args ?? [])];
+          if (argList.includes("/inheritance:r")) {
+            const grantSpec = argList[argList.indexOf("/grant:r") + 1] ?? "";
+            events.push(grantSpec.includes("(OI)(CI)F") ? "acl:dir" : "acl:file");
+          }
+          return (baseExec as (f: string, a?: readonly string[], o?: unknown) => unknown)(file, args, opts);
+        }) as typeof execFileSync,
+        openSync: ((p, flags, mode) => {
+          const pathStr = String(p);
+          if (pathStr.includes(".launcher-")) {
+            events.push("open:staging");
+          }
+          return openSync(p, flags, mode);
+        }) as typeof openSync,
+        writeFileSync: ((fd, data, opts) => {
+          events.push("write:secret");
+          return writeFileSync(fd, data, opts);
+        }) as typeof writeFileSync,
+        fchmodSync: ((fd, mode) => {
+          fchmodCalled = true;
+          return fchmodSync(fd, mode);
+        }) as typeof fchmodSync,
+      };
+
+      const release = writeLauncherControlFile(ctlPath, record, winOps);
+      try {
+        // Directory ACL lockdown MUST happen before staging file creation, and staging file ACL
+        // lockdown MUST happen before controlSecret is written.
+        const dirAclIdx = events.lastIndexOf("acl:dir");
+        const openStagingIdx = events.indexOf("open:staging");
+        const fileAclIdx = events.indexOf("acl:file");
+        const writeSecretIdx = events.indexOf("write:secret");
+        expect(dirAclIdx).toBeGreaterThanOrEqual(0);
+        expect(openStagingIdx).toBeGreaterThan(dirAclIdx);
+        expect(fileAclIdx).toBeGreaterThan(openStagingIdx);
+        expect(writeSecretIdx).toBeGreaterThan(fileAclIdx);
+        expect(fchmodCalled).toBe(false);
+
+        // Verify exact icacls flags (/L /inheritance:r /grant:r *<SID>:(OI)(CI)F) for ctlDir.
+        const dirGrantCall = execCalls.find(
+          (c) => c.args[0] === ctlDir && c.args.includes("/inheritance:r"),
+        );
+        expect(dirGrantCall).toBeDefined();
+        expect(dirGrantCall!.args).toEqual([
+          ctlDir,
+          "/L",
+          "/inheritance:r",
+          "/grant:r",
+          `*${syntheticSid}:(OI)(CI)F`,
+        ]);
+
+        // Reading back on win32 verifies both directory and file ACLs and returns the record.
+        expect(readLauncherControlFile(ctlPath, winOps)).toEqual(record);
+      } finally {
+        release();
+      }
+      expect(existsSync(ctlPath)).toBe(false);
+    });
+
+    test("win32 fails closed and never creates staging file or writes controlSecret when ACL lockdown fails", () => {
+      const failureCases: Array<{
+        label: string;
+        exec: typeof execFileSync;
+        expectedError: RegExp;
+      }> = [
+        {
+          label: "icacls non-zero exit",
+          exec: createMockWindowsExecFile({ icaclsGrantError: new Error("icacls exited with status 5") }),
+          expectedError: /failed to enforce private windows acl/i,
+        },
+        {
+          label: "whoami failure",
+          exec: createMockWindowsExecFile({ whoamiError: new Error("whoami unavailable") }),
+          expectedError: /failed to resolve current windows user sid/i,
+        },
+        {
+          label: "invalid SID from whoami",
+          exec: createMockWindowsExecFile({ whoamiOutput: `"${syntheticAccount}","not-a-sid"\r\n` }),
+          expectedError: /invalid account or sid/i,
+        },
+        {
+          label: "extra non-owner explicit ACE remains on directory",
+          exec: createMockWindowsExecFile({
+            icaclsQueryOutput: (targetPath) =>
+              `${targetPath} ${syntheticAccount}:(OI)(CI)(F)\r\n` +
+              `             Everyone:(OI)(CI)(F)\r\n\r\n` +
+              `Successfully processed 1 files; Failed processing 0 files\r\n`,
+          }),
+          expectedError: /non-owner windows acl principal "Everyone"/i,
+        },
+        {
+          label: "inherited ACE still present on directory",
+          exec: createMockWindowsExecFile({
+            icaclsQueryOutput: (targetPath) =>
+              `${targetPath} ${syntheticAccount}:(I)(OI)(CI)(F)\r\n\r\n` +
+              `Successfully processed 1 files; Failed processing 0 files\r\n`,
+          }),
+          expectedError: /inherited, inherit-only, or deny/i,
+        },
+        {
+          label: "deny ACE present on directory",
+          exec: createMockWindowsExecFile({
+            icaclsQueryOutput: (targetPath) =>
+              `${targetPath} ${syntheticAccount}:(DENY)(F)\r\n\r\n` +
+              `Successfully processed 1 files; Failed processing 0 files\r\n`,
+          }),
+          expectedError: /inherited, inherit-only, or deny/i,
+        },
+        {
+          label: "missing (OI)(CI)(F) grant on directory",
+          exec: createMockWindowsExecFile({
+            icaclsQueryOutput: (targetPath) =>
+              `${targetPath} ${syntheticAccount}:(RX)\r\n\r\n` +
+              `Successfully processed 1 files; Failed processing 0 files\r\n`,
+          }),
+          expectedError: /missing required current-user full-control grant/i,
+        },
+      ];
+
+      for (let i = 0; i < failureCases.length; i += 1) {
+        const tc = failureCases[i]!;
+        const ctlDir = join(root, `win-acl-fail-${i}`);
+        mkdirSync(ctlDir, { mode: 0o755 });
+        const ctlPath = join(ctlDir, "launcher.json");
+        let stagingOpened = false;
+        let secretWritten = false;
+
+        expect(() =>
+          writeLauncherControlFile(ctlPath, makeRecord({ controlSecret: "x".repeat(48) }), {
+            platform: "win32",
+            execFileSync: tc.exec,
+            openSync: ((p, flags, mode) => {
+              stagingOpened = true;
+              return openSync(p, flags, mode);
+            }) as typeof openSync,
+            writeFileSync: ((fd, data, opts) => {
+              secretWritten = true;
+              return writeFileSync(fd, data, opts);
+            }) as typeof writeFileSync,
+          }),
+        ).toThrow(tc.expectedError);
+
+        expect(stagingOpened).toBe(false);
+        expect(secretWritten).toBe(false);
+        expect(existsSync(ctlPath)).toBe(false);
+        expect(readdirSync(ctlDir)).toEqual([]);
+      }
+    });
+
+    test("win32 staging file ACL failure fails closed without writing controlSecret or leaving temp files", () => {
+      const ctlDir = join(root, "win-stage-acl-fail");
+      mkdirSync(ctlDir, { mode: 0o755 });
+      const ctlPath = join(ctlDir, "launcher.json");
+      let secretWritten = false;
+      const aclCalls: Array<{ path: string; isDirectory: boolean }> = [];
+
+      expect(() =>
+        writeLauncherControlFile(ctlPath, makeRecord({ controlSecret: "z".repeat(48) }), {
+          platform: "win32",
+          enforceWindowsPrivateAcl: (targetPath, opts) => {
+            aclCalls.push({ path: targetPath, isDirectory: opts.isDirectory });
+            if (!opts.isDirectory) {
+              throw new Error("simulated staging file ACL failure");
+            }
+          },
+          writeFileSync: ((fd, data, opts) => {
+            secretWritten = true;
+            return writeFileSync(fd, data, opts);
+          }) as typeof writeFileSync,
+        }),
+      ).toThrow(/simulated staging file ACL failure/i);
+
+      expect(aclCalls).toHaveLength(2);
+      expect(aclCalls[0]).toEqual({ path: ctlDir, isDirectory: true });
+      expect(aclCalls[1]!.isDirectory).toBe(false);
+      expect(secretWritten).toBe(false);
+      expect(existsSync(ctlPath)).toBe(false);
+      expect(readdirSync(ctlDir)).toEqual([]);
+    });
+
+    test("win32 refuses symlink/non-directory and detects directory swap during ACL enforcement", () => {
+      const victimDir = join(root, "win-victim-dir");
+      mkdirSync(victimDir, { mode: 0o755 });
+      const symlinkDir = join(root, "win-symlink-dir");
+      symlinkSync(victimDir, symlinkDir);
+      const regularFile = join(root, "win-regular-file");
+      writeFileSync(regularFile, "not-a-dir\n");
+
+      let aclCalled = false;
+      let secretWritten = false;
+      const failIfCalledOps: ControlFileFsDeps = {
+        platform: "win32",
+        enforceWindowsPrivateAcl: () => {
+          aclCalled = true;
+        },
+        writeFileSync: ((fd, data, opts) => {
+          secretWritten = true;
+          return writeFileSync(fd, data, opts);
+        }) as typeof writeFileSync,
+      };
+
+      expect(() => ensurePrivateDirNoSymlink(symlinkDir, failIfCalledOps)).toThrow(/symlink|non-directory/i);
+      expect(() => ensurePrivateDirNoSymlink(regularFile, failIfCalledOps)).toThrow(/symlink|non-directory/i);
+      expect(() =>
+        writeLauncherControlFile(join(symlinkDir, "launcher.json"), makeRecord(), failIfCalledOps),
+      ).toThrow(/symlink|non-directory/i);
+      expect(aclCalled).toBe(false);
+      expect(secretWritten).toBe(false);
+      expect(readdirSync(victimDir)).toEqual([]);
+
+      // Directory swapped to a symlink while enforceWindowsPrivateAcl is running must fail closed
+      // before any staging file is created or controlSecret is written.
+      const swapDir = join(root, "win-swap-dir");
+      const movedDir = join(root, "win-swap-moved");
+      mkdirSync(swapDir, { mode: 0o755 });
+      let stagingOpened = false;
+      let secretWrittenAfterSwap = false;
+
+      expect(() =>
+        writeLauncherControlFile(join(swapDir, "launcher.json"), makeRecord(), {
+          platform: "win32",
+          enforceWindowsPrivateAcl: (targetPath, opts) => {
+            if (opts.isDirectory && targetPath === swapDir) {
+              renameSync(swapDir, movedDir);
+              symlinkSync(victimDir, swapDir);
+            }
+          },
+          openSync: ((p, flags, mode) => {
+            stagingOpened = true;
+            return openSync(p, flags, mode);
+          }) as typeof openSync,
+          writeFileSync: ((fd, data, opts) => {
+            secretWrittenAfterSwap = true;
+            return writeFileSync(fd, data, opts);
+          }) as typeof writeFileSync,
+        }),
+      ).toThrow(/symlink|changed during verification/i);
+
+      expect(stagingOpened).toBe(false);
+      expect(secretWrittenAfterSwap).toBe(false);
+      expect(readdirSync(victimDir)).toEqual([]);
+      expect(readdirSync(movedDir)).toEqual([]);
+    });
   });
 });
