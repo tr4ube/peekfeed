@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describe as jscDescribe } from "bun:jsc";
+import { describe as jscDescribe, memoryUsage } from "bun:jsc";
 import {
   AdmissionController,
   DEFAULT_MAX_GUESTS,
@@ -193,6 +193,293 @@ describe("AdmissionController hardening", () => {
       expect(optionEvicted).toHaveLength(2);
       expect(optionEvicted[1]?.guestId).toBe(g2.guestId);
       expect(subscribedEvicted).toHaveLength(1);
+    });
+
+    test("reentrant knock from input getter or eviction listener cannot exceed maxGuests", () => {
+      let now = 100;
+      const controller = new AdmissionController(() => now++, "manual", { maxGuests: 1 });
+
+      let nestedGuest: GuestRecord | undefined;
+      const reentrantInput = {
+        get guestName(): string {
+          nestedGuest = controller.knock({ guestName: "NestedFromGetter" });
+          return "OuterFromGetter";
+        },
+      };
+
+      expect(() => controller.knock(reentrantInput)).toThrow(
+        "Maximum guest admission capacity reached",
+      );
+      expect(nestedGuest?.guestName).toBe("NestedFromGetter");
+      expect(controller.listAll()).toHaveLength(1);
+      expect(controller.listAll()[0]?.guestId).toBe(nestedGuest?.guestId);
+
+      // Even if the existing record becomes terminal and an eviction listener reentrantly refills
+      // the table, the outer knock must re-check capacity and never exceed maxGuests.
+      controller.deny(nestedGuest!.guestId, "make_terminal");
+      let refilledGuest: GuestRecord | undefined;
+      const unsubscribe = controller.onEvict(() => {
+        if (!refilledGuest) {
+          refilledGuest = controller.knock({ guestName: "NestedFromEvict" });
+        }
+      });
+
+      try {
+        expect(() => controller.knock({ guestName: "OuterAfterEvictRefill" })).toThrow(
+          "Maximum guest admission capacity reached",
+        );
+        expect(refilledGuest?.guestName).toBe("NestedFromEvict");
+        expect(controller.listAll()).toHaveLength(1);
+        expect(controller.listAll()[0]?.guestId).toBe(refilledGuest?.guestId);
+      } finally {
+        unsubscribe();
+      }
+
+      expect(() =>
+        controller.knock(
+          { guestName: "BadGuard" },
+          { beforeInsert: "not-a-function" as unknown as () => void },
+        ),
+      ).toThrow(TypeError);
+    });
+
+    test("eviction subscriber stopping or expiring session mid-admission aborts insertion and issues no guest token", async () => {
+      // 1. Unit check: eviction subscriber calls session.stop()
+      let now = 1_000;
+      const stoppedSession = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: "sess-evict-stops-unit" },
+        admissionMode: "auto",
+        maxGuests: 1,
+        clock: () => now++,
+      });
+
+      const first = stoppedSession.knock({ guestName: "FirstApproved" });
+      expect(first.state).toBe("approved");
+      stoppedSession.revokeGuest(first.guestId, "done");
+
+      let stopCalled = 0;
+      stoppedSession.subscribeGuestEvicted(() => {
+        stopCalled += 1;
+        stoppedSession.stop();
+      });
+
+      let caughtStopErr: unknown;
+      try {
+        stoppedSession.knock({ guestName: "ShouldNotInsert" });
+      } catch (err) {
+        caughtStopErr = err;
+      }
+      expect(stopCalled).toBe(1);
+      expect(caughtStopErr).toBeInstanceOf(AccessDeniedError);
+      expect((caughtStopErr as AccessDeniedError).code).toBe("STREAM_STOPPED");
+      expect(stoppedSession.getState()).toBe("stopped");
+      expect(stoppedSession.listAllGuests()).toHaveLength(0);
+      expect(stoppedSession.listApprovedGuests()).toHaveLength(0);
+
+      // 2. Unit check: stream expires during eviction callback
+      let expNow = 10_000;
+      const expiringSession = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: "sess-evict-expires-unit" },
+        admissionMode: "auto",
+        ttlMs: 5_000,
+        maxGuests: 1,
+        clock: () => expNow,
+      });
+      const expFirst = expiringSession.knock({ guestName: "FirstBeforeExpiry" });
+      expiringSession.revokeGuest(expFirst.guestId, "done");
+      expiringSession.subscribeGuestEvicted(() => {
+        expNow = 20_000;
+      });
+
+      let caughtExpireErr: unknown;
+      try {
+        expiringSession.knock({ guestName: "ShouldNotInsertExpired" });
+      } catch (err) {
+        caughtExpireErr = err;
+      }
+      expect(caughtExpireErr).toBeInstanceOf(AccessDeniedError);
+      expect((caughtExpireErr as AccessDeniedError).code).toBe("STREAM_EXPIRED");
+      expect(expiringSession.getState()).toBe("expired");
+      expect(expiringSession.listAllGuests()).toHaveLength(0);
+
+      // 3. HTTP sidecar check: POST /api/knock returns 403 STREAM_STOPPED and issues zero token
+      let httpNow = 30_000;
+      const httpSession = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: "sess-evict-stops-http" },
+        admissionMode: "auto",
+        maxGuests: 1,
+        clock: () => httpNow++,
+      });
+      const sidecar = new PeekfeedSidecarServer({ session: httpSession, port: 0 });
+      const { localUrl } = await sidecar.start();
+
+      try {
+        const firstRes = await fetch(`${localUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: "InitialGuest" }),
+        });
+        expect(firstRes.status).toBe(201);
+        const firstGuest = (await firstRes.json()) as {
+          guestId: string;
+          guestToken: string;
+          state: string;
+        };
+        expect(firstGuest.state).toBe("approved");
+
+        const revokeRes = await fetch(
+          `${localUrl}/api/host/guests/${encodeURIComponent(firstGuest.guestId)}/revoke`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${sidecar.hostToken}`,
+            },
+            body: JSON.stringify({ reason: "evictable" }),
+          },
+        );
+        expect(revokeRes.status).toBe(200);
+
+        httpSession.subscribeGuestEvicted(() => {
+          httpSession.stop();
+        });
+
+        const secondRes = await fetch(`${localUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: "ReplacementBlockedByStop" }),
+        });
+        expect(secondRes.status).toBe(403);
+        const secondBody = (await secondRes.json()) as {
+          error: string;
+          code: string;
+          guestToken?: string;
+          guestId?: string;
+        };
+        expect(secondBody.code).toBe("STREAM_STOPPED");
+        expect(secondBody.guestToken).toBeUndefined();
+        expect(secondBody.guestId).toBeUndefined();
+
+        expect(httpSession.getState()).toBe("stopped");
+        expect(httpSession.listAllGuests()).toHaveLength(0);
+        const maps = sidecar as unknown as {
+          tokenToGuestId: Map<string, string>;
+          guestIdToToken: Map<string, string>;
+        };
+        expect(maps.tokenToGuestId.size).toBe(0);
+        expect(maps.guestIdToToken.size).toBe(0);
+      } finally {
+        await sidecar.close();
+      }
+    });
+
+    test("swallows async rejecting eviction subscribers without unhandledRejection while cleaning up sidecar tokens", async () => {
+      const maxGuests = 3;
+      let now = 5_000;
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: "sess-async-rejecting-eviction-listener" },
+        admissionMode: "manual",
+        maxGuests,
+        clock: () => now++,
+      });
+
+      const unhandledRejections: unknown[] = [];
+      const onUnhandledRejection = (reason: unknown) => {
+        unhandledRejections.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandledRejection);
+
+      const immediateAsyncCalls: string[] = [];
+      const delayedAsyncCalls: string[] = [];
+      const trailingSyncCalls: string[] = [];
+
+      // Register async rejecting subscribers BEFORE sidecar.start()
+      session.subscribeGuestEvicted(async (guest) => {
+        immediateAsyncCalls.push(guest.guestId);
+        throw new Error(`immediate async eviction failure for ${guest.guestId}`);
+      });
+      session.subscribeGuestEvicted(async (guest) => {
+        delayedAsyncCalls.push(guest.guestId);
+        await Promise.resolve();
+        throw new Error(`delayed async eviction failure for ${guest.guestId}`);
+      });
+
+      const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+      const { localUrl } = await sidecar.start();
+      const unsubscribeTrailing = session.subscribeGuestEvicted((guest) => {
+        trailingSyncCalls.push(guest.guestId);
+      });
+
+      try {
+        const knock = async (guestName: string) => {
+          const res = await fetch(`${localUrl}/api/knock`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ guestName }),
+          });
+          expect(res.status).toBe(201);
+          return (await res.json()) as { guestId: string; guestToken: string; state: string };
+        };
+
+        const hostAction = async (guestId: string, action: "approve" | "deny", reason?: string) => {
+          const res = await fetch(`${localUrl}/api/host/guests/${encodeURIComponent(guestId)}/${action}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${sidecar.hostToken}`,
+            },
+            body: JSON.stringify(reason ? { reason } : {}),
+          });
+          expect(res.status).toBe(200);
+        };
+
+        const approved = await knock("ApprovedPartner");
+        await hostAction(approved.guestId, "approve");
+
+        const deniedFirst = await knock("DeniedFirst");
+        await hostAction(deniedFirst.guestId, "deny", "first");
+
+        const deniedSecond = await knock("DeniedSecond");
+        await hostAction(deniedSecond.guestId, "deny", "second");
+
+        // 4th knock evicts deniedFirst; async subscribers reject while sidecar cleanup runs synchronously
+        const replacement = await knock("ReplacementAfterAsyncReject");
+        expect(replacement.state).toBe("pending");
+
+        // Flush microtasks and a timer turn so any unhandled rejection would surface
+        await new Promise((resolve) => setTimeout(resolve, 25));
+
+        expect(unhandledRejections).toEqual([]);
+        expect(immediateAsyncCalls).toEqual([deniedFirst.guestId]);
+        expect(delayedAsyncCalls).toEqual([deniedFirst.guestId]);
+        expect(trailingSyncCalls).toEqual([deniedFirst.guestId]);
+
+        const maps = sidecar as unknown as {
+          tokenToGuestId: Map<string, string>;
+          guestIdToToken: Map<string, string>;
+        };
+        expect(maps.tokenToGuestId.has(deniedFirst.guestToken)).toBe(false);
+        expect(maps.guestIdToToken.has(deniedFirst.guestId)).toBe(false);
+        expect(maps.tokenToGuestId.size).toBe(maxGuests);
+        expect(maps.guestIdToToken.size).toBe(maxGuests);
+
+        const evictedStatus = await fetch(
+          `${localUrl}/api/knock/${encodeURIComponent(deniedFirst.guestId)}/status`,
+          { headers: { Authorization: `Bearer ${deniedFirst.guestToken}` } },
+        );
+        expect(evictedStatus.status).toBe(403);
+        const evictedBody = (await evictedStatus.json()) as { error: string };
+        expect(evictedBody.error).toBe("Invalid guest token");
+
+        const approvedStatus = await fetch(`${localUrl}/api/stream/status`, {
+          headers: { Authorization: `Bearer ${approved.guestToken}` },
+        });
+        expect(approvedStatus.status).toBe(200);
+      } finally {
+        process.off("unhandledRejection", onUnhandledRejection);
+        unsubscribeTrailing();
+        await sidecar.close();
+      }
     });
 
     test("HTTP knock/deny turnover bounds guest token maps while preserving approved guest tokens", async () => {
@@ -634,52 +921,83 @@ describe("AdmissionController hardening", () => {
       }
     });
 
-    test("detaches already-short slices extracted from huge parent strings", () => {
-      const controller = new AdmissionController(() => 4_600);
-      const makeShortSlice = (expected: string): string => {
-        const prefixLen = 512 * 1024;
-        const huge =
-          Buffer.alloc(prefixLen, 0x61).toString("latin1") +
-          expected +
-          Buffer.alloc(prefixLen, 0x62).toString("latin1");
-        const flat = `${huge}`.replace(/^./, "z");
-        return flat.slice(prefixLen, prefixLen + expected.length);
+    test("detaches already-short slices extracted from huge parent strings without retaining parent memory", () => {
+      const parentBytes = 1024 * 1024;
+      const sliceOffset = 512 * 1024;
+      const sliceLength = 40;
+      const guestCount = 40; // 40 * 4 fields * 1 MiB = 160 MiB of parent buffers if retained
+
+      const makeShortSlice = (index: number, tag: string): { slice: string; expected: string } => {
+        const fillByte = 65 + (index % 26);
+        const buf = Buffer.alloc(parentBytes, fillByte);
+        const prefix = `${tag}-${String(index).padStart(3, "0")}-`;
+        buf.write(prefix, sliceOffset, "latin1");
+        const parent = buf.toString("latin1");
+        const slice = parent.slice(sliceOffset, sliceOffset + sliceLength);
+        const expected = `${prefix}${String.fromCharCode(fillByte).repeat(sliceLength - prefix.length)}`;
+        return { slice, expected };
       };
 
-      const expectedName = "short-slice-guest-name-from-huge-parent!";
-      const expectedAgent = "short-slice-agent-name-from-huge-parent!";
-      const expectedNote = "short-slice-note-from-huge-parent-body!!";
-      const expectedReason = "short-slice-reason-from-huge-parent-msg!";
+      const controller = new AdmissionController(() => 4_600, "manual", { maxGuests: guestCount + 10 });
+      const expectedRecords: Array<{
+        guestId: string;
+        guestName: string;
+        agentName: string;
+        note: string;
+        reason: string;
+      }> = [];
 
-      const nameSlice = makeShortSlice(expectedName);
-      const agentSlice = makeShortSlice(expectedAgent);
-      const noteSlice = makeShortSlice(expectedNote);
-      const reasonSlice = makeShortSlice(expectedReason);
+      Bun.gc(true);
+      Bun.gc(true);
+      const heapBefore = memoryUsage().current;
 
-      // Confirm inputs are already within bounds before normalization
-      expect(nameSlice.length).toBeLessThan(MAX_GUEST_NAME_LENGTH);
-      expect(agentSlice.length).toBeLessThan(MAX_AGENT_NAME_LENGTH);
-      expect(noteSlice.length).toBeLessThan(MAX_NOTE_LENGTH);
-      expect(reasonSlice.length).toBeLessThan(MAX_REASON_LENGTH);
+      for (let i = 0; i < guestCount; i++) {
+        const name = makeShortSlice(i, "name");
+        const agent = makeShortSlice(i, "agnt");
+        const note = makeShortSlice(i, "note");
+        const reason = makeShortSlice(i, "rsn");
 
-      const guest = controller.knock({
-        guestName: nameSlice,
-        agentName: agentSlice,
-        note: noteSlice,
-      });
-      const denied = controller.deny(guest.guestId, reasonSlice);
+        // Confirm inputs are already well within field limits before normalization
+        expect(name.slice.length).toBe(sliceLength);
+        expect(name.slice.length).toBeLessThan(MAX_GUEST_NAME_LENGTH);
+        expect(agent.slice.length).toBeLessThan(MAX_AGENT_NAME_LENGTH);
+        expect(note.slice.length).toBeLessThan(MAX_NOTE_LENGTH);
+        expect(reason.slice.length).toBeLessThan(MAX_REASON_LENGTH);
 
-      expect(guest.guestName).toBe(expectedName);
-      expect(guest.agentName).toBe(expectedAgent);
-      expect(guest.note).toBe(expectedNote);
-      expect(denied.reason).toBe(expectedReason);
-
-      for (const value of [guest.guestName, guest.agentName!, guest.note!, denied.reason!]) {
-        const description = jscDescribe(value);
-        expect(description).not.toContain("(rope)");
-        expect(description).not.toContain("(unresolved)");
-        expect(description).not.toContain("(substring)");
+        const guest = controller.knock({
+          guestName: name.slice,
+          agentName: agent.slice,
+          note: note.slice,
+        });
+        controller.deny(guest.guestId, reason.slice);
+        expectedRecords.push({
+          guestId: guest.guestId,
+          guestName: name.expected,
+          agentName: agent.expected,
+          note: note.expected,
+          reason: reason.expected,
+        });
       }
+
+      Bun.gc(true);
+      Bun.gc(true);
+      const heapAfter = memoryUsage().current;
+
+      // Keep controller and all stored strings live past the GC measurement and verify exact values
+      const stored = controller.listAll();
+      expect(stored).toHaveLength(guestCount);
+      for (const expected of expectedRecords) {
+        const actual = controller.getGuest(expected.guestId);
+        expect(actual?.guestName).toBe(expected.guestName);
+        expect(actual?.agentName).toBe(expected.agentName);
+        expect(actual?.note).toBe(expected.note);
+        expect(actual?.reason).toBe(expected.reason);
+      }
+
+      // Detached 40-char strings hold ~a few KiB total (delta < 5 MiB);
+      // retaining the 160 * 1 MiB parent backing stores pushes delta above ~150 MiB.
+      const retainedDeltaBytes = heapAfter - heapBefore;
+      expect(retainedDeltaBytes).toBeLessThan(48 * 1024 * 1024);
     });
   });
 

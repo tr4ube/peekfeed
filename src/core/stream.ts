@@ -397,14 +397,10 @@ export class SharedStreamSession {
   // --- Knock Admission ---
 
   knock(input: KnockInput = {}): GuestRecord {
-    this.syncLifecycle();
-    if (this.stream.state === "expired") {
-      throw new AccessDeniedError("STREAM_EXPIRED", "Stream has expired");
-    }
-    if (this.stream.state === "stopped") {
-      throw new AccessDeniedError("STREAM_STOPPED", "Stream has been stopped");
-    }
-    return this.admission.knock(input);
+    this.assertActive();
+    return this.admission.knock(input, {
+      beforeInsert: () => this.assertActive(),
+    });
   }
 
   approveNextPending(): GuestRecord | undefined {
@@ -791,7 +787,7 @@ export class SharedStreamSession {
     }
   }
 
-  private assertGuestAuthorized(guestId: string): void {
+  private assertActive(): void {
     this.syncLifecycle();
     if (this.stream.state === "expired") {
       throw new AccessDeniedError("STREAM_EXPIRED", "Stream has expired");
@@ -799,6 +795,10 @@ export class SharedStreamSession {
     if (this.stream.state === "stopped") {
       throw new AccessDeniedError("STREAM_STOPPED", "Stream has been stopped");
     }
+  }
+
+  private assertGuestAuthorized(guestId: string): void {
+    this.assertActive();
     if (!this.admission.canReceiveEvents(guestId)) {
       throw new AccessDeniedError(
         "GUEST_NOT_APPROVED",

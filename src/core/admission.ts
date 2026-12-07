@@ -21,6 +21,10 @@ export interface KnockInput {
   note?: string;
 }
 
+export interface KnockOptions {
+  beforeInsert?: () => void;
+}
+
 export interface GuestRecord {
   guestId: string;
   guestName: string;
@@ -140,20 +144,34 @@ export class AdmissionController {
     return this.mode;
   }
 
-  knock(input: KnockInput = {}): GuestRecord {
+  knock(input: KnockInput = {}, options?: KnockOptions): GuestRecord {
+    const safeInput: KnockInput = input !== null && typeof input === "object" ? input : {};
+    const guestName = normalizeBoundedString(safeInput.guestName, MAX_GUEST_NAME_LENGTH) ?? "Guest";
+    const agentName = normalizeBoundedString(safeInput.agentName, MAX_AGENT_NAME_LENGTH);
+    const note = normalizeBoundedString(safeInput.note, MAX_NOTE_LENGTH);
+    const rawBeforeInsert =
+      options !== null && typeof options === "object" ? options.beforeInsert : undefined;
+    if (rawBeforeInsert !== undefined && typeof rawBeforeInsert !== "function") {
+      throw new TypeError("beforeInsert must be a function");
+    }
+    const now = this.clock();
+
     while (this.guests.size >= this.maxGuests) {
       if (!this.evictOldestTerminalGuest()) {
         throw new Error("Maximum guest admission capacity reached");
       }
     }
 
-    const safeInput: KnockInput = input !== null && typeof input === "object" ? input : {};
-    const guestName = normalizeBoundedString(safeInput.guestName, MAX_GUEST_NAME_LENGTH) ?? "Guest";
-    const agentName = normalizeBoundedString(safeInput.agentName, MAX_AGENT_NAME_LENGTH);
-    const note = normalizeBoundedString(safeInput.note, MAX_NOTE_LENGTH);
-    const now = this.clock();
-    const autoApprove = this.mode === "auto";
+    rawBeforeInsert?.();
 
+    while (this.guests.size >= this.maxGuests) {
+      if (!this.evictOldestTerminalGuest()) {
+        throw new Error("Maximum guest admission capacity reached");
+      }
+      rawBeforeInsert?.();
+    }
+
+    const autoApprove = this.mode === "auto";
     const record: GuestRecord = {
       guestId: randomUUID(),
       guestName,
@@ -271,7 +289,14 @@ export class AdmissionController {
     if (this.evictionListeners.size > 0) {
       for (const listener of Array.from(this.evictionListeners)) {
         try {
-          listener({ ...evicted });
+          const result: unknown = listener({ ...evicted });
+          if (
+            (typeof result === "object" || typeof result === "function") &&
+            result !== null &&
+            typeof (result as PromiseLike<unknown>).then === "function"
+          ) {
+            (result as PromiseLike<unknown>).then(undefined, () => {});
+          }
         } catch {
           // Isolate listener errors so every eviction subscriber runs and admission completes cleanly.
         }
