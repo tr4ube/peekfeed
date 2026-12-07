@@ -1651,6 +1651,10 @@ export class PeekfeedLauncherServer {
         };
 
         const extraHostMetaOptions = this.options.hostMetaOptions;
+        const publishSignal =
+          extraHostMetaOptions?.signal && signal
+            ? AbortSignal.any([extraHostMetaOptions.signal, signal])
+            : (signal ?? extraHostMetaOptions?.signal);
         try {
           prepared.removeHostMetadata = await publishHostMetadataAsync(
             {
@@ -1664,6 +1668,7 @@ export class PeekfeedLauncherServer {
             this.workspaceDir,
             {
               ...extraHostMetaOptions,
+              signal: publishSignal,
               onBeforeMetadataPublish: (publication) => {
                 extraHostMetaOptions?.onBeforeMetadataPublish?.(publication);
                 assertCanPublish();

@@ -3249,7 +3249,8 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           workspaceDir: launcherWs,
           includeDefaultAgentDirs: false,
         },
-        consentStorePath: resolve(dir, "consents.json"),
+        renderHtml: () => "<!doctype html><html><body>picker</body></html>",
+        consentConfigDir: resolve(dir, "launcher-consents"),
         controlFilePath: resolve(dir, "launcher-control.json"),
       });
       const started = await launcher.start();
@@ -8713,6 +8714,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
 
     const launcher = new PeekfeedLauncherServer({
       workspaceDir: dir,
+      discoverOptions: {
+        workspaceDir: dir,
+        includeDefaultAgentDirs: false,
+      },
       consentConfigDir: consentDir,
       controlFilePath,
       renderHtml: () => "<!doctype html><html><body>launcher</body></html>",
@@ -8899,6 +8904,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
 
     const launcherA = new PeekfeedLauncherServer({
       workspaceDir: wsA,
+      discoverOptions: {
+        workspaceDir: wsA,
+        includeDefaultAgentDirs: false,
+      },
       disableControlFile: true,
       consentConfigDir: resolve(dirA, "consent-config"),
       renderHtml: () => "<html></html>",
@@ -8992,6 +9001,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
 
     const launcherB = new PeekfeedLauncherServer({
       workspaceDir: wsB,
+      discoverOptions: {
+        workspaceDir: wsB,
+        includeDefaultAgentDirs: false,
+      },
       disableControlFile: true,
       consentConfigDir: resolve(dirB, "consent-config"),
       renderHtml: () => "<html></html>",
@@ -9579,6 +9592,35 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           darwinLsExecFileSync: truncatedLs,
         }),
       ).rejects.toThrow(/without verified absence of unsafe macOS extended ACL/);
+
+      // Even if `.peekfeed/bin` is on PATH, a workspace binary or directory rejected for an unsafe
+      // Darwin extended ACL must never be selected via PATH fallback, while an independent clean
+      // PATH installation remains usable.
+      process.env.PATH = `${dirAcl.binDir}:${clean.binDir}`;
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: dirAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badDirLs,
+        }),
+      ).toBe(clean.binPath);
+      process.env.PATH = dirAcl.binDir;
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: dirAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badDirLs,
+        }),
+      ).toBeUndefined();
+      process.env.PATH = binAcl.binDir;
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: binAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badBinLs,
+        }),
+      ).toBeUndefined();
+      process.env.PATH = "";
 
       // CloudflareTunnelAdapter.start() also refuses the workspace binary when Darwin ACL check fails.
       const adapter = new CloudflareTunnelAdapter({

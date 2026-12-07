@@ -1687,10 +1687,14 @@ export async function ensureCloudflaredBinary(
           !finalPeekfeedStat.isDirectory() ||
           finalPeekfeedStat.dev !== validatedDirs.peekfeedDev ||
           finalPeekfeedStat.ino !== validatedDirs.peekfeedIno ||
+          (currentUid !== undefined && finalPeekfeedStat.uid !== currentUid) ||
+          (finalPeekfeedStat.mode & 0o7777) !== 0o700 ||
           finalBinStat.isSymbolicLink() ||
           !finalBinStat.isDirectory() ||
           finalBinStat.dev !== validatedDirs.binDev ||
-          finalBinStat.ino !== validatedDirs.binIno
+          finalBinStat.ino !== validatedDirs.binIno ||
+          (currentUid !== undefined && finalBinStat.uid !== currentUid) ||
+          (finalBinStat.mode & 0o7777) !== 0o700
         ) {
           throw new Error(
             `Refusing to publish temporary cloudflared binary: validated install directory changed before rename: ${tmpDest}`,
