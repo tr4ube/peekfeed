@@ -37,7 +37,7 @@ interface ToolCommandSchema {
 }
 
 const CLAUDE_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
-  bash: { field: "command", valueKind: "string-or-argv" },
+  bash: { field: "command", valueKind: "string" },
   shell: { field: "command", valueKind: "string-or-argv" },
 };
 
@@ -121,6 +121,12 @@ function unwrapJsonQuotedString(value: unknown): unknown {
   return value;
 }
 
+/** Trusted executable path prefix shared by shell-text and direct-argv bind matching. */
+const TRUSTED_BIN_PREFIX = String.raw`(?:(?:\/usr)?\/bin\/)?`;
+const TRUSTED_SHELL_EXECUTABLE_PATTERN = new RegExp(`^${TRUSTED_BIN_PREFIX}(?:ba|z|da|k)?sh$`);
+const TRUSTED_ECHO_EXECUTABLE_PATTERN = new RegExp(`^${TRUSTED_BIN_PREFIX}echo$`);
+const TRUSTED_PRINTF_EXECUTABLE_PATTERN = new RegExp(`^${TRUSTED_BIN_PREFIX}printf$`);
+
 /** A command from a structured execution record: shell text, or a direct `echo` argv (boundaries kept). */
 type BindCommand = { kind: "shell"; text: string } | { kind: "direct-echo"; arg: string };
 
@@ -132,17 +138,19 @@ function commandText(value: unknown): BindCommand | undefined {
     // Only `-c` / `-lc` count: other flag clusters (e.g. `-nc`, which disables execution) never do.
     if (
       parts.length >= 3 &&
-      /^(?:.*\/)?(?:ba|z|da|k)?sh$/.test(parts[0]!) &&
+      TRUSTED_SHELL_EXECUTABLE_PATTERN.test(parts[0]!) &&
       (parts[1] === "-c" || parts[1] === "-lc")
     ) {
       return { kind: "shell", text: parts[2]! };
     }
     // Any other argv keeps its boundaries: only a direct `echo <nonce>` or `printf '%s\n' <nonce>`
     // invocation counts, and its nonce argument is compared as-is (never re-joined into a shell string).
-    if (parts.length === 2 && /^(?:.*\/)?echo$/.test(parts[0]!)) return { kind: "direct-echo", arg: parts[1]! };
+    if (parts.length === 2 && TRUSTED_ECHO_EXECUTABLE_PATTERN.test(parts[0]!)) {
+      return { kind: "direct-echo", arg: parts[1]! };
+    }
     if (
       parts.length === 3 &&
-      /^(?:.*\/)?printf$/.test(parts[0]!) &&
+      TRUSTED_PRINTF_EXECUTABLE_PATTERN.test(parts[0]!) &&
       (parts[1] === "%s\\n" || parts[1] === "%s")
     ) {
       return { kind: "direct-echo", arg: parts[2]! };
@@ -187,13 +195,12 @@ function matchesStandaloneBindLine(line: string, nonce: string): boolean {
   // single/double quotes and optional trailing `#` comment separated by horizontal whitespace).
   // Compound/conditional chains (`&&`, `||`, `;`, `|`, `&`), subshells, redirections, control
   // flow (`if`/`while`/`case`), extra arguments, and bare `\r` never match.
-  const binPrefix = String.raw`(?:(?:\/usr)?\/bin\/)?`;
   const trailing = String.raw`(?:[ \t]+#.*|[ \t]*)$`;
   const echoPattern = new RegExp(
-    String.raw`^[ \t]*${binPrefix}echo[ \t]+(['"]?)${nonce}\1${trailing}`,
+    String.raw`^[ \t]*${TRUSTED_BIN_PREFIX}echo[ \t]+(['"]?)${nonce}\1${trailing}`,
   );
   const printfPattern = new RegExp(
-    String.raw`^[ \t]*${binPrefix}printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?")[ \t]+(['"]?)${nonce}\1${trailing}`,
+    String.raw`^[ \t]*${TRUSTED_BIN_PREFIX}printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?")[ \t]+(['"]?)${nonce}\1${trailing}`,
   );
   return echoPattern.test(line) || printfPattern.test(line);
 }

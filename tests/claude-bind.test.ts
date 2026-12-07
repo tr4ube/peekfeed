@@ -418,27 +418,46 @@ describe("isStructuredBindExecutionLine", () => {
     }
   });
 
-  test("Claude: argv arrays keep boundaries; only shell wrappers or direct echo bind", () => {
-    const argv = (v: unknown) =>
+  test("Claude: Bash rejects argv arrays (requires string command)", () => {
+    const claudeBashArgv = (v: unknown) =>
       line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: v } }] } });
-    expect(isStructuredBindExecutionLine(argv(["printf", `; echo ${nonce}`]), "claude", nonce)).toBe(false);
-    expect(isStructuredBindExecutionLine(argv(["printf", "%s", `; echo ${nonce}`]), "claude", nonce)).toBe(false);
-    expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["/bin/echo", nonce]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `echo ${nonce}`]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `true; echo ${nonce}`]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeBashArgv(["echo", nonce]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeBashArgv(["/bin/echo", nonce]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeBashArgv(["printf", "%s\\n", nonce]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeBashArgv(["bash", "-lc", `echo ${nonce}`]), "claude", nonce)).toBe(false);
   });
 
-  test("Claude: direct echo argv compares the argument exactly; shell wrappers accept only -c / -lc", () => {
-    const argv = (v: unknown) =>
-      line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: v } }] } });
-    expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["echo", `${nonce} extra`]), "claude", nonce)).toBe(false);
-    expect(isStructuredBindExecutionLine(argv(["echo", `'${nonce}'`]), "claude", nonce)).toBe(false);
-    expect(isStructuredBindExecutionLine(argv(["bash", "-c", `echo ${nonce}`]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `echo ${nonce}`]), "claude", nonce)).toBe(true);
+  test("Codex argv arrays keep boundaries; only trusted shell wrappers or direct echo/printf bind", () => {
+    const codexShellArgv = (v: unknown) =>
+      line({
+        type: "response_item",
+        payload: { type: "function_call", name: "shell", arguments: JSON.stringify({ command: v }) },
+      });
+    expect(isStructuredBindExecutionLine(codexShellArgv(["printf", `; echo ${nonce}`]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexShellArgv(["printf", "%s", `; echo ${nonce}`]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexShellArgv(["echo", nonce]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexShellArgv(["/bin/echo", nonce]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexShellArgv(["/usr/bin/printf", "%s\\n", nonce]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexShellArgv(["./printf", "%s\\n", nonce]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexShellArgv(["/custom/dir/printf", "%s\\n", nonce]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexShellArgv(["bash", "-lc", `echo ${nonce}`]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexShellArgv(["bash", "-lc", `true; echo ${nonce}`]), "codex", nonce)).toBe(false);
+  });
+
+  test("Codex direct echo argv compares the argument exactly; shell wrappers accept only -c / -lc", () => {
+    const codexLocalShellArgv = (v: unknown) =>
+      line({
+        type: "response_item",
+        payload: { type: "local_shell_call", action: { type: "exec", command: v } },
+      });
+    expect(isStructuredBindExecutionLine(codexLocalShellArgv(["echo", nonce]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexLocalShellArgv(["echo", `${nonce} extra`]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexLocalShellArgv(["echo", `'${nonce}'`]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexLocalShellArgv(["bash", "-c", `echo ${nonce}`]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexLocalShellArgv(["bash", "-lc", `echo ${nonce}`]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexLocalShellArgv(["./bash", "-lc", `echo ${nonce}`]), "codex", nonce)).toBe(false);
     for (const flag of ["-nc", "-xc", "-ec", "-cn", "-c ", "-lcx"]) {
-      expect(isStructuredBindExecutionLine(argv(["bash", flag, `echo ${nonce}`]), "claude", nonce)).toBe(false);
+      expect(isStructuredBindExecutionLine(codexLocalShellArgv(["bash", flag, `echo ${nonce}`]), "codex", nonce)).toBe(false);
     }
   });
 

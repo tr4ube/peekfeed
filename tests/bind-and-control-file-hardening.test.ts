@@ -172,12 +172,71 @@ describe("bind.ts hardening", () => {
           ),
         ).toBe(true);
       }
-      // Direct argv for echo and printf.
-      expect(isStructuredBindExecutionLine(claudeToolUse(["echo", nonce]), "claude", nonce)).toBe(true);
-      expect(isStructuredBindExecutionLine(claudeToolUse(["/bin/echo", nonce]), "claude", nonce)).toBe(true);
-      expect(isStructuredBindExecutionLine(claudeToolUse(["printf", "%s\\n", nonce]), "claude", nonce)).toBe(true);
-      expect(isStructuredBindExecutionLine(claudeToolUse(["printf", "%s", nonce]), "claude", nonce)).toBe(true);
-      expect(isStructuredBindExecutionLine(claudeToolUse(["printf", "%s\\n", nonce, "extra"]), "claude", nonce)).toBe(false);
+      // Claude Bash only accepts a string `command`; argv arrays fail Claude Bash input validation
+      // and must never count as proof of execution.
+      for (const argvCmd of [
+        ["echo", nonce],
+        ["/bin/echo", nonce],
+        ["printf", "%s\\n", nonce],
+        ["printf", "%s", nonce],
+        ["bash", "-lc", `echo ${nonce}`],
+      ]) {
+        expect(isStructuredBindExecutionLine(claudeToolUse(argvCmd), "claude", nonce)).toBe(false);
+      }
+
+      // Direct argv for echo, printf, and shell wrappers on tools that actually execute argv arrays
+      // (Codex `shell`, `local_shell_call`, and `exec_command_begin`).
+      const argvRecords = (argvCmd: string[]) => [
+        codexToolCall("function_call", "shell", { command: argvCmd }),
+        line({
+          type: "response_item",
+          payload: { type: "local_shell_call", action: { type: "exec", command: argvCmd } },
+        }),
+        line({
+          type: "event_msg",
+          payload: { type: "exec_command_begin", command: argvCmd },
+        }),
+      ];
+
+      for (const validArgv of [
+        ["echo", nonce],
+        ["/bin/echo", nonce],
+        ["/usr/bin/echo", nonce],
+        ["printf", "%s\\n", nonce],
+        ["/bin/printf", "%s\\n", nonce],
+        ["/usr/bin/printf", "%s\\n", nonce],
+        ["printf", "%s", nonce],
+        ["/usr/bin/printf", "%s", nonce],
+        ["bash", "-lc", `echo ${nonce}`],
+        ["/bin/bash", "-lc", `echo ${nonce}`],
+        ["/usr/bin/bash", "-c", `echo ${nonce}`],
+        ["/bin/sh", "-c", `printf '%s\\n' ${nonce}`],
+      ]) {
+        for (const rec of argvRecords(validArgv)) {
+          expect(isStructuredBindExecutionLine(rec, "codex", nonce)).toBe(true);
+        }
+      }
+
+      // Extra arguments and untrusted/project-local executable paths in direct argv must be rejected
+      // for printf, echo, and shell wrappers alike.
+      for (const rejectedArgv of [
+        ["printf", "%s\\n", nonce, "extra"],
+        ["./printf", "%s\\n", nonce],
+        ["./printf", "%s", nonce],
+        ["/custom/dir/printf", "%s\\n", nonce],
+        ["/tmp/evil/printf", "%s\\n", nonce],
+        ["../bin/printf", "%s\\n", nonce],
+        ["./echo", nonce],
+        ["/custom/dir/echo", nonce],
+        ["/tmp/evil/echo", nonce],
+        ["./bash", "-lc", `echo ${nonce}`],
+        ["/custom/dir/bash", "-lc", `echo ${nonce}`],
+        ["/tmp/evil/sh", "-c", `echo ${nonce}`],
+      ]) {
+        for (const rec of argvRecords(rejectedArgv)) {
+          expect(isStructuredBindExecutionLine(rec, "codex", nonce)).toBe(false);
+        }
+      }
     });
   });
 
@@ -1519,6 +1578,73 @@ describe("control-file.ts hardening", () => {
         ownerSidOutput: () => `${syntheticSid.toLowerCase()}\r\n`,
       });
       expect(() => verifyWindowsPrivateAcl(ctlDir, { isDirectory: true }, lowercaseMatchExec)).not.toThrow();
+    });
+
+    test("win32 verifies ownership BEFORE invoking mutating icacls and retains post-change verification", () => {
+      const ctlDir = join(root, "win-precheck-owner");
+      mkdirSync(ctlDir, { mode: 0o700 });
+      const ctlPath = join(ctlDir, "launcher.json");
+      const record = makeRecord({ controlSecret: "v".repeat(48) });
+
+      // 1. Existing directory owned by another SID: icacls MUST NOT be invoked at all.
+      const dirCalls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      const dirMismatchExec = createMockWindowsExecFile({
+        calls: dirCalls,
+        ownerSidOutput: () => `${otherSid}\r\n`,
+      });
+      expect(() =>
+        ensurePrivateDirNoSymlink(ctlDir, { platform: "win32", execFileSync: dirMismatchExec }),
+      ).toThrow(/non-current windows sid/i);
+      expect(dirCalls.some((c) => c.file.toLowerCase().endsWith("icacls.exe"))).toBe(false);
+      expect(dirCalls.map((c) => c.file)).toEqual([
+        "C:\\Windows\\System32\\whoami.exe",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      ]);
+
+      // 2. writeLauncherControlFile on a directory owned by another SID: icacls MUST NOT be invoked.
+      const writeDirCalls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      const writeDirMismatchExec = createMockWindowsExecFile({
+        calls: writeDirCalls,
+        ownerSidOutput: () => `${otherSid}\r\n`,
+      });
+      expect(() =>
+        writeLauncherControlFile(ctlPath, record, { platform: "win32", execFileSync: writeDirMismatchExec }),
+      ).toThrow(/non-current windows sid/i);
+      expect(writeDirCalls.some((c) => c.file.toLowerCase().endsWith("icacls.exe"))).toBe(false);
+
+      // 3. Pre-check PowerShell/reparse-point error also aborts BEFORE invoking icacls.
+      const reparseCalls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      const reparseFailExec = createMockWindowsExecFile({
+        calls: reparseCalls,
+        ownerSidError: new Error("powershell exited with status 2"),
+      });
+      expect(() =>
+        ensurePrivateDirNoSymlink(ctlDir, { platform: "win32", execFileSync: reparseFailExec }),
+      ).toThrow(/failed to verify windows owner sid/i);
+      expect(reparseCalls.some((c) => c.file.toLowerCase().endsWith("icacls.exe"))).toBe(false);
+
+      // 4. Post-change ownership verification is retained: if pre-check matches so icacls runs,
+      //    a post-change owner mismatch still fails closed.
+      const postMismatchCalls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      let ownerChecks = 0;
+      const postMismatchExec = createMockWindowsExecFile({
+        calls: postMismatchCalls,
+        ownerSidOutput: () => {
+          ownerChecks += 1;
+          return ownerChecks === 1 ? `${syntheticSid}\r\n` : `${otherSid}\r\n`;
+        },
+      });
+      expect(() =>
+        ensurePrivateDirNoSymlink(ctlDir, { platform: "win32", execFileSync: postMismatchExec }),
+      ).toThrow(/non-current windows sid/i);
+      expect(ownerChecks).toBe(2);
+      expect(postMismatchCalls.map((c) => c.file)).toEqual([
+        "C:\\Windows\\System32\\whoami.exe",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "C:\\Windows\\System32\\icacls.exe",
+        "C:\\Windows\\System32\\icacls.exe",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      ]);
     });
 
     test("win32 reclamation aborts without unlinking existing control file when destination ACL verification fails", () => {

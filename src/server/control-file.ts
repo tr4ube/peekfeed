@@ -356,6 +356,9 @@ function enforceWindowsPrivateAclDefault(
     throw new Error("Invalid Windows control path for ACL enforcement");
   }
   const user = resolveWindowsCurrentUser(execFile);
+  // Verify ownership (and non-reparse-point status) BEFORE invoking the mutating icacls
+  // command so an owner-mismatch error never leaves an existing path's DACL modified.
+  verifyWindowsOwnerSid(targetPath, user, execFile);
   const icaclsPath = windowsSystemToolPath("icacls");
   const grantSpec = options.isDirectory ? `*${user.sid}:(OI)(CI)F` : `*${user.sid}:F`;
   try {
