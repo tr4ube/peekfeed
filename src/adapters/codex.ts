@@ -5,8 +5,10 @@ import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import { JsonlFileTailer, SourceLostError } from "./jsonl-tailer.ts";
 import {
+  isEligibleParsedTimestamp,
   parseRecordTimestamp,
   stampParsedTimestamp,
+  type ParsedRecordTimestamp,
   type ParseLineOptions,
 } from "./timestamp.ts";
 
@@ -371,18 +373,26 @@ export class CodexSessionParser {
   private messageEvent(
     source: MessageSource,
     id: string,
-    ts: number,
+    parsedTs: ParsedRecordTimestamp,
     role: "user" | "assistant" | "system" | "developer",
     rawText: string,
   ): RawAgentEvent[] {
     const text = scrubCodexMessageText(rawText, role);
+    const eligibleTs = isEligibleParsedTimestamp(parsedTs);
     if (!text) {
       // A scrubbed-away record still ends the pending mirror run, so it can't pair across it.
-      this.pendingMirror = undefined;
+      if (eligibleTs) {
+        this.pendingMirror = undefined;
+      }
       return [];
     }
+    if (!eligibleTs) {
+      // An ineligible/invalid-timestamp record is always rejected by ingestion; never let it
+      // update or consume `pendingMirror` and suppress a valid mirror from the other source.
+      return [{ id, ts: parsedTs.ts, kind: "message", role, text, context: { ...this.context } }];
+    }
     if (this.isMirroredMessage(source, role, text)) return [];
-    return [{ id, ts, kind: "message", role, text, context: { ...this.context } }];
+    return [{ id, ts: parsedTs.ts, kind: "message", role, text, context: { ...this.context } }];
   }
 
   private startToolCall(
@@ -508,10 +518,11 @@ export class CodexSessionParser {
     }
 
     const parsedTs = parseRecordTimestamp(record.timestamp, fallbackOrOptions);
-    return stampParsedTimestamp(this.parseRecord(record, parsedTs.ts), parsedTs);
+    return stampParsedTimestamp(this.parseRecord(record, parsedTs), parsedTs);
   }
 
-  private parseRecord(record: CodexRolloutLine, ts: number): RawAgentEvent[] {
+  private parseRecord(record: CodexRolloutLine, parsedTs: ParsedRecordTimestamp): RawAgentEvent[] {
+    const ts = parsedTs.ts;
     this.seq += 1;
     const id = `codex-${this.seq}`;
     const payload =
@@ -545,10 +556,10 @@ export class CodexSessionParser {
     if (record.type === "event_msg") {
       const msgType = typeof payload.type === "string" ? payload.type : "";
       if (msgType === "user_message" && typeof payload.message === "string") {
-        return this.messageEvent("event_msg", `${id}:user`, ts, "user", payload.message);
+        return this.messageEvent("event_msg", `${id}:user`, parsedTs, "user", payload.message);
       }
       if (msgType === "agent_message" && typeof payload.message === "string") {
-        return this.messageEvent("event_msg", `${id}:agent`, ts, "assistant", payload.message);
+        return this.messageEvent("event_msg", `${id}:agent`, parsedTs, "assistant", payload.message);
       }
       if (msgType === "task_started" && typeof payload.goal === "string" && payload.goal.trim()) {
         return [
@@ -585,7 +596,7 @@ export class CodexSessionParser {
           roleRaw === "user" || roleRaw === "assistant" || roleRaw === "system" || roleRaw === "developer"
             ? roleRaw
             : "assistant";
-        return this.messageEvent("response_item", `${id}:msg`, ts, role, extractCodexContentText(payload.content));
+        return this.messageEvent("response_item", `${id}:msg`, parsedTs, role, extractCodexContentText(payload.content));
       }
 
       if (itemType === "local_shell_call") {

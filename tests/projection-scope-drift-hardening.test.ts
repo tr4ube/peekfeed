@@ -12,6 +12,11 @@ import {
 } from "../src/adapters/drift-guard.ts";
 import { GenericJsonlAdapter, parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
+  T3ThreadAdapter,
+  type T3ThreadFetcher,
+  type T3ThreadItem,
+} from "../src/adapters/t3-thread.ts";
+import {
   DEFAULT_DISCLOSURE_CONFIG,
   type ProjectedAttachment,
   type RawAgentEvent,
@@ -13874,6 +13879,414 @@ describe("scope repoPath/sourcePath mismatch and adapter historical timestamp ha
     ]);
     expect(allEvents[2]!.ts).toBe(displayClock);
     expect("tsOmitted" in allEvents[2]!).toBe(false);
+  });
+
+  test("Codex history malformed-timestamp record never suppresses or consumes a valid mirror in either direction", async () => {
+    const dir = createFixtureDir();
+    const sinceTs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const validTs1 = Date.UTC(2026, 5, 1, 13, 0, 0);
+    const validTs2 = Date.UTC(2026, 5, 1, 13, 1, 0);
+    const validTs3 = Date.UTC(2026, 5, 1, 13, 2, 0);
+    const validTs4 = Date.UTC(2026, 5, 1, 13, 3, 0);
+    const displayClock = Date.UTC(2026, 5, 1, 14, 0, 0);
+
+    // 1. event_msg (malformed) -> response_item (valid), for both user and assistant messages.
+    const forwardFile = join(dir, "rollout-malformed-event-then-valid-response.jsonl");
+    writeFileSync(
+      forwardFile,
+      `${[
+        JSON.stringify({ type: "session_meta", timestamp: new Date(validTs1).toISOString(), payload: { cwd: dir } }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "not-a-timestamp",
+          payload: { type: "user_message", message: "hello from user" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs1).toISOString(),
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "hello from user" }] },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "",
+          payload: { type: "agent_message", message: "hello from agent" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs2).toISOString(),
+          payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "hello from agent" }] },
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const adapter = new CodexCliAdapter({ sessionsDir: dir, pollIntervalMs: 25 });
+    const forwardDesc = CodexCliAdapter.descriptorForFile(forwardFile);
+    const forwardHistory = await adapter.readHistory(forwardDesc);
+    expect(forwardHistory).toHaveLength(4);
+    expect(Number.isNaN(forwardHistory[0]!.ts)).toBe(true);
+    expect(forwardHistory[0]!.tsOmitted).toBeUndefined();
+    expect(forwardHistory[1]!.ts).toBe(validTs1);
+    expect(Number.isNaN(forwardHistory[2]!.ts)).toBe(true);
+    expect(forwardHistory[2]!.tsOmitted).toBeUndefined();
+    expect(forwardHistory[3]!.ts).toBe(validTs2);
+
+    for (const cutoff of [
+      { mode: "from_now" as const, sinceTs },
+      { mode: "time_window" as const, sinceTs, untilTs: displayClock },
+      { mode: "all" as const },
+    ]) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: forwardDesc.sessionId },
+        scope: { kind: "session", cutoff },
+        clock: () => displayClock,
+      });
+      const results = forwardHistory.map((ev) => session.ingest(ev));
+      expect(results[0]).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+      expect(results[1]?.status).toBe("emitted");
+      expect(results[2]).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+      expect(results[3]?.status).toBe("emitted");
+      const preview = session.getHostPreviewEvents();
+      expect(preview.map((e) => ({ text: e.payload.text, ts: e.ts }))).toEqual([
+        { text: "hello from user", ts: validTs1 },
+        { text: "hello from agent", ts: validTs2 },
+      ]);
+    }
+
+    // 2. Reverse direction: response_item (malformed) -> event_msg (valid), plus verifying a malformed
+    //    record never consumes or overwrites an active pendingMirror from a valid record.
+    const reverseFile = join(dir, "rollout-malformed-response-then-valid-event.jsonl");
+    writeFileSync(
+      reverseFile,
+      `${[
+        JSON.stringify({ type: "session_meta", timestamp: new Date(validTs1).toISOString(), payload: { cwd: dir } }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: null,
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "reverse user" }] },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs1).toISOString(),
+          payload: { type: "user_message", message: "reverse user" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: 1e20,
+          payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "reverse agent" }] },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs2).toISOString(),
+          payload: { type: "agent_message", message: "reverse agent" },
+        }),
+        // Valid event_msg -> malformed response_item (must not consume pendingMirror) -> valid response_item (deduped).
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs3).toISOString(),
+          payload: { type: "user_message", message: "valid then corrupt mirror" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "bad-ts",
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "valid then corrupt mirror" }] },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs3).toISOString(),
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "valid then corrupt mirror" }] },
+        }),
+        // Valid event_msg -> malformed unrelated event_msg (must not overwrite pendingMirror) -> valid response_item (deduped).
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(validTs4).toISOString(),
+          payload: { type: "agent_message", message: "valid then corrupt unrelated" },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "bad-ts",
+          payload: { type: "agent_message", message: "corrupt unrelated" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(validTs4).toISOString(),
+          payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "valid then corrupt unrelated" }] },
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const reverseDesc = CodexCliAdapter.descriptorForFile(reverseFile);
+    const reverseHistory = await adapter.readHistory(reverseDesc);
+    for (const cutoff of [
+      { mode: "from_now" as const, sinceTs },
+      { mode: "time_window" as const, sinceTs, untilTs: displayClock },
+      { mode: "all" as const },
+    ]) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: reverseDesc.sessionId },
+        scope: { kind: "session", cutoff },
+        clock: () => displayClock,
+      });
+      session.ingestBatch(reverseHistory);
+      const preview = session.getHostPreviewEvents();
+      expect(preview.map((e) => ({ text: e.payload.text, ts: e.ts }))).toEqual([
+        { text: "reverse user", ts: validTs1 },
+        { text: "reverse agent", ts: validTs2 },
+        { text: "valid then corrupt mirror", ts: validTs3 },
+        { text: "valid then corrupt unrelated", ts: validTs4 },
+      ]);
+    }
+  });
+
+  test("T3ThreadAdapter.readHistory never fabricates Date.now() for undated/malformed items and rejects them under from_now and time_window", async () => {
+    const now = Date.now();
+    const beforeTs = now - 60_000;
+    const sinceTs = now - 30_000;
+    const afterTs = now - 10_000;
+    const untilTs = now + 60_000;
+    const displayClock = now + 5_000;
+
+    const items: T3ThreadItem[] = [
+      {
+        itemId: "t3-before",
+        position: 0,
+        type: "assistant_message",
+        status: "completed",
+        text: "before cutoff",
+        updatedAt: new Date(beforeTs).toISOString(),
+      },
+      {
+        itemId: "t3-after",
+        position: 1,
+        type: "assistant_message",
+        status: "completed",
+        text: "inside cutoff",
+        updatedAt: new Date(afterTs).toISOString(),
+      },
+      {
+        itemId: "t3-omitted",
+        position: 2,
+        type: "assistant_message",
+        status: "completed",
+        text: "omitted updatedAt",
+      },
+      {
+        itemId: "t3-bad-str",
+        position: 3,
+        type: "assistant_message",
+        status: "completed",
+        text: "bad string updatedAt",
+        updatedAt: "not-a-timestamp",
+      },
+      {
+        itemId: "t3-bad-empty",
+        position: 4,
+        type: "assistant_message",
+        status: "completed",
+        text: "empty string updatedAt",
+        updatedAt: "",
+      },
+      {
+        itemId: "t3-bad-null",
+        position: 5,
+        type: "assistant_message",
+        status: "completed",
+        text: "null updatedAt",
+        updatedAt: null as unknown as string,
+      },
+    ];
+
+    const fetcher: T3ThreadFetcher = async ({ afterPosition = -1 }) => {
+      const delta = items.filter((item) => item.position > afterPosition);
+      return {
+        threadId: "thread:synthetic-history-ts",
+        items: delta,
+        hasMore: false,
+        nextPosition: delta.at(-1)?.position ?? null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "thread:synthetic-history-ts",
+      pollIntervalMs: 10,
+      fetcher,
+    });
+    const [desc] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(desc!);
+
+    expect(history.map((e) => e.id)).toEqual([
+      "t3-before",
+      "t3-after",
+      "t3-omitted",
+      "t3-bad-str",
+      "t3-bad-empty",
+      "t3-bad-null",
+    ]);
+    expect(history[0]!.ts).toBe(beforeTs);
+    expect(history[1]!.ts).toBe(afterTs);
+
+    const omittedEv = history[2]!;
+    expect(Number.isNaN(omittedEv.ts)).toBe(true);
+    expect(omittedEv.tsOmitted).toBe(true);
+    for (const badEv of history.slice(3)) {
+      expect(Number.isNaN(badEv.ts)).toBe(true);
+      expect(badEv.tsOmitted).toBeUndefined();
+    }
+
+    // from_now cutoff: only t3-after is admitted; omitted fails closed (before_cutoff) and malformed drops (invalid_timestamp).
+    const fromNowSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: desc!.sessionId },
+      scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+      clock: () => displayClock,
+    });
+    const fromNowResults = history.map((ev) => fromNowSession.ingest(ev));
+    expect(fromNowResults[0]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowResults[1]?.status).toBe("emitted");
+    expect(fromNowResults[2]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    for (const badRes of fromNowResults.slice(3)) {
+      expect(badRes).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    }
+    expect(fromNowSession.getHostPreviewEvents().map((e) => e.id)).toEqual(["t3-after"]);
+
+    // time_window cutoff (covering Date.now()): undated/malformed historical items STILL fail closed even though untilTs > Date.now().
+    const windowSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: desc!.sessionId },
+      scope: { kind: "session", cutoff: { mode: "time_window", sinceTs, untilTs } },
+      clock: () => displayClock,
+    });
+    const windowResults = history.map((ev) => windowSession.ingest(ev));
+    expect(windowResults[0]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(windowResults[1]?.status).toBe("emitted");
+    expect(windowResults[2]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    for (const badRes of windowResults.slice(3)) {
+      expect(badRes).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    }
+    expect(windowSession.getHostPreviewEvents().map((e) => e.id)).toEqual(["t3-after"]);
+
+    const windowBatchSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: desc!.sessionId },
+      scope: { kind: "session", cutoff: { mode: "time_window", sinceTs, untilTs } },
+      clock: () => displayClock,
+    });
+    windowBatchSession.ingestBatch(history);
+    expect(windowBatchSession.getHostPreviewEvents().map((e) => e.id)).toEqual(["t3-after"]);
+
+    // Unrestricted cutoff (all): valid + omitted pass (with display clock); explicitly malformed still drop.
+    const allSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: desc!.sessionId },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => displayClock,
+    });
+    allSession.ingestBatch(history);
+    const allEvents = allSession.getHostPreviewEvents();
+    expect(allEvents.map((e) => e.id)).toEqual(["t3-before", "t3-after", "t3-omitted"]);
+    expect(allEvents[2]!.ts).toBe(displayClock);
+    expect("tsOmitted" in allEvents[2]!).toBe(false);
+  });
+
+  test("T3ThreadAdapter.watch rejects undated baseline items against sinceTs while streaming live items normally", async () => {
+    const now = Date.now();
+    const beforeTs = now - 60_000;
+    const sinceTs = now - 30_000;
+    const afterTs = now - 10_000;
+
+    let items: T3ThreadItem[] = [
+      {
+        itemId: "hist-old",
+        position: 0,
+        type: "assistant_message",
+        status: "completed",
+        text: "old dated item",
+        updatedAt: new Date(beforeTs).toISOString(),
+      },
+      {
+        itemId: "hist-undated",
+        position: 1,
+        type: "assistant_message",
+        status: "completed",
+        text: "old undated item",
+      },
+      {
+        itemId: "hist-malformed",
+        position: 2,
+        type: "assistant_message",
+        status: "completed",
+        text: "old malformed item",
+        updatedAt: "invalid-date",
+      },
+      {
+        itemId: "hist-recent",
+        position: 3,
+        type: "assistant_message",
+        status: "completed",
+        text: "recent dated item",
+        updatedAt: new Date(afterTs).toISOString(),
+      },
+      {
+        itemId: "hist-running-undated",
+        position: 4,
+        type: "assistant_message",
+        status: "running",
+        text: "in-flight draft",
+      },
+    ];
+
+    const fetcher: T3ThreadFetcher = async ({ afterPosition = -1 }) => {
+      const delta = items.filter((item) => item.position > afterPosition);
+      return {
+        threadId: "thread:synthetic-live-ts",
+        items: delta,
+        hasMore: false,
+        nextPosition: delta.at(-1)?.position ?? null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "thread:synthetic-live-ts",
+      pollIntervalMs: 10,
+      sinceTs,
+      fetcher,
+    });
+    const [desc] = await adapter.discoverSessions();
+    const received: RawAgentEvent[] = [];
+    const stop = await adapter.watch(desc!, (ev) => received.push(ev));
+    try {
+      // Initial baseline poll must only emit the dated item >= sinceTs (never undated/malformed history items).
+      expect(received.map((e) => e.id)).toEqual(["hist-recent"]);
+      expect(received[0]!.ts).toBe(afterTs);
+
+      // Status-only transition on the undated running item (identical text) must NOT re-emit.
+      items = items.map((item) =>
+        item.itemId === "hist-running-undated" ? { ...item, status: "completed" } : item,
+      );
+      await new Promise((r) => setTimeout(r, 35));
+      expect(received.map((e) => e.id)).toEqual(["hist-recent"]);
+
+      // Live new item without updatedAt streams normally with a finite live timestamp (and no tsOmitted).
+      const beforeLive = Date.now();
+      items = [
+        ...items,
+        {
+          itemId: "live-undated",
+          position: 5,
+          type: "assistant_message",
+          status: "completed",
+          text: "fresh live message",
+        },
+      ];
+      const deadline = Date.now() + 1500;
+      while (received.length < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(received.map((e) => e.id)).toEqual(["hist-recent", "live-undated"]);
+      const liveEv = received[1]!;
+      expect(Number.isFinite(liveEv.ts)).toBe(true);
+      expect(liveEv.ts).toBeGreaterThanOrEqual(beforeLive);
+      expect(liveEv.tsOmitted).toBeUndefined();
+    } finally {
+      stop();
+    }
   });
 });
 

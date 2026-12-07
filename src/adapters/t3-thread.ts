@@ -1,9 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
-import type { RawAgentEvent } from "../core/model.ts";
+import { isValidDateTimestamp, type RawAgentEvent } from "../core/model.ts";
 import { PathSourceBlocklist } from "../security/blocklist.ts";
 import { PollingSyncBridge } from "./live-sync.ts";
+import {
+  parseRecordTimestamp,
+  type ParseLineOptions,
+  type RecordTimestampPolicy,
+} from "./timestamp.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface T3ThreadItem {
@@ -97,11 +102,15 @@ function referencesBlockedArtifact(values: readonly unknown[]): boolean {
   return false;
 }
 
-function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent | undefined {
-  const timestamp = Date.parse(item.updatedAt ?? "");
+function parseItem(
+  item: T3ThreadItem,
+  fallbackOrOptions?: number | ParseLineOptions,
+): RawAgentEvent | undefined {
+  const parsedTs = parseRecordTimestamp(item.updatedAt, fallbackOrOptions);
   const base = {
     id: item.itemId,
-    ts: Number.isFinite(timestamp) ? timestamp : fallbackTs,
+    ts: parsedTs.ts,
+    ...(parsedTs.tsOmitted ? { tsOmitted: true as const } : {}),
     context: item.sourceThreadId ? { threadId: item.sourceThreadId } : undefined,
   };
   switch (item.type) {
@@ -217,11 +226,19 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
 
 export function parseT3ThreadItems(
   items: readonly T3ThreadItem[],
-  _options?: { threadTitle?: string },
+  options?: {
+    threadTitle?: string;
+    fallbackTs?: number;
+    timestampPolicy?: RecordTimestampPolicy;
+  },
 ): RawAgentEvent[] {
+  const timestampOptions: ParseLineOptions | undefined =
+    options?.timestampPolicy !== undefined || options?.fallbackTs !== undefined
+      ? { fallbackTs: options.fallbackTs, timestampPolicy: options.timestampPolicy }
+      : undefined;
   const events: RawAgentEvent[] = [];
   for (const item of items) {
-    const event = parseItem(item);
+    const event = parseItem(item, timestampOptions);
     if (event) events.push(event);
   }
   return events;
@@ -343,7 +360,7 @@ function collectPageDelta(
   baseline: ReadonlyMap<string, string> | undefined,
   afterPosition: number,
   threadId: string | undefined,
-  fallbackTs: number,
+  fallbackOrOptions?: number | ParseLineOptions,
 ) {
   const updates: T3Update[] = [];
   const pageRevisions = new Map<string, string>();
@@ -361,12 +378,12 @@ function collectPageDelta(
       firstMutablePosition = Math.min(firstMutablePosition, item.position);
     }
 
-    const event = parseItem(item, fallbackTs);
+    const event = parseItem(item, fallbackOrOptions);
     if (!event) continue;
 
     if (threadId) event.context ??= { threadId };
     // Ignore timestamps so a status-only transition with identical content is a duplicate.
-    const { ts: _ts, ...content } = event;
+    const { ts: _ts, tsOmitted: _tsOmitted, ...content } = event;
     const revision = createHash("sha256").update(JSON.stringify(content)).digest("hex");
     if ((pageRevisions.get(event.id) ?? baseline?.get(event.id)) === revision) {
       skipped += 1;
@@ -598,6 +615,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
   private async readDelta(
     cursor?: T3DeltaCursor,
     signal?: AbortSignal,
+    timestampOptions?: ParseLineOptions,
   ): Promise<ThreadDelta> {
     const { threadId, environmentId } = this.options;
     const updates: ThreadDelta["updates"] = new Map();
@@ -617,7 +635,13 @@ export class T3ThreadAdapter implements PublisherAdapter {
         positions.set(item.itemId, item.position);
         items.push(isMutableItem(item) ? item : await this.hydrateTruncatedText(item, signal));
       }
-      const delta = collectPageDelta({ ...page, items }, baseline, afterPosition, threadId, Date.now());
+      const delta = collectPageDelta(
+        { ...page, items },
+        baseline,
+        afterPosition,
+        threadId,
+        timestampOptions ?? Date.now(),
+      );
       highWaterMark = Math.max(highWaterMark, delta.highWaterMark);
       firstMutablePosition = Math.min(firstMutablePosition, delta.firstMutablePosition);
       for (const update of delta.updates) {
@@ -641,7 +665,9 @@ export class T3ThreadAdapter implements PublisherAdapter {
   }
 
   async readHistory(_session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const { cursor, updates } = await this.readDelta();
+    const { cursor, updates } = await this.readDelta(undefined, undefined, {
+      timestampPolicy: "history",
+    });
     this.historyCursor = cursor;
     return Array.from(updates.values(), ({ event }) => event);
   }
@@ -669,13 +695,18 @@ export class T3ThreadAdapter implements PublisherAdapter {
       pollIntervalMs: this.options.pollIntervalMs,
       fetchDelta: async (cursor, signal) => {
         try {
-          const delta = await this.readDelta(cursor, signal);
+          const delta = await this.readDelta(
+            cursor,
+            signal,
+            cursor ? undefined : { timestampPolicy: "history" },
+          );
           let emittedEntries: Array<[string, { event: RawAgentEvent; revision: string }]>;
           if (cursor) {
             emittedEntries = Array.from(delta.updates.entries());
           } else if (this.options.sinceTs !== undefined) {
             emittedEntries = Array.from(delta.updates.entries()).filter(
-              ([, { event }]) => event.ts >= this.options.sinceTs!,
+              ([, { event }]) =>
+                isValidDateTimestamp(event.ts) && event.ts >= this.options.sinceTs!,
             );
           } else {
             emittedEntries = [];

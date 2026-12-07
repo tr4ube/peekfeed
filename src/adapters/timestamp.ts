@@ -74,6 +74,13 @@ export function parseRecordTimestamp(
   return isValidDateTimestamp(fallbackTs) ? { ts: fallbackTs } : { ts: Number.NaN };
 }
 
+export function isEligibleParsedTimestamp(parsedTs: ParsedRecordTimestamp): boolean {
+  return (
+    isValidDateTimestamp(parsedTs.ts) ||
+    (parsedTs.tsOmitted === true && Number.isNaN(parsedTs.ts))
+  );
+}
+
 export function stampParsedTimestamp(
   events: RawAgentEvent[],
   parsedTs: ParsedRecordTimestamp,
