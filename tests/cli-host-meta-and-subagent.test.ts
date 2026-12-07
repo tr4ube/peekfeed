@@ -6620,33 +6620,84 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         expect(readdirSync(peekfeedDir).filter((name) => name.startsWith("host-"))).toEqual([]);
       }
 
-      // 3. If stageDir is swapped during Windows ACL enforcement, cleanup sees dev/ino mismatch
-      //    and refuses to remove the replacement directory.
-      let swappedStageDir: string | undefined;
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-win-swap-stage", 46730), dir, {
-          platformOverride: "win32",
-          getLockProcessIdentity: () =>
-            getSyntheticLockProcessIdentity({
-              hostname: "synthetic-win-host",
-              machineId: "c".repeat(64),
-              pidNamespace: undefined,
-              bootId: undefined,
+      // 3. If stageDir is swapped during Windows ACL enforcement, both sync and async paths detect
+      //    the dev/ino mismatch, abort, and refuse to remove the replacement directory.
+      //    Move the original directory aside via renameSync before mkdirSync so the filesystem
+      //    cannot immediately reuse the freed inode number.
+      const makeWinSwapOpts = (
+        onSwap: (stageDir: string, asidePath: string) => void,
+      ) => ({
+        platformOverride: "win32" as const,
+        getLockProcessIdentity: () =>
+          getSyntheticLockProcessIdentity({
+            hostname: "synthetic-win-host",
+            machineId: "c".repeat(64),
+            pidNamespace: undefined,
+            bootId: undefined,
+          }),
+        verifyWindowsTrustedAncestor: () => undefined,
+        enforceWindowsPrivateAcl: (targetPath: string, opts: { isDirectory: boolean }) => {
+          if (opts.isDirectory && basename(targetPath).startsWith("host-")) {
+            const asidePath = resolve(dir, `swapped-aside-${basename(targetPath)}`);
+            renameSync(targetPath, asidePath);
+            mkdirSync(targetPath, { mode: 0o700 });
+            onSwap(targetPath, asidePath);
+          }
+        },
+        verifyWindowsPrivateAcl: () => undefined,
+      });
+
+      let swappedStageDirSync: string | undefined;
+      let swappedAsideSync: string | undefined;
+      try {
+        expect(() =>
+          publishHostMetadata(
+            sampleMeta("dummy-token-win-swap-stage-sync", 46730),
+            dir,
+            makeWinSwapOpts((stageDir, asidePath) => {
+              swappedStageDirSync = stageDir;
+              swappedAsideSync = asidePath;
             }),
-          verifyWindowsTrustedAncestor: () => undefined,
-          enforceWindowsPrivateAcl: (targetPath: string, opts: { isDirectory: boolean }) => {
-            if (opts.isDirectory && basename(targetPath).startsWith("host-")) {
-              swappedStageDir = targetPath;
-              rmSync(targetPath, { recursive: true, force: true });
-              mkdirSync(targetPath, { mode: 0o700 });
-            }
-          },
-          verifyWindowsPrivateAcl: () => undefined,
-        }),
-      ).toThrow(/staging directory changed during Windows ACL enforcement/);
-      expect(swappedStageDir).toBeDefined();
-      expect(existsSync(swappedStageDir!)).toBe(true);
-      rmSync(swappedStageDir!, { recursive: true, force: true });
+          ),
+        ).toThrow(/staging directory changed during Windows ACL enforcement/);
+        expect(swappedStageDirSync).toBeDefined();
+        expect(swappedAsideSync).toBeDefined();
+        expect(existsSync(swappedStageDirSync!)).toBe(true);
+        expect(lstatSync(swappedStageDirSync!).ino).not.toBe(lstatSync(swappedAsideSync!).ino);
+      } finally {
+        if (swappedStageDirSync) {
+          rmSync(swappedStageDirSync, { recursive: true, force: true });
+        }
+        if (swappedAsideSync) {
+          rmSync(swappedAsideSync, { recursive: true, force: true });
+        }
+      }
+
+      let swappedStageDirAsync: string | undefined;
+      let swappedAsideAsync: string | undefined;
+      try {
+        await expect(
+          publishHostMetadataAsync(
+            sampleMeta("dummy-token-win-swap-stage-async", 46731),
+            dir,
+            makeWinSwapOpts((stageDir, asidePath) => {
+              swappedStageDirAsync = stageDir;
+              swappedAsideAsync = asidePath;
+            }),
+          ),
+        ).rejects.toThrow(/staging directory changed during Windows ACL enforcement/);
+        expect(swappedStageDirAsync).toBeDefined();
+        expect(swappedAsideAsync).toBeDefined();
+        expect(existsSync(swappedStageDirAsync!)).toBe(true);
+        expect(lstatSync(swappedStageDirAsync!).ino).not.toBe(lstatSync(swappedAsideAsync!).ino);
+      } finally {
+        if (swappedStageDirAsync) {
+          rmSync(swappedStageDirAsync, { recursive: true, force: true });
+        }
+        if (swappedAsideAsync) {
+          rmSync(swappedAsideAsync, { recursive: true, force: true });
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
