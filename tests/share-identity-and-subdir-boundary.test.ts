@@ -23,6 +23,7 @@ import {
   discoverSessionsWithMeta,
   resolveExplicitSourcePath,
 } from "../src/adapters/discover.ts";
+import { WorkspaceDriftError } from "../src/adapters/drift-guard.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
 import {
   JsonlFileTailer,
@@ -1207,5 +1208,279 @@ describe("Astra re-review regressions: first-drain source loss, 64-bit inode pre
     }
 
     expect(probedRealHomeAgentPaths).toEqual([]);
+  });
+
+  test("CLI runShare and attachTranscriptShareSource enforce record-level workspace containment on live append and --all history drift (repo/service-a -> repo/service-b on same inode)", async () => {
+    const root = createTempDir("peekfeed-cli-subdir-drift-");
+    const repoDir = join(root, "repo");
+    const serviceA = join(repoDir, "service-a");
+    const serviceB = join(repoDir, "service-b");
+    const brainDir = join(root, "brain");
+
+    mkdirSync(join(repoDir, ".git"), { recursive: true });
+    mkdirSync(join(serviceA, "src"), { recursive: true });
+    mkdirSync(join(serviceB, "src"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const fileInA = join(serviceA, "src", "a.ts");
+    const fileInA2 = join(serviceA, "src", "a2.ts");
+    const fileInB = join(serviceB, "src", "b.ts");
+    writeFileSync(fileInA, "export const a = 1;\n", "utf8");
+    writeFileSync(fileInA2, "export const a2 = 2;\n", "utf8");
+    writeFileSync(fileInB, "export const secretB = 'service-b-only';\n", "utf8");
+
+    const transcriptPath = join(brainDir, "conv-cli-service-a", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(transcriptPath), { recursive: true });
+
+    const initialLine = antigravityPlannerLine(
+      { Cwd: serviceA, Path: fileInA },
+      "Working strictly inside service-a",
+    );
+    const inBoundaryLiveLine = antigravityPlannerLine(
+      { Cwd: serviceA, Path: fileInA2 },
+      "Editing inside service-a",
+    );
+    const driftedSiblingLine = antigravityPlannerLine(
+      { Cwd: serviceB, Path: fileInB },
+      "LEAKED SIBLING SERVICE-B EVENT",
+    );
+    const postDriftLine = antigravityPlannerLine(
+      { Cwd: serviceA, Path: fileInA2 },
+      "POST-DRIFT RECORD MUST NOT INGEST",
+    );
+
+    // 1. Live append drift via runShare (both --from-now and --all modes):
+    //    auto-selects repo/service-a transcript, streams in-boundary service-a events,
+    //    then fails closed and stops BEFORE publishing ANY event from a sibling service-b record
+    //    appended on the same inode (including its assistant text message).
+    for (const shareAll of [false, true]) {
+      writeFileSync(transcriptPath, initialLine, "utf8");
+      const origIno = statSync(transcriptPath, { bigint: true }).ino;
+      const adapterErrors: Error[] = [];
+      let readyCalled = false;
+
+      await runShare(
+        {
+          workspace: serviceA,
+          "antigravity-dir": brainDir,
+          all: shareAll,
+          auto: true,
+          "no-tui": true,
+          "no-default-dirs": true,
+          port: "0",
+          "poll-ms": "20",
+        },
+        {
+          discoverOptions: {
+            homeDir: root,
+            includeDefaultAgentDirs: false,
+          },
+          hostMetaBaseDir: root,
+          onSessionSelected: (selected) => {
+            expect(selected.agent).toBe("antigravity");
+            expect(selected.sourceLocation).toBe(transcriptPath);
+            expect(selected.resolvedWorkspaceDir).toBe(serviceA);
+          },
+          onAdapterError: (err) => {
+            adapterErrors.push(err);
+          },
+          onShareReady: async ({ session, shareUrl }) => {
+            readyCalled = true;
+            expect(session.getState()).toBe("active");
+            if (shareAll) {
+              expect(JSON.stringify(session.getHostPreviewEvents())).toContain(
+                "Working strictly inside service-a",
+              );
+            }
+
+            // Knock as an approved guest to inspect published stream output.
+            const knockRes = await fetch(`${shareUrl}/api/knock`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ guestName: "CliVerifier", agentName: "test-agent" }),
+            });
+            expect(knockRes.status).toBe(201);
+            const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+            // In-boundary live append on the same inode must pass through.
+            appendFileSync(transcriptPath, inBoundaryLiveLine, "utf8");
+            expect(statSync(transcriptPath, { bigint: true }).ino).toBe(origIno);
+            await waitFor(async () => {
+              const res = await fetch(`${shareUrl}/api/stream/events`, {
+                headers: { Authorization: `Bearer ${guestToken}` },
+              });
+              if (res.status !== 200) return false;
+              const data = (await res.json()) as { events: unknown[] };
+              return JSON.stringify(data.events).includes("Editing inside service-a");
+            });
+
+            // Sibling repo/service-b planner record appended on the SAME inode must trigger
+            // record-level workspace drift, stop the share & watcher, and NEVER publish
+            // EITHER its assistant message OR its tool_call.
+            appendFileSync(transcriptPath, driftedSiblingLine, "utf8");
+            expect(statSync(transcriptPath, { bigint: true }).ino).toBe(origIno);
+            await waitFor(
+              () =>
+                session.getState() === "stopped" &&
+                adapterErrors.some((err) => err instanceof WorkspaceDriftError),
+            );
+
+            // Subsequent records appended after drift must also never be read or ingested.
+            appendFileSync(transcriptPath, postDriftLine, "utf8");
+            await new Promise((r) => setTimeout(r, 120));
+
+            const hostEventsSerialized = JSON.stringify(session.getHostPreviewEvents());
+            expect(hostEventsSerialized).toContain("Editing inside service-a");
+            expect(hostEventsSerialized).not.toContain("LEAKED SIBLING SERVICE-B EVENT");
+            expect(hostEventsSerialized).not.toContain("service-b");
+            expect(hostEventsSerialized).not.toContain("POST-DRIFT RECORD MUST NOT INGEST");
+
+            // Guest stream access must be revoked/closed after fail-closed stop.
+            const postDriftRes = await fetch(`${shareUrl}/api/stream/events`, {
+              headers: { Authorization: `Bearer ${guestToken}` },
+            });
+            expect(postDriftRes.status).not.toBe(200);
+          },
+        },
+      );
+
+      expect(readyCalled).toBe(true);
+      expect(adapterErrors.some((err) => err instanceof WorkspaceDriftError)).toBe(true);
+    }
+
+    // 2. --all history drift via runShare (auto-selected on repo/service-a, then sibling
+    //    repo/service-b record appended on the SAME inode before history replay):
+    //    must reject with WorkspaceDriftError, never reach onShareReady, and publish ZERO events.
+    writeFileSync(transcriptPath, initialLine, "utf8");
+    const origHistoryIno = statSync(transcriptPath, { bigint: true }).ino;
+    let historyReadyCalled = false;
+    let historyDriftError: unknown;
+    try {
+      await runShare(
+        {
+          workspace: serviceA,
+          "antigravity-dir": brainDir,
+          all: true,
+          "no-tui": true,
+          "no-default-dirs": true,
+          port: "0",
+          "poll-ms": "20",
+        },
+        {
+          discoverOptions: {
+            homeDir: root,
+            includeDefaultAgentDirs: false,
+          },
+          hostMetaBaseDir: root,
+          onSessionSelected: (selected) => {
+            expect(selected.agent).toBe("antigravity");
+            expect(selected.resolvedWorkspaceDir).toBe(serviceA);
+            appendFileSync(transcriptPath, driftedSiblingLine, "utf8");
+            expect(statSync(transcriptPath, { bigint: true }).ino).toBe(origHistoryIno);
+          },
+          onShareReady: () => {
+            historyReadyCalled = true;
+          },
+        },
+      );
+    } catch (err) {
+      historyDriftError = err;
+    }
+    expect(historyReadyCalled).toBe(false);
+    expect(historyDriftError).toBeInstanceOf(WorkspaceDriftError);
+
+    // 3. Explicit --session with --all when history already contains a repo/service-b record:
+    //    runShare must also fail closed with WorkspaceDriftError before readiness.
+    let explicitReadyCalled = false;
+    let explicitDriftError: unknown;
+    try {
+      await runShare(
+        {
+          workspace: serviceA,
+          agent: "antigravity",
+          session: transcriptPath,
+          all: true,
+          "no-tui": true,
+          "no-default-dirs": true,
+          port: "0",
+        },
+        {
+          discoverOptions: {
+            homeDir: root,
+            includeDefaultAgentDirs: false,
+          },
+          hostMetaBaseDir: root,
+          onShareReady: () => {
+            explicitReadyCalled = true;
+          },
+        },
+      );
+    } catch (err) {
+      explicitDriftError = err;
+    }
+    expect(explicitReadyCalled).toBe(false);
+    expect(explicitDriftError).toBeInstanceOf(WorkspaceDriftError);
+
+    // 4. Direct attachTranscriptShareSource check verifying record-level atomicity:
+    //    neither the earlier assistant text event nor the tool_call event from a drifted
+    //    multi-event planner record is ever emitted (both --all history and live watch).
+    const fileStat = statSync(transcriptPath, { bigint: true });
+    const wsStat = statSync(serviceA, { bigint: true });
+    const historyReceived: RawAgentEvent[] = [];
+    await expect(
+      attachTranscriptShareSource(
+        {
+          agent: "antigravity",
+          sessionPath: transcriptPath,
+          pinnedDev: fileStat.dev,
+          pinnedIno: fileStat.ino,
+          requireCanonicalPath: true,
+          boundWorkspaceDir: serviceA,
+          pinnedWsDev: wsStat.dev,
+          pinnedWsIno: wsStat.ino,
+          antigravityBrainDir: brainDir,
+          pollIntervalMs: 20,
+        },
+        {
+          shareAll: true,
+          onEvent: (ev) => historyReceived.push(ev),
+        },
+      ),
+    ).rejects.toThrow(WorkspaceDriftError);
+    expect(historyReceived).toEqual([]);
+
+    writeFileSync(transcriptPath, initialLine, "utf8");
+    const liveFileStat = statSync(transcriptPath, { bigint: true });
+    const liveReceived: RawAgentEvent[] = [];
+    const liveErrors: Error[] = [];
+    const stopLive = await attachTranscriptShareSource(
+      {
+        agent: "antigravity",
+        sessionPath: transcriptPath,
+        pinnedDev: liveFileStat.dev,
+        pinnedIno: liveFileStat.ino,
+        requireCanonicalPath: true,
+        boundWorkspaceDir: serviceA,
+        pinnedWsDev: wsStat.dev,
+        pinnedWsIno: wsStat.ino,
+        antigravityBrainDir: brainDir,
+        pollIntervalMs: 20,
+      },
+      {
+        shareAll: false,
+        onEvent: (ev) => liveReceived.push(ev),
+        onError: (err) => liveErrors.push(err),
+      },
+    );
+    try {
+      appendFileSync(transcriptPath, driftedSiblingLine, "utf8");
+      await waitFor(() => liveErrors.length > 0);
+      appendFileSync(transcriptPath, postDriftLine, "utf8");
+      await new Promise((r) => setTimeout(r, 100));
+      expect(liveErrors[0]).toBeInstanceOf(WorkspaceDriftError);
+      expect(liveReceived).toEqual([]);
+    } finally {
+      await stopLive();
+    }
   });
 });

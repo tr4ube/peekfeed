@@ -16,6 +16,12 @@ import {
   type DiscoveredAgentKind,
   type DiscoveredSession,
 } from "./adapters/discover.ts";
+import {
+  canonicalizeWorkspaceRoot,
+  checkRecordBatchContainment,
+  verifyEventWorkspaceContainment,
+  WorkspaceDriftError,
+} from "./adapters/drift-guard.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { SourceLostError } from "./adapters/jsonl-tailer.ts";
 import { parseExactStatId, type FileStatId } from "./adapters/stat-id.ts";
@@ -380,6 +386,7 @@ export interface TranscriptShareTarget {
   boundWorkspaceDir?: string;
   pinnedWsDev?: FileStatId;
   pinnedWsIno?: FileStatId;
+  workspaceRoot?: string;
   antigravityBrainDir?: string;
   pollIntervalMs?: number;
 }
@@ -434,6 +441,15 @@ export async function attachTranscriptShareSource(
       target.pinnedWsIno,
     );
   }
+  const rawWorkspaceRoot = target.boundWorkspaceDir ?? target.workspaceRoot;
+  let canonicalWorkspaceRoot: string | undefined;
+  if (rawWorkspaceRoot !== undefined) {
+    try {
+      canonicalWorkspaceRoot = canonicalizeWorkspaceRoot(rawWorkspaceRoot);
+    } catch {
+      throw new SourceLostError("Selected workspace directory is no longer accessible");
+    }
+  }
   if (target.requireCanonicalPath) {
     let realPath: string;
     try {
@@ -472,39 +488,79 @@ export async function attachTranscriptShareSource(
     ...baseDescriptor,
     ...(target.pinnedDev !== undefined ? { pinnedDev: target.pinnedDev } : {}),
     ...(target.pinnedIno !== undefined ? { pinnedIno: target.pinnedIno } : {}),
+    ...(canonicalWorkspaceRoot !== undefined ? { workspaceRoot: canonicalWorkspaceRoot } : {}),
   };
 
   let history: RawAgentEvent[] = [];
   if (options.shareAll) {
     history = await adapter.readHistory(descriptor);
+    if (canonicalWorkspaceRoot !== undefined && history.length > 0) {
+      const historyCheck = checkRecordBatchContainment(history, canonicalWorkspaceRoot);
+      if (!historyCheck.allowed) {
+        throw new WorkspaceDriftError(historyCheck.offendingPath);
+      }
+    }
   }
 
   const bufferedLive: RawAgentEvent[] = [];
   let ready = false;
+  let stopped = false;
   let startupError: Error | undefined;
   let stop: (() => Promise<void> | void) | undefined;
+
+  const stopWatcher = () => {
+    if (stopped) return;
+    stopped = true;
+    const stopFn = stop;
+    if (stopFn) {
+      try {
+        const result = stopFn();
+        if (result && typeof (result as Promise<void>).catch === "function") {
+          void (result as Promise<void>).catch(() => undefined);
+        }
+      } catch {
+        // Ignore cleanup errors while stopping after failure/drift.
+      }
+    }
+  };
+
+  const handleAdapterError = (err: Error) => {
+    if (!ready) {
+      startupError ??= err;
+      return;
+    }
+    if (stopped) return;
+    if (err instanceof WorkspaceDriftError || err instanceof SourceLostError) {
+      stopWatcher();
+    }
+    options.onError?.(err);
+  };
+
   try {
     stop = await adapter.watch(
       descriptor,
       (ev) => {
+        if (stopped) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            handleAdapterError(new WorkspaceDriftError(check.offendingPath));
+            return;
+          }
+        }
         if (ready) {
           options.onEvent(ev);
         } else {
           bufferedLive.push(ev);
         }
       },
-      (err) => {
-        if (!ready) {
-          startupError ??= err;
-          return;
-        }
-        options.onError?.(err);
-      },
+      handleAdapterError,
     );
   } catch (err) {
     throw startupError ?? err;
   }
   if (startupError) {
+    stopped = true;
     try {
       await stop();
     } catch {
@@ -512,14 +568,31 @@ export async function attachTranscriptShareSource(
     }
     throw startupError;
   }
+  if (canonicalWorkspaceRoot !== undefined && bufferedLive.length > 0) {
+    const bufferedCheck = checkRecordBatchContainment(bufferedLive, canonicalWorkspaceRoot);
+    if (!bufferedCheck.allowed) {
+      stopped = true;
+      try {
+        await stop();
+      } catch {
+        // Ignore cleanup errors while aborting failed startup.
+      }
+      throw new WorkspaceDriftError(bufferedCheck.offendingPath);
+    }
+  }
   for (const ev of history) {
+    if (stopped) break;
     options.onEvent(ev);
   }
   for (const ev of bufferedLive) {
+    if (stopped) break;
     options.onEvent(ev);
   }
   ready = true;
-  return stop;
+  return () => {
+    stopped = true;
+    return stop?.();
+  };
 }
 
 export interface RunShareHooks {
@@ -534,8 +607,10 @@ export interface RunShareHooks {
   bindPollIntervalMs?: number;
   onBindNonceGenerated?: (nonce: string) => Promise<void> | void;
   onSessionSelected?: (session: DiscoveredSession) => Promise<void> | void;
+  onAdapterError?: (error: Error) => void;
   onShareReady?: (info: {
     session: SharedStreamSession;
+    shareUrl: string;
     cleanup: () => Promise<void>;
   }) => Promise<void> | void;
 }
@@ -792,11 +867,38 @@ export async function runShare(
 
   const cleanupResources = async () => {
     removeHostMetadata?.();
+    removeHostMetadata = undefined;
     guestSidecar.stopAndTerminate("stream_stopped");
     hostServer.stopAndTerminate("stream_stopped");
     await Promise.allSettled(adapterStops.map((stop) => Promise.resolve().then(() => stop())));
     await transportHandle?.close();
     await Promise.allSettled([guestSidecar.close(), hostServer.close()]);
+  };
+
+  let fatalAdapterError: Error | undefined;
+  let onFatalLiveStop: ((err: Error) => void) | undefined;
+
+  const stopShareForFatalError = (err: Error) => {
+    if (fatalAdapterError) return;
+    fatalAdapterError = err;
+    const reason = err instanceof WorkspaceDriftError ? "workspace_drift" : "source_lost";
+    console.error(`[peekfeed] Stopping share (${reason}): ${sanitizeTerminalText(err.message)}`);
+    removeHostMetadata?.();
+    removeHostMetadata = undefined;
+    guestSidecar.stopAndTerminate(reason);
+    hostServer.stopAndTerminate(reason);
+    for (const stopFn of adapterStops) {
+      try {
+        const result = stopFn();
+        if (result && typeof (result as Promise<void>).catch === "function") {
+          void (result as Promise<void>).catch(() => undefined);
+        }
+      } catch {
+        // Ignore cleanup errors while stopping after fatal adapter error.
+      }
+    }
+    hooks?.onAdapterError?.(err);
+    onFatalLiveStop?.(err);
   };
 
   try {
@@ -832,7 +934,12 @@ export async function runShare(
     }
 
     const reportAdapterError = (err: Error) => {
+      if (err instanceof WorkspaceDriftError || err instanceof SourceLostError) {
+        stopShareForFatalError(err);
+        return;
+      }
       console.error(`[peekfeed] adapter error: ${sanitizeTerminalText(err.message)}`);
+      hooks?.onAdapterError?.(err);
     };
 
     if (!workspaceLiveOnly && agent === "t3" && !t3Push) {
@@ -853,6 +960,7 @@ export async function runShare(
         const stopT3 = await adapter.watch(
           descriptor,
           (ev) => {
+            if (fatalAdapterError) return;
             session.ingest(ev);
           },
           reportAdapterError,
@@ -871,11 +979,14 @@ export async function runShare(
           boundWorkspaceDir,
           pinnedWsDev: selectedSession?.wsDev,
           pinnedWsIno: selectedSession?.wsIno,
+          workspaceRoot: redactionWorkspace,
           antigravityBrainDir: selectedSession ? antigravityBrainDir : undefined,
+          pollIntervalMs: Number.isFinite(pollMs) && pollMs! > 0 ? pollMs : undefined,
         },
         {
           shareAll,
           onEvent: (ev) => {
+            if (fatalAdapterError) return;
             session.ingest(ev);
           },
           onError: reportAdapterError,
@@ -885,6 +996,12 @@ export async function runShare(
     }
 
     if (withWorkspace && !isDemo) {
+      let canonicalSensorRoot: string;
+      try {
+        canonicalSensorRoot = canonicalizeWorkspaceRoot(workspaceDir);
+      } catch {
+        throw new SourceLostError("Selected workspace directory is no longer accessible");
+      }
       const sensor = new WorkspaceSensorAdapter({
         workspaceDir,
         includePaths: !countsOnly,
@@ -892,16 +1009,29 @@ export async function runShare(
       const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(workspaceDir);
       if (shareAll) {
         const dirty = await sensor.readHistory(sensorDescriptor);
+        const dirtyCheck = checkRecordBatchContainment(dirty, canonicalSensorRoot);
+        if (!dirtyCheck.allowed) {
+          throw new WorkspaceDriftError(dirtyCheck.offendingPath);
+        }
         session.ingestBatch(dirty);
       }
       const stopSensor = await sensor.watch(
         sensorDescriptor,
         (ev) => {
+          if (fatalAdapterError) return;
+          const check = verifyEventWorkspaceContainment(ev, canonicalSensorRoot);
+          if (!check.allowed) {
+            stopShareForFatalError(new WorkspaceDriftError(check.offendingPath));
+            return;
+          }
           session.ingest(ev);
         },
         reportAdapterError,
       );
       adapterStops.push(stopSensor);
+    }
+    if (fatalAdapterError) {
+      throw fatalAdapterError;
     }
     removeHostMetadata = publishHostMetadata({
       localUrl: hostStarted.localUrl,
@@ -968,7 +1098,7 @@ export async function runShare(
 
   if (hooks?.onShareReady) {
     try {
-      await hooks.onShareReady({ session, cleanup: cleanupResources });
+      await hooks.onShareReady({ session, shareUrl, cleanup: cleanupResources });
     } finally {
       await cleanupResources();
     }
@@ -990,6 +1120,14 @@ export async function runShare(
     await cleanupResources();
     process.exit(0);
   };
+
+  onFatalLiveStop = () => {
+    void shutdown();
+  };
+  if (fatalAdapterError) {
+    void shutdown();
+    return;
+  }
 
   expiryWatcher = setInterval(() => {
     if (session.getState() !== "active") {

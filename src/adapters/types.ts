@@ -14,6 +14,8 @@ export interface SessionDescriptor {
   pinnedIno?: FileStatId;
   /** Optional starting byte offset when resuming right after a bounded history read. */
   startOffset?: number;
+  /** Optional workspace root; when set, adapters enforce record-level containment before emitting any event. */
+  workspaceRoot?: string;
 }
 
 export interface PublisherAdapter {

@@ -3,7 +3,17 @@ import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer, parseJsonlBufferForHandoff, readPinnedJsonlFile } from "./jsonl-tailer.ts";
+import {
+  canonicalizeWorkspaceRoot,
+  checkRecordBatchContainment,
+  WorkspaceDriftError,
+} from "./drift-guard.ts";
+import {
+  JsonlFileTailer,
+  parseJsonlBufferForHandoff,
+  readPinnedJsonlFile,
+  SourceLostError,
+} from "./jsonl-tailer.ts";
 import { sameStatId } from "./stat-id.ts";
 
 export interface CodexAdapterOptions {
@@ -789,6 +799,16 @@ export class CodexCliAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     this.historyHandoffs.delete(session);
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
     const { content, dev, ino } = readPinnedJsonlFile(session.sourceLocation, {
       pinnedDev: session.pinnedDev,
       pinnedIno: session.pinnedIno,
@@ -797,7 +817,15 @@ export class CodexCliAdapter implements PublisherAdapter {
     const parser = new CodexSessionParser();
     const events: RawAgentEvent[] = [];
     const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
-      events.push(...parser.parseLine(trimmed));
+      const recordEvents = parser.parseLine(trimmed);
+      if (recordEvents.length === 0) return;
+      if (canonicalWorkspaceRoot !== undefined) {
+        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+        if (!check.allowed) {
+          throw new WorkspaceDriftError(check.offendingPath);
+        }
+      }
+      events.push(...recordEvents);
     });
 
     this.historyHandoffs.set(session, {
@@ -818,6 +846,17 @@ export class CodexCliAdapter implements PublisherAdapter {
     const pendingHandoff = this.historyHandoffs.get(session);
     this.historyHandoffs.delete(session);
 
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
+
     const handoff =
       session.startOffset === undefined &&
       pendingHandoff !== undefined &&
@@ -835,10 +874,44 @@ export class CodexCliAdapter implements PublisherAdapter {
       pinnedIno: session.pinnedIno ?? handoff?.ino,
       startOffset: session.startOffset ?? handoff?.offset,
     });
-    return tailer.start((line) => {
-      for (const ev of parser.parseLine(line)) {
+    let stopped = false;
+    let starting = true;
+    let startupError: Error | undefined;
+    const fail = (error: Error) => {
+      if (stopped) return;
+      stopped = true;
+      tailer.stop();
+      if (starting) {
+        startupError ??= error;
+        return;
+      }
+      onError?.(error);
+    };
+    const stop = tailer.start((line) => {
+      if (stopped) return;
+      const recordEvents = parser.parseLine(line);
+      if (recordEvents.length === 0) return;
+      if (canonicalWorkspaceRoot !== undefined) {
+        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+        if (!check.allowed) {
+          fail(new WorkspaceDriftError(check.offendingPath));
+          return;
+        }
+      }
+      for (const ev of recordEvents) {
+        if (stopped) break;
         onEvent(ev);
       }
-    }, onError);
+    }, fail);
+    starting = false;
+    if (startupError) {
+      stop();
+      throw startupError;
+    }
+    if (stopped) stop();
+    return () => {
+      stopped = true;
+      stop();
+    };
   }
 }

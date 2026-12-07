@@ -23,7 +23,11 @@ import {
   type DiscoveredSession,
   type DiscoverSessionsOptions,
 } from "../adapters/discover.ts";
-import { isWithin, verifyEventWorkspaceContainment } from "../adapters/drift-guard.ts";
+import {
+  checkRecordBatchContainment,
+  isWithin,
+  verifyEventWorkspaceContainment,
+} from "../adapters/drift-guard.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
 import { JsonlFileTailer, SourceLostError } from "../adapters/jsonl-tailer.ts";
 import { parseExactStatSize, sameStatId } from "../adapters/stat-id.ts";
@@ -429,19 +433,6 @@ function createRecordParser(agent: DiscoveredAgentKind): (line: string) => RawAg
     const ev = parseGenericEventLine(line, seq);
     return ev ? [ev] : [];
   };
-}
-
-function checkRecordBatchContainment(
-  events: readonly RawAgentEvent[],
-  canonicalWorkspaceRoot: string,
-): { allowed: true } | { allowed: false; offendingPath: string } {
-  for (const ev of events) {
-    const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot);
-    if (!check.allowed) {
-      return { allowed: false, offendingPath: check.offendingPath };
-    }
-  }
-  return { allowed: true };
 }
 
 function readBoundedFromOpenFd(

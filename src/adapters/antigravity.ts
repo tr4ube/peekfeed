@@ -4,6 +4,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import {
+  canonicalizeWorkspaceRoot,
+  checkRecordBatchContainment,
+  WorkspaceDriftError,
+} from "./drift-guard.ts";
+import {
   JsonlFileTailer,
   parseJsonlBufferForHandoff,
   readPinnedJsonlFile,
@@ -338,6 +343,16 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     this.historyHandoffs.delete(session);
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
     const root = this.canonicalBrainDir();
     const { path, stat } = checkedSource(session.sourceLocation, root);
     if (session.pinnedDev !== undefined && !sameStatId(session.pinnedDev, stat.dev)) {
@@ -357,7 +372,15 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const parser = new AntigravitySessionParser();
     const events: RawAgentEvent[] = [];
     const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
-      events.push(...parser.parseLine(trimmed));
+      const recordEvents = parser.parseLine(trimmed);
+      if (recordEvents.length === 0) return;
+      if (canonicalWorkspaceRoot !== undefined) {
+        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+        if (!check.allowed) {
+          throw new WorkspaceDriftError(check.offendingPath);
+        }
+      }
+      events.push(...recordEvents);
     });
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
@@ -376,6 +399,17 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   ): Promise<() => void> {
     const pendingHandoff = this.historyHandoffs.get(session);
     this.historyHandoffs.delete(session);
+
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
 
     const handoff =
       session.startOffset === undefined &&
@@ -430,7 +464,16 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         fail(error instanceof Error ? error : new Error(String(error)));
         return;
       }
-      for (const event of parser.parseLine(line)) {
+      const recordEvents = parser.parseLine(line);
+      if (recordEvents.length === 0) return;
+      if (canonicalWorkspaceRoot !== undefined) {
+        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+        if (!check.allowed) {
+          fail(new WorkspaceDriftError(check.offendingPath));
+          return;
+        }
+      }
+      for (const event of recordEvents) {
         if (stopped) break;
         onEvent(event);
       }

@@ -1,13 +1,36 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 
 export type DriftCheckResult =
   | { allowed: true }
   | { allowed: false; reason: "workspace_drift"; offendingPath: string };
 
+export class WorkspaceDriftError extends Error {
+  readonly code = "workspace_drift" as const;
+  readonly offendingPath: string;
+
+  constructor(
+    offendingPath: string,
+    message = "Workspace drift detected: transcript referenced a path outside the verified workspace",
+  ) {
+    super(message);
+    this.name = "WorkspaceDriftError";
+    this.offendingPath = offendingPath;
+  }
+}
+
 /** Placeholder offending path reported when a call's observed-path list overflowed. */
 export const OVERFLOW_OFFENDING_PATH = "(observed paths overflow)";
+
+export function canonicalizeWorkspaceRoot(workspaceRoot: string): string {
+  const realRoot = realpathSync.native(resolve(workspaceRoot));
+  const stat = statSync(realRoot, { bigint: true });
+  if (!stat.isDirectory()) {
+    throw new Error("Workspace root must be a directory");
+  }
+  return realRoot;
+}
 
 export function isWithin(root: string, path: string): boolean {
   const remainder = relative(root, path);
@@ -68,6 +91,19 @@ export function verifyEventWorkspaceContainment(
       // Unverifiable paths fail closed.
     }
     return { allowed: false, reason: "workspace_drift", offendingPath: path };
+  }
+  return { allowed: true };
+}
+
+export function checkRecordBatchContainment(
+  events: readonly RawAgentEvent[],
+  canonicalWorkspaceRoot: string,
+): DriftCheckResult {
+  for (const ev of events) {
+    const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot);
+    if (!check.allowed) {
+      return check;
+    }
   }
   return { allowed: true };
 }
