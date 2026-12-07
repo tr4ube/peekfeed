@@ -432,7 +432,13 @@ describe("Host push ingest", () => {
 
       const page = {
         thread: { threadId: "thread:synthetic" },
-        items: [{ itemId: "push", position: 1, type: "user_message", text: "Hello" }],
+        items: [{
+          itemId: "push",
+          position: 1,
+          type: "user_message",
+          updatedAt: new Date(Date.now() + 60_000).toISOString(),
+          text: "Hello",
+        }],
         hasMore: false,
         nextPosition: 1,
       };

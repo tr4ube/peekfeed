@@ -157,8 +157,8 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
     }
   });
 
-  test("collapses subagent events to summary only by default and strips blocked file paths", () => {
-    const subEvent: RawAgentEvent = {
+  test("collapses subagent events to summary only by default and drops subagent events touching blocked files", () => {
+    const safeSubEvent: RawAgentEvent = {
       id: "s1",
       ts: 300,
       kind: "subagent_event",
@@ -166,13 +166,13 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
       childId: "child-research-1",
       title: "Inspect API schema",
       status: "done",
-      touchedFiles: ["src/api/schema.ts", ".env.local", "~/.ssh/id_rsa"],
+      touchedFiles: ["src/api/schema.ts"],
       summary: "Found response mismatch using DUMMY_ENV_SECRET_42",
       rawTranscript: "Full internal subagent transcript that must stay hidden",
       rawToolLog: "Read /etc/secret and printed raw dump",
     };
 
-    const collapsed = pipeline.project(subEvent, 3, DEFAULT_DISCLOSURE_CONFIG);
+    const collapsed = pipeline.project(safeSubEvent, 3, DEFAULT_DISCLOSURE_CONFIG);
     expect(collapsed.status).toBe("emitted");
     if (collapsed.status !== "emitted" || collapsed.event.kind !== "subagent_summary") {
       throw new Error("Expected subagent_summary event");
@@ -185,11 +185,10 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
     expect(collapsed.event.payload.summary).toBe(
       "Found response mismatch using [REDACTED:ENV]",
     );
-    expect(collapsed.event.redactions.categories).toContain("blocked_path");
     expect(collapsed.event.redactions.categories).toContain("env_literal");
 
     // Opt-in subagent logs still get scrubbed
-    const expanded = pipeline.project(subEvent, 4, {
+    const expanded = pipeline.project(safeSubEvent, 4, {
       ...DEFAULT_DISCLOSURE_CONFIG,
       includeSubagentLogs: true,
     });
@@ -201,6 +200,38 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
     expect(expanded.event.payload.transcript).toBe(
       "Full internal subagent transcript that must stay hidden",
     );
+
+    // Any blocked path in touchedFiles drops the entire subagent event (both collapsed and expanded)
+    // so summary/transcript/toolLog cannot disclose blocked file contents.
+    const blockedSubEvent: RawAgentEvent = {
+      ...safeSubEvent,
+      id: "s1-blocked",
+      touchedFiles: ["src/api/schema.ts", ".env.local", "~/.ssh/id_rsa"],
+      summary: "SYNTHETIC_BLOCKED_FILE_SUMMARY_DISCLOSURE",
+      rawTranscript: "SYNTHETIC_BLOCKED_FILE_TRANSCRIPT_DISCLOSURE",
+      rawToolLog: "SYNTHETIC_BLOCKED_FILE_TOOLLOG_DISCLOSURE",
+    };
+    expect(pipeline.project(blockedSubEvent, 5, DEFAULT_DISCLOSURE_CONFIG)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+    expect(
+      pipeline.project(blockedSubEvent, 6, {
+        ...DEFAULT_DISCLOSURE_CONFIG,
+        includeSubagentLogs: true,
+      }),
+    ).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+    expect(
+      pipeline.project(blockedSubEvent, 7, DEFAULT_DISCLOSURE_CONFIG, {
+        expandedSubagentIds: new Set(["child-research-1"]),
+      }),
+    ).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
   });
 
   test("SubagentTracker maintains nested tree and lifecycle updates", () => {

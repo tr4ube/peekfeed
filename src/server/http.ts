@@ -369,6 +369,7 @@ function isValidEventContext(value: unknown): boolean {
     isOptionalString(value.threadId) &&
     isOptionalString(value.sourcePath) &&
     isOptionalStringArray(value.extraPaths) &&
+    isOptionalStringArray(value.extraCommands) &&
     (value.observedPathsOverflowed === undefined || value.observedPathsOverflowed === true)
   );
 }
@@ -411,6 +412,7 @@ export function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent 
   if (
     !isNonEmptyString(candidate.id) ||
     !isValidTimestampMs(candidate.ts) ||
+    candidate.tsOmitted !== undefined ||
     typeof candidate.kind !== "string" ||
     !isValidEventContext(candidate.context)
   ) {

@@ -30,6 +30,11 @@ import {
   type ObservedByteFingerprint,
   type PinnedFsOps,
 } from "./jsonl-tailer.ts";
+import {
+  parseRecordTimestamp,
+  stampParsedTimestamp,
+  type ParseLineOptions,
+} from "./timestamp.ts";
 
 export interface ClaudeAdapterOptions {
   /**
@@ -62,6 +67,7 @@ interface ClaudeContentBlock {
 
 interface ClaudeRawLine {
   type?: string;
+  role?: string;
   uuid?: string;
   parentUuid?: string | null;
   sessionId?: string;
@@ -72,6 +78,7 @@ interface ClaudeRawLine {
   isSidechain?: boolean;
   agentId?: string;
   summary?: string;
+  content?: string | ClaudeContentBlock[];
   message?: {
     role?: string;
     content?: string | ClaudeContentBlock[];
@@ -304,19 +311,6 @@ function pickScrubbedString(obj: Record<string, unknown> | undefined, keys: stri
   return undefined;
 }
 
-function parseTimestamp(value: string | number | undefined, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-  return fallback;
-}
-
 function extractTextFromContent(
   content: string | ClaudeContentBlock[] | undefined,
 ): string {
@@ -411,15 +405,21 @@ export class ClaudeSessionParser {
     const copy = new ClaudeSessionParser();
     copy.lineSeq = this.lineSeq;
     for (const [key, value] of this.pendingSubagents) {
-      copy.pendingSubagents.set(key, { ...value });
+      copy.pendingSubagents.set(key, {
+        ...value,
+        ...(value.extraPaths ? { extraPaths: [...value.extraPaths] } : {}),
+      });
     }
     for (const [key, value] of this.pendingTools) {
-      copy.pendingTools.set(key, { ...value });
+      copy.pendingTools.set(key, {
+        ...value,
+        ...(value.extraPaths ? { extraPaths: [...value.extraPaths] } : {}),
+      });
     }
     return copy;
   }
 
-  parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+  parseLine(rawLine: string, fallbackOrOptions?: number | ParseLineOptions): RawAgentEvent[] {
     let parsed: ClaudeRawLine;
     try {
       parsed = JSON.parse(rawLine) as ClaudeRawLine;
@@ -430,9 +430,13 @@ export class ClaudeSessionParser {
       return [];
     }
 
+    const parsedTs = parseRecordTimestamp(parsed.timestamp, fallbackOrOptions);
+    return stampParsedTimestamp(this.parseRecord(parsed, parsedTs.ts), parsedTs);
+  }
+
+  private parseRecord(parsed: ClaudeRawLine, ts: number): RawAgentEvent[] {
     this.lineSeq += 1;
     const baseId = parsed.uuid ?? `claude-${this.lineSeq}`;
-    const ts = parseTimestamp(parsed.timestamp, fallbackTs);
     const { repoPath, extraPaths } = extractClaudeWorkspacePaths(
       parsed as Record<string, unknown>,
     );
@@ -453,6 +457,43 @@ export class ClaudeSessionParser {
     };
 
     const events: RawAgentEvent[] = [];
+
+    // Enforce system/developer role classification BEFORE summary and sidechain conversion so
+    // role-marked `summary` records cannot expose system/developer content as `goal_update`
+    // (even under `activity_only`) and sidechain system/developer records can NEVER be wrapped
+    // into a `subagent_event` whose `rawTranscript` would bypass Stage 1 system-message exclusion.
+    const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+    const rawTopRole = typeof parsed.role === "string" ? parsed.role.trim().toLowerCase() : "";
+    const rawMessageRole =
+      typeof parsed.message?.role === "string" ? parsed.message.role.trim().toLowerCase() : "";
+    if (
+      rawType === "system" ||
+      rawType === "developer" ||
+      rawTopRole === "system" ||
+      rawTopRole === "developer" ||
+      rawMessageRole === "system" ||
+      rawMessageRole === "developer"
+    ) {
+      const text = extractTextFromContent(
+        parsed.message?.content ??
+          parsed.content ??
+          (typeof parsed.summary === "string" ? parsed.summary : undefined),
+      );
+      if (text) {
+        events.push({
+          id: `${baseId}:sys`,
+          ts,
+          kind: "message",
+          role:
+            rawType === "developer" || rawTopRole === "developer" || rawMessageRole === "developer"
+              ? "developer"
+              : "system",
+          text,
+          context: makeContext(),
+        });
+      }
+      return events;
+    }
 
     if (parsed.type === "summary") {
       const goal = typeof parsed.summary === "string" ? stripSystemReminders(parsed.summary) : "";
@@ -504,21 +545,6 @@ export class ClaudeSessionParser {
         rawTranscript: text || undefined,
         context: makeContext(sidechainExtraPaths),
       });
-      return events;
-    }
-
-    if (parsed.type === "system") {
-      const text = extractTextFromContent(parsed.message?.content);
-      if (text) {
-        events.push({
-          id: `${baseId}:sys`,
-          ts,
-          kind: "message",
-          role: "system",
-          text,
-          context: makeContext(),
-        });
-      }
       return events;
     }
 
@@ -882,7 +908,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
           }
         }
       }
-      const recordEvents = parser.parseLine(trimmed);
+      const recordEvents = parser.parseLine(trimmed, { timestampPolicy: "history" });
       if (recordEvents.length === 0) return;
       if (canonicalWorkspaceRoot !== undefined) {
         const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);

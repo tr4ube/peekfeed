@@ -44,6 +44,11 @@ import {
   type PinnedFsOps,
 } from "./jsonl-tailer.ts";
 import { statMtimeMs } from "./stat-id.ts";
+import {
+  parseRecordTimestamp,
+  stampParsedTimestamp,
+  type ParseLineOptions,
+} from "./timestamp.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface AntigravityFsOps extends PinnedFsOps {
@@ -162,11 +167,6 @@ function unwrapArgString(value: unknown): string | undefined {
 
 function nonEmptyString(value: unknown): string | undefined {
   return unwrapArgString(value);
-}
-
-function parseTimestamp(value: unknown, fallback: number): number {
-  const ts = typeof value === "string" ? Date.parse(value) : value;
-  return typeof ts === "number" && Number.isFinite(ts) ? ts : fallback;
 }
 
 function childIdForTask(taskId: string): string {
@@ -461,7 +461,7 @@ export class AntigravitySessionParser {
     return [];
   }
 
-  parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+  parseLine(rawLine: string, fallbackOrOptions?: number | ParseLineOptions): RawAgentEvent[] {
     this._lastRecordOverflowed = false;
     let record: Record<string, unknown> | undefined;
     try {
@@ -474,7 +474,8 @@ export class AntigravitySessionParser {
     const baseId = Number.isSafeInteger(record.step_index)
       ? `agy-${record.step_index}`
       : `${this.unindexedPrefix}-${++this.unindexedSequence}`;
-    const ts = parseTimestamp(record.created_at, fallbackTs);
+    const parsedTs = parseRecordTimestamp(record.created_at, fallbackOrOptions);
+    const ts = parsedTs.ts;
     if (record.type === "USER_INPUT") {
       const cleaned = typeof record.content === "string" ? sanitizeAntigravityUserContent(record.content) : "";
       if (!cleaned) return [];
@@ -491,9 +492,12 @@ export class AntigravitySessionParser {
           status: status === "completed" ? "done" : status === "failed" ? "failed" : "running",
           summary: scrubText(cleaned.slice(delegation[0].length)).slice(0, 280),
         };
-        return [event];
+        return stampParsedTimestamp([event], parsedTs);
       }
-      return [{ id: `${baseId}-user`, ts, kind: "message", role: "user", text: cleaned }];
+      return stampParsedTimestamp(
+        [{ id: `${baseId}-user`, ts, kind: "message", role: "user", text: cleaned }],
+        parsedTs,
+      );
     }
 
     const events: RawAgentEvent[] = [];
@@ -561,7 +565,7 @@ export class AntigravitySessionParser {
         if (merged) event.context = merged;
       }
     }
-    return events;
+    return stampParsedTimestamp(events, parsedTs);
   }
 }
 
@@ -873,7 +877,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           }
         }
       }
-      const recordEvents = parser.parseLine(trimmed);
+      const recordEvents = parser.parseLine(trimmed, { timestampPolicy: "history" });
       if (parser.lastRecordOverflowed) {
         if (canonicalWorkspaceRoot !== undefined) {
           throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);

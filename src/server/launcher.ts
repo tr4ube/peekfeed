@@ -5,6 +5,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  read as fsRead,
   readSync,
   realpathSync,
   statSync,
@@ -47,13 +48,15 @@ import {
 } from "../adapters/discover.ts";
 import {
   canonicalizeWorkspaceRoot,
-  checkRecordBatchContainment,
+  createWorkspaceDriftGuard,
   isWithin,
   OVERFLOW_OFFENDING_PATH,
   verifyContextWorkspaceContainment,
-  verifyEventWorkspaceContainment,
   verifyPathsWorkspaceContainment,
   type DriftCheckResult,
+  type DriftGuardOptions,
+  type PosixWorkspaceIdentity,
+  type WorkspaceDriftGuard,
 } from "../adapters/drift-guard.ts";
 import {
   parseOptionalFsIdentity,
@@ -69,7 +72,6 @@ import {
   JsonlFileTailer,
   parseJsonlBufferForHandoff,
   SourceLostError,
-  streamJsonlFdPrefixWithDigestAsync,
   type ObservedByteFingerprint,
 } from "../adapters/jsonl-tailer.ts";
 import { parseExactStatSize, sameStatId, type FileStatId } from "../adapters/stat-id.ts";
@@ -172,6 +174,12 @@ export interface LauncherServerOptions {
   now?: () => number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
+  /** Optional override for max tail bytes parsed in full when priming Codex `from_now` context (default 32 MiB; earlier prefix is stream-scanned for cwd & tool provenance). */
+  maxCodexPrimeBytes?: number;
+  /** Optional override for max single-line byte length during Codex priming (default 16 MiB). */
+  maxCodexPrimeLineBytes?: number;
+  /** Optional override for Codex priming chunk size in bytes (default 64 KiB). */
+  codexPrimeChunkBytes?: number;
   /** @internal Optional host metadata publication options (e.g., synthetic Darwin ACL test hooks). */
   hostMetaOptions?: PublishHostMetadataOptions;
   /** Optional test hook invoked immediately before creating the live transcript tailer. */
@@ -291,6 +299,8 @@ interface RunningShare {
   authorizedRootDev?: FileStatId;
   authorizedRootIno?: FileStatId;
   canonicalWorkspaceRoot: string;
+  workspaceAliases: string[];
+  driftGuard: WorkspaceDriftGuard;
   configuredWorkspacePath?: string;
   wsDev?: bigint;
   wsIno?: bigint;
@@ -520,41 +530,140 @@ function parseStartBody(body: Record<string, unknown>): StartRequest {
   };
 }
 
-interface LauncherRecordParser {
-  parseLine: (line: string) => RawAgentEvent[];
+export interface RecordParserHandle {
+  parseLine(line: string): RawAgentEvent[];
+  setTimestampPolicy(policy: "history" | "live"): void;
+  markContextUnknown?(): void;
+}
+
+interface LauncherRecordParser extends RecordParserHandle {
   checkRecordContainment: (
     rawLine: string,
     recordEvents: readonly RawAgentEvent[],
-    canonicalWorkspaceRoot: string,
+    driftGuard: WorkspaceDriftGuard,
+    driftOptions?: DriftGuardOptions,
   ) => DriftCheckResult;
-  checkActiveContext: (canonicalWorkspaceRoot: string) => DriftCheckResult;
+  checkActiveContext: (
+    canonicalWorkspaceRoot: string,
+    driftOptions?: DriftGuardOptions,
+  ) => DriftCheckResult;
   markPreShareCutoff?: () => void;
 }
 
-function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
+const MAX_CODEX_PRIME_LINE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_CODEX_PRIME_SCAN_BYTES = 32 * 1024 * 1024;
+const CODEX_PRIME_CHUNK_BYTES = 64 * 1024;
+const CODEX_PRIME_LINES_PER_YIELD = 256;
+
+const CODEX_PROVENANCE_MARKERS = [
+  Buffer.from("session_meta"),
+  Buffer.from("turn_context"),
+  Buffer.from("exec_command_"),
+  Buffer.from("local_shell_call"),
+  Buffer.from("function_call"),
+  Buffer.from("custom_tool_call"),
+  Buffer.from("\\u"),
+] as const;
+
+function lineMayAffectCodexProvenance(lineBuf: Buffer): boolean {
+  for (let i = 0; i < CODEX_PROVENANCE_MARKERS.length; i += 1) {
+    if (lineBuf.includes(CODEX_PROVENANCE_MARKERS[i]!)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface PrimeCodexOptions {
+  signal?: AbortSignal;
+  maxScanBytes?: number;
+  maxLineBytes?: number;
+  chunkSize?: number;
+  onChunkProcessed?: (bytesScanned: number) => void;
+}
+
+export class CodexPrimeAbortedError extends Error {
+  readonly code = "codex_prime_aborted" as const;
+
+  constructor(message = "Codex context priming aborted") {
+    super(message);
+    this.name = "CodexPrimeAbortedError";
+  }
+}
+
+function readFdChunkAsync(
+  fd: number,
+  buffer: Buffer,
+  length: number,
+  position: number,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    fsRead(fd, buffer, 0, length, position, (err, bytesRead) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(bytesRead);
+      }
+    });
+  });
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof setImmediate === "function") {
+      setImmediate(resolve);
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
+function createRecordParser(
+  agent: DiscoveredAgentKind,
+  options?: { history?: boolean; requireKnownCwd?: boolean },
+): LauncherRecordParser {
+  let history = options?.history === true;
   if (agent === "claude") {
     const parser = new ClaudeSessionParser();
     return {
-      parseLine: (line: string) => parser.parseLine(line),
-      checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
+      parseLine: (line: string) =>
+        history ? parser.parseLine(line, { timestampPolicy: "history" }) : parser.parseLine(line),
+      setTimestampPolicy: (policy) => {
+        history = policy === "history";
+      },
+      checkRecordContainment: (rawLine, recordEvents, driftGuard, driftOptions) => {
         const rawPaths = extractClaudeRawLineWorkspacePaths(rawLine);
         if (rawPaths.length > 0) {
-          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          const rawCheck = verifyPathsWorkspaceContainment(
+            rawPaths,
+            driftGuard.canonicalWorkspaceRoot,
+            driftOptions,
+          );
           if (!rawCheck.allowed) return rawCheck;
         }
-        return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+        return driftGuard.verifyBatch(recordEvents);
       },
       checkActiveContext: () => ({ allowed: true }),
     };
   }
   if (agent === "codex") {
-    const parser = new CodexSessionParser();
+    const parser = new CodexSessionParser({
+      timestampPolicy: history ? "history" : "live",
+      requireKnownCwd: options?.requireKnownCwd === true,
+    });
     return {
       parseLine: (line: string) => parser.parseLine(line),
-      checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
+      setTimestampPolicy: (policy) => {
+        parser.setTimestampPolicy(policy);
+      },
+      markContextUnknown: () => {
+        parser.markContextUnknown();
+      },
+      checkRecordContainment: (rawLine, recordEvents, driftGuard, driftOptions) => {
         const ctxCheck = verifyContextWorkspaceContainment(
           parser.currentContext,
-          canonicalWorkspaceRoot,
+          driftGuard.canonicalWorkspaceRoot,
+          driftOptions,
         );
         if (!ctxCheck.allowed) return ctxCheck;
         const rawEvidence = extractCodexRawLinePathEvidence(
@@ -571,22 +680,31 @@ function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
         if (rawEvidence.paths.length > 0) {
           const rawCheck = verifyPathsWorkspaceContainment(
             rawEvidence.paths,
-            canonicalWorkspaceRoot,
+            driftGuard.canonicalWorkspaceRoot,
+            driftOptions,
           );
           if (!rawCheck.allowed) return rawCheck;
         }
-        return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+        return driftGuard.verifyBatch(recordEvents);
       },
-      checkActiveContext: (canonicalWorkspaceRoot) =>
-        verifyContextWorkspaceContainment(parser.currentContext, canonicalWorkspaceRoot),
+      checkActiveContext: (canonicalWorkspaceRoot, driftOptions) =>
+        verifyContextWorkspaceContainment(
+          parser.currentContext,
+          canonicalWorkspaceRoot,
+          driftOptions,
+        ),
       markPreShareCutoff: () => parser.markPreShareCutoff(),
     };
   }
   if (agent === "antigravity") {
     const parser = new AntigravitySessionParser();
     return {
-      parseLine: (line: string) => parser.parseLine(line),
-      checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
+      parseLine: (line: string) =>
+        history ? parser.parseLine(line, { timestampPolicy: "history" }) : parser.parseLine(line),
+      setTimestampPolicy: (policy) => {
+        history = policy === "history";
+      },
+      checkRecordContainment: (rawLine, recordEvents, driftGuard, driftOptions) => {
         if (parser.lastRecordOverflowed) {
           return {
             allowed: false,
@@ -603,10 +721,14 @@ function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
           };
         }
         if (rawEvidence.paths.length > 0) {
-          const rawCheck = verifyPathsWorkspaceContainment(rawEvidence.paths, canonicalWorkspaceRoot);
+          const rawCheck = verifyPathsWorkspaceContainment(
+            rawEvidence.paths,
+            driftGuard.canonicalWorkspaceRoot,
+            driftOptions,
+          );
           if (!rawCheck.allowed) return rawCheck;
         }
-        return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+        return driftGuard.verifyBatch(recordEvents);
       },
       checkActiveContext: () => ({ allowed: true }),
     };
@@ -615,13 +737,245 @@ function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
   return {
     parseLine: (line: string) => {
       seq += 1;
-      const ev = parseGenericEventLine(line, seq);
+      const ev = history
+        ? parseGenericEventLine(line, seq, Number.NaN)
+        : parseGenericEventLine(line, seq);
       return ev ? [ev] : [];
     },
-    checkRecordContainment: (_rawLine, recordEvents, canonicalWorkspaceRoot) =>
-      checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot),
+    setTimestampPolicy: (policy) => {
+      history = policy === "history";
+    },
+    checkRecordContainment: (_rawLine, recordEvents, driftGuard) =>
+      driftGuard.verifyBatch(recordEvents),
     checkActiveContext: () => ({ allowed: true }),
   };
+}
+
+async function primeCodexParserFromOpenFdWithDigest(
+  fd: number,
+  maxBytes: number,
+  parser: RecordParserHandle,
+  options: PrimeCodexOptions = {},
+): Promise<{ handoffOffset: number; prefixSha256?: string }> {
+  if (options.signal?.aborted) {
+    throw new CodexPrimeAbortedError();
+  }
+  const hasher = createHash("sha256");
+  if (maxBytes <= 0) {
+    return { handoffOffset: 0, prefixSha256: hasher.digest("hex") };
+  }
+  const maxScanBytes = Math.max(0, options.maxScanBytes ?? DEFAULT_MAX_CODEX_PRIME_SCAN_BYTES);
+  if (maxScanBytes === 0) {
+    parser.markContextUnknown?.();
+    return { handoffOffset: maxBytes };
+  }
+  const maxLineBytes =
+    options.maxLineBytes !== undefined && Number.isFinite(options.maxLineBytes) && options.maxLineBytes > 0
+      ? Math.floor(options.maxLineBytes)
+      : MAX_CODEX_PRIME_LINE_BYTES;
+
+  const tailStartOffset = maxBytes > maxScanBytes ? maxBytes - maxScanBytes : 0;
+  const requestedChunkSize =
+    options.chunkSize !== undefined && Number.isFinite(options.chunkSize) && options.chunkSize > 0
+      ? Math.floor(options.chunkSize)
+      : CODEX_PRIME_CHUNK_BYTES;
+  const chunkSize = Math.max(1, Math.min(requestedChunkSize, maxBytes));
+  const readBuf = Buffer.allocUnsafe(chunkSize);
+  let total = 0;
+  let lineStartOffset = 0;
+  let pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
+  let lineOversized = false;
+  let linesSinceYield = 0;
+
+  const flushCompleteLine = (
+    segmentWithNewline: Buffer,
+    segment: Buffer,
+    currentLineStartOffset: number,
+  ) => {
+    if (lineOversized) {
+      hasher.update(segmentWithNewline);
+      parser.markContextUnknown?.();
+      pendingChunks = [];
+      pendingBytes = 0;
+      lineOversized = false;
+      return;
+    }
+    for (let i = 0; i < pendingChunks.length; i += 1) {
+      hasher.update(pendingChunks[i]!);
+    }
+    hasher.update(segmentWithNewline);
+    let lineBuf: Buffer;
+    if (pendingChunks.length > 0) {
+      if (pendingBytes + segment.length > maxLineBytes) {
+        parser.markContextUnknown?.();
+        pendingChunks = [];
+        pendingBytes = 0;
+        return;
+      }
+      if (segment.length > 0) {
+        pendingChunks.push(segment);
+        pendingBytes += segment.length;
+      }
+      lineBuf =
+        pendingChunks.length === 1
+          ? pendingChunks[0]!
+          : Buffer.concat(pendingChunks, pendingBytes);
+      pendingChunks = [];
+      pendingBytes = 0;
+    } else {
+      if (segment.length > maxLineBytes) {
+        parser.markContextUnknown?.();
+        return;
+      }
+      lineBuf = segment;
+    }
+
+    // Before the full-parse tail window, only parse lines that can affect cwd or tool/subagent provenance.
+    if (currentLineStartOffset < tailStartOffset && !lineMayAffectCodexProvenance(lineBuf)) {
+      return;
+    }
+
+    let lineEnd = lineBuf.length;
+    if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    const trimmed = lineBuf.subarray(0, lineEnd).toString("utf8").trim();
+    if (trimmed) {
+      parser.parseLine(trimmed);
+    }
+  };
+
+  while (total < maxBytes) {
+    if (options.signal?.aborted) {
+      throw new CodexPrimeAbortedError();
+    }
+    const toRead = Math.min(chunkSize, maxBytes - total);
+    let n: number;
+    try {
+      n = await readFdChunkAsync(fd, readBuf, toRead, total);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
+        continue;
+      }
+      throw err;
+    }
+    if (options.signal?.aborted) {
+      throw new CodexPrimeAbortedError();
+    }
+    if (n <= 0) {
+      throw new HttpError(409, "stale_selection", "source_shrunk");
+    }
+    const chunkStart = total;
+    total += n;
+    const incoming = readBuf.subarray(0, n);
+    let cursor = 0;
+
+    let nlIdx = incoming.indexOf(0x0a, cursor);
+    while (nlIdx !== -1) {
+      flushCompleteLine(
+        incoming.subarray(cursor, nlIdx + 1),
+        incoming.subarray(cursor, nlIdx),
+        lineStartOffset,
+      );
+      cursor = nlIdx + 1;
+      lineStartOffset = chunkStart + cursor;
+      linesSinceYield += 1;
+      if (linesSinceYield >= CODEX_PRIME_LINES_PER_YIELD) {
+        linesSinceYield = 0;
+        await yieldToEventLoop();
+        if (options.signal?.aborted) {
+          throw new CodexPrimeAbortedError();
+        }
+      }
+      nlIdx = incoming.indexOf(0x0a, cursor);
+    }
+    if (cursor < incoming.length) {
+      const tail = incoming.subarray(cursor);
+      if (lineOversized) {
+        hasher.update(tail);
+      } else if (pendingBytes + tail.length > maxLineBytes) {
+        for (let i = 0; i < pendingChunks.length; i += 1) {
+          hasher.update(pendingChunks[i]!);
+        }
+        hasher.update(tail);
+        lineOversized = true;
+        pendingChunks = [];
+        pendingBytes = 0;
+      } else {
+        pendingChunks.push(Buffer.from(tail));
+        pendingBytes += tail.length;
+      }
+    }
+    options.onChunkProcessed?.(total);
+    if (total < maxBytes) {
+      await yieldToEventLoop();
+    }
+  }
+
+  if (options.signal?.aborted) {
+    throw new CodexPrimeAbortedError();
+  }
+  if (lineOversized) {
+    parser.markContextUnknown?.();
+    return { handoffOffset: total, prefixSha256: hasher.digest("hex") };
+  }
+  if (pendingBytes > 0) {
+    const lineBuf =
+      pendingChunks.length === 1
+        ? pendingChunks[0]!
+        : Buffer.concat(pendingChunks, pendingBytes);
+    let lineEnd = lineBuf.length;
+    if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    const trimmed = lineBuf.subarray(0, lineEnd).toString("utf8").trim();
+    if (trimmed) {
+      let isValidJsonObject = false;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        isValidJsonObject = Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed));
+      } catch {
+        isValidJsonObject = false;
+      }
+      if (isValidJsonObject) {
+        hasher.update(lineBuf);
+        parser.parseLine(trimmed);
+      } else {
+        // Rewind to the start of an incomplete trailing write so live tail parses it once complete.
+        return { handoffOffset: lineStartOffset, prefixSha256: hasher.digest("hex") };
+      }
+    } else {
+      // Rewind over trailing whitespace without newline so live tailing stays aligned on complete lines.
+      return { handoffOffset: lineStartOffset, prefixSha256: hasher.digest("hex") };
+    }
+  }
+
+  return { handoffOffset: total, prefixSha256: hasher.digest("hex") };
+}
+
+/**
+ * Asynchronously streams an already-opened, identity-verified Codex rollout fd up to `maxBytes`
+ * to prime `parser`'s session/turn working directory and pending call state before `from_now`
+ * live tailing begins. Uses a bounded chunk buffer (never loading the file into memory), yields
+ * between chunks/line batches, and checks `signal` so concurrent launcher requests (such as
+ * stopping the active share) are never starved.
+ *
+ * When the file exceeds `maxScanBytes`, the prefix before the last `maxScanBytes` tail window is
+ * still stream-scanned asynchronously for cwd and tool-call provenance records so pending calls
+ * whose starts straddle the scan boundary never lose their security provenance. When priming is
+ * explicitly disabled (`maxScanBytes === 0`) or an oversized line (> `maxLineBytes`) must be
+ * skipped, calls `markContextUnknown` so both context-dependent events and unverifiable tool
+ * calls fail closed. Never emits historical events; returns the safe byte offset for live tailing.
+ */
+export async function primeCodexParserFromOpenFd(
+  fd: number,
+  maxBytes: number,
+  parser: RecordParserHandle,
+  options: PrimeCodexOptions = {},
+): Promise<number> {
+  const { handoffOffset } = await primeCodexParserFromOpenFdWithDigest(fd, maxBytes, parser, options);
+  return handoffOffset;
 }
 
 function workspaceMatchesPin(
@@ -916,6 +1270,11 @@ async function disposeShare(
     transportPromise,
     sidecarPromise,
   ]);
+  try {
+    share.driftGuard.close();
+  } catch {
+    // ignore
+  }
 
   const out: DisposeShareResult = {};
   const hostMetaResult = results[0];
@@ -978,6 +1337,18 @@ function canonicalDir(dirPath: string): string {
   }
 }
 
+function readWorkspaceIdentity(dirPath: string): PosixWorkspaceIdentity | undefined {
+  try {
+    const st = statSync(dirPath, { bigint: true });
+    if (st.isDirectory()) {
+      return { dev: st.dev, ino: st.ino };
+    }
+  } catch {
+    // Directory may not exist at launcher construction time.
+  }
+  return undefined;
+}
+
 function verifyCanonicalDirectoryIdentity(
   dirPath: string,
   expectedPath: string,
@@ -1021,6 +1392,7 @@ export class PeekfeedLauncherServer {
   readonly controlSecret: string;
   private readonly workspaceDir: string;
   private readonly canonicalWorkspaceDir: string;
+  private readonly workspaceIdentity?: PosixWorkspaceIdentity;
   private readonly workspaceDev?: bigint;
   private readonly workspaceIno?: bigint;
   private readonly options: LauncherServerOptions;
@@ -1031,6 +1403,9 @@ export class PeekfeedLauncherServer {
   private readonly bindTtlMs: number;
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
+  private readonly maxCodexPrimeBytes: number;
+  private readonly maxCodexPrimeLineBytes?: number;
+  private readonly codexPrimeChunkBytes?: number;
   private readonly now: () => number;
 
   private server?: Server;
@@ -1072,6 +1447,9 @@ export class PeekfeedLauncherServer {
     sourceLocation?: string;
     agent?: string;
     cancelledByRevoke: boolean;
+    committed: boolean;
+    activeCallers: number;
+    abortController: AbortController;
     promise: Promise<ActiveShareSummary>;
   };
   private completedStarts = new Map<string, { fingerprint: string; summary: ActiveShareSummary; at: number }>();
@@ -1102,10 +1480,12 @@ export class PeekfeedLauncherServer {
       ) {
         this.workspaceDev = wsStat.dev;
         this.workspaceIno = wsStat.ino;
+        this.workspaceIdentity = { dev: wsStat.dev, ino: wsStat.ino };
       }
     } catch {
       // Deferred validation occurs when starting a workspace-scoped share.
     }
+    this.workspaceIdentity ??= readWorkspaceIdentity(this.canonicalWorkspaceDir);
     this.consentStore =
       options.consentStore ??
       new DirectoryConsentStore({
@@ -1119,6 +1499,9 @@ export class PeekfeedLauncherServer {
     this.bindTtlMs = options.bindTtlMs ?? BIND_TTL_MS;
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
+    this.maxCodexPrimeBytes = options.maxCodexPrimeBytes ?? DEFAULT_MAX_CODEX_PRIME_SCAN_BYTES;
+    this.maxCodexPrimeLineBytes = options.maxCodexPrimeLineBytes;
+    this.codexPrimeChunkBytes = options.codexPrimeChunkBytes;
     this.now = options.now ?? Date.now;
     this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
@@ -1289,6 +1672,7 @@ export class PeekfeedLauncherServer {
   }
 
   private async shutdown(): Promise<void> {
+    this.inFlightStart?.abortController.abort("closing");
     await this.listening?.catch(() => undefined);
     clearInterval(this.lifecycleTimer);
     this.lifecycleTimer = undefined;
@@ -2005,6 +2389,16 @@ export class PeekfeedLauncherServer {
    * Revalidates a pinned candidate on disk using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat`
    * and returns the verified open file descriptor (caller owns and MUST close it once).
    */
+  private collectWorkspaceAliases(...candidates: Array<string | undefined>): string[] {
+    const aliases: string[] = [];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.length > 0 && !aliases.includes(candidate)) {
+        aliases.push(candidate);
+      }
+    }
+    return aliases;
+  }
+
   private openVerifiedPinnedCandidate(
     candidate: PinnedCandidate,
     minObservedSize?: number,
@@ -2013,9 +2407,10 @@ export class PeekfeedLauncherServer {
     size: number;
     dev: bigint;
     ino: bigint;
-    canonicalWorkspaceRoot: string;
     wsDev: bigint;
     wsIno: bigint;
+    canonicalWorkspaceRoot: string;
+    workspaceAliases: string[];
   } {
     const { session } = candidate;
     if (
@@ -2105,9 +2500,14 @@ export class PeekfeedLauncherServer {
         size: verifiedSize,
         dev: st.dev,
         ino: st.ino,
-        canonicalWorkspaceRoot: wsReal,
         wsDev: wsStat.dev,
         wsIno: wsStat.ino,
+        canonicalWorkspaceRoot: wsReal,
+        workspaceAliases: this.collectWorkspaceAliases(
+          this.workspaceDir,
+          session.resolvedWorkspaceDir,
+          session.lexicalWorkspaceDir,
+        ),
       };
     } catch (err) {
       try {
@@ -2291,6 +2691,9 @@ export class PeekfeedLauncherServer {
         lastError: transportError,
         stream: streamSnapshot,
       });
+      // The retry entry now owns this handle, including when adapter cleanup also failed.
+      share.transport = undefined;
+      share.pendingTransport = undefined;
     }
     if (result.failedHostMetaRemover) {
       hostMetaError =
@@ -2303,6 +2706,7 @@ export class PeekfeedLauncherServer {
         lastError: hostMetaError,
         stream: streamSnapshot,
       });
+      share.removeHostMetadata = undefined;
     }
     if (result.hasRemainingShareWork) {
       this.pendingDisposals.set(share.shareId, {
@@ -2325,7 +2729,7 @@ export class PeekfeedLauncherServer {
     if (transportError || hostMetaError || otherError) {
       return transportError ?? hostMetaError ?? otherError;
     }
-    if (notifyOnSuccess) {
+    if (notifyOnSuccess && !this.hasPendingCleanupForShare(share.shareId)) {
       this.notifyShareStoppedSafe();
     }
     return undefined;
@@ -2386,24 +2790,12 @@ export class PeekfeedLauncherServer {
       if (!this.pendingDisposals.has(entry.shareId)) {
         continue;
       }
-      const res = await disposeShare(entry.share, {
+      const error = await this.disposeAndTrackTransport(entry.share, {
         removeHostMeta: entry.removeHostMeta,
         terminateReason: entry.terminateReason,
+        notifyOnStop: entry.notifyStopped,
       });
-      if (res.hasRemainingShareWork) {
-        const err =
-          res.otherErrors && res.otherErrors.length === 1
-            ? res.otherErrors[0]!
-            : new Error((res.otherErrors ?? []).map((e) => e.message).join("; "), {
-                cause: res.otherErrors,
-              });
-        firstError ??= err;
-      } else {
-        this.pendingDisposals.delete(entry.shareId);
-        if (entry.notifyStopped && !this.hasPendingCleanupForShare(entry.shareId)) {
-          this.notifyShareStoppedSafe();
-        }
-      }
+      firstError ??= error;
     }
     return firstError;
   }
@@ -2590,10 +2982,16 @@ export class PeekfeedLauncherServer {
    */
   private async prepareAndCommitStart(
     request: StartRequest,
-    inFlightMeta: { cancelledByRevoke: boolean; sourceLocation?: string; agent?: string },
-    signal?: AbortSignal,
+    inFlightMeta: {
+      cancelledByRevoke: boolean;
+      committed: boolean;
+      abortController: AbortController;
+      sourceLocation?: string;
+      agent?: string;
+    },
   ): Promise<ActiveShareSummary> {
-    if (this.isClosing || signal?.aborted) {
+    const { signal } = inFlightMeta.abortController;
+    if (this.isClosing || signal.aborted) {
       throw new HttpError(503, "Launcher is closing");
     }
     if (this.pendingTransportClosures.size > 0 || this.pendingHostMetadataCleanups.size > 0) {
@@ -2609,7 +3007,7 @@ export class PeekfeedLauncherServer {
           throw pendingErr;
         }
       });
-      if (this.isClosing || signal?.aborted) {
+      if (this.isClosing || signal.aborted) {
         throw new HttpError(503, "Launcher is closing");
       }
     }
@@ -2621,9 +3019,10 @@ export class PeekfeedLauncherServer {
           size: number;
           dev: bigint;
           ino: bigint;
-          canonicalWorkspaceRoot: string;
           wsDev: bigint;
           wsIno: bigint;
+          canonicalWorkspaceRoot: string;
+          workspaceAliases: string[];
         }
       | undefined;
     let openFd: number | undefined;
@@ -2667,9 +3066,10 @@ export class PeekfeedLauncherServer {
         size: opened.size,
         dev: opened.dev,
         ino: opened.ino,
-        canonicalWorkspaceRoot: opened.canonicalWorkspaceRoot,
         wsDev: opened.wsDev,
         wsIno: opened.wsIno,
+        canonicalWorkspaceRoot: opened.canonicalWorkspaceRoot,
+        workspaceAliases: opened.workspaceAliases,
       };
     }
 
@@ -2716,88 +3116,132 @@ export class PeekfeedLauncherServer {
       verifiedInfo?.canonicalWorkspaceRoot ??
       verifiedWorkspaceLive?.canonicalWorkspaceRoot ??
       this.canonicalWorkspaceDir;
-    const freshness: StreamFreshness =
-      target.kind === "discovered"
-        ? {
-            mode: "transcript_live",
-            label: "ライブ · トランスクリプト",
-            workspaceLive: false,
-            chatLive: true,
-          }
-        : target.kind === "workspace_live"
-          ? {
-              mode: "workspace_live",
-              label:
-                target.includePaths === false
-                  ? "Workspace ライブ (件数のみ) · 会話は手動同期"
-                  : "Workspace ライブ · 会話は手動同期",
-              workspaceLive: true,
-              chatLive: false,
-            }
-          : target.kind === "t3_ingest"
-            ? {
-                mode: "snapshot_push",
-                label: "Push / スナップショット同期",
-                workspaceLive: false,
-                chatLive: false,
-              }
-            : {
-                mode: "demo",
-                label: "安全デモ",
-                workspaceLive: false,
-                chatLive: false,
-              };
-
-    const envLiteralSet = new Set<string>([
-      ...loadEnvLiteralsFromDirectory(redactionWorkspace),
-      ...(target.kind === "workspace_live" ? [] : loadEnvLiteralsFromDirectory(this.workspaceDir)),
-      this.controlSecret,
-      hostToken,
-    ]);
-
-    const session = new SharedStreamSession({
-      title,
-      publisher: { kind, sessionId: discovered?.sessionId },
-      scope: {
-        kind: target.kind === "workspace_live" ? "project" : "session",
-        cutoff: shareAll ? { mode: "all" } : { mode: "from_now", sinceTs: now },
-      },
-      disclosure: { level },
-      admissionMode,
-      freshness,
-      ttlMs,
-      envLiterals: Array.from(envLiteralSet),
-      workspaceRoot: redactionWorkspace,
+    const workspaceAliases =
+      verifiedInfo?.workspaceAliases ?? this.collectWorkspaceAliases(this.workspaceDir);
+    const workspaceIdentity = verifiedInfo
+      ? { dev: verifiedInfo.wsDev, ino: verifiedInfo.wsIno }
+      : verifiedWorkspaceLive
+        ? { dev: verifiedWorkspaceLive.wsDev, ino: verifiedWorkspaceLive.wsIno }
+        : this.workspaceIdentity;
+    const driftGuard = createWorkspaceDriftGuard(redactionWorkspace, {
+      workspaceAliases,
+      workspaceIdentity,
+      requirePinnedAliases: target.kind === "workspace_live",
     });
-
-    // Physical L2 guest-only listener: /host, /api/host/*, /api/launcher/* return 404 before auth.
-    const sidecar = new PeekfeedSidecarServer({
-      session,
-      hostToken,
-      listenerMode: "guest_only",
-    });
-
-    const prepared: RunningShare = {
-      shareId: session.id,
-      sidecar,
-      hostToken,
-      t3IngestState: new T3IngestState(),
-      agent,
-      sourceLocation: discovered?.sourceLocation,
-      authorizedRoot: discovered?.authorizedRoot,
-      authorizedRootDev: discovered?.authorizedRootDev,
-      authorizedRootIno: discovered?.authorizedRootIno,
-      canonicalWorkspaceRoot: redactionWorkspace,
-      configuredWorkspacePath: target.kind === "workspace_live" ? this.workspaceDir : undefined,
-      wsDev: verifiedInfo?.wsDev ?? verifiedWorkspaceLive?.wsDev,
-      wsIno: verifiedInfo?.wsIno ?? verifiedWorkspaceLive?.wsIno,
-      paused: false,
-      pauseReason: null,
+    const driftOptions: DriftGuardOptions = {
+      workspaceAliases: [...driftGuard.workspaceAliases],
+      workspaceIdentity,
     };
 
+    let prepared: RunningShare | undefined;
     let liveConsentRevoked = false;
     let activeTailer: JsonlFileTailer | undefined;
+    const assertStartNotCancelled = () => {
+      if (this.isClosing) {
+        throw new HttpError(503, "Launcher is closing");
+      }
+      if (inFlightMeta.cancelledByRevoke || liveConsentRevoked) {
+        throw new HttpError(409, "consent_revoked", "consent_revoked");
+      }
+      if (signal.aborted) {
+        throw new HttpError(409, "start_cancelled", "start_cancelled");
+      }
+    };
     try {
+      if (target.kind === "workspace_live") {
+        if (
+          driftGuard.canonicalWorkspaceRoot !== redactionWorkspace ||
+          !driftGuard.verifyBatch([]).allowed
+        ) {
+          throw new HttpError(409, "workspace_drift", "workspace_drift");
+        }
+      }
+
+      const pinnedWorkspaceRoot =
+        target.kind === "workspace_live" ? driftGuard.canonicalWorkspaceRoot : redactionWorkspace;
+
+      const freshness: StreamFreshness =
+        target.kind === "discovered"
+          ? {
+              mode: "transcript_live",
+              label: "ライブ · トランスクリプト",
+              workspaceLive: false,
+              chatLive: true,
+            }
+          : target.kind === "workspace_live"
+            ? {
+                mode: "workspace_live",
+                label:
+                  target.includePaths === false
+                    ? "Workspace ライブ (件数のみ) · 会話は手動同期"
+                    : "Workspace ライブ · 会話は手動同期",
+                workspaceLive: true,
+                chatLive: false,
+              }
+            : target.kind === "t3_ingest"
+              ? {
+                  mode: "snapshot_push",
+                  label: "Push / スナップショット同期",
+                  workspaceLive: false,
+                  chatLive: false,
+                }
+              : {
+                  mode: "demo",
+                  label: "安全デモ",
+                  workspaceLive: false,
+                  chatLive: false,
+                };
+
+      const envLiteralSet = new Set<string>([
+        ...loadEnvLiteralsFromDirectory(pinnedWorkspaceRoot),
+        ...(target.kind === "workspace_live" ? [] : loadEnvLiteralsFromDirectory(this.workspaceDir)),
+        this.controlSecret,
+        hostToken,
+      ]);
+
+      const session = new SharedStreamSession({
+        title,
+        publisher: { kind, sessionId: discovered?.sessionId },
+        scope: {
+          kind: target.kind === "workspace_live" ? "project" : "session",
+          cutoff: shareAll ? { mode: "all" } : { mode: "from_now", sinceTs: now },
+        },
+        disclosure: { level },
+        admissionMode,
+        freshness,
+        ttlMs,
+        envLiterals: Array.from(envLiteralSet),
+        workspaceRoot: pinnedWorkspaceRoot,
+      });
+
+      // Physical L2 guest-only listener: /host, /api/host/*, /api/launcher/* return 404 before auth.
+      const sidecar = new PeekfeedSidecarServer({
+        session,
+        hostToken,
+        listenerMode: "guest_only",
+      });
+
+      prepared = {
+        shareId: session.id,
+        sidecar,
+        hostToken,
+        t3IngestState: new T3IngestState(),
+        agent,
+        sourceLocation: discovered?.sourceLocation,
+        authorizedRoot: discovered?.authorizedRoot,
+        authorizedRootDev: discovered?.authorizedRootDev,
+        authorizedRootIno: discovered?.authorizedRootIno,
+        canonicalWorkspaceRoot: pinnedWorkspaceRoot,
+        workspaceAliases: [...driftGuard.workspaceAliases],
+        driftGuard,
+        configuredWorkspacePath: target.kind === "workspace_live" ? this.workspaceDir : undefined,
+        wsDev: verifiedInfo?.wsDev ?? verifiedWorkspaceLive?.wsDev,
+        wsIno: verifiedInfo?.wsIno ?? verifiedWorkspaceLive?.wsIno,
+        paused: false,
+        pauseReason: null,
+      };
+      const share = prepared;
+
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
         let observedByteLength = verifiedInfo.size;
@@ -2860,23 +3304,27 @@ export class PeekfeedLauncherServer {
                 sha256,
               };
             }
-            const recordParser = createRecordParser(discovered.agent);
+            const recordParser = createRecordParser(discovered.agent, {
+              history: true,
+              requireKnownCwd: discovered.agent === "codex",
+            });
             handoffParser = recordParser;
             let ingested = 0;
             // Preserve the exact complete-line handoff offset so a trailing partial record
             // (e.g. a mid-line Codex turn_context) is re-read whole by the live tailer once completed.
             initialOffset = parseJsonlBufferForHandoff(buffer, (trimmed) => {
-              if (prepared.paused) return;
+              if (share.paused) return;
               const recordEvents = recordParser.parseLine(trimmed);
               // Record-level drift guard BEFORE emitting any event from this record (H3).
               const batchCheck = recordParser.checkRecordContainment(
                 trimmed,
                 recordEvents,
-                redactionWorkspace,
+                driftGuard,
+                driftOptions,
               );
               if (!batchCheck.allowed) {
-                prepared.paused = true;
-                prepared.pauseReason = "workspace_drift";
+                share.paused = true;
+                share.pauseReason = "workspace_drift";
                 return;
               }
               if (recordEvents.length === 0) return;
@@ -2892,11 +3340,11 @@ export class PeekfeedLauncherServer {
               initialOffset === buffer.length
                 ? sha256
                 : createHash("sha256").update(buffer.subarray(0, initialOffset)).digest("hex");
-            if (!prepared.paused) {
-              const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
+            if (!share.paused) {
+              const ctxCheck = recordParser.checkActiveContext(pinnedWorkspaceRoot, driftOptions);
               if (!ctxCheck.allowed) {
-                prepared.paused = true;
-                prepared.pauseReason = "workspace_drift";
+                share.paused = true;
+                share.pauseReason = "workspace_drift";
               }
             }
           } else if (discovered.agent === "codex" && initialOffset > 0) {
@@ -2908,32 +3356,55 @@ export class PeekfeedLauncherServer {
               );
             }
             fromNowCutoffOffset = initialOffset;
-            const recordParser = createRecordParser(discovered.agent);
-            const streamed = await streamJsonlFdPrefixWithDigestAsync(
-              openFd,
-              initialOffset,
-              (trimmed) => {
-                recordParser.parseLine(trimmed);
-              },
-              { maxFileBytes: DEFAULT_MAX_PREFIX_VERIFY_BYTES },
-            );
+            const recordParser = createRecordParser(discovered.agent, {
+              history: true,
+              requireKnownCwd: true,
+            });
+            // Prime Codex session/turn cwd and pending call state asynchronously from historical
+            // records up to initialOffset before starting live tailing so `from_now` cannot miss
+            // prior out-of-scope `turn_context` transitions without blocking concurrent HTTP work.
+            let streamed: { handoffOffset: number; prefixSha256?: string };
+            try {
+              streamed = await primeCodexParserFromOpenFdWithDigest(openFd, initialOffset, recordParser, {
+                signal,
+                maxScanBytes: this.maxCodexPrimeBytes,
+                maxLineBytes: this.maxCodexPrimeLineBytes,
+                chunkSize: this.codexPrimeChunkBytes,
+              });
+            } catch (err) {
+              if (err instanceof CodexPrimeAbortedError) {
+                if (this.closing) {
+                  throw new HttpError(503, "Launcher is closing");
+                }
+                if (inFlightMeta.cancelledByRevoke) {
+                  throw new HttpError(409, "consent_revoked", "consent_revoked");
+                }
+                throw new HttpError(409, "start_cancelled", "start_cancelled");
+              }
+              throw err;
+            }
             recordParser.markPreShareCutoff?.();
             initialOffset = streamed.handoffOffset;
             handoffPrefixSha256 = streamed.prefixSha256;
-            const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
+            const ctxCheck = recordParser.checkActiveContext(pinnedWorkspaceRoot, driftOptions);
             if (!ctxCheck.allowed) {
-              prepared.paused = true;
-              prepared.pauseReason = "workspace_drift";
+              share.paused = true;
+              share.pauseReason = "workspace_drift";
             } else {
               handoffParser = recordParser;
             }
+          } else if (discovered.agent === "codex") {
+            handoffParser = createRecordParser(discovered.agent, {
+              history: true,
+              requireKnownCwd: true,
+            });
           }
         } finally {
           // Single-owner fd release: clears openFd immediately so outer catch can never double-close (H5).
           closeOpenFd();
         }
 
-        if (!prepared.paused) {
+        if (!share.paused) {
           if (discovered.agent === "antigravity") {
             const diskSize = this.verifyAntigravitySourceOnDisk(
               discovered,
@@ -2959,7 +3430,13 @@ export class PeekfeedLauncherServer {
             }
             return new HttpError(409, "stale_selection", "source_lost");
           };
-          const liveParser = handoffParser ?? createRecordParser(discovered.agent);
+          const liveParser =
+            handoffParser ??
+            createRecordParser(discovered.agent, {
+              history: false,
+              requireKnownCwd: discovered.agent === "codex",
+            });
+          liveParser.setTimestampPolicy("live");
           let tailer: JsonlFileTailer;
           try {
             tailer = new JsonlFileTailer(discovered.sourceLocation, {
@@ -2983,7 +3460,7 @@ export class PeekfeedLauncherServer {
           let startupTailerError: Error | undefined;
           const stopTailer = tailer.start(
             (line, meta) => {
-              if (prepared.paused) return;
+              if (share.paused) return;
               if (discovered.agent === "antigravity") {
                 const verified = this.verifyAntigravitySourceStatus(
                   discovered,
@@ -2999,13 +3476,13 @@ export class PeekfeedLauncherServer {
                     tailer.stop();
                     return;
                   }
-                  prepared.paused = true;
-                  prepared.pauseReason = "source_lost";
+                  share.paused = true;
+                  share.pauseReason = "source_lost";
                   tailer.stop();
                   if (verified.reason === "consent_revoked") {
-                    prepared.sidecar.stopAndTerminate("consent_revoked");
+                    share.sidecar.stopAndTerminate("consent_revoked");
                     void this.runExclusive(async () => {
-                      if (this.active === prepared) {
+                      if (this.active === share) {
                         await this.stopActiveShare("consent_revoked");
                       }
                     }).catch(() => undefined);
@@ -3021,28 +3498,29 @@ export class PeekfeedLauncherServer {
                     tailer.stop();
                     return;
                   }
-                  prepared.paused = true;
-                  prepared.pauseReason = "source_lost";
+                  share.paused = true;
+                  share.pauseReason = "source_lost";
                   tailer.stop();
                   return;
                 }
-              }
-              if (!workspaceMatchesPin(redactionWorkspace, verifiedInfo.wsDev, verifiedInfo.wsIno)) {
-                prepared.paused = true;
-                prepared.pauseReason = "source_lost";
-                tailer.stop();
-                return;
               }
               const recordEvents = liveParser.parseLine(line);
               // Validate ALL events and raw path evidence from the complete record BEFORE emitting its first event (H3).
               const batchCheck = liveParser.checkRecordContainment(
                 line,
                 recordEvents,
-                redactionWorkspace,
+                driftGuard,
+                driftOptions,
               );
               if (!batchCheck.allowed) {
-                prepared.paused = true;
-                prepared.pauseReason = "workspace_drift";
+                share.paused = true;
+                share.pauseReason = "workspace_drift";
+                tailer.stop();
+                return;
+              }
+              if (!workspaceMatchesPin(pinnedWorkspaceRoot, verifiedInfo.wsDev, verifiedInfo.wsIno)) {
+                share.paused = true;
+                share.pauseReason = "workspace_drift";
                 tailer.stop();
                 return;
               }
@@ -3055,7 +3533,7 @@ export class PeekfeedLauncherServer {
               }
               if (recordEvents.length === 0) return;
               for (const ev of recordEvents) {
-                if (prepared.paused) break;
+                if (share.paused) break;
                 session.ingest(ev);
               }
             },
@@ -3065,9 +3543,9 @@ export class PeekfeedLauncherServer {
                 tailer.stop();
                 return;
               }
-              if (prepared.paused) return;
-              prepared.paused = true;
-              prepared.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
+              if (share.paused) return;
+              share.paused = true;
+              share.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
               tailer.stop();
             },
           );
@@ -3083,7 +3561,7 @@ export class PeekfeedLauncherServer {
             throw startupTailerError;
           }
           activeTailer = tailer;
-          prepared.stopAdapter = stopTailer;
+          share.stopAdapter = stopTailer;
         }
       } else if (target.kind === "workspace_live") {
         const verifiedWs = this.verifyPinnedLauncherWorkspace();
@@ -3098,9 +3576,9 @@ export class PeekfeedLauncherServer {
         const canonicalSensorRoot = verifiedWs.canonicalWorkspaceRoot;
         const sensorWsDev = verifiedWs.wsDev;
         const sensorWsIno = verifiedWs.wsIno;
-        prepared.canonicalWorkspaceRoot = canonicalSensorRoot;
-        prepared.wsDev = sensorWsDev;
-        prepared.wsIno = sensorWsIno;
+        share.canonicalWorkspaceRoot = canonicalSensorRoot;
+        share.wsDev = sensorWsDev;
+        share.wsIno = sensorWsIno;
 
         const sensor = new WorkspaceSensorAdapter({
           workspaceDir: canonicalSensorRoot,
@@ -3115,9 +3593,9 @@ export class PeekfeedLauncherServer {
         let stopSensor: (() => void | Promise<void>) | undefined;
         let stoppedDuringStartup = false;
         const pauseWorkspaceShare = (reason: "workspace_drift" | "source_lost") => {
-          if (prepared.paused) return;
-          prepared.paused = true;
-          prepared.pauseReason = reason;
+          if (share.paused) return;
+          share.paused = true;
+          share.pauseReason = reason;
           if (stopSensor) {
             void Promise.resolve().then(() => stopSensor?.());
           } else {
@@ -3127,12 +3605,12 @@ export class PeekfeedLauncherServer {
         stopSensor = await sensor.watch(
           descriptor,
           (event) => {
-            if (prepared.paused) return;
+            if (share.paused) return;
             if (!configuredWorkspaceMatchesPin(this.workspaceDir, canonicalSensorRoot, sensorWsDev, sensorWsIno)) {
               pauseWorkspaceShare("source_lost");
               return;
             }
-            const check = verifyEventWorkspaceContainment(event, canonicalSensorRoot);
+            const check = driftGuard.verifyEvent(event);
             if (!check.allowed) {
               pauseWorkspaceShare("workspace_drift");
               return;
@@ -3143,7 +3621,7 @@ export class PeekfeedLauncherServer {
             pauseWorkspaceShare("source_lost");
           },
         );
-        prepared.stopAdapter = stopSensor;
+        share.stopAdapter = stopSensor;
         if (
           stoppedDuringStartup ||
           !configuredWorkspaceMatchesPin(this.workspaceDir, canonicalSensorRoot, sensorWsDev, sensorWsIno)
@@ -3160,15 +3638,13 @@ export class PeekfeedLauncherServer {
       }
 
       const { port } = await sidecar.start();
-      if (this.isClosing || signal?.aborted) {
-        throw new HttpError(503, "Launcher is closing");
-      }
+      assertStartNotCancelled();
       if (online) {
         const registerPendingTransport = (handle: PendingTransportHandle) => {
-          prepared.pendingTransport = handle;
+          share.pendingTransport = handle;
         };
         if (useCustomTunnelFactory) {
-          prepared.transport = await this.options.tunnelFactory!({
+          share.transport = await this.options.tunnelFactory!({
             localPort: port,
             streamId: session.id,
             expectedLocalPort: port,
@@ -3182,7 +3658,7 @@ export class PeekfeedLauncherServer {
             untrustedWorkspaceDirs: [this.options.workspaceDir],
             expectedLocalPort: port,
           });
-          prepared.transport = await tunnel.start({
+          share.transport = await tunnel.start({
             localPort: port,
             streamId: session.id,
             expectedLocalPort: port,
@@ -3190,37 +3666,30 @@ export class PeekfeedLauncherServer {
             onPendingHandle: registerPendingTransport,
           });
         }
-        prepared.pendingTransport = undefined;
-        if (this.isClosing || signal?.aborted) {
-          throw new HttpError(503, "Launcher is closing");
-        }
+        share.pendingTransport = undefined;
+        assertStartNotCancelled();
         const verified = await this.verifyPublicInfo(
-          prepared.transport.publicUrl,
+          share.transport.publicUrl,
           session.id,
           signal,
         );
-        if (this.isClosing || signal?.aborted) {
-          throw new HttpError(503, "Launcher is closing");
-        }
+        assertStartNotCancelled();
         if (!verified) {
           throw new HttpError(502, "tunnel_unverified", "tunnel_unverified");
         }
         try {
-          sidecar.setPublicBaseUrl(prepared.transport.publicUrl);
+          sidecar.setPublicBaseUrl(share.transport.publicUrl);
         } catch (err) {
           const message = err instanceof Error ? err.message : "Invalid public share URL";
           throw new HttpError(502, message, "invalid_public_url");
         }
       }
 
-      // Synchronous atomic commit inside runExclusive (Spec §6 step 3 + H4 + H7).
-      const summary = await this.runExclusive(async () => {
-        if (this.isClosing) {
-          throw new HttpError(503, "Launcher is closing");
-        }
-        // H4: Revalidate Antigravity consent and root pin inside runExclusive before touching active share A.
-        if (inFlightMeta.cancelledByRevoke || liveConsentRevoked) {
-          throw new HttpError(409, "consent_revoked", "consent_revoked");
+      // Recheck the candidate after async metadata validation and immediately before rename.
+      const assertCanPublish = () => {
+        assertStartNotCancelled();
+        if (target.kind === "workspace_live" && !driftGuard.verifyBatch([]).allowed) {
+          throw new HttpError(409, "workspace_drift", "workspace_drift");
         }
         if (discovered?.agent === "antigravity") {
           const diskSize = verifiedInfo
@@ -3229,7 +3698,7 @@ export class PeekfeedLauncherServer {
           if (diskSize === null) {
             throw new HttpError(409, "consent_revoked", "consent_revoked");
           }
-          if (activeTailer && !prepared.paused) {
+          if (activeTailer && !share.paused) {
             try {
               activeTailer.observeVerifiedSize(diskSize);
             } catch {
@@ -3241,13 +3710,16 @@ export class PeekfeedLauncherServer {
         if (target.kind === "workspace_live") {
           this.verifyPinnedLauncherWorkspace();
         }
+      };
 
+      const summary = await this.runExclusive(async () => {
+        assertCanPublish();
         // Validate public URL / Discord share formatting and materialize summary BEFORE
         // publishing host metadata, stopping previous share A, or mutating this.active.
         let committedSummary: ActiveShareSummary;
         try {
           committedSummary = summarizeShare(
-            { ...prepared, hostMetaPath: DEFAULT_HOST_FILE },
+            { ...share, hostMetaPath: DEFAULT_HOST_FILE },
             this.localUrl,
           );
         } catch (err) {
@@ -3259,54 +3731,12 @@ export class PeekfeedLauncherServer {
         // Use async lock acquisition & Darwin ACL inspection so waits stay off the serving event
         // loop, and re-check closing/revocation synchronously right before atomic rename.
         const ingestUrl = `${this.localUrl}/api/host/ingest`;
-        const assertCanPublish = () => {
-          if (this.isClosing) {
-            throw new HttpError(503, "Launcher is closing");
-          }
-          if (
-            inFlightMeta.cancelledByRevoke ||
-            (discovered?.agent === "antigravity" &&
-              !this.isAntigravitySourceAuthorized(discovered.sourceLocation))
-          ) {
-            throw new HttpError(409, "consent_revoked", "consent_revoked");
-          }
-          if (target.kind === "workspace_live") {
-            this.verifyPinnedLauncherWorkspace();
-          }
-        };
-        let committed = false;
-        let previous: RunningShare | undefined;
-        let disposedPrevious = false;
-        const commitActiveShare = () => {
-          if (committed) return;
-          committed = true;
-          prepared.hostMetaPath = DEFAULT_HOST_FILE;
-          previous = this.active;
-          if (previous) {
-            previous.sidecar.stopAndTerminate("share_replaced");
-            previous.sidecarTerminated = true;
-          }
-          this.active = prepared;
-          this.activeBinds.clear();
-        };
-        const disposePreviousShare = async () => {
-          if (!previous || disposedPrevious) return;
-          disposedPrevious = true;
-          const replaced = previous;
-          await this.disposeAndTrackTransport(replaced, {
-            removeHostMeta: false,
-            terminateReason: "share_replaced",
-            notifyOnStop: true,
-          }).catch(() => undefined);
-        };
-
         const extraHostMetaOptions = this.options.hostMetaOptions;
-        const publishSignal =
-          extraHostMetaOptions?.signal && signal
-            ? AbortSignal.any([extraHostMetaOptions.signal, signal])
-            : (signal ?? extraHostMetaOptions?.signal);
+        const publishSignal = extraHostMetaOptions?.signal
+          ? AbortSignal.any([extraHostMetaOptions.signal, signal])
+          : signal;
         try {
-          prepared.removeHostMetadata = await publishHostMetadataAsync(
+          share.removeHostMetadata = await publishHostMetadataAsync(
             {
               localUrl: this.localUrl,
               hostToken,
@@ -3315,7 +3745,7 @@ export class PeekfeedLauncherServer {
               shareUrl: sidecar.shareUrl,
               startedAt: now,
             },
-            target.kind === "workspace_live" ? prepared.canonicalWorkspaceRoot : this.workspaceDir,
+            target.kind === "workspace_live" ? share.canonicalWorkspaceRoot : this.workspaceDir,
             {
               ...extraHostMetaOptions,
               signal: publishSignal,
@@ -3328,22 +3758,36 @@ export class PeekfeedLauncherServer {
                 // Switch this.active synchronously in the exact same turn as renameSync so
                 // publishers reading the newly visible host.json token never hit 403 while
                 // post-rename lock release or staging cleanup awaits async Darwin ACL checks.
-                prepared.removeHostMetadata = publication.removeHostMetadata;
-                commitActiveShare();
+                share.removeHostMetadata = publication.removeHostMetadata;
+                share.hostMetaPath = DEFAULT_HOST_FILE;
+                inFlightMeta.committed = true;
+                const previous = this.active;
+                if (previous) {
+                  previous.sidecar.stopAndTerminate("share_replaced");
+                  previous.sidecarTerminated = true;
+                  this.pendingDisposals.set(previous.shareId, {
+                    shareId: previous.shareId,
+                    share: previous,
+                    removeHostMeta: false,
+                    terminateReason: "share_replaced",
+                    notifyStopped: true,
+                  });
+                }
+                this.active = share;
+                this.activeBinds.clear();
                 extraHostMetaOptions?.onPublished?.(publication);
               },
             },
           );
-          commitActiveShare();
         } catch (err) {
-          await disposePreviousShare();
-          if (this.active === prepared) {
+          if (this.active === share) {
             this.active = undefined;
+          }
+          if (inFlightMeta.committed) {
+            await this.flushPendingDisposals();
           }
           throw err;
         }
-
-        await disposePreviousShare();
 
         try {
           this.options.onShareStarted?.(committedSummary);
@@ -3369,57 +3813,63 @@ export class PeekfeedLauncherServer {
       return summary;
     } catch (error) {
       closeOpenFd();
-      if (this.active === prepared) {
-        this.active = undefined;
-      }
-      // If tunnel startup already attempted teardown and failed with TunnelTerminationError + retryClose,
-      // do not re-invoke the failed pending transport handle immediately during the same failing attempt;
-      // record retryClose directly for subsequent launcher.close() / retryPendingTransportTeardowns().
-      const alreadyFailedRetryClose = !prepared.transport ? extractRetryClose(error) : undefined;
-      if (alreadyFailedRetryClose) {
-        prepared.pendingTransport = undefined;
-      } else {
-        const errPendingHandle =
-          error && typeof error === "object" && "pendingHandle" in error
-            ? (error as TransportErrorWithPendingHandle).pendingHandle
-            : undefined;
-        if (
-          !prepared.transport &&
-          !prepared.pendingTransport &&
-          errPendingHandle &&
-          typeof errPendingHandle.close === "function"
-        ) {
-          prepared.pendingTransport = errPendingHandle;
+      if (prepared) {
+        // A failed startup teardown supplies its own retry handle. Keep it for
+        // a later stop, close, or replacement without retrying it in this attempt.
+        const alreadyFailedRetryClose = !prepared.transport ? extractRetryClose(error) : undefined;
+        if (alreadyFailedRetryClose) {
+          prepared.pendingTransport = undefined;
+        } else {
+          const errPendingHandle =
+            error && typeof error === "object" && "pendingHandle" in error
+              ? (error as TransportErrorWithPendingHandle).pendingHandle
+              : undefined;
+          if (
+            !prepared.transport &&
+            !prepared.pendingTransport &&
+            errPendingHandle &&
+            typeof errPendingHandle.close === "function"
+          ) {
+            prepared.pendingTransport = errPendingHandle;
+          }
         }
-      }
-      const teardownError = await this.disposeAndTrackTransport(prepared, {
-        removeHostMeta: prepared.removeHostMetadata !== undefined,
-        notifyOnStop: false,
-      });
-      if (alreadyFailedRetryClose) {
-        const startTeardownError = toTunnelTerminationError(error);
-        this.pendingTransportClosures.add({
-          shareId: prepared.shareId,
-          handle: { close: alreadyFailedRetryClose },
-          notifyOnSuccess: false,
-          lastError: startTeardownError,
-          stream: prepared.sidecar.session.getStream(),
+        const teardownError = await this.disposeAndTrackTransport(prepared, {
+          removeHostMeta: prepared.removeHostMetadata !== undefined,
+          notifyOnStop: false,
         });
-        throw teardownError ?? startTeardownError;
-      }
-      if (teardownError) {
-        if (this.isClosing) {
-          throw teardownError;
+        if (alreadyFailedRetryClose) {
+          const startTeardownError = toTunnelTerminationError(error);
+          this.pendingTransportClosures.add({
+            shareId: prepared.shareId,
+            handle: { close: alreadyFailedRetryClose },
+            notifyOnSuccess: false,
+            lastError: startTeardownError,
+            stream: prepared.sidecar.session.getStream(),
+          });
+          throw teardownError ?? startTeardownError;
         }
-        // Retained in pendingTransportClosures / pendingHostMetadataCleanups / pendingDisposals
-        // so launcher.close() or subsequent stop/replacement can retry; surface original startup error
-        // unless the original error was itself a teardown error.
         if (
-          error instanceof TunnelTerminationError ||
-          error instanceof HostMetadataCleanupError
+          teardownError &&
+          (this.isClosing ||
+            error instanceof TunnelTerminationError ||
+            error instanceof HostMetadataCleanupError)
         ) {
           throw teardownError;
         }
+      } else {
+        try {
+          driftGuard.close();
+        } catch {
+          // No share was constructed, so release the guard directly.
+        }
+      }
+      if (
+        signal.aborted &&
+        !inFlightMeta.committed &&
+        !(error instanceof TunnelTerminationError) &&
+        !(error instanceof HostMetadataCleanupError)
+      ) {
+        assertStartNotCancelled();
       }
       if (error instanceof SourceLostError) {
         if (target.kind === "workspace_live") {
@@ -3555,35 +4005,63 @@ export class PeekfeedLauncherServer {
       workspaceRoot: opened.canonicalWorkspaceRoot,
     });
 
-    const recordParser = createRecordParser(candidate.session.agent);
+    const previewDriftGuard = createWorkspaceDriftGuard(opened.canonicalWorkspaceRoot, {
+      workspaceAliases: opened.workspaceAliases,
+      workspaceIdentity: { dev: opened.wsDev, ino: opened.wsIno },
+    });
+    const previewDriftOptions: DriftGuardOptions = {
+      workspaceAliases: [...previewDriftGuard.workspaceAliases],
+      workspaceIdentity: { dev: opened.wsDev, ino: opened.wsIno },
+    };
+    const recordParser = createRecordParser(candidate.session.agent, {
+      history: true,
+      requireKnownCwd: candidate.session.agent === "codex",
+    });
     let safeEventCount = 0;
-    parseJsonlBufferForHandoff(buffer, (trimmed) => {
-      const recordEvents = recordParser.parseLine(trimmed);
-      const batchCheck = recordParser.checkRecordContainment(
-        trimmed,
-        recordEvents,
+    let previewByteOffset = bytesRead;
+    let previewSha256 = contentSha256;
+    try {
+      // Truncate at the last complete JSONL record so an incomplete final write (e.g.,
+      // a mid-write Codex `turn_context`) is never skipped across the preview/live-tail boundary.
+      previewByteOffset = parseJsonlBufferForHandoff(buffer, (trimmed) => {
+        const recordEvents = recordParser.parseLine(trimmed);
+        const batchCheck = recordParser.checkRecordContainment(
+          trimmed,
+          recordEvents,
+          previewDriftGuard,
+          previewDriftOptions,
+        );
+        if (!batchCheck.allowed) {
+          throw new HttpError(
+            422,
+            "Transcript contains paths outside the verified workspace; history opt-in rejected",
+            "workspace_drift",
+          );
+        }
+        if (recordEvents.length === 0) return;
+        for (const ev of recordEvents) {
+          tempSession.ingest(ev);
+          safeEventCount += 1;
+        }
+      });
+      const finalCtxCheck = recordParser.checkActiveContext(
         opened.canonicalWorkspaceRoot,
+        previewDriftOptions,
       );
-      if (!batchCheck.allowed) {
+      if (!finalCtxCheck.allowed) {
         throw new HttpError(
           422,
           "Transcript contains paths outside the verified workspace; history opt-in rejected",
           "workspace_drift",
         );
       }
-      if (recordEvents.length === 0) return;
-      for (const ev of recordEvents) {
-        tempSession.ingest(ev);
-        safeEventCount += 1;
+      if (previewByteOffset !== buffer.length) {
+        previewSha256 = createHash("sha256")
+          .update(buffer.subarray(0, previewByteOffset))
+          .digest("hex");
       }
-    });
-    const finalCtxCheck = recordParser.checkActiveContext(opened.canonicalWorkspaceRoot);
-    if (!finalCtxCheck.allowed) {
-      throw new HttpError(
-        422,
-        "Transcript contains paths outside the verified workspace; history opt-in rejected",
-        "workspace_drift",
-      );
+    } finally {
+      previewDriftGuard.close();
     }
 
     const redactedEvents = tempSession.getHostPreviewEvents({ limit: 500 });
@@ -3611,10 +4089,10 @@ export class PeekfeedLauncherServer {
       pin,
       disclosure,
       expiresAt,
-      maxByteOffset: bytesRead,
+      maxByteOffset: previewByteOffset,
       observedByteLength,
       maxEventCount: safeEventCount,
-      contentSha256,
+      contentSha256: previewSha256,
     });
 
     return {
@@ -3622,7 +4100,7 @@ export class PeekfeedLauncherServer {
       pin,
       disclosure,
       expiresAt,
-      maxByteOffset: bytesRead,
+      maxByteOffset: previewByteOffset,
       maxEventCount: safeEventCount,
       redactedSample,
     };
@@ -3642,6 +4120,7 @@ export class PeekfeedLauncherServer {
       isWithin(revoked.realpath, this.inFlightStart.sourceLocation)
     ) {
       this.inFlightStart.cancelledByRevoke = true;
+      this.inFlightStart.abortController.abort("consent_revoked");
     }
 
     // Drop cached pins & snapshot ambiguous entries under the revoked directory.
@@ -3710,7 +4189,7 @@ export class PeekfeedLauncherServer {
       void Promise.resolve().then(() => share.stopAdapter?.());
       throw new HttpError(409, "share_paused", "source_lost");
     }
-    const batchCheck = checkRecordBatchContainment(events, share.canonicalWorkspaceRoot);
+    const batchCheck = share.driftGuard.verifyBatch(events);
     if (!batchCheck.allowed) {
       share.paused = true;
       share.pauseReason = "workspace_drift";
@@ -4050,7 +4529,8 @@ export class PeekfeedLauncherServer {
           if (!this.active.paused && !this.shareWorkspaceMatchesPin(this.active)) {
             const activeShare = this.active;
             activeShare.paused = true;
-            activeShare.pauseReason = "source_lost";
+            activeShare.pauseReason =
+              activeShare.configuredWorkspacePath !== undefined ? "source_lost" : "workspace_drift";
             void Promise.resolve().then(() => activeShare.stopAdapter?.());
           }
           const share = summarizeShare(this.active, this.localUrl);
@@ -4424,8 +4904,22 @@ export class PeekfeedLauncherServer {
             if (this.inFlightStart.fingerprint !== request.fingerprint) {
               throw new HttpError(409, "client_request_id_mismatch", "client_request_id_mismatch");
             }
-            const summary = await this.inFlightStart.promise;
-            sendJson(res, 200, summary);
+            const joined = this.inFlightStart;
+            joined.activeCallers += 1;
+            const onJoinedClose = () => {
+              if (res.writableEnded) return;
+              joined.activeCallers = Math.max(0, joined.activeCallers - 1);
+              if (joined.activeCallers === 0 && !joined.committed) {
+                joined.abortController.abort("client_disconnected");
+              }
+            };
+            res.once("close", onJoinedClose);
+            try {
+              const summary = await joined.promise;
+              sendJson(res, 200, summary);
+            } finally {
+              res.off("close", onJoinedClose);
+            }
             return;
           }
           throw new HttpError(409, "start_in_progress", "start_in_progress");
@@ -4440,24 +4934,23 @@ export class PeekfeedLauncherServer {
           return;
         }
 
-        if (this.isClosing) {
-          throw new HttpError(503, "Launcher is closing");
-        }
-
         const inFlightMeta: {
           cancelledByRevoke: boolean;
+          committed: boolean;
+          abortController: AbortController;
           sourceLocation?: string;
           agent?: string;
-        } = { cancelledByRevoke: false };
-        const abortController = new AbortController();
+        } = {
+          cancelledByRevoke: false,
+          committed: false,
+          abortController: new AbortController(),
+        };
         let inFlightTeardownError: Error | undefined;
-        const promise = this.prepareAndCommitStart(request, inFlightMeta, abortController.signal).finally(
-          () => {
-            if (this.inFlightStart?.clientRequestId === request.clientRequestId) {
-              this.inFlightStart = undefined;
-            }
-          },
-        );
+        const promise = this.prepareAndCommitStart(request, inFlightMeta).finally(() => {
+          if (this.inFlightStart?.clientRequestId === request.clientRequestId) {
+            this.inFlightStart = undefined;
+          }
+        });
         const settled = promise.then(
           () => undefined,
           (err) => {
@@ -4467,7 +4960,7 @@ export class PeekfeedLauncherServer {
           },
         );
         const prepEntry: ActiveStartPreparation = {
-          abortController,
+          abortController: inFlightMeta.abortController,
           settled,
           getTeardownError: () => inFlightTeardownError,
         };
@@ -4475,9 +4968,11 @@ export class PeekfeedLauncherServer {
         void settled.finally(() => {
           this.activeStartPreparations.delete(prepEntry);
         });
-        this.inFlightStart = {
+        const inFlightEntry = {
           clientRequestId: request.clientRequestId,
           fingerprint: request.fingerprint,
+          activeCallers: 1,
+          abortController: inFlightMeta.abortController,
           get sourceLocation() {
             return inFlightMeta.sourceLocation;
           },
@@ -4490,8 +4985,20 @@ export class PeekfeedLauncherServer {
           set cancelledByRevoke(v: boolean) {
             inFlightMeta.cancelledByRevoke = v;
           },
+          get committed() {
+            return inFlightMeta.committed;
+          },
           promise,
         };
+        this.inFlightStart = inFlightEntry;
+        const onStartClose = () => {
+          if (res.writableEnded) return;
+          inFlightEntry.activeCallers = Math.max(0, inFlightEntry.activeCallers - 1);
+          if (inFlightEntry.activeCallers === 0 && !inFlightEntry.committed) {
+            inFlightEntry.abortController.abort("client_disconnected");
+          }
+        };
+        res.once("close", onStartClose);
         try {
           const summary = await promise;
           this.completedStarts.set(request.clientRequestId, {
@@ -4505,6 +5012,7 @@ export class PeekfeedLauncherServer {
           }
           sendJson(res, 200, summary);
         } finally {
+          res.off("close", onStartClose);
           if (this.inFlightStart?.clientRequestId === request.clientRequestId) {
             this.inFlightStart = undefined;
           }
