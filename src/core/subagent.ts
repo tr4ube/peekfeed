@@ -1,9 +1,18 @@
 import type { ProjectedStreamEvent, SubagentStatus, SubagentTrack } from "./model.ts";
 
+export interface SubagentRawIdentifiers {
+  childId?: string;
+  parentEventId?: string;
+  parentChildId?: string;
+}
+
 interface MutableSubagentNode {
   childId: string;
   parentEventId: string;
   parentChildId?: string;
+  rawChildId: string;
+  rawParentEventId: string;
+  rawParentChildId?: string;
   title: string;
   status: SubagentStatus;
   touchedFiles: Set<string>;
@@ -15,7 +24,7 @@ interface MutableSubagentNode {
 export class SubagentTracker {
   private readonly nodes = new Map<string, MutableSubagentNode>();
 
-  applyProjectedEvent(event: ProjectedStreamEvent): void {
+  applyProjectedEvent(event: ProjectedStreamEvent, rawIdentifiers?: SubagentRawIdentifiers): void {
     if (event.kind !== "subagent_summary") {
       return;
     }
@@ -28,6 +37,12 @@ export class SubagentTracker {
         childId: payload.childId,
         parentEventId: payload.parentEventId,
         parentChildId: payload.parentChildId,
+        rawChildId: rawIdentifiers?.childId ?? payload.childId,
+        rawParentEventId: rawIdentifiers?.parentEventId ?? payload.parentEventId,
+        rawParentChildId:
+          payload.parentChildId !== undefined
+            ? (rawIdentifiers?.parentChildId ?? payload.parentChildId)
+            : undefined,
         title: payload.title,
         status: payload.status,
         touchedFiles: new Set(payload.touchedFiles),
@@ -49,6 +64,31 @@ export class SubagentTracker {
     }
   }
 
+  getCanonicalRawParentEventId(parentEventId: string): string | undefined {
+    for (const node of this.nodes.values()) {
+      if (node.parentEventId === parentEventId || node.rawParentEventId === parentEventId) {
+        return node.rawParentEventId;
+      }
+    }
+    return undefined;
+  }
+
+  getCanonicalRawChildId(childId: string): string | undefined {
+    const direct = this.nodes.get(childId);
+    if (direct) {
+      return direct.rawChildId;
+    }
+    for (const node of this.nodes.values()) {
+      if (node.rawChildId === childId) {
+        return node.rawChildId;
+      }
+      if (node.parentChildId === childId || node.rawParentChildId === childId) {
+        return node.rawParentChildId;
+      }
+    }
+    return undefined;
+  }
+
   rescrub(
     redact: (text: string) => string,
     redactId: (id: string) => string = redact,
@@ -57,12 +97,12 @@ export class SubagentTracker {
     const idMap = new Map<string, string>();
     const rebuilt = new Map<string, MutableSubagentNode>();
     for (const node of this.nodes.values()) {
-      const nextChildId = redactId(node.childId);
+      const nextChildId = redactId(node.rawChildId);
       if (nextChildId !== node.childId) {
         idMap.set(node.childId, nextChildId);
       }
       const nextParentChildId =
-        node.parentChildId !== undefined ? redactId(node.parentChildId) : undefined;
+        node.rawParentChildId !== undefined ? redactId(node.rawParentChildId) : undefined;
       if (
         node.parentChildId !== undefined &&
         nextParentChildId !== undefined &&
@@ -70,7 +110,7 @@ export class SubagentTracker {
       ) {
         idMap.set(node.parentChildId, nextParentChildId);
       }
-      const nextParentEventId = redactEventId(node.parentEventId);
+      const nextParentEventId = redactEventId(node.rawParentEventId);
       const nextTitle = redact(node.title);
       const nextFinalSummary =
         node.finalSummary !== undefined ? redact(node.finalSummary) : undefined;
@@ -85,6 +125,9 @@ export class SubagentTracker {
           childId: nextChildId,
           parentEventId: nextParentEventId,
           parentChildId: nextParentChildId,
+          rawChildId: node.rawChildId,
+          rawParentEventId: node.rawParentEventId,
+          rawParentChildId: node.rawParentChildId,
           title: nextTitle,
           status: node.status,
           touchedFiles: nextFiles,
@@ -101,8 +144,11 @@ export class SubagentTracker {
           existing.title = nextTitle || existing.title;
           existing.status = node.status;
           existing.updatedAt = node.updatedAt;
+          existing.rawChildId = node.rawChildId;
           existing.parentChildId = nextParentChildId;
+          existing.rawParentChildId = node.rawParentChildId;
           existing.parentEventId = nextParentEventId;
+          existing.rawParentEventId = node.rawParentEventId;
           if (nextFinalSummary !== undefined) {
             existing.finalSummary = nextFinalSummary;
           }
@@ -119,9 +165,9 @@ export class SubagentTracker {
   remapChildIds(remapId: (id: string) => string): void {
     const rebuilt = new Map<string, MutableSubagentNode>();
     for (const node of this.nodes.values()) {
-      const nextChildId = remapId(node.childId);
+      const nextChildId = remapId(node.rawChildId);
       const nextParentChildId =
-        node.parentChildId !== undefined ? remapId(node.parentChildId) : undefined;
+        node.rawParentChildId !== undefined ? remapId(node.rawParentChildId) : undefined;
       const existing = rebuilt.get(nextChildId);
       if (!existing) {
         rebuilt.set(nextChildId, {
@@ -139,7 +185,9 @@ export class SubagentTracker {
           existing.title = node.title || existing.title;
           existing.status = node.status;
           existing.updatedAt = node.updatedAt;
+          existing.rawChildId = node.rawChildId;
           existing.parentChildId = nextParentChildId;
+          existing.rawParentChildId = node.rawParentChildId;
           if (node.finalSummary !== undefined) {
             existing.finalSummary = node.finalSummary;
           }

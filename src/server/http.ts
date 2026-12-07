@@ -1365,8 +1365,13 @@ export class PeekfeedSidecarServer {
         }
 
         if (method === "GET" && pathname === "/api/stream/events") {
-          const hasExplicitAfterSeq = url.searchParams.has("afterSeq");
-          const afterSeq = Number(url.searchParams.get("afterSeq") ?? "0") || 0;
+          const afterSeqParam = url.searchParams.get("afterSeq");
+          const parsedAfterSeq =
+            afterSeqParam !== null && afterSeqParam.trim() !== ""
+              ? Number(afterSeqParam)
+              : Number.NaN;
+          const hasExplicitAfterSeq = Number.isFinite(parsedAfterSeq);
+          const afterSeq = hasExplicitAfterSeq ? Math.max(0, Math.floor(parsedAfterSeq)) : 0;
           const limitParam = url.searchParams.get("limit");
           const rawLimit =
             limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : Number.NaN;
@@ -1378,12 +1383,13 @@ export class PeekfeedSidecarServer {
             ? Math.max(0, Math.min(25_000, Math.floor(rawWaitMs)))
             : 0;
           const direction = hasExplicitAfterSeq ? "forward" : "latest";
-
-          let events = this.session.getRecentEventsForGuest(guestId, {
-            afterSeq,
+          const queryOptions = {
+            ...(hasExplicitAfterSeq ? { afterSeq } : {}),
             limit,
             direction,
-          });
+          } as const;
+
+          let events = this.session.getRecentEventsForGuest(guestId, queryOptions);
 
           if (events.length === 0 && waitMs > 0 && limit > 0) {
             await new Promise<void>((resolveWait) => {
@@ -1424,11 +1430,7 @@ export class PeekfeedSidecarServer {
             if (req.destroyed || res.destroyed || res.writableEnded) {
               return;
             }
-            events = this.session.getRecentEventsForGuest(guestId, {
-              afterSeq,
-              limit,
-              direction,
-            });
+            events = this.session.getRecentEventsForGuest(guestId, queryOptions);
           }
 
           const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;

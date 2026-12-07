@@ -5,11 +5,13 @@ import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import type { ProjectedStreamEvent, RawAttachment } from "../src/core/model.ts";
 import {
   sanitizeProjectedEventForDisclosure,
   SharedStreamSession,
 } from "../src/core/stream.ts";
+import { RemoteHttpStreamClient, serveMcpOverStdio } from "../src/mcp/server.ts";
 import {
   isValidRawEvent,
   isValidRawEventBatch,
@@ -5069,5 +5071,264 @@ describe("Astra round 4 Finding 5: launcher advertised ingest URL enforces stric
       await launcher.close();
       rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Astra re-review round 4: cross-transport MCP pagination & subagent parentEventId alias retention", () => {
+  test("Finding 1: peek_recent_events returns identical pages across HTTP /mcp and stdio MCP transports for omitted afterSeq and explicit afterSeq: 0", async () => {
+    const session = new SharedStreamSession({
+      title: "Cross-Transport Pagination Test",
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+
+    for (let i = 1; i <= 100; i += 1) {
+      const res = session.ingest({
+        id: `ev-${i}`,
+        ts: 1_700_000_000_000 + i * 1000,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: `Read file ${i}`,
+      });
+      expect(res.status).toBe("emitted");
+    }
+
+    // Verify core SharedStreamSession semantics directly too:
+    // omitted afterSeq -> latest 51..100; explicit afterSeq: 0 -> forward 1..50
+    const directLatest = session.getHostPreviewEvents({ limit: 50 });
+    expect(directLatest.map((e) => e.seq)).toEqual(Array.from({ length: 50 }, (_, i) => i + 51));
+    const directForward = session.getHostPreviewEvents({ afterSeq: 0, limit: 50 });
+    expect(directForward.map((e) => e.seq)).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
+
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    const { localUrl } = await sidecar.start();
+    try {
+      const knockRes = await fetch(`${localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "CrossTransportViewer" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+      const authHeaders = {
+        Authorization: `Bearer ${guestToken}`,
+        "Content-Type": "application/json",
+      };
+
+      type RecentEventsToolResult = {
+        events: ProjectedStreamEvent[];
+        nextCursor: number;
+      };
+
+      // Helper 1: Call peek_recent_events via HTTP POST /mcp (LocalGuestStreamClient)
+      let httpRpcId = 1;
+      const callHttpMcp = async (args: Record<string, unknown>): Promise<RecentEventsToolResult> => {
+        const res = await fetch(`${localUrl}/mcp`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: httpRpcId++,
+            method: "tools/call",
+            params: { name: "peek_recent_events", arguments: args },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          result: { isError: boolean; structuredContent: RecentEventsToolResult };
+        };
+        expect(body.result.isError).toBe(false);
+        return body.result.structuredContent;
+      };
+
+      // Helper 2: Call peek_recent_events via stdio MCP (serveMcpOverStdio + RemoteHttpStreamClient)
+      const stdioInput = new PassThrough();
+      const stdioOutput = new PassThrough();
+      const remoteClient = new RemoteHttpStreamClient(localUrl, guestToken);
+      const stdioServer = serveMcpOverStdio(remoteClient, stdioInput, stdioOutput);
+      const pendingById = new Map<number, (resp: { result: { isError: boolean; structuredContent: RecentEventsToolResult } }) => void>();
+      let stdoutBuf = "";
+      stdioOutput.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        let nlIdx = stdoutBuf.indexOf("\n");
+        while (nlIdx >= 0) {
+          const line = stdoutBuf.slice(0, nlIdx).trim();
+          stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+          if (line) {
+            const parsed = JSON.parse(line) as {
+              id: number;
+              result: { isError: boolean; structuredContent: RecentEventsToolResult };
+            };
+            const resolver = pendingById.get(parsed.id);
+            if (resolver) {
+              pendingById.delete(parsed.id);
+              resolver(parsed);
+            }
+          }
+          nlIdx = stdoutBuf.indexOf("\n");
+        }
+      });
+
+      let stdioRpcId = 100;
+      const callStdioMcp = (args: Record<string, unknown>): Promise<RecentEventsToolResult> => {
+        const id = stdioRpcId++;
+        return new Promise((resolve) => {
+          pendingById.set(id, (resp) => {
+            expect(resp.result.isError).toBe(false);
+            resolve(resp.result.structuredContent);
+          });
+          stdioInput.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              method: "tools/call",
+              params: { name: "peek_recent_events", arguments: args },
+            })}\n`,
+          );
+        });
+      };
+
+      try {
+        const expectedLatestSeqs = Array.from({ length: 50 }, (_, i) => i + 51);
+        const expectedEarliestSeqs = Array.from({ length: 50 }, (_, i) => i + 1);
+
+        // 1. Omitted afterSeq (default limit 50): BOTH transports return latest page 51..100
+        const [httpOmitted, stdioOmitted] = await Promise.all([
+          callHttpMcp({}),
+          callStdioMcp({}),
+        ]);
+        expect(httpOmitted.events.map((e) => e.seq)).toEqual(expectedLatestSeqs);
+        expect(stdioOmitted.events.map((e) => e.seq)).toEqual(expectedLatestSeqs);
+        expect(httpOmitted.nextCursor).toBe(100);
+        expect(stdioOmitted.nextCursor).toBe(100);
+
+        // 2. Explicit afterSeq: 0 (default limit 50): BOTH transports return earliest page 1..50
+        const [httpZero, stdioZero] = await Promise.all([
+          callHttpMcp({ afterSeq: 0 }),
+          callStdioMcp({ afterSeq: 0 }),
+        ]);
+        expect(httpZero.events.map((e) => e.seq)).toEqual(expectedEarliestSeqs);
+        expect(stdioZero.events.map((e) => e.seq)).toEqual(expectedEarliestSeqs);
+        expect(httpZero.nextCursor).toBe(50);
+        expect(stdioZero.nextCursor).toBe(50);
+
+        // 3. Follow-up page afterSeq: 50: BOTH transports return 51..100
+        const [httpPage2, stdioPage2] = await Promise.all([
+          callHttpMcp({ afterSeq: 50 }),
+          callStdioMcp({ afterSeq: 50 }),
+        ]);
+        expect(httpPage2.events.map((e) => e.seq)).toEqual(expectedLatestSeqs);
+        expect(stdioPage2.events.map((e) => e.seq)).toEqual(expectedLatestSeqs);
+        expect(httpPage2.nextCursor).toBe(100);
+        expect(stdioPage2.nextCursor).toBe(100);
+
+        // 4. Cursor at tip (afterSeq: 100): BOTH return empty list and preserve cursor 100
+        const [httpTip, stdioTip] = await Promise.all([
+          callHttpMcp({ afterSeq: 100 }),
+          callStdioMcp({ afterSeq: 100 }),
+        ]);
+        expect(httpTip.events).toEqual([]);
+        expect(stdioTip.events).toEqual([]);
+        expect(httpTip.nextCursor).toBe(100);
+        expect(stdioTip.nextCursor).toBe(100);
+      } finally {
+        stdioServer.close();
+      }
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("Finding 2: alias eviction after 1,025 projected IDs preserves canonical parentEventId for a still-tracked subagent across redactPii rescrub", () => {
+    const dummyEnv = "SYNTH_EVICT_ENV_LITERAL_88421";
+    const syntheticEmail = "parent.owner@example.test";
+    const rawParentEventId = `parent-${dummyEnv}-${syntheticEmail}`;
+    const rawChildId = "tracked-child-1";
+
+    const session = new SharedStreamSession({
+      title: "Alias Eviction Subagent ParentId Test",
+      publisher: { kind: "custom" },
+      envLiterals: [dummyEnv],
+      admissionMode: "auto",
+      maxBufferedEvents: 1,
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: {
+        level: "activity_plus_chat",
+        includeSubagentLogs: false,
+        redactPii: false,
+      },
+    });
+    const guest = session.knock({ guestName: "SubagentViewer" });
+
+    // 1. Ingest initial subagent event with a parentEventId containing BOTH env literal and email
+    const initial = session.ingest({
+      id: "sub-initial-1",
+      ts: 1_700_000_001_000,
+      kind: "subagent_event",
+      parentEventId: rawParentEventId,
+      childId: rawChildId,
+      title: "Long-Lived Worker",
+      status: "running",
+    });
+    expect(initial.status).toBe("emitted");
+    if (initial.status === "emitted" && initial.event.kind === "subagent_summary") {
+      expect(initial.event.payload.parentEventId).toContain("[REDACTED:ENV]");
+      expect(initial.event.payload.parentEventId).toContain(syntheticEmail);
+      expect(initial.event.payload.parentEventId).not.toContain(dummyEnv);
+    }
+
+    // 2. Ingest 1,025 subsequent events whose raw IDs project to distinct aliases (>1,024 map cap)
+    // With maxBufferedEvents: 1, the original subagent event is evicted from event history AND
+    // the bounded eventIdAliasToRaw map evicts the oldest entries.
+    for (let i = 1; i <= 1025; i += 1) {
+      const filler = session.ingest({
+        id: `filler-${dummyEnv}-${i}`,
+        ts: 1_700_000_001_000 + i * 1000,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: `Step ${i}`,
+      });
+      expect(filler.status).toBe("emitted");
+    }
+
+    // Confirm history only retains the 1 most recent event while subagent remains tracked
+    expect(session.getRecentEventsForGuest(guest.guestId)).toHaveLength(1);
+    expect(session.getStatusForGuest(guest.guestId).subagents).toHaveLength(1);
+
+    // 3. Enable redactPii: true -> rescrubRetainedState() must derive parentEventId from canonical raw identity
+    session.setDisclosure({ redactPii: true });
+
+    // 4. Ingest a fresh update for the same child with the original raw parentEventId
+    const freshUpdate = session.ingest({
+      id: "sub-update-done-1",
+      ts: 1_700_005_000_000,
+      kind: "subagent_event",
+      parentEventId: rawParentEventId,
+      childId: rawChildId,
+      title: "Long-Lived Worker",
+      status: "done",
+      summary: "Completed after long history",
+    });
+    expect(freshUpdate.status).toBe("emitted");
+    expect(freshUpdate.status === "emitted" && freshUpdate.event.kind === "subagent_summary").toBe(true);
+
+    const status = session.getStatusForGuest(guest.guestId);
+    expect(status.subagents).toHaveLength(1);
+    const track = status.subagents[0]!;
+    expect(track.childId).toBe(rawChildId);
+    expect(track.status).toBe("done");
+
+    if (freshUpdate.status === "emitted" && freshUpdate.event.kind === "subagent_summary") {
+      // Status tree parentEventId and fresh child event parentEventId MUST match identically!
+      expect(track.parentEventId).toBe(freshUpdate.event.payload.parentEventId);
+    }
+
+    // Single HMAC suffix (no double-hashing) and zero leaked env literal or email
+    expect(track.parentEventId).toMatch(/^parent-\[REDACTED:ENV\]-\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
+    expect(track.parentEventId).not.toMatch(/-id[0-9a-f]{8}-id[0-9a-f]{8}/);
+    const serialized = JSON.stringify({ status, freshUpdate });
+    expect(serialized).not.toContain(dummyEnv);
+    expect(serialized).not.toContain(syntheticEmail);
   });
 });

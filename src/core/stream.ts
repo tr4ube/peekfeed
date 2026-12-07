@@ -25,7 +25,7 @@ import {
   type SubagentTrack,
 } from "./model.ts";
 import { evaluateScope, sliceEventsForScope, type ScopeEvaluation } from "./scope.ts";
-import { SubagentTracker } from "./subagent.ts";
+import { SubagentTracker, type SubagentRawIdentifiers } from "./subagent.ts";
 import type { BlocklistOptions } from "../security/blocklist.ts";
 import {
   RedactionPipeline,
@@ -627,6 +627,14 @@ export class SharedStreamSession {
     ) {
       this.registerSpeakerId(rawEvent.speaker.id, event.payload.speaker.id);
     }
+    const rawSubagentIds: SubagentRawIdentifiers | undefined =
+      rawEvent.kind === "subagent_event"
+        ? {
+            childId: rawEvent.childId,
+            parentEventId: rawEvent.parentEventId,
+            parentChildId: rawEvent.parentChildId,
+          }
+        : undefined;
     if (rawEvent.kind === "subagent_event" && event.kind === "subagent_summary") {
       this.registerSubagentId(rawEvent.childId, event.payload.childId);
       if (rawEvent.parentChildId && event.payload.parentChildId) {
@@ -641,7 +649,7 @@ export class SharedStreamSession {
         lastChatSyncAt: this.clock(),
       };
     }
-    this.recordEvent(event);
+    this.recordEvent(event, rawSubagentIds);
 
     const projectedRevision = this.disclosureRevision;
     const deliveredTo: string[] = [];
@@ -845,7 +853,9 @@ export class SharedStreamSession {
   getHostPreviewEvents(
     options: { afterSeq?: number; limit?: number; direction?: "forward" | "latest" } = {},
   ): ProjectedStreamEvent[] {
-    const afterSeq = options.afterSeq ?? 0;
+    const hasExplicitAfterSeq =
+      options.afterSeq !== undefined && Number.isFinite(options.afterSeq);
+    const afterSeq = hasExplicitAfterSeq ? Math.max(0, Math.floor(options.afterSeq!)) : 0;
     const { level } = this.stream.disclosure;
     const filtered = this.events
       .filter((event) => event.seq > afterSeq && isProjectedEventVisibleForDisclosure(event, level))
@@ -857,10 +867,11 @@ export class SharedStreamSession {
       if (limit === 0) {
         return [];
       }
-      // Explicit forward-cursor paging returns the earliest N matches so callers never skip events.
-      // Initial snapshot requests (afterSeq === 0 without explicit forward direction) keep latest-N semantics.
+      // Explicit afterSeq cursor paging (including afterSeq: 0) returns the earliest N matches so
+      // callers never skip events. Requests that omit afterSeq (without explicit forward direction)
+      // keep latest-N semantics.
       const useForward =
-        options.direction === "forward" || (options.direction === undefined && afterSeq > 0);
+        options.direction === "forward" || (options.direction === undefined && hasExplicitAfterSeq);
       return useForward ? filtered.slice(0, limit) : filtered.slice(-limit);
     }
     return filtered;
@@ -923,6 +934,8 @@ export class SharedStreamSession {
     }
     const canonicalRaw = map.get(rawOrAliasId) ?? rawOrAliasId;
     if (projectedId && projectedId !== canonicalRaw) {
+      // Refresh LRU insertion order so active/reused aliases stay fresh.
+      map.delete(projectedId);
       map.set(projectedId, canonicalRaw);
       const maxEntries = Math.max(1024, this.maxBufferedEvents * 4);
       if (map.size > maxEntries) {
@@ -935,7 +948,8 @@ export class SharedStreamSession {
   }
 
   private registerEventId(rawOrAliasId: string, projectedId?: string): void {
-    this.registerBoundedAlias(this.eventIdAliasToRaw, rawOrAliasId, projectedId);
+    const canonicalRaw = this.getCanonicalRawIdentifier(rawOrAliasId, "event");
+    this.registerBoundedAlias(this.eventIdAliasToRaw, canonicalRaw, projectedId);
   }
 
   private registerSpeakerId(rawOrAliasId: string, projectedId?: string): void {
@@ -947,12 +961,12 @@ export class SharedStreamSession {
       return id;
     }
     if (kind === "subagent") {
-      return this.subagentAliasToRaw.get(id) ?? id;
+      return this.subagentAliasToRaw.get(id) ?? this.subagents.getCanonicalRawChildId(id) ?? id;
     }
     if (kind === "speaker") {
       return this.speakerIdAliasToRaw.get(id) ?? id;
     }
-    return this.eventIdAliasToRaw.get(id) ?? id;
+    return this.eventIdAliasToRaw.get(id) ?? this.subagents.getCanonicalRawParentEventId(id) ?? id;
   }
 
   private resolveEventId(eventId: string): string {
@@ -967,7 +981,7 @@ export class SharedStreamSession {
     if (!rawId) {
       return;
     }
-    const canonicalRaw = this.subagentAliasToRaw.get(rawId) ?? rawId;
+    const canonicalRaw = this.getCanonicalRawIdentifier(rawId, "subagent");
     this.subagentAliasToRaw.set(canonicalRaw, canonicalRaw);
     if (projectedId) {
       this.subagentAliasToRaw.set(projectedId, canonicalRaw);
@@ -978,12 +992,16 @@ export class SharedStreamSession {
     if (!childId) {
       return childId;
     }
-    const canonicalRaw = this.subagentAliasToRaw.get(childId) ?? childId;
+    const canonicalRaw = this.getCanonicalRawIdentifier(childId, "subagent");
     return this.pipeline.redactIdentifier(canonicalRaw, this.stream.disclosure);
   }
 
   private syncSubagentIdsForCurrentDisclosure(): void {
-    const remap = (id: string) => this.resolveSubagentId(id);
+    const remap = (id: string) => {
+      const next = this.resolveSubagentId(id);
+      this.registerSubagentId(id, next);
+      return next;
+    };
     for (let i = 0; i < this.events.length; i += 1) {
       const ev = this.events[i]!;
       if (ev.kind !== "subagent_summary") {
@@ -1062,8 +1080,16 @@ export class SharedStreamSession {
     }
     const remappedSubagents = this.subagents.rescrub(
       (text) => this.redactForDisplay(text),
-      (id) => this.resolveSubagentId(id),
-      (id) => this.resolveEventId(id),
+      (id) => {
+        const next = this.resolveSubagentId(id);
+        this.registerSubagentId(id, next);
+        return next;
+      },
+      (id) => {
+        const next = this.resolveEventId(id);
+        this.registerEventId(id, next);
+        return next;
+      },
     );
     for (const [oldId, newId] of remappedSubagents) {
       this.registerSubagentId(oldId, newId);
@@ -1179,7 +1205,10 @@ export class SharedStreamSession {
     }
   }
 
-  private recordEvent(event: ProjectedStreamEvent): void {
+  private recordEvent(
+    event: ProjectedStreamEvent,
+    rawSubagentIds?: SubagentRawIdentifiers,
+  ): void {
     this.events.push(event);
     if (this.events.length > this.maxBufferedEvents) {
       const evicted = this.events.shift();
@@ -1211,7 +1240,7 @@ export class SharedStreamSession {
         }
         break;
       case "subagent_summary":
-        this.subagents.applyProjectedEvent(event);
+        this.subagents.applyProjectedEvent(event, rawSubagentIds);
         for (const filePath of event.payload.touchedFiles) {
           this.upsertFileSummary(filePath, "tool_touch", event.ts, undefined);
         }
