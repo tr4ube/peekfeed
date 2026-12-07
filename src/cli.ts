@@ -897,27 +897,21 @@ async function runT3Ingest(flags: Record<string, string | boolean>): Promise<voi
   const hostFilePath = getStringFlag(flags, "host-file");
   const workspaceFlag = getStringFlag(flags, "workspace");
 
-  let connection;
-  if (hostFilePath) {
-    connection = resolveLocalHostConnection({ hostFilePath, env: {} });
-  } else if (workspaceFlag) {
-    connection = resolveLocalHostConnection({ workspaceDir: resolve(workspaceFlag), env: {} });
-  } else {
-    const rawEnvUrl = process.env.PEEKFEED_HOST_URL;
-    const rawEnvToken = process.env.PEEKFEED_HOST_TOKEN;
-    if (rawEnvUrl !== undefined || rawEnvToken !== undefined) {
-      if (!rawEnvUrl?.trim() || !rawEnvToken?.trim()) {
-        throw new Error(
-          "Provide both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN, or unset both to use .peekfeed/host.json.",
-        );
-      }
-      connection = resolveLocalHostConnection({
-        env: { PEEKFEED_HOST_URL: rawEnvUrl, PEEKFEED_HOST_TOKEN: rawEnvToken },
-      });
-    } else {
-      connection = resolveLocalHostConnection({ workspaceDir: process.cwd(), env: {} });
+  const rawEnvUrl = process.env.PEEKFEED_HOST_URL;
+  const rawEnvToken = process.env.PEEKFEED_HOST_TOKEN;
+  if (rawEnvUrl !== undefined || rawEnvToken !== undefined) {
+    if (!rawEnvUrl?.trim() || !rawEnvToken?.trim()) {
+      throw new Error(
+        "Provide both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN, or unset both to use .peekfeed/host.json.",
+      );
     }
   }
+
+  const connection = resolveLocalHostConnection({
+    workspaceDir: workspaceFlag ? resolve(workspaceFlag) : process.cwd(),
+    hostFilePath,
+    env: process.env,
+  });
 
   if (!connection) {
     throw new Error(

@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -15,13 +16,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parsePortFlag } from "../src/cli.ts";
 import type { ProjectedStreamEvent, SubagentTrack } from "../src/core/model.ts";
 import { MAX_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
 import {
+  getCurrentLockProcessIdentity,
   HOST_META_LOCK_FILE,
+  parseProcStatStartTicks,
   publishHostMetadata,
   type HostMetadata,
 } from "../src/server/host-meta.ts";
@@ -30,7 +33,48 @@ const CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const HOST_META_MODULE_PATH = fileURLToPath(new URL("../src/server/host-meta.ts", import.meta.url));
 
 function makeTempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), `peekfeed-${prefix}-`));
+  return realpathSync.native(mkdtempSync(join(tmpdir(), `peekfeed-${prefix}-`)));
+}
+
+function canonicalLockPath(filePath: string): string {
+  return resolve(realpathSync.native(dirname(filePath)), basename(filePath));
+}
+
+function makeSyntheticLockPayload(
+  overrides: {
+    pid?: number;
+    token?: string;
+    createdAt?: number;
+    hostname?: string | undefined;
+    pidNamespace?: string | undefined;
+    bootId?: string | undefined;
+    processStartTicks?: string | undefined;
+  } = {},
+): string {
+  const current = getCurrentLockProcessIdentity();
+  const payload: Record<string, unknown> = {
+    pid: "pid" in overrides ? overrides.pid : current.pid,
+    token: overrides.token ?? "synthetic-lock-token",
+    createdAt: overrides.createdAt ?? Date.now(),
+  };
+  const hostname = "hostname" in overrides ? overrides.hostname : current.hostname;
+  if (hostname !== undefined) {
+    payload.hostname = hostname;
+  }
+  const pidNamespace = "pidNamespace" in overrides ? overrides.pidNamespace : current.pidNamespace;
+  if (pidNamespace !== undefined) {
+    payload.pidNamespace = pidNamespace;
+  }
+  const bootId = "bootId" in overrides ? overrides.bootId : current.bootId;
+  if (bootId !== undefined) {
+    payload.bootId = bootId;
+  }
+  const processStartTicks =
+    "processStartTicks" in overrides ? overrides.processStartTicks : current.processStartTicks;
+  if (processStartTicks !== undefined) {
+    payload.processStartTicks = processStartTicks;
+  }
+  return `${JSON.stringify(payload)}\n`;
 }
 
 async function readFirstJsonLine(proc: Bun.Subprocess<"ignore", "pipe", "pipe">): Promise<any> {
@@ -418,6 +462,143 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
     }
   });
 
+  test("peekfeed ingest t3 preserves env credential precedence and partial-pair rejection even with --host-file or --workspace", async () => {
+    const dir = makeTempDir("ingest-env-precedence");
+    const wsDir = resolve(dir, "workspace");
+    mkdirSync(resolve(wsDir, ".peekfeed"), { recursive: true, mode: 0o700 });
+    const envHits: Array<{ auth: string | null; path: string }> = [];
+    const fileHits: Array<{ auth: string | null; path: string }> = [];
+
+    const envServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        envHits.push({
+          auth: req.headers.get("authorization"),
+          path: new URL(req.url).pathname,
+        });
+        return new Response(JSON.stringify({ accepted: 1, skipped: 0, destination: "env" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+    const fileServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        fileHits.push({
+          auth: req.headers.get("authorization"),
+          path: new URL(req.url).pathname,
+        });
+        return new Response(JSON.stringify({ accepted: 1, skipped: 0, destination: "file" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    try {
+      const fileMeta = JSON.stringify({
+        localUrl: `http://127.0.0.1:${fileServer.port}`,
+        hostToken: "dummy-file-token",
+        ingestUrl: `http://127.0.0.1:${fileServer.port}/api/host/ingest`,
+        t3IngestUrl: `http://127.0.0.1:${fileServer.port}/api/host/ingest/t3`,
+        shareUrl: `http://127.0.0.1:${fileServer.port}`,
+        startedAt: Date.now(),
+      });
+      const wsHostFile = resolve(wsDir, ".peekfeed/host.json");
+      const explicitHostFile = resolve(dir, "explicit-host.json");
+      writeFileSync(wsHostFile, `${fileMeta}\n`, { mode: 0o600 });
+      writeFileSync(explicitHostFile, `${fileMeta}\n`, { mode: 0o600 });
+
+      const payloadPath = resolve(dir, "payload.json");
+      writeFileSync(payloadPath, JSON.stringify({ thread: { threadId: "t:env" }, items: [] }));
+
+      const fullEnv = {
+        PEEKFEED_HOST_URL: `http://127.0.0.1:${envServer.port}`,
+        PEEKFEED_HOST_TOKEN: "dummy-env-token",
+      };
+
+      // (a) Complete env pair takes precedence over --workspace pointing to a distinct destination.
+      const envOverWs = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--workspace", wsDir, "--file", payloadPath],
+        { cwd: dir, env: fullEnv, stdout: "pipe", stderr: "pipe" },
+      );
+      const envOverWsStdout = await new Response(envOverWs.stdout).text();
+      expect(await envOverWs.exited).toBe(0);
+      expect(JSON.parse(envOverWsStdout)).toMatchObject({ destination: "env" });
+      expect(envHits).toHaveLength(1);
+      expect(envHits[0]).toEqual({ auth: "Bearer dummy-env-token", path: "/api/host/ingest/t3" });
+      expect(fileHits).toHaveLength(0);
+
+      // (a) Complete env pair takes precedence over --host-file pointing to a distinct destination.
+      const envOverHostFile = Bun.spawn(
+        [
+          process.execPath,
+          CLI_PATH,
+          "ingest",
+          "t3",
+          "--host-file",
+          explicitHostFile,
+          "--file",
+          payloadPath,
+        ],
+        { cwd: dir, env: fullEnv, stdout: "pipe", stderr: "pipe" },
+      );
+      const envOverHostFileStdout = await new Response(envOverHostFile.stdout).text();
+      expect(await envOverHostFile.exited).toBe(0);
+      expect(JSON.parse(envOverHostFileStdout)).toMatchObject({ destination: "env" });
+      expect(envHits).toHaveLength(2);
+      expect(envHits[1]).toEqual({ auth: "Bearer dummy-env-token", path: "/api/host/ingest/t3" });
+      expect(fileHits).toHaveLength(0);
+
+      // (b) Partial env pairs fail closed WITHOUT falling back to --workspace or --host-file.
+      const partialCases: Array<{
+        args: string[];
+        env: Record<string, string>;
+        expectedErr: string;
+      }> = [
+        {
+          args: ["--workspace", wsDir],
+          env: { PEEKFEED_HOST_URL: `http://127.0.0.1:${envServer.port}` },
+          expectedErr: "PEEKFEED_HOST_URL",
+        },
+        {
+          args: ["--workspace", wsDir],
+          env: { PEEKFEED_HOST_TOKEN: "dummy-env-only-token" },
+          expectedErr: "PEEKFEED_HOST_TOKEN",
+        },
+        {
+          args: ["--host-file", explicitHostFile],
+          env: { PEEKFEED_HOST_URL: `http://127.0.0.1:${envServer.port}` },
+          expectedErr: "PEEKFEED_HOST_URL",
+        },
+        {
+          args: ["--host-file", explicitHostFile],
+          env: { PEEKFEED_HOST_TOKEN: "dummy-env-only-token" },
+          expectedErr: "PEEKFEED_HOST_TOKEN",
+        },
+      ];
+
+      for (const tc of partialCases) {
+        const proc = Bun.spawn(
+          [process.execPath, CLI_PATH, "ingest", "t3", ...tc.args, "--file", payloadPath],
+          { cwd: dir, env: tc.env, stdout: "pipe", stderr: "pipe" },
+        );
+        const stderrText = await new Response(proc.stderr).text();
+        expect(await proc.exited).toBe(1);
+        expect(stderrText).toContain(tc.expectedErr);
+      }
+      expect(envHits).toHaveLength(2);
+      expect(fileHits).toHaveLength(0);
+    } finally {
+      envServer.stop(true);
+      fileServer.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("CLI rejects invalid --port values in share and picker modes", async () => {
     const dir = makeTempDir("cli-bad-port");
     try {
@@ -577,7 +758,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // Hold host.lock as a live process (simulating a newer share in its publish critical section).
       writeFileSync(
         lockPath,
-        `${JSON.stringify({ pid: process.pid, token: "live-holder-token", createdAt: Date.now() })}\n`,
+        makeSyntheticLockPayload({ pid: process.pid, token: "live-holder-token" }),
         { mode: 0o600 },
       );
 
@@ -609,7 +790,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       const metaThird = sampleMeta("dummy-token-third-share", 43005);
       writeFileSync(
         lockPath,
-        `${JSON.stringify({ pid: process.pid, token: "publish-wait-holder", createdAt: Date.now() })}\n`,
+        makeSyntheticLockPayload({ pid: process.pid, token: "publish-wait-holder" }),
         { mode: 0o600 },
       );
       const publishScript = `
@@ -662,7 +843,11 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // Plant a stale lockfile owned by the dead PID.
       writeFileSync(
         lockPath,
-        `${JSON.stringify({ pid: deadPid, token: "dead-owner", createdAt: Date.now() - 10_000 })}\n`,
+        makeSyntheticLockPayload({
+          pid: deadPid,
+          token: "dead-owner",
+          createdAt: Date.now() - 10_000,
+        }),
         { mode: 0o600 },
       );
 
@@ -674,7 +859,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       expect(existsSync(lockPath)).toBe(false);
 
       // Hold a live lockfile owned by this process; another publish must time out without stealing it.
-      const liveLockPayload = `${JSON.stringify({ pid: process.pid, token: "live-owner", createdAt: Date.now() })}\n`;
+      const liveLockPayload = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "live-owner",
+      });
       writeFileSync(lockPath, liveLockPayload, { mode: 0o600 });
       expect(() =>
         publishHostMetadata(sampleMeta("dummy-token-blocked"), dir, { lockTimeoutMs: 60 }),
@@ -738,11 +926,18 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // reclaiming while Reclaimer A unlinks the stale inode and acquires a fresh live host.lock.
       writeFileSync(
         lockPath,
-        `${JSON.stringify({ pid: deadPid, token: "stale-owner-interleave", createdAt: Date.now() - 10_000 })}\n`,
+        makeSyntheticLockPayload({
+          pid: deadPid,
+          token: "stale-owner-interleave",
+          createdAt: Date.now() - 10_000,
+        }),
         { mode: 0o600 },
       );
       const staleStat = lstatSync(lockPath);
-      const liveLockPayload = `${JSON.stringify({ pid: process.pid, token: "winner-live-lock", createdAt: Date.now() })}\n`;
+      const liveLockPayload = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "winner-live-lock",
+      });
       let freshLiveStat: { dev: number; ino: number } | undefined;
       let hookCalls = 0;
 
@@ -781,14 +976,21 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // and mutual exclusion holds across the handoff to Reclaimer A's fresh live host.lock.
       writeFileSync(
         lockPath,
-        `${JSON.stringify({ pid: deadPid, token: "stale-owner-contended", createdAt: Date.now() - 10_000 })}\n`,
+        makeSyntheticLockPayload({
+          pid: deadPid,
+          token: "stale-owner-contended",
+          createdAt: Date.now() - 10_000,
+        }),
         { mode: 0o600 },
       );
       const contendedStaleStat = lstatSync(lockPath);
       const reclaimLockPath = `${lockPath}.reclaim.${contendedStaleStat.dev}.${contendedStaleStat.ino}`;
       writeFileSync(
         reclaimLockPath,
-        `${JSON.stringify({ pid: process.pid, token: "reclaimer-a-reclaim-lock", createdAt: Date.now() })}\n`,
+        makeSyntheticLockPayload({
+          pid: process.pid,
+          token: "reclaimer-a-reclaim-lock",
+        }),
         { mode: 0o600 },
       );
 
@@ -814,7 +1016,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         expect(existsSync(hostMetaPath)).toBe(false);
 
         // Reclaimer A unlinks the stale inode, acquires a fresh live lock, and releases the reclaim lock.
-        const freshWinnerPayload = `${JSON.stringify({ pid: process.pid, token: "reclaimer-a-fresh-lock", createdAt: Date.now() })}\n`;
+        const freshWinnerPayload = makeSyntheticLockPayload({
+          pid: process.pid,
+          token: "reclaimer-a-fresh-lock",
+        });
         unlinkSync(lockPath);
         writeFileSync(lockPath, freshWinnerPayload, { mode: 0o600 });
         const freshWinnerStat = lstatSync(lockPath);
@@ -845,14 +1050,22 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // and a symlinked per-inode reclaim lock is refused without touching its target.
       writeFileSync(
         lockPath,
-        `${JSON.stringify({ pid: deadPid, token: "stale-owner-crashed-reclaimer", createdAt: Date.now() - 10_000 })}\n`,
+        makeSyntheticLockPayload({
+          pid: deadPid,
+          token: "stale-owner-crashed-reclaimer",
+          createdAt: Date.now() - 10_000,
+        }),
         { mode: 0o600 },
       );
       const crashedTargetStat = lstatSync(lockPath);
       const staleReclaimPath = `${lockPath}.reclaim.${crashedTargetStat.dev}.${crashedTargetStat.ino}`;
       writeFileSync(
         staleReclaimPath,
-        `${JSON.stringify({ pid: deadPid, token: "dead-reclaimer", createdAt: Date.now() - 10_000 })}\n`,
+        makeSyntheticLockPayload({
+          pid: deadPid,
+          token: "dead-reclaimer",
+          createdAt: Date.now() - 10_000,
+        }),
         { mode: 0o600 },
       );
       publishHostMetadata(sampleMeta("dummy-token-after-crashed-reclaimer", 44005), dir, {
@@ -866,7 +1079,11 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // Symlink planted at the per-inode reclaim lock path must be refused fail-closed.
       writeFileSync(
         lockPath,
-        `${JSON.stringify({ pid: deadPid, token: "stale-owner-sym-reclaim", createdAt: Date.now() - 10_000 })}\n`,
+        makeSyntheticLockPayload({
+          pid: deadPid,
+          token: "stale-owner-sym-reclaim",
+          createdAt: Date.now() - 10_000,
+        }),
         { mode: 0o600 },
       );
       const symTargetStat = lstatSync(lockPath);
@@ -887,7 +1104,11 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // Case 4: Multi-process concurrent stale-lock race — 6 processes contend over the same stale lockfile.
       writeFileSync(
         lockPath,
-        `${JSON.stringify({ pid: deadPid, token: "stale-owner-multiproc", createdAt: Date.now() - 10_000 })}\n`,
+        makeSyntheticLockPayload({
+          pid: deadPid,
+          token: "stale-owner-multiproc",
+          createdAt: Date.now() - 10_000,
+        }),
         { mode: 0o600 },
       );
       const tokens = Array.from({ length: 6 }, (_, i) => `dummy-token-multiproc-${i}`);
@@ -953,7 +1174,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           publishHookCalls += 1;
           if (publishHookCalls === 1) {
             observedStagingPath = stagingPath;
-            expect(hookLockPath).toBe(lockPath);
+            expect(canonicalLockPath(hookLockPath)).toBe(canonicalLockPath(lockPath));
             expect(existsSync(lockPath)).toBe(false);
             expect(existsSync(stagingPath)).toBe(true);
             expect(statSync(stagingPath).mode & 0o777).toBe(0o600);
@@ -961,10 +1182,19 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
               pid?: number;
               token?: string;
               createdAt?: number;
+              hostname?: string;
+              pidNamespace?: string;
+              bootId?: string;
+              processStartTicks?: string;
             };
+            const currentIdentity = getCurrentLockProcessIdentity();
             expect(stagedPayload.pid).toBe(process.pid);
             expect(typeof stagedPayload.token).toBe("string");
             expect(typeof stagedPayload.createdAt).toBe("number");
+            expect(stagedPayload.hostname).toBe(currentIdentity.hostname);
+            expect(stagedPayload.pidNamespace).toBe(currentIdentity.pidNamespace);
+            expect(stagedPayload.bootId).toBe(currentIdentity.bootId);
+            expect(stagedPayload.processStartTicks).toBe(currentIdentity.processStartTicks);
 
             // Pause longer than staleLockMs: lockPath must still not exist for any contender to reclaim.
             syncSleep(45);
@@ -985,7 +1215,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // and holds it past Creator's timeout. Creator gets EEXIST, cleans up staging, and never enters critical section.
       let contendedStagingPath = "";
       let contenderLockStat: { dev: number; ino: number } | undefined;
-      const contenderLockPayload = `${JSON.stringify({ pid: process.pid, token: "live-contender-lock", createdAt: Date.now() })}\n`;
+      const contenderLockPayload = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "live-contender-lock",
+      });
       let contendedHookCalls = 0;
 
       expect(() =>
@@ -1078,7 +1311,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         expect(existsSync(lockPath)).toBe(false);
 
         // Contender acquires live host.lock and writes its metadata while holding it.
-        const activeContenderLock = `${JSON.stringify({ pid: process.pid, token: "active-contender-mp", createdAt: Date.now() })}\n`;
+        const activeContenderLock = makeSyntheticLockPayload({
+          pid: process.pid,
+          token: "active-contender-mp",
+        });
         writeFileSync(lockPath, activeContenderLock, { mode: 0o600 });
         const activeContenderStat = lstatSync(lockPath);
         writeFileSync(hostMetaPath, `${JSON.stringify(metaContender)}\n`, { mode: 0o600 });
@@ -1117,7 +1353,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }
   });
 
-  test("handles hard-link fallback and post-write/post-publish live-link verification so unlinked-inode creators never become concurrent owners", () => {
+  test("handles hard-link fallback, fails closed on empty/ownerless locks, and verifies live-link ownership post-write/post-publish", async () => {
     const dir = makeTempDir("host-meta-fallback-verify");
     const targetDir = makeTempDir("host-meta-fallback-target");
     const peekfeedDir = resolve(dir, ".peekfeed");
@@ -1144,10 +1380,13 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         expect(readdirSync(peekfeedDir)).toEqual([]);
       }
 
-      // Case 2: Fallback direct-create unlinked-inode race — creator pauses after O_CREAT|O_EXCL before writing
-      // past staleLockMs; contender reclaims the empty lockfile and holds a new live lock. Creator writes to its
+      // Case 2: Fallback direct-create unlinked-inode race — if an external actor unlinks/replaces
+      // host.lock while creator pauses after O_CREAT|O_EXCL before writing, creator writes to its
       // unlinked fd, detects the inode mismatch post-write, and NEVER returns an owning handle.
-      const winnerLockPayload = `${JSON.stringify({ pid: process.pid, token: "fallback-race-winner", createdAt: Date.now() })}\n`;
+      const winnerLockPayload = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "fallback-race-winner",
+      });
       let winnerStat: { dev: number; ino: number } | undefined;
       let createHookCalls = 0;
 
@@ -1159,10 +1398,9 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           onAfterLockFileCreate: ({ lockPath: createdPath, dev, ino }) => {
             createHookCalls += 1;
             if (createHookCalls === 1) {
-              expect(createdPath).toBe(lockPath);
+              expect(canonicalLockPath(createdPath)).toBe(canonicalLockPath(lockPath));
               expect(readFileSync(lockPath, "utf8")).toBe("");
               syncSleep(40);
-              // Simulate contender reclaiming the empty stale lockfile and acquiring a fresh live lock.
               const beforeUnlink = lstatSync(lockPath);
               expect(beforeUnlink.dev).toBe(dev);
               expect(beforeUnlink.ino).toBe(ino);
@@ -1185,45 +1423,187 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       expect(readdirSync(peekfeedDir)).toEqual(["host.lock"]);
       unlinkSync(lockPath);
 
-      // Case 3: Real contender reclaims the empty fallback lockfile and finishes (leaving ENOENT at lockPath)
-      // while creator was paused before writing. Creator rejects its unlinked fd and retries cleanly.
-      let realReclaimHookCalls = 0;
-      const cleanupAfterRetry = publishHostMetadata(
-        sampleMeta("dummy-token-fallback-retry-after-reclaim", 45105),
+      // Case 3a: Aged empty/ownerless fallback lock fails closed — while Creator pauses after
+      // O_CREAT|O_EXCL past staleLockMs before writing its payload, a real contender MUST NOT
+      // reclaim/unlink the empty lockfile; it times out cleanly, and Creator finishes writing,
+      // publishes without double-entry, and releases host.lock.
+      let pausedFallbackHookCalls = 0;
+      const cleanupAfterPausedFallback = publishHostMetadata(
+        sampleMeta("dummy-token-fallback-creator-wins", 45105),
         dir,
         {
           staleLockMs: 25,
           lockTimeoutMs: 500,
           simulateLinkErrorCode: "EXDEV",
-          onAfterLockFileCreate: () => {
-            realReclaimHookCalls += 1;
-            if (realReclaimHookCalls === 1) {
+          onAfterLockFileCreate: ({ dev, ino }) => {
+            pausedFallbackHookCalls += 1;
+            if (pausedFallbackHookCalls === 1) {
               syncSleep(40);
-              // A real contender sees the aged empty fallback lockfile, reclaims it, publishes, and releases.
-              publishHostMetadata(sampleMeta("dummy-token-real-contender", 45107), dir, {
-                staleLockMs: 25,
-                lockTimeoutMs: 500,
-              });
-              expect(existsSync(lockPath)).toBe(false);
-              expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
-                "dummy-token-real-contender",
-              );
+              // A real contender sees the aged empty fallback lockfile and must fail closed without unlinking it.
+              expect(() =>
+                publishHostMetadata(sampleMeta("dummy-token-contender-blocked", 45107), dir, {
+                  staleLockMs: 25,
+                  lockTimeoutMs: 80,
+                }),
+              ).toThrow(/Timed out waiting for host metadata lock/);
+              const stillEmptyStat = lstatSync(lockPath);
+              expect(stillEmptyStat.dev).toBe(dev);
+              expect(stillEmptyStat.ino).toBe(ino);
+              expect(readFileSync(lockPath, "utf8")).toBe("");
+              expect(existsSync(hostMetaPath)).toBe(false);
             }
           },
         },
       );
-      expect(realReclaimHookCalls).toBe(2);
+      expect(pausedFallbackHookCalls).toBe(1);
       expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
-        "dummy-token-fallback-retry-after-reclaim",
+        "dummy-token-fallback-creator-wins",
       );
       expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
-      cleanupAfterRetry();
+      cleanupAfterPausedFallback();
       expect(readdirSync(peekfeedDir)).toEqual([]);
+
+      // Case 3b: Multi-process fallback interleaving — Creator pauses with an empty fallback lock
+      // past staleLockMs while a contender process inspects it; contender never unlinks the empty
+      // lock or enters concurrently, and only acquires after Creator finishes writing, publishing,
+      // and releasing host.lock.
+      const proceedFlag = resolve(dir, "fallback-proceed.flag");
+      const metaFallbackCreator = sampleMeta("dummy-token-mp-fallback-creator", 45108);
+      const metaFallbackContender = sampleMeta("dummy-token-mp-fallback-contender", 45110);
+      const fallbackCreatorScript = `
+        import { existsSync } from "node:fs";
+        import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
+        const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+        publishHostMetadata(${JSON.stringify(metaFallbackCreator)}, ${JSON.stringify(dir)}, {
+          staleLockMs: 25,
+          lockTimeoutMs: 3000,
+          simulateLinkErrorCode: "ENOSYS",
+          onAfterLockFileCreate: () => {
+            process.stdout.write("EMPTY_LOCK_CREATED\\n");
+            const deadline = Date.now() + 3000;
+            while (!existsSync(${JSON.stringify(proceedFlag)}) && Date.now() < deadline) {
+              Atomics.wait(sleepBuf, 0, 0, 5);
+            }
+          },
+          onBeforeMetadataPublish: () => {
+            process.stdout.write("IN_CRITICAL_SECTION\\n");
+            Atomics.wait(sleepBuf, 0, 0, 60);
+          },
+        });
+        process.stdout.write("CREATOR_DONE\\n");
+        process.exit(0);
+      `;
+      const fallbackCreatorProc = Bun.spawn([process.execPath, "-e", fallbackCreatorScript], {
+        cwd: dir,
+        env: {},
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const fallbackDecoder = new TextDecoder();
+      const creatorStdoutReader = fallbackCreatorProc.stdout.getReader();
+      let creatorStdoutBuf = "";
+      const waitForCreatorLine = async (expected: string) => {
+        while (!creatorStdoutBuf.includes(`${expected}\n`)) {
+          const { value, done } = await creatorStdoutReader.read();
+          if (done) {
+            const stderrText = await new Response(fallbackCreatorProc.stderr).text();
+            throw new Error(
+              `Fallback creator exited before ${expected}. stdout=${creatorStdoutBuf} stderr=${stderrText}`,
+            );
+          }
+          creatorStdoutBuf += fallbackDecoder.decode(value, { stream: true });
+        }
+      };
+
+      const contenderScript = `
+        import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
+        publishHostMetadata(${JSON.stringify(metaFallbackContender)}, ${JSON.stringify(dir)}, {
+          staleLockMs: 25,
+          lockTimeoutMs: 3000,
+        });
+        process.stdout.write("CONTENDER_DONE\\n");
+        process.exit(0);
+      `;
+      let mpContenderProc: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+      try {
+        await waitForCreatorLine("EMPTY_LOCK_CREATED");
+        const createdEmptyStat = lstatSync(lockPath);
+        expect(readFileSync(lockPath, "utf8")).toBe("");
+        // Wait past staleLockMs so the empty lock is aged before the contender inspects it.
+        await Bun.sleep(45);
+
+        mpContenderProc = Bun.spawn([process.execPath, "-e", contenderScript], {
+          cwd: dir,
+          env: {},
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+
+        // Give contender time to inspect the aged empty lock; it must NOT unlink it or publish.
+        await Bun.sleep(60);
+        const stillSameEmptyStat = lstatSync(lockPath);
+        expect(stillSameEmptyStat.dev).toBe(createdEmptyStat.dev);
+        expect(stillSameEmptyStat.ino).toBe(createdEmptyStat.ino);
+        expect(existsSync(hostMetaPath)).toBe(false);
+
+        // Let Creator finish writing its payload and enter its critical section.
+        writeFileSync(proceedFlag, "go\n");
+        await waitForCreatorLine("IN_CRITICAL_SECTION");
+        // While Creator holds the now-populated lock, contender still must not have entered.
+        expect(existsSync(hostMetaPath)).toBe(false);
+
+        await waitForCreatorLine("CREATOR_DONE");
+        expect(await fallbackCreatorProc.exited).toBe(0);
+        expect(await new Response(fallbackCreatorProc.stderr).text()).toBe("");
+
+        // Only after Creator released host.lock does contender acquire and publish.
+        const contenderStdout = await new Response(mpContenderProc.stdout).text();
+        const contenderStderr = await new Response(mpContenderProc.stderr).text();
+        expect(await mpContenderProc.exited).toBe(0);
+        expect(contenderStderr).toBe("");
+        expect(contenderStdout).toContain("CONTENDER_DONE\n");
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          metaFallbackContender.hostToken,
+        );
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+        unlinkSync(hostMetaPath);
+      } finally {
+        creatorStdoutReader.releaseLock();
+        fallbackCreatorProc.kill();
+        await fallbackCreatorProc.exited;
+        if (mpContenderProc) {
+          mpContenderProc.kill();
+          await mpContenderProc.exited;
+        }
+      }
+
+      // Case 3c: Standalone aged empty, malformed, and incomplete/ownerless lockfiles all fail closed.
+      for (const badPayload of [
+        "",
+        "{truncated-json",
+        `${JSON.stringify({ pid: 99999999 })}\n`,
+        `${JSON.stringify({ pid: 99999999, token: "missing-host", createdAt: Date.now() - 10_000 })}\n`,
+      ]) {
+        writeFileSync(lockPath, badPayload, { mode: 0o600 });
+        syncSleep(35);
+        expect(() =>
+          publishHostMetadata(sampleMeta("dummy-token-ownerless-blocked", 45112), dir, {
+            staleLockMs: 10,
+            lockTimeoutMs: 70,
+          }),
+        ).toThrow(/Timed out waiting for host metadata lock/);
+        expect(readFileSync(lockPath, "utf8")).toBe(badPayload);
+        expect(existsSync(hostMetaPath)).toBe(false);
+        unlinkSync(lockPath);
+      }
 
       // Case 4: Belt-and-suspenders post-publish verification on primary linkSync path —
       // if lockPath is unlinked/replaced after linkSync (and after stagingPath is unlinked),
       // creator never returns an owning handle and fails closed on symlink swaps.
-      const replacementLockPayload = `${JSON.stringify({ pid: process.pid, token: "post-link-replacement", createdAt: Date.now() })}\n`;
+      const replacementLockPayload = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "post-link-replacement",
+      });
       let replacementStat: { dev: number; ino: number } | undefined;
       let verifyHookCalls = 0;
 
@@ -1233,7 +1613,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           onBeforeLockVerify: ({ lockPath: publishedPath }) => {
             verifyHookCalls += 1;
             if (verifyHookCalls === 1) {
-              expect(publishedPath).toBe(lockPath);
+              expect(canonicalLockPath(publishedPath)).toBe(canonicalLockPath(lockPath));
               // Staging lockfile must already be unlinked before post-publish verification runs.
               expect(readdirSync(peekfeedDir).filter((name) => name.startsWith("host.lock"))).toEqual([
                 "host.lock",
@@ -1278,99 +1658,269 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }
   });
 
-  test("enforces POSIX ancestor ownership, permission, and non-symlink verification", () => {
+  test("verifies host, bootId, PID namespace, and processStartTicks before reclaiming stale locks", async () => {
+    // Unit-check /proc/<pid>/stat field-22 parsing, including spaces and nested parens in comm.
+    const syntheticStat =
+      "4242 (bun (worker pool) #1) S 1 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654321 1000 50";
+    expect(parseProcStatStartTicks(syntheticStat)).toBe("987654321");
+    expect(parseProcStatStartTicks("4242 no-parens S 1 2 3")).toBeUndefined();
+    expect(parseProcStatStartTicks("4242 (short) S 1 2")).toBeUndefined();
+
+    const dir = makeTempDir("host-meta-lock-identity");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+
+    const deadProc = Bun.spawn([process.execPath, "-e", "process.exit(0)"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const deadPid = deadProc.pid;
+    await deadProc.exited;
+
+    try {
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+      const current = getCurrentLockProcessIdentity();
+
+      // 1. Mismatched hostname fails closed even when the recorded PID does not exist locally.
+      const otherHostPayload = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "other-host-owner",
+        hostname: `${current.hostname}-other.invalid`,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, otherHostPayload, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-other-host", 45201), dir, {
+          lockTimeoutMs: 70,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(otherHostPayload);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 2. Mismatched pidNamespace fails closed even when hostname, bootId match and PID is dead locally.
+      const otherNsPayload = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "other-pidns-owner",
+        pidNamespace: "pid:[9999999999]",
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, otherNsPayload, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-other-pidns", 45203), dir, {
+          lockTimeoutMs: 70,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(otherNsPayload);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 3. Missing pidNamespace fails closed when the current process has a pidNamespace (Linux).
+      if (current.pidNamespace !== undefined) {
+        const missingNsPayload = makeSyntheticLockPayload({
+          pid: deadPid,
+          token: "missing-pidns-owner",
+          pidNamespace: undefined,
+          createdAt: Date.now() - 10_000,
+        });
+        writeFileSync(lockPath, missingNsPayload, { mode: 0o600 });
+        expect(() =>
+          publishHostMetadata(sampleMeta("dummy-token-missing-pidns", 45205), dir, {
+            lockTimeoutMs: 70,
+          }),
+        ).toThrow(/Timed out waiting for host metadata lock/);
+        expect(readFileSync(lockPath, "utf8")).toBe(missingNsPayload);
+        expect(existsSync(hostMetaPath)).toBe(false);
+        unlinkSync(lockPath);
+      }
+
+      // 4. Mismatched bootId on the same hostname proves the host rebooted -> reclaimable even if
+      // the numeric PID happens to be live after reboot!
+      if (current.bootId !== undefined) {
+        const rebootedPayload = makeSyntheticLockPayload({
+          pid: process.pid,
+          token: "pre-reboot-owner",
+          bootId: "00000000-0000-0000-0000-000000000000",
+          createdAt: Date.now() - 10_000,
+        });
+        writeFileSync(lockPath, rebootedPayload, { mode: 0o600 });
+        const cleanupRebooted = publishHostMetadata(
+          sampleMeta("dummy-token-after-reboot", 45207),
+          dir,
+          { lockTimeoutMs: 200 },
+        );
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          "dummy-token-after-reboot",
+        );
+        expect(existsSync(lockPath)).toBe(false);
+        cleanupRebooted();
+        expect(existsSync(hostMetaPath)).toBe(false);
+      }
+
+      // 5. Reused PID with different processStartTicks proves the original owner died -> reclaimable!
+      if (current.processStartTicks !== undefined) {
+        const differentStartTicks = String(BigInt(current.processStartTicks) + 1n);
+        const reusedPidPayload = makeSyntheticLockPayload({
+          pid: process.pid,
+          token: "reused-pid-old-owner",
+          processStartTicks: differentStartTicks,
+          createdAt: Date.now() - 10_000,
+        });
+        writeFileSync(lockPath, reusedPidPayload, { mode: 0o600 });
+        const cleanupReused = publishHostMetadata(
+          sampleMeta("dummy-token-after-pid-reuse", 45209),
+          dir,
+          { lockTimeoutMs: 200 },
+        );
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          "dummy-token-after-pid-reuse",
+        );
+        expect(existsSync(lockPath)).toBe(false);
+        cleanupReused();
+        expect(existsSync(hostMetaPath)).toBe(false);
+      }
+
+      // 6. Live same-PID / same-start-ticks (matching current identity) is NOT reclaimable.
+      const liveSameOwnerPayload = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "live-same-start-ticks",
+        processStartTicks: current.processStartTicks,
+      });
+      writeFileSync(lockPath, liveSameOwnerPayload, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-live-same-owner", 45211), dir, {
+          lockTimeoutMs: 70,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(liveSameOwnerPayload);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces POSIX ancestor ownership, permission, and non-symlink verification unconditionally", () => {
     if (process.platform === "win32" || typeof process.getuid !== "function") {
       return;
     }
-    const base = makeTempDir("host-meta-posix-perms");
-    const exposedWs = makeTempDir("host-meta-exposed-ws");
+    // Explicitly construct both a workspace directly under tmpdir() and a private 0700 parent
+    // without assuming os.tmpdir() is /tmp or has any particular permission bits.
+    const privateParent = makeTempDir("host-meta-private-parent");
+    const directWs = makeTempDir("host-meta-direct-ws");
     const linkTarget = makeTempDir("host-meta-ancestor-link-target");
     try {
-      // 1. World-writable workspace directly under /tmp is rejected.
-      chmodSync(exposedWs, 0o777);
+      chmodSync(privateParent, 0o700);
+      expect(statSync(privateParent).mode & 0o777).toBe(0o700);
+
+      // 1. Directly under tmpdir(): world-writable workspace is rejected.
+      chmodSync(directWs, 0o777);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-world-ws", 46001), exposedWs),
+        publishHostMetadata(sampleMeta("dummy-token-world-ws", 46001), directWs),
       ).toThrow(/world-writable/);
-      expect(existsSync(resolve(exposedWs, ".peekfeed"))).toBe(false);
+      expect(existsSync(resolve(directWs, ".peekfeed"))).toBe(false);
 
       // 2. Non-root sticky world-writable directory (0o1777 owned by current user) is rejected
       // (sticky bit only exempts root-owned ancestors like /tmp).
       if (process.getuid() !== 0) {
-        chmodSync(exposedWs, 0o1777);
+        chmodSync(directWs, 0o1777);
         expect(() =>
-          publishHostMetadata(sampleMeta("dummy-token-user-sticky", 46003), exposedWs),
+          publishHostMetadata(sampleMeta("dummy-token-user-sticky", 46003), directWs),
         ).toThrow(/world-writable/);
-        expect(existsSync(resolve(exposedWs, ".peekfeed"))).toBe(false);
+        expect(existsSync(resolve(directWs, ".peekfeed"))).toBe(false);
       }
 
-      // 3. Exposed group-writable workspace directly under /tmp (no 0700 private ancestor) is rejected.
-      chmodSync(exposedWs, 0o775);
+      // 3. Directly under tmpdir(): group-writable workspace is rejected.
+      chmodSync(directWs, 0o775);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-group-ws", 46005), exposedWs),
+        publishHostMetadata(sampleMeta("dummy-token-group-ws", 46005), directWs),
       ).toThrow(/group-writable/);
-      expect(existsSync(resolve(exposedWs, ".peekfeed"))).toBe(false);
+      expect(existsSync(resolve(directWs, ".peekfeed"))).toBe(false);
 
-      // 4. Group-writable .peekfeed under a 0755 workspace directly under /tmp is rejected.
-      chmodSync(exposedWs, 0o755);
-      const exposedPeekfeed = resolve(exposedWs, ".peekfeed");
-      mkdirSync(exposedPeekfeed, { mode: 0o700 });
-      chmodSync(exposedPeekfeed, 0o775);
+      // 4. Directly under tmpdir(): group-writable .peekfeed under a 0755 workspace is rejected.
+      chmodSync(directWs, 0o755);
+      const directPeekfeed = resolve(directWs, ".peekfeed");
+      mkdirSync(directPeekfeed, { mode: 0o700 });
+      chmodSync(directPeekfeed, 0o775);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-group-peekfeed", 46007), exposedWs),
+        publishHostMetadata(sampleMeta("dummy-token-group-peekfeed", 46007), directWs),
       ).toThrow(/group-writable/);
-      expect(existsSync(resolve(exposedPeekfeed, "host.json"))).toBe(false);
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
 
-      // 5. World-writable workspace and world-writable .peekfeed are rejected even inside a 0700 root.
-      const nestedWorldWs = resolve(base, "world-ws");
+      // 5. Beneath an explicitly 0700 parent: world-writable workspace and world-writable .peekfeed are rejected.
+      const nestedWorldWs = resolve(privateParent, "world-ws");
       mkdirSync(nestedWorldWs, { mode: 0o700 });
       chmodSync(nestedWorldWs, 0o777);
       expect(() =>
         publishHostMetadata(sampleMeta("dummy-token-nested-world", 46009), nestedWorldWs),
       ).toThrow(/world-writable/);
 
-      const nestedSafeWs = resolve(base, "safe-ws");
+      const nestedSafeWs = resolve(privateParent, "safe-ws");
       mkdirSync(resolve(nestedSafeWs, ".peekfeed"), { recursive: true, mode: 0o700 });
       chmodSync(resolve(nestedSafeWs, ".peekfeed"), 0o777);
       expect(() =>
         publishHostMetadata(sampleMeta("dummy-token-peekfeed-world", 46011), nestedSafeWs),
       ).toThrow(/world-writable/);
 
-      // 6. Symlinked workspace ancestor is rejected fail-closed without touching the target.
-      const symWs = resolve(base, "ws-link");
+      // 6. Beneath an explicitly 0700 parent: group-writable workspace AND group-writable .peekfeed
+      // are BOTH rejected unconditionally (no 0700 private-ancestor exemption).
+      const nestedGroupWs = resolve(privateParent, "group-ws");
+      mkdirSync(nestedGroupWs, { mode: 0o755 });
+      chmodSync(nestedGroupWs, 0o775);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-nested-group-ws", 46017), nestedGroupWs),
+      ).toThrow(/group-writable/);
+      expect(existsSync(resolve(nestedGroupWs, ".peekfeed"))).toBe(false);
+
+      const nestedGroupPeekfeedWs = resolve(privateParent, "group-peekfeed-ws");
+      mkdirSync(nestedGroupPeekfeedWs, { mode: 0o755 });
+      chmodSync(nestedGroupPeekfeedWs, 0o755);
+      const nestedGroupPeekfeed = resolve(nestedGroupPeekfeedWs, ".peekfeed");
+      mkdirSync(nestedGroupPeekfeed, { mode: 0o700 });
+      chmodSync(nestedGroupPeekfeed, 0o775);
+      expect(() =>
+        publishHostMetadata(
+          sampleMeta("dummy-token-nested-group-peekfeed", 46019),
+          nestedGroupPeekfeedWs,
+        ),
+      ).toThrow(/group-writable/);
+      expect(existsSync(resolve(nestedGroupPeekfeed, "host.json"))).toBe(false);
+
+      // 7. Symlinked workspace ancestor is rejected fail-closed without touching the target.
+      const symWs = resolve(privateParent, "ws-link");
       symlinkSync(linkTarget, symWs);
       expect(() =>
         publishHostMetadata(sampleMeta("dummy-token-sym-ancestor", 46013), symWs),
       ).toThrow(/non-directory or symlink/);
       expect(existsSync(resolve(linkTarget, ".peekfeed"))).toBe(false);
 
-      // 7. Legitimate 0755 workspace under root-owned sticky /tmp with 0700 .peekfeed succeeds.
-      chmodSync(exposedPeekfeed, 0o700);
-      const cleanupExposed = publishHostMetadata(
-        sampleMeta("dummy-token-valid-755", 46015),
-        exposedWs,
+      // 8. Legitimate 0755 workspace with 0700 .peekfeed succeeds both directly under tmpdir()
+      // and beneath the 0700 parent.
+      chmodSync(directPeekfeed, 0o700);
+      const cleanupDirect = publishHostMetadata(
+        sampleMeta("dummy-token-valid-direct-755", 46015),
+        directWs,
       );
-      expect(JSON.parse(readFileSync(resolve(exposedPeekfeed, "host.json"), "utf8")).hostToken).toBe(
-        "dummy-token-valid-755",
+      expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
+        "dummy-token-valid-direct-755",
       );
-      cleanupExposed();
-      expect(existsSync(resolve(exposedPeekfeed, "host.json"))).toBe(false);
+      cleanupDirect();
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
 
-      // 8. Legitimate 0775 workspace confined under a 0700 current-user-owned ancestor succeeds.
-      const confinedWs = resolve(base, "upg-ws");
-      mkdirSync(confinedWs, { mode: 0o755 });
-      chmodSync(confinedWs, 0o775);
-      const cleanupConfined = publishHostMetadata(
-        sampleMeta("dummy-token-confined-775", 46017),
-        confinedWs,
+      chmodSync(nestedGroupPeekfeed, 0o700);
+      const cleanupNestedValid = publishHostMetadata(
+        sampleMeta("dummy-token-valid-nested-755", 46021),
+        nestedGroupPeekfeedWs,
       );
       expect(
-        JSON.parse(readFileSync(resolve(confinedWs, ".peekfeed/host.json"), "utf8")).hostToken,
-      ).toBe("dummy-token-confined-775");
-      cleanupConfined();
-      expect(existsSync(resolve(confinedWs, ".peekfeed/host.json"))).toBe(false);
+        JSON.parse(readFileSync(resolve(nestedGroupPeekfeed, "host.json"), "utf8")).hostToken,
+      ).toBe("dummy-token-valid-nested-755");
+      cleanupNestedValid();
+      expect(existsSync(resolve(nestedGroupPeekfeed, "host.json"))).toBe(false);
     } finally {
-      rmSync(base, { recursive: true, force: true });
-      rmSync(exposedWs, { recursive: true, force: true });
+      rmSync(privateParent, { recursive: true, force: true });
+      rmSync(directWs, { recursive: true, force: true });
       rmSync(linkTarget, { recursive: true, force: true });
     }
   });

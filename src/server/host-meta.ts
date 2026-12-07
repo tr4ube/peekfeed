@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readlinkSync,
   readSync,
   realpathSync,
   renameSync,
@@ -18,13 +19,13 @@ import {
   writeSync,
   type Stats,
 } from "node:fs";
+import { hostname as osHostname } from "node:os";
 import { dirname, relative, resolve } from "node:path";
 
 export const DEFAULT_HOST_FILE = ".peekfeed/host.json";
 export const HOST_META_LOCK_FILE = ".peekfeed/host.lock";
 
 const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
-const DEFAULT_STALE_LOCK_MS = 2_000;
 const MAX_LOCK_BACKOFF_MS = 50;
 const MAX_IMMEDIATE_STALE_RECOVERIES = 8;
 const MAX_RECLAIM_DEPTH = 4;
@@ -43,6 +44,7 @@ export interface HostMetadata {
 
 export interface PublishHostMetadataOptions {
   lockTimeoutMs?: number;
+  /** @deprecated Retained for option compatibility; ownerless/empty lockfiles now fail closed instead of age-based reclamation. */
   staleLockMs?: number;
   /** @internal Test hook invoked after detecting a stale lockfile and before per-inode reclamation. */
   onBeforeStaleReclaim?: (staleLock: { dev: number; ino: number }) => void;
@@ -97,6 +99,28 @@ interface LockFilePayload {
   pid?: unknown;
   token?: unknown;
   createdAt?: unknown;
+  hostname?: unknown;
+  pidNamespace?: unknown;
+  bootId?: unknown;
+  processStartTicks?: unknown;
+}
+
+interface ParsedLockFilePayload {
+  pid: number;
+  token: string;
+  createdAt: number;
+  hostname: string;
+  pidNamespace?: string;
+  bootId?: string;
+  processStartTicks?: string;
+}
+
+export interface LockProcessIdentity {
+  pid: number;
+  hostname: string;
+  pidNamespace?: string;
+  bootId?: string;
+  processStartTicks?: string;
 }
 
 function tokensMatch(actual: unknown, expected: string): boolean {
@@ -120,16 +144,229 @@ function sleepSync(ms: number): void {
   }
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
+/** @internal Exported for unit testing Linux `/proc/<pid>/stat` field-22 parsing. */
+export function parseProcStatStartTicks(statText: string): string | undefined {
+  const closeParen = statText.lastIndexOf(")");
+  if (closeParen === -1) {
+    return undefined;
+  }
+  const rest = statText.slice(closeParen + 1).trim();
+  if (!rest) {
+    return undefined;
+  }
+  const fields = rest.split(/\s+/);
+  // Field 3 (state) is index 0, so field 22 (starttime) is index 19.
+  const startTicks = fields[19];
+  return startTicks && /^\d+$/.test(startTicks) ? startTicks : undefined;
+}
+
+function readLinuxProcessStartTicks(pid: number | "self"): string | undefined {
+  if (process.platform !== "linux") {
+    return undefined;
+  }
+  if (pid !== "self" && (!Number.isInteger(pid) || pid <= 0)) {
+    return undefined;
+  }
+  try {
+    return parseProcStatStartTicks(readFileSync(`/proc/${pid}/stat`, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function readLinuxPidNamespace(): string | undefined {
+  if (process.platform !== "linux") {
+    return undefined;
+  }
+  try {
+    const ns = readlinkSync("/proc/self/ns/pid").trim();
+    return ns.length > 0 ? ns : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readLinuxBootId(): string | undefined {
+  if (process.platform !== "linux") {
+    return undefined;
+  }
+  try {
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    return bootId.length > 0 ? bootId : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** @internal Exported for synthetic lock-identity fixtures in tests. */
+export function getCurrentLockProcessIdentity(): LockProcessIdentity {
+  const identity: LockProcessIdentity = {
+    pid: process.pid,
+    hostname: osHostname(),
+  };
+  const pidNamespace = readLinuxPidNamespace();
+  if (pidNamespace !== undefined) {
+    identity.pidNamespace = pidNamespace;
+  }
+  const bootId = readLinuxBootId();
+  if (bootId !== undefined) {
+    identity.bootId = bootId;
+  }
+  const processStartTicks = readLinuxProcessStartTicks("self");
+  if (processStartTicks !== undefined) {
+    identity.processStartTicks = processStartTicks;
+  }
+  return identity;
+}
+
+function buildLockPayloadBuffer(lockToken: string, identity: LockProcessIdentity): Buffer {
+  const payload: Record<string, unknown> = {
+    pid: identity.pid,
+    token: lockToken,
+    createdAt: Date.now(),
+    hostname: identity.hostname,
+  };
+  if (identity.pidNamespace !== undefined) {
+    payload.pidNamespace = identity.pidNamespace;
+  }
+  if (identity.bootId !== undefined) {
+    payload.bootId = identity.bootId;
+  }
+  if (identity.processStartTicks !== undefined) {
+    payload.processStartTicks = identity.processStartTicks;
+  }
+  return Buffer.from(`${JSON.stringify(payload)}\n`, "utf8");
+}
+
+function parseOptionalNonEmptyString(
+  value: unknown,
+): { valid: boolean; value: string | undefined } {
+  if (value === undefined) {
+    return { valid: true, value: undefined };
+  }
+  if (typeof value !== "string" || value.length === 0) {
+    return { valid: false, value: undefined };
+  }
+  return { valid: true, value };
+}
+
+function parseCompleteLockPayload(raw: LockFilePayload | null): ParsedLockFilePayload | null {
+  if (!raw) {
+    return null;
+  }
+  const { pid, token, createdAt, hostname } = raw;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  if (typeof token !== "string" || token.length === 0) {
+    return null;
+  }
+  if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) {
+    return null;
+  }
+  if (typeof hostname !== "string" || hostname.length === 0) {
+    return null;
+  }
+  const pidNamespace = parseOptionalNonEmptyString(raw.pidNamespace);
+  const bootId = parseOptionalNonEmptyString(raw.bootId);
+  const processStartTicks = parseOptionalNonEmptyString(raw.processStartTicks);
+  if (!pidNamespace.valid || !bootId.valid || !processStartTicks.valid) {
+    return null;
+  }
+  if (processStartTicks.value !== undefined && !/^\d+$/.test(processStartTicks.value)) {
+    return null;
+  }
+  return {
+    pid,
+    token,
+    createdAt,
+    hostname,
+    pidNamespace: pidNamespace.value,
+    bootId: bootId.value,
+    processStartTicks: processStartTicks.value,
+  };
+}
+
+function matchesOwnedLockPayload(
+  raw: LockFilePayload | null,
+  expectedToken: string,
+  identity: LockProcessIdentity,
+): boolean {
+  const parsed = parseCompleteLockPayload(raw);
+  if (!parsed) {
     return false;
+  }
+  return (
+    parsed.pid === identity.pid &&
+    tokensMatch(parsed.token, expectedToken) &&
+    parsed.hostname === identity.hostname &&
+    parsed.pidNamespace === identity.pidNamespace &&
+    parsed.bootId === identity.bootId &&
+    parsed.processStartTicks === identity.processStartTicks
+  );
+}
+
+type PidProbeResult = "dead" | "alive" | "unknown";
+
+function probePidLiveness(pid: number): PidProbeResult {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return "unknown";
   }
   try {
     process.kill(pid, 0);
-    return true;
+    return "alive";
   } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ESRCH") {
+      return "dead";
+    }
+    if (code === "EPERM") {
+      return "alive";
+    }
+    return "unknown";
   }
+}
+
+function isLockOwnerProvenDead(
+  lock: ParsedLockFilePayload,
+  current: LockProcessIdentity,
+): boolean {
+  // Cannot prove owner death on a different host.
+  if (!current.hostname || lock.hostname !== current.hostname) {
+    return false;
+  }
+
+  // If both record a Linux boot ID and they differ on the same host, the host rebooted
+  // and the previous process is proven dead. If only one has a boot ID, fail closed.
+  if (lock.bootId !== undefined && current.bootId !== undefined) {
+    if (lock.bootId !== current.bootId) {
+      return true;
+    }
+  } else if (lock.bootId !== undefined || current.bootId !== undefined) {
+    return false;
+  }
+
+  // Cannot interpret a PID from a different (or missing/extra) PID namespace.
+  if (lock.pidNamespace !== current.pidNamespace) {
+    return false;
+  }
+
+  // Host, boot ID, and PID namespace match: check PID liveness and PID reuse.
+  const pidState = probePidLiveness(lock.pid);
+  if (pidState === "dead") {
+    return true;
+  }
+  if (pidState === "alive") {
+    const liveStartTicks = readLinuxProcessStartTicks(lock.pid);
+    if (
+      lock.processStartTicks !== undefined &&
+      liveStartTicks !== undefined &&
+      lock.processStartTicks !== liveStartTicks
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function writeAllSync(fd: number, payload: Buffer, context: string): void {
@@ -144,14 +381,16 @@ function writeAllSync(fd: number, payload: Buffer, context: string): void {
 }
 
 function readLockPayloadSync(fd: number): LockFilePayload | null {
-  const buf = Buffer.alloc(1024);
+  const buf = Buffer.alloc(4096);
   const bytesRead = readSync(fd, buf, 0, buf.length, 0);
-  if (bytesRead <= 0) {
+  if (bytesRead <= 0 || bytesRead >= buf.length) {
     return null;
   }
   try {
     const parsed = JSON.parse(buf.subarray(0, bytesRead).toString("utf8")) as unknown;
-    return parsed && typeof parsed === "object" ? (parsed as LockFilePayload) : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as LockFilePayload)
+      : null;
   } catch {
     return null;
   }
@@ -193,13 +432,13 @@ function assertSafeDirectoryStat(
   dirPath: string,
   st: Stats,
   currentUid: number | undefined,
-  ctx: { isTargetDir: boolean; confinedByPrivateUidAncestor: boolean },
-): boolean {
+  ctx: { isTargetDir: boolean },
+): void {
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`Refusing to write host metadata into non-directory or symlink: ${dirPath}`);
   }
   if (currentUid === undefined) {
-    return false;
+    return;
   }
 
   const isOwnedByCurrentUser = st.uid === currentUid;
@@ -227,16 +466,8 @@ function assertSafeDirectoryStat(
   }
 
   if (isGroupWritable && !isRootStickyAncestor) {
-    // Under POSIX path lookup, a private (0700) ancestor owned by currentUid prevents any other
-    // non-root user from traversing beneath it, which safely accommodates UPG umask-0002 workspaces
-    // inside private roots while strictly rejecting exposed group-writable paths.
-    const safeUnderPrivateAncestor = ctx.confinedByPrivateUidAncestor && isOwnedByCurrentUser;
-    if (!safeUnderPrivateAncestor) {
-      throw new Error(`Refusing to use group-writable host metadata path: ${dirPath}`);
-    }
+    throw new Error(`Refusing to use group-writable host metadata path: ${dirPath}`);
   }
-
-  return ctx.confinedByPrivateUidAncestor || (isOwnedByCurrentUser && (mode & 0o077) === 0);
 }
 
 function ensureValidatedHostDirectory(targetDirectory: string): DirectoryIdentity {
@@ -246,7 +477,6 @@ function ensureValidatedHostDirectory(targetDirectory: string): DirectoryIdentit
   for (let hop = 0; hop <= MAX_ANCESTOR_SYMLINK_HOPS; hop += 1) {
     const chain = splitPathHierarchy(currentTarget);
     const ancestors: ValidatedPathIdentity[] = [];
-    let confinedByPrivateUidAncestor = false;
     let parentStat: Stats | undefined;
     let restarted = false;
 
@@ -306,10 +536,7 @@ function ensureValidatedHostDirectory(targetDirectory: string): DirectoryIdentit
         break;
       }
 
-      confinedByPrivateUidAncestor = assertSafeDirectoryStat(entryPath, st, currentUid, {
-        isTargetDir,
-        confinedByPrivateUidAncestor,
-      });
+      assertSafeDirectoryStat(entryPath, st, currentUid, { isTargetDir });
       parentStat = st;
 
       if (isTargetDir) {
@@ -333,7 +560,6 @@ function ensureValidatedHostDirectory(targetDirectory: string): DirectoryIdentit
 
 function assertValidatedDirectory(validatedDir: DirectoryIdentity): void {
   const currentUid = getCurrentUid();
-  let confinedByPrivateUidAncestor = false;
 
   for (const ancestor of validatedDir.ancestors) {
     let st: Stats;
@@ -344,10 +570,7 @@ function assertValidatedDirectory(validatedDir: DirectoryIdentity): void {
         `Refusing host metadata operation: validated ancestor unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${ancestor.path}`,
       );
     }
-    confinedByPrivateUidAncestor = assertSafeDirectoryStat(ancestor.path, st, currentUid, {
-      isTargetDir: false,
-      confinedByPrivateUidAncestor,
-    });
+    assertSafeDirectoryStat(ancestor.path, st, currentUid, { isTargetDir: false });
     if (st.dev !== ancestor.dev || st.ino !== ancestor.ino) {
       throw new Error(
         `Refusing host metadata operation: validated ancestor was replaced: ${ancestor.path}`,
@@ -363,10 +586,7 @@ function assertValidatedDirectory(validatedDir: DirectoryIdentity): void {
       `Refusing host metadata operation: validated directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${validatedDir.path}`,
     );
   }
-  assertSafeDirectoryStat(validatedDir.path, dirStat, currentUid, {
-    isTargetDir: true,
-    confinedByPrivateUidAncestor,
-  });
+  assertSafeDirectoryStat(validatedDir.path, dirStat, currentUid, { isTargetDir: true });
   if (dirStat.dev !== validatedDir.dev || dirStat.ino !== validatedDir.ino) {
     throw new Error(
       `Refusing host metadata operation: validated directory was replaced: ${validatedDir.path}`,
@@ -515,6 +735,7 @@ function releaseOwnedLockFile(
   lockDev: number,
   lockIno: number,
   lockToken: string,
+  identity: LockProcessIdentity,
 ): void {
   let releaseFd: number | undefined;
   try {
@@ -531,7 +752,7 @@ function releaseOwnedLockFile(
       return;
     }
     const current = readLockPayloadSync(openedFd);
-    if (!current || current.pid !== process.pid || !tokensMatch(current.token, lockToken)) {
+    if (!matchesOwnedLockPayload(current, lockToken, identity)) {
       return;
     }
     if (!isValidatedDirectoryUnchanged(validatedDir)) {
@@ -578,7 +799,6 @@ interface OwnedLockHandle {
 function inspectLockFile(
   validatedDir: DirectoryIdentity,
   lockPath: string,
-  staleLockMs: number,
   expectedStat?: { dev: number; ino: number },
 ): InspectedLockFile | null {
   assertValidatedDirectory(validatedDir);
@@ -609,19 +829,15 @@ function inspectLockFile(
       return null;
     }
     assertValidatedDirectory(validatedDir);
-    const parsed = readLockPayloadSync(fd);
-    const rawPid = parsed?.pid;
-    const pid =
-      typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 0 ? rawPid : undefined;
-    const token = typeof parsed?.token === "string" ? parsed.token : undefined;
-    const ageMs = Date.now() - fdStat.mtimeMs;
-    const isStale =
-      (pid !== undefined && !isPidAlive(pid)) || (pid === undefined && ageMs >= staleLockMs);
+    // Fail closed on empty, ownerless, partial, or unparseable lockfiles: only a complete
+    // parsed payload whose owner is proven dead may ever be treated as stale.
+    const parsed = parseCompleteLockPayload(readLockPayloadSync(fd));
+    const isStale = parsed !== null && isLockOwnerProvenDead(parsed, getCurrentLockProcessIdentity());
     return {
       dev: fdStat.dev,
       ino: fdStat.ino,
-      pid,
-      token,
+      pid: parsed?.pid,
+      token: parsed?.token,
       isStale,
     };
   } catch (err) {
@@ -697,6 +913,7 @@ function verifyOwnedLockFileLive(
   expectedDev: number,
   expectedIno: number,
   expectedToken: string,
+  identity: LockProcessIdentity,
 ): boolean {
   if (!verifyOwnedLockPathMatchesInode(validatedDir, lockPath, expectedDev, expectedIno)) {
     return false;
@@ -712,7 +929,7 @@ function verifyOwnedLockFileLive(
       return false;
     }
     const payload = readLockPayloadSync(fd);
-    if (!payload || payload.pid !== process.pid || !tokensMatch(payload.token, expectedToken)) {
+    if (!matchesOwnedLockPayload(payload, expectedToken, identity)) {
       return false;
     }
     // Re-check directory & lstat while fd is still open so the inode cannot have been recycled.
@@ -744,6 +961,7 @@ function tryCreateOwnedLockFileDirect(
 ): OwnedLockHandle | null {
   assertValidatedDirectory(validatedDir);
   const lockToken = randomBytes(16).toString("hex");
+  const identity = getCurrentLockProcessIdentity();
   let fd: number | undefined;
   try {
     fd = openSync(
@@ -775,10 +993,7 @@ function tryCreateOwnedLockFileDirect(
     lockDev = st.dev;
     lockIno = st.ino;
     hooks?.onAfterLockFileCreate?.({ lockPath, dev: lockDev, ino: lockIno });
-    const payload = Buffer.from(
-      `${JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() })}\n`,
-      "utf8",
-    );
+    const payload = buildLockPayloadBuffer(lockToken, identity);
     writeAllSync(fd, payload, "host metadata lockfile");
     fchmodSync(fd, 0o600);
     written = true;
@@ -799,7 +1014,7 @@ function tryCreateOwnedLockFileDirect(
     return null;
   }
   hooks?.onBeforeLockVerify?.({ lockPath, dev: lockDev, ino: lockIno });
-  if (!verifyOwnedLockFileLive(validatedDir, lockPath, lockDev, lockIno, lockToken)) {
+  if (!verifyOwnedLockFileLive(validatedDir, lockPath, lockDev, lockIno, lockToken, identity)) {
     return null;
   }
 
@@ -810,7 +1025,7 @@ function tryCreateOwnedLockFileDirect(
     ino: ownedIno,
     token: lockToken,
     release: () => {
-      releaseOwnedLockFile(validatedDir, lockPath, ownedDev, ownedIno, lockToken);
+      releaseOwnedLockFile(validatedDir, lockPath, ownedDev, ownedIno, lockToken, identity);
     },
   };
 }
@@ -822,6 +1037,7 @@ function tryCreateOwnedLockFile(
 ): OwnedLockHandle | null {
   assertValidatedDirectory(validatedDir);
   const lockToken = randomBytes(16).toString("hex");
+  const identity = getCurrentLockProcessIdentity();
   const stagingPath = `${lockPath}.tmp.${process.pid}.${lockToken}`;
   let fd: number | undefined;
   let stagingCreated = false;
@@ -857,10 +1073,7 @@ function tryCreateOwnedLockFile(
       }
       lockDev = st.dev;
       lockIno = st.ino;
-      const payload = Buffer.from(
-        `${JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() })}\n`,
-        "utf8",
-      );
+      const payload = buildLockPayloadBuffer(lockToken, identity);
       writeAllSync(fd, payload, "host metadata lockfile");
       fchmodSync(fd, 0o600);
       assertValidatedDirectory(validatedDir);
@@ -917,7 +1130,9 @@ function tryCreateOwnedLockFile(
       stagingCleaned = true;
 
       hooks?.onBeforeLockVerify?.({ lockPath, dev: stagedDev, ino: stagedIno });
-      if (!verifyOwnedLockFileLive(validatedDir, lockPath, stagedDev, stagedIno, lockToken)) {
+      if (
+        !verifyOwnedLockFileLive(validatedDir, lockPath, stagedDev, stagedIno, lockToken, identity)
+      ) {
         return null;
       }
 
@@ -926,7 +1141,7 @@ function tryCreateOwnedLockFile(
         ino: stagedIno,
         token: lockToken,
         release: () => {
-          releaseOwnedLockFile(validatedDir, lockPath, stagedDev, stagedIno, lockToken);
+          releaseOwnedLockFile(validatedDir, lockPath, stagedDev, stagedIno, lockToken, identity);
         },
       };
     }
@@ -950,11 +1165,15 @@ function tryReclaimStaleLockFile(
   baseLockPath: string,
   targetLockPath: string,
   stale: InspectedLockFile,
-  staleLockMs: number,
   hooks?: Pick<LockCreationHooks, "simulateLinkErrorCode">,
   depth = 0,
 ): boolean {
   assertValidatedDirectory(validatedDir);
+  // Never reclaim an empty/ownerless/unparseable lockfile: only a complete parsed payload
+  // whose owner is proven dead may be unlinked.
+  if (!stale.isStale || stale.pid === undefined || stale.token === undefined) {
+    return false;
+  }
   const reclaimLockPath = `${baseLockPath}.reclaim.${stale.dev}.${stale.ino}`;
   if (reclaimLockPath === targetLockPath) {
     return false;
@@ -963,14 +1182,13 @@ function tryReclaimStaleLockFile(
   if (!reclaimHandle) {
     // Another reclaimer already holds the per-inode reclaim lock for (stale.dev, stale.ino).
     // Never unlink targetLockPath; only recover the reclaim lock itself if it is stale.
-    const existingReclaim = inspectLockFile(validatedDir, reclaimLockPath, staleLockMs);
+    const existingReclaim = inspectLockFile(validatedDir, reclaimLockPath);
     if (existingReclaim?.isStale && depth < MAX_RECLAIM_DEPTH) {
       return tryReclaimStaleLockFile(
         validatedDir,
         baseLockPath,
         reclaimLockPath,
         existingReclaim,
-        staleLockMs,
         hooks,
         depth + 1,
       );
@@ -980,17 +1198,16 @@ function tryReclaimStaleLockFile(
 
   try {
     assertValidatedDirectory(validatedDir);
-    const current = inspectLockFile(validatedDir, targetLockPath, staleLockMs, {
+    const current = inspectLockFile(validatedDir, targetLockPath, {
       dev: stale.dev,
       ino: stale.ino,
     });
-    if (!current || !current.isStale) {
-      return false;
-    }
-    if (stale.pid !== undefined && current.pid !== stale.pid) {
-      return false;
-    }
-    if (stale.token !== undefined && !tokensMatch(current.token, stale.token)) {
+    if (
+      !current ||
+      !current.isStale ||
+      current.pid !== stale.pid ||
+      !tokensMatch(current.token, stale.token)
+    ) {
       return false;
     }
     assertValidatedDirectory(validatedDir);
@@ -1021,7 +1238,6 @@ function acquireHostMetadataLock(
 ): () => void {
   const lockPath = resolve(validatedDir.path, "host.lock");
   const timeoutMs = Math.max(1, options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
-  const staleLockMs = Math.max(1, options?.staleLockMs ?? DEFAULT_STALE_LOCK_MS);
   const deadline = Date.now() + timeoutMs;
   let backoffMs = 5;
   let staleRecoveries = 0;
@@ -1036,7 +1252,7 @@ function acquireHostMetadataLock(
       return ownedLock.release;
     }
 
-    const existing = inspectLockFile(validatedDir, lockPath, staleLockMs);
+    const existing = inspectLockFile(validatedDir, lockPath);
     let recoveredStale = existing === null;
     if (existing?.isStale) {
       options?.onBeforeStaleReclaim?.({ dev: existing.dev, ino: existing.ino });
@@ -1045,7 +1261,6 @@ function acquireHostMetadataLock(
         lockPath,
         lockPath,
         existing,
-        staleLockMs,
         reclaimHooks,
       );
     }
