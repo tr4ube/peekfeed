@@ -1035,9 +1035,10 @@ export class PeekfeedLauncherServer {
       try {
         const res = await fetcher(targetUrl, {
           method: "GET",
+          redirect: "error",
           signal: AbortSignal.timeout(4000),
         });
-        if (res.ok) {
+        if (!res.redirected && res.ok) {
           const data = (await res.json()) as { streamId?: unknown };
           if (data && data.streamId === expectedStreamId) {
             return true;

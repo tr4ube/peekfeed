@@ -4495,19 +4495,38 @@ describe("PR #28 Astra re-review regression tests", () => {
       return { proc, stdout, stderr };
     };
 
-    const credentialLines = [
-      "Forwarding https://user.example:pass@host.example/path -> http://127.0.0.1:4173\n",
-      "Forwarding https://user.example:8443@host.example/path -> http://127.0.0.1:4173\n",
-      "Forwarding https://user.example@host.example/path -> http://127.0.0.1:4173\n",
-      "Forwarding https://@host.example/path -> http://127.0.0.1:4173\n",
-      "Forwarding https://:@host.example/path -> http://127.0.0.1:4173\n",
+    const credentialCases = [
+      {
+        line: "Forwarding https://user.example:synthetic-pass@host.example/path -> http://127.0.0.1:4173\n",
+        forbidden: ["synthetic-pass", "user.example"],
+      },
+      {
+        line: "Forwarding https://user.example:syn'pass@host.example/path -> http://127.0.0.1:4173\n",
+        forbidden: ["syn'pass", "user.example"],
+      },
+      {
+        line: "Forwarding https://user.example:8443@host.example/path -> http://127.0.0.1:4173\n",
+        forbidden: ["user.example:8443"],
+      },
+      {
+        line: "Forwarding https://synthetic-token@host.example/path -> http://127.0.0.1:4173\n",
+        forbidden: ["synthetic-token"],
+      },
+      {
+        line: "Forwarding https://@host.example/path -> http://127.0.0.1:4173\n",
+        forbidden: [],
+      },
+      {
+        line: "Forwarding https://:@host.example/path -> http://127.0.0.1:4173\n",
+        forbidden: [],
+      },
     ];
 
-    for (const [idx, line] of credentialLines.entries()) {
+    for (const [idx, testCase] of credentialCases.entries()) {
       const { proc, stdout } = createMockProc();
       const spawnStub = (() => {
         setTimeout(() => {
-          stdout.write(line);
+          stdout.write(testCase.line);
           stdout.end();
           setTimeout(() => proc.emit("exit", 0, null), 10);
         }, 5);
@@ -4519,17 +4538,54 @@ describe("PR #28 Astra re-review regression tests", () => {
         startupTimeoutMs: 1_000,
         spawnImpl: spawnStub,
       });
-      await expect(adapter.start({ localPort: 4173, streamId: `s-cred-${idx}` })).rejects.toThrow(
-        /exited early/i,
-      );
+      let earlyExitErr: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: `s-cred-${idx}` });
+      } catch (err) {
+        earlyExitErr = err as Error;
+      }
+      expect(earlyExitErr).toBeDefined();
+      expect(earlyExitErr!.message).toMatch(/exited early/i);
+      expect(earlyExitErr!.message).toContain("[REDACTED:CREDENTIALS]");
+      for (const secret of testCase.forbidden) {
+        expect(earlyExitErr!.message).not.toContain(secret);
+      }
     }
 
-    // Even with a permissive custom urlPattern, credential-bearing URLs must still be rejected.
+    // Timeout failure must also redact rejected URL credentials from diagnostic output (even with interleaved stderr).
+    {
+      const { proc, stdout, stderr } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => stdout.write("Forwarding https://user.example:synthetic-pass"), 5);
+        setTimeout(() => stderr.write("INFO waiting for tunnel\n"), 10);
+        setTimeout(() => stdout.write("@host.example/path\n"), 15);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 80,
+        spawnImpl: spawnStub,
+      });
+      let timeoutErr: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "s-cred-timeout" });
+      } catch (err) {
+        timeoutErr = err as Error;
+      }
+      expect(timeoutErr).toBeDefined();
+      expect(timeoutErr!.message).toMatch(/Timed out/i);
+      expect(timeoutErr!.message).toContain("[REDACTED:CREDENTIALS]");
+      expect(timeoutErr!.message).not.toContain("synthetic-pass");
+      expect(timeoutErr!.message).not.toContain("user.example");
+    }
+
+    // Even with a permissive custom urlPattern, credential-bearing URLs must still be rejected without leaking secrets.
     {
       const { proc, stdout } = createMockProc();
       const spawnStub = (() => {
         setTimeout(() => {
-          stdout.write("Forwarding https://user.example:pass@host.example/path\n");
+          stdout.write("Forwarding https://user.example:synthetic-pass@host.example/path\n");
           stdout.end();
           setTimeout(() => proc.emit("exit", 0, null), 10);
         }, 5);
@@ -4542,9 +4598,15 @@ describe("PR #28 Astra re-review regression tests", () => {
         startupTimeoutMs: 1_000,
         spawnImpl: spawnStub,
       });
-      await expect(adapter.start({ localPort: 4173, streamId: "s-cred-custom-pattern" })).rejects.toThrow(
-        /exited early/i,
-      );
+      let customPatternErr: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "s-cred-custom-pattern" });
+      } catch (err) {
+        customPatternErr = err as Error;
+      }
+      expect(customPatternErr).toBeDefined();
+      expect(customPatternErr!.message).toMatch(/exited early/i);
+      expect(customPatternErr!.message).not.toContain("synthetic-pass");
     }
 
     // When a credential-bearing URL precedes a valid tunnel URL, skip the credential URL and publish the valid one.
@@ -4660,5 +4722,248 @@ describe("PR #28 Astra re-review regression tests", () => {
 
     await runStdioCheck((input, output) => serveMcpOverStdio(readOnlyClient, input, output));
     await runStdioCheck((input, output) => servePublisherMcpOverStdio({}, input, output));
+  });
+
+  test("CommandTunnelAdapter preserves apostrophes in unquoted URLs and strips balanced single quotes cleanly", async () => {
+    const createMockProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr };
+    };
+
+    // Unquoted URL with apostrophe in path and query string must not be truncated.
+    {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write("It's forwarding https://host.example/team/o'brien?route=eu1 -> http://127.0.0.1:4173\n");
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-apostrophe-unquoted" });
+      expect(handle.publicUrl).toBe("https://host.example/team/o'brien?route=eu1");
+      await handle.close();
+    }
+
+    // Unquoted URL split across chunks right around the apostrophe must also publish intact.
+    {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => stdout.write("Forwarding https://host.example/team/o"), 5);
+        setTimeout(() => stdout.write("'brien?route=eu1\n"), 15);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-apostrophe-split" });
+      expect(handle.publicUrl).toBe("https://host.example/team/o'brien?route=eu1");
+      await handle.close();
+    }
+
+    // Single-quoted URL must strip surrounding quotes cleanly and publish the full URL.
+    {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write("Tunnel ready: 'https://host.example/team/alpha?route=eu1'\n");
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-single-quoted" });
+      expect(handle.publicUrl).toBe("https://host.example/team/alpha?route=eu1");
+      await handle.close();
+    }
+
+    // Key-assigned single-quoted URL and double-quoted JSON URL containing an apostrophe must both work cleanly.
+    for (const [idx, outputLine, expectedUrl] of [
+      [
+        0,
+        "url='https://host.example/team/alpha?route=eu1', status='ok'\n",
+        "https://host.example/team/alpha?route=eu1",
+      ],
+      [
+        1,
+        '{"url":"https://host.example/team/o\'brien?route=eu1"}\n',
+        "https://host.example/team/o'brien?route=eu1",
+      ],
+    ] as const) {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => stdout.write(outputLine), 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: `s-quoted-extra-${idx}` });
+      expect(handle.publicUrl).toBe(expectedUrl);
+      await handle.close();
+    }
+  });
+
+  test("verifyPublicInfo rejects redirecting tunnels with redirect: error and leaves active share intact", async () => {
+    const tmpBase = mkdtempSync(resolve(tmpdir(), "peekfeed-redirect-verify-"));
+    let redirectTarget = "";
+    let redirectHits = 0;
+    const redirectServer = await startTempServer((req, res) => {
+      redirectHits += 1;
+      const reqPath = req.url ?? "/";
+      res.writeHead(302, { Location: `${redirectTarget}${reqPath}` });
+      res.end();
+    });
+
+    let launchCount = 0;
+    let redirectingTunnelClosed = false;
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: tmpBase,
+      renderHtml: () => "",
+      disableControlFile: true,
+      consentConfigDir: join(tmpBase, "consent"),
+      verifyRetryDelayMs: 0,
+      discoverOptions: {
+        workspaceDir: tmpBase,
+        includeDefaultAgentDirs: false,
+      },
+      tunnelFactory: async ({ localPort }) => {
+        launchCount += 1;
+        if (launchCount === 1) {
+          // Share A: direct, non-redirecting endpoint that serves /api/info with 200 OK.
+          return {
+            mode: "local_tunnel",
+            publicUrl: `http://127.0.0.1:${localPort}`,
+            close: async () => {},
+          };
+        }
+        // Share B: redirecting tunnel whose 302 points at Share B's real sidecar /api/info.
+        // If verifyPublicInfo followed redirects, it would see Share B's streamId and replace Share A.
+        redirectTarget = `http://127.0.0.1:${localPort}`;
+        return {
+          mode: "local_tunnel",
+          publicUrl: redirectServer.baseUrl,
+          close: async () => {
+            redirectingTunnelClosed = true;
+          },
+        };
+      },
+    });
+
+    try {
+      const started = await launcher.start();
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bootstrapRes.status).toBe(200);
+      const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+      const getHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Sec-Fetch-Site": "same-origin",
+      };
+      const postHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      };
+
+      // 1. Start Share A (non-redirecting) and verify it is active.
+      const startARes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "33333333-3333-4333-8333-333333333331",
+          target: { kind: "demo" },
+          admissionMode: "auto",
+          online: true,
+        }),
+      });
+      expect(startARes.status).toBe(200);
+      const shareA = (await startARes.json()) as { shareId: string; shareUrl: string };
+      expect(shareA.shareId).toBeTruthy();
+
+      // 2. Attempt to start Share B over a redirecting tunnel; must fail verification (502 tunnel_unverified).
+      const startBRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "33333333-3333-4333-8333-333333333332",
+          target: { kind: "demo" },
+          admissionMode: "auto",
+          online: true,
+        }),
+      });
+      expect(startBRes.status).toBe(502);
+      const startBBody = (await startBRes.json()) as { code?: string; error?: string };
+      expect(startBBody.code).toBe("tunnel_unverified");
+      expect(redirectHits).toBeGreaterThan(0);
+      expect(redirectingTunnelClosed).toBe(true);
+
+      // 3. Previously active Share A must remain intact and active.
+      const activeRes = await fetch(`${started.localUrl}/api/launcher/active`, {
+        headers: getHeaders,
+      });
+      expect(activeRes.status).toBe(200);
+      const activeBody = (await activeRes.json()) as {
+        active: boolean;
+        share?: { shareId: string; shareUrl: string };
+      };
+      expect(activeBody.active).toBe(true);
+      expect(activeBody.share?.shareId).toBe(shareA.shareId);
+      expect(activeBody.share?.shareUrl).toBe(shareA.shareUrl);
+
+      const stateARes = await fetch(`${started.localUrl}/api/host/shares/${shareA.shareId}/state`, {
+        headers: getHeaders,
+      });
+      expect(stateARes.status).toBe(200);
+      const stateABody = (await stateARes.json()) as { shareUrl: string; state?: string };
+      expect(stateABody.shareUrl).toBe(shareA.shareUrl);
+
+      const infoARes = await fetch(`${shareA.shareUrl}/api/info`, { redirect: "error" });
+      expect(infoARes.status).toBe(200);
+      const infoABody = (await infoARes.json()) as { streamId?: string };
+      expect(infoABody.streamId).toBe(shareA.shareId);
+    } finally {
+      await launcher.close();
+      await redirectServer.close();
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

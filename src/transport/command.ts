@@ -1,15 +1,40 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
-const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:[/?][^\s"'<>#]*)?/i;
-const TOKEN_DELIMITER_RE = /[\s"'<>`\x00-\x1f\x7f]+/;
+const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:[/?][^\s"<>`\x00-\x1f\x7f#]*)?/i;
+const URL_AUTHORITY_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s"<>`\x00-\x1f\x7f/?#]*@/gi;
+const SINGLE_QUOTE_PREFIX_BOUNDARY_RE = /[=:(\[{,]$/;
 const MAX_PENDING_TOKEN_CHARS = 8_192;
+const MAX_DIAGNOSTIC_LOG_CHARS = 4_000;
 const WRAPPING_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["(", ")"],
   ["[", "]"],
   ["{", "}"],
 ];
+
+function isHardDelimiterChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  if (code <= 0x20 || code === 0x7f) return true;
+  if (ch === '"' || ch === "<" || ch === ">" || ch === "`") return true;
+  return /\s/.test(ch);
+}
+
+function sanitizeDiagnosticLogs(raw: string, truncated: boolean): string {
+  let sanitized = raw;
+  if (truncated) {
+    // Drop any leading partial token/line so a slice boundary cannot split a URL scheme or secret prefix.
+    const boundaryIdx = sanitized.search(/[\s\r\n]/);
+    sanitized = boundaryIdx === -1 ? "" : sanitized.slice(boundaryIdx);
+  }
+  sanitized = sanitized.replace(URL_AUTHORITY_CREDENTIALS_RE, "$1[REDACTED:CREDENTIALS]@");
+  return scrubSecretsAndPii(sanitized, {
+    redactPii: true,
+    redactHighEntropy: true,
+    redactLocalPaths: true,
+  }).text;
+}
 
 function stripMatchedWrappers(prefix: string, candidate: string): string {
   let p = prefix;
@@ -291,64 +316,109 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
-      let logs = "";
 
       const createStreamScanner = () => {
         const decoder = new StringDecoder("utf8");
+        let streamLogs = "";
+        let streamLogsTruncated = false;
         let pending = "";
+        let activeQuote: "'" | null = null;
         let discardUntilDelimiter = false;
+
+        const emitPendingToken = (): boolean => {
+          if (!pending) return false;
+          const token = pending;
+          pending = "";
+          const validUrl = extractValidatedTunnelUrl(token, urlPattern);
+          if (validUrl) {
+            finish(null, validUrl);
+            return true;
+          }
+          return false;
+        };
 
         const consumeText = (text: string, flushRemaining: boolean) => {
           if (settled) return;
           if (text) {
-            logs = (logs + text).slice(-4000);
-          }
-
-          let combined = pending + text;
-          pending = "";
-
-          if (discardUntilDelimiter) {
-            const delimIdx = combined.search(TOKEN_DELIMITER_RE);
-            if (delimIdx === -1) {
-              return;
-            }
-            discardUntilDelimiter = false;
-            combined = combined.slice(delimIdx);
-          }
-
-          const parts = combined.split(TOKEN_DELIMITER_RE);
-          const trailing = flushRemaining ? "" : (parts.pop() ?? "");
-
-          for (const token of parts) {
-            if (!token) continue;
-            const validUrl = extractValidatedTunnelUrl(token, urlPattern);
-            if (validUrl) {
-              finish(null, validUrl);
-              return;
-            }
-          }
-
-          if (flushRemaining) {
-            return;
-          }
-
-          if (trailing.length > MAX_PENDING_TOKEN_CHARS) {
-            const schemeMatch = /https?:\/\//i.exec(trailing);
-            if (schemeMatch) {
-              const keepFrom = schemeMatch.index > 0 ? schemeMatch.index - 1 : 0;
-              const urlTail = trailing.slice(keepFrom);
-              if (urlTail.length > MAX_PENDING_TOKEN_CHARS) {
-                discardUntilDelimiter = true;
-                pending = "";
-              } else {
-                pending = urlTail;
-              }
+            const combinedLogs = streamLogs + text;
+            if (combinedLogs.length > MAX_DIAGNOSTIC_LOG_CHARS) {
+              streamLogs = combinedLogs.slice(-MAX_DIAGNOSTIC_LOG_CHARS);
+              streamLogsTruncated = true;
             } else {
-              // Keep enough tail to preserve any partial scheme prefix like "https:/".
-              pending = trailing.slice(-16);
+              streamLogs = combinedLogs;
             }
-          } else {
-            pending = trailing;
+          }
+
+          for (let i = 0; i < text.length; i += 1) {
+            if (settled) return;
+            const ch = text[i]!;
+
+            if (isHardDelimiterChar(ch)) {
+              activeQuote = null;
+              if (discardUntilDelimiter) {
+                discardUntilDelimiter = false;
+                pending = "";
+              } else if (emitPendingToken()) {
+                return;
+              }
+              continue;
+            }
+
+            if (ch === "'") {
+              if (activeQuote === "'") {
+                activeQuote = null;
+                if (discardUntilDelimiter) {
+                  discardUntilDelimiter = false;
+                  pending = "";
+                } else if (emitPendingToken()) {
+                  return;
+                }
+                continue;
+              }
+              if (discardUntilDelimiter) {
+                continue;
+              }
+              if (
+                pending.length === 0 ||
+                (!/https?:\/\//i.test(pending) && SINGLE_QUOTE_PREFIX_BOUNDARY_RE.test(pending))
+              ) {
+                pending = "";
+                activeQuote = "'";
+                continue;
+              }
+            }
+
+            if (discardUntilDelimiter) {
+              continue;
+            }
+
+            pending += ch;
+            if (pending.length > MAX_PENDING_TOKEN_CHARS) {
+              const schemeMatch = /https?:\/\//i.exec(pending);
+              if (schemeMatch) {
+                const keepFrom = schemeMatch.index > 0 ? schemeMatch.index - 1 : 0;
+                const urlTail = pending.slice(keepFrom);
+                if (urlTail.length > MAX_PENDING_TOKEN_CHARS) {
+                  discardUntilDelimiter = true;
+                  pending = "";
+                } else {
+                  pending = urlTail;
+                }
+              } else {
+                // Keep enough tail to preserve any partial scheme prefix like "https:/".
+                pending = pending.slice(-16);
+              }
+            }
+          }
+
+          if (flushRemaining && !settled) {
+            activeQuote = null;
+            if (discardUntilDelimiter) {
+              discardUntilDelimiter = false;
+              pending = "";
+            } else {
+              emitPendingToken();
+            }
           }
         };
 
@@ -361,11 +431,16 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             const remaining = decoder.end();
             consumeText(remaining, true);
           },
+          getSanitizedLogs: () => sanitizeDiagnosticLogs(streamLogs, streamLogsTruncated),
         };
       };
 
       const stdoutScanner = createStreamScanner();
       const stderrScanner = createStreamScanner();
+      const getDiagnosticOutput = () =>
+        [stdoutScanner.getSanitizedLogs(), stderrScanner.getSanitizedLogs()]
+          .filter((part) => part.length > 0)
+          .join("\n");
 
       const finish = (err: Error | null, url?: string) => {
         if (settled) return;
@@ -390,7 +465,11 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const timer = setTimeout(() => {
-        finish(new Error(`Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${logs}`));
+        finish(
+          new Error(
+            `Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${getDiagnosticOutput()}`,
+          ),
+        );
       }, timeoutMs);
 
       child.stdout?.on("data", stdoutScanner.onData);
@@ -399,7 +478,11 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       child.stderr?.once("end", stderrScanner.onEnd);
       child.once("error", (err) => finish(err));
       child.once("exit", (code) => {
-        finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
+        finish(
+          new Error(
+            `Tunnel command exited early (code=${code ?? "null"}). Output:\n${getDiagnosticOutput()}`,
+          ),
+        );
       });
     });
 
