@@ -726,6 +726,8 @@ const CHILD_THREAD_ERROR =
 const THREAD_MISMATCH_ERROR = "T3 page does not match the shared thread";
 const CONTINUATION_SOURCE_MISMATCH_ERROR =
   "T3 continuation chunk sourceThreadId does not match item";
+const CONTINUATION_TYPE_MISMATCH_ERROR =
+  "T3 continuation chunk type does not match item";
 
 function assertShareableThread(page: T3ThreadReadResult, options?: T3DeltaOptions): void {
   if (
@@ -811,20 +813,25 @@ function selectMatchingContinuationChunk(
     throw new Error(CONTINUATION_SOURCE_MISMATCH_ERROR);
   }
 
-  let sawConflict = false;
+  let sawSourceConflict = false;
+  let sawTypeConflict = false;
   for (const candidate of sameId) {
     const chunkEffective = getEffectiveSourceThreadId(candidate, continuationEnclosingThreadId);
-    if (!chunkEffective.valid) {
-      sawConflict = true;
+    if (!chunkEffective.valid || chunkEffective.value !== origEffective.value) {
+      sawSourceConflict = true;
       continue;
     }
-    if (chunkEffective.value === origEffective.value) {
-      return candidate;
+    if (candidate.type !== original.type) {
+      sawTypeConflict = true;
+      continue;
     }
-    sawConflict = true;
+    return candidate;
   }
 
-  if (sawConflict) {
+  if (sawTypeConflict) {
+    throw new Error(CONTINUATION_TYPE_MISMATCH_ERROR);
+  }
+  if (sawSourceConflict) {
     throw new Error(CONTINUATION_SOURCE_MISMATCH_ERROR);
   }
   return undefined;
@@ -1031,7 +1038,7 @@ function applyPageMutableItems(
   items: readonly T3ThreadItem[],
   tracker: OverflowPollTracker,
   pageThreadId: string | undefined,
-  completedKeysOut?: string[],
+  completedPositionsOut?: Map<string, number>,
   rawItemsForObservation?: readonly T3ThreadItem[],
   options?: { requireNextTextOffset?: boolean },
 ): void {
@@ -1053,8 +1060,8 @@ function applyPageMutableItems(
   for (const [key, entry] of latestByKey) {
     if (!entry.mutable) {
       mutablePositions.delete(key);
-      if (completedKeysOut) {
-        completedKeysOut.push(key);
+      if (completedPositionsOut) {
+        completedPositionsOut.set(key, entry.position);
       }
     }
   }
@@ -1195,14 +1202,6 @@ function getTotalHydrationBytes(
   return total;
 }
 
-function trimSetToMax<V>(set: Set<V>, max: number): void {
-  while (set.size > max) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) break;
-    set.delete(oldest);
-  }
-}
-
 /** Reduce one page without changing the cursor. Items without a valid timestamp use zero. */
 export function reduceT3ThreadPage(
   page: T3ThreadReadResult,
@@ -1282,7 +1281,7 @@ interface T3IngestThread extends UnresolvedOverflowState {
   baseline: Map<string, string>;
   baselinePositions: Map<string, number>;
   runningPositions: Map<string, number>;
-  completedIds: Set<string>;
+  completedPositions: Map<string, number>;
   highWaterMark: number;
   prunedThroughPosition: number;
 }
@@ -1306,7 +1305,7 @@ export class T3IngestState {
       baseline: new Map<string, string>(),
       baselinePositions: new Map<string, number>(),
       runningPositions: new Map<string, number>(),
-      completedIds: new Set<string>(),
+      completedPositions: new Map<string, number>(),
       highWaterMark: -1,
       prunedThroughPosition: -1,
     };
@@ -1326,11 +1325,15 @@ export class T3IngestState {
       }
       validItems.push(item);
       const key = itemTrackingKey(eff.value, item.itemId);
-      if (isMutableItem(item) && state.completedIds.has(key)) {
+      if (isMutableItem(item) && state.completedPositions.has(key)) {
         staleSkipped += 1;
         continue;
       }
-      if (!state.baseline.has(key) && item.position <= state.prunedThroughPosition) {
+      if (
+        !state.baseline.has(key) &&
+        !state.completedPositions.has(key) &&
+        item.position <= state.prunedThroughPosition
+      ) {
         staleSkipped += 1;
         continue;
       }
@@ -1355,14 +1358,14 @@ export class T3IngestState {
     }
 
     const nextRunningPositions = new Map(state.runningPositions);
-    const newlyCompletedKeys: string[] = [];
+    const stagedCompletedPositions = new Map<string, number>();
     const overflowTracker = createOverflowPollTracker(nextRunningPositions, state);
     applyPageMutableItems(
       nextRunningPositions,
       filteredItems,
       overflowTracker,
       threadId,
-      newlyCompletedKeys,
+      stagedCompletedPositions,
       validItems,
     );
     const overflow = finalizeOverflowPoll(nextRunningPositions, overflowTracker);
@@ -1392,33 +1395,61 @@ export class T3IngestState {
     }
 
     // Validate capacity and compute oldest settled entries to prune BEFORE mutating `state`.
-    let newEntriesCount = 0;
-    for (const id of stagedBaselineUpdates.keys()) {
-      if (!state.baseline.has(id)) newEntriesCount += 1;
-    }
-    const projectedSize = state.baseline.size + newEntriesCount;
+    // Keep terminal completion markers synchronized with the replay window so a completion marker
+    // is never evicted while its revision is still retained (and evictions advance prunedThroughPosition).
     let idsToPrune: Array<{ id: string; pos: number }> = [];
-    if (projectedSize > MAX_REPLAY_WINDOW_REVISIONS) {
-      const excess = projectedSize - MAX_REPLAY_WINDOW_REVISIONS;
-      const prunable: Array<{ id: string; pos: number }> = [];
-      for (const id of state.baseline.keys()) {
-        if (stagedBaselineUpdates.has(id)) continue;
-        const pos = stagedPositionUpdates.get(id) ?? state.baselinePositions.get(id);
-        if (pos !== undefined && pos <= nextAfterPosition && !nextRunningPositions.has(id)) {
-          prunable.push({ id, pos });
-        }
+    if (
+      state.baseline.size +
+        state.completedPositions.size +
+        stagedBaselineUpdates.size +
+        stagedCompletedPositions.size >
+      MAX_REPLAY_WINDOW_REVISIONS
+    ) {
+      let existingTrackedCount = state.baseline.size;
+      for (const id of state.completedPositions.keys()) {
+        if (!state.baseline.has(id)) existingTrackedCount += 1;
       }
+      let newTrackedCount = 0;
+      const countedNewKeys = new Set<string>();
       for (const id of stagedBaselineUpdates.keys()) {
-        const pos = stagedPositionUpdates.get(id) ?? state.baselinePositions.get(id);
-        if (pos !== undefined && pos <= nextAfterPosition && !nextRunningPositions.has(id)) {
-          prunable.push({ id, pos });
+        if (!state.baseline.has(id) && !state.completedPositions.has(id)) {
+          countedNewKeys.add(id);
+          newTrackedCount += 1;
         }
       }
-      if (prunable.length < excess) {
-        throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
+      for (const id of stagedCompletedPositions.keys()) {
+        if (!state.baseline.has(id) && !state.completedPositions.has(id) && !countedNewKeys.has(id)) {
+          countedNewKeys.add(id);
+          newTrackedCount += 1;
+        }
       }
-      prunable.sort((a, b) => a.pos - b.pos);
-      idsToPrune = prunable.slice(0, excess);
+      const projectedSize = existingTrackedCount + newTrackedCount;
+      if (projectedSize > MAX_REPLAY_WINDOW_REVISIONS) {
+        const excess = projectedSize - MAX_REPLAY_WINDOW_REVISIONS;
+        const prunable: Array<{ id: string; pos: number }> = [];
+        const visited = new Set<string>();
+        const consider = (id: string) => {
+          if (visited.has(id)) return;
+          visited.add(id);
+          const pos =
+            stagedPositionUpdates.get(id) ??
+            stagedCompletedPositions.get(id) ??
+            state.baselinePositions.get(id) ??
+            state.completedPositions.get(id);
+          if (pos !== undefined && pos <= nextAfterPosition && !nextRunningPositions.has(id)) {
+            prunable.push({ id, pos });
+          }
+        };
+        for (const id of state.baseline.keys()) consider(id);
+        for (const id of state.completedPositions.keys()) consider(id);
+        for (const id of stagedBaselineUpdates.keys()) consider(id);
+        for (const id of stagedCompletedPositions.keys()) consider(id);
+        if (prunable.length < excess) {
+          throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
+        }
+        prunable.sort((a, b) => a.pos - b.pos);
+        idsToPrune = prunable.slice(0, excess);
+      }
     }
 
     // Commit atomically after all capacity checks succeed.
@@ -1427,11 +1458,10 @@ export class T3IngestState {
     state.unresolvedFloor = overflow.unresolvedFloor;
     state.unresolvedCeiling = overflow.unresolvedCeiling;
     state.unresolvedPositions = overflow.unresolvedPositions;
-    for (const key of newlyCompletedKeys) {
-      state.completedIds.delete(key);
-      state.completedIds.add(key);
+    for (const [id, pos] of stagedCompletedPositions) {
+      state.completedPositions.delete(id);
+      state.completedPositions.set(id, pos);
     }
-    trimSetToMax(state.completedIds, MAX_TRACKED_ITEMS_PER_THREAD);
     for (const [id, pos] of stagedPositionUpdates) {
       state.baselinePositions.delete(id);
       state.baselinePositions.set(id, pos);
@@ -1443,6 +1473,7 @@ export class T3IngestState {
     for (const { id, pos } of idsToPrune) {
       state.baseline.delete(id);
       state.baselinePositions.delete(id);
+      state.completedPositions.delete(id);
       state.prunedThroughPosition = Math.max(state.prunedThroughPosition, pos);
     }
 

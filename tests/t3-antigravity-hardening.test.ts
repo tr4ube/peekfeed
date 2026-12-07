@@ -4385,6 +4385,324 @@ describe("T3 thread adapter hardening", () => {
       stop();
     }
   });
+
+  test("Astra R3-1: continuation chunk with matching ID and thread ID but mismatched item type is rejected and never published as chat", async () => {
+    const threadId = "synthetic-cont-type-check";
+    const basePage: T3ThreadReadResult = {
+      threadId,
+      items: [
+        threadItem(1, {
+          itemId: "shared-item-1",
+          type: "assistant_message",
+          status: "completed",
+          sourceThreadId: threadId,
+          text: "Assistant prefix",
+          textTruncated: true,
+          nextTextOffset: 16,
+        }),
+      ],
+      hasMore: false,
+      nextPosition: 1,
+    };
+
+    // 1. Continuation returns a command_execution item with matching itemId and sourceThreadId.
+    const cmdContFetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "shared-item-1") {
+        return {
+          threadId,
+          items: [
+            threadItem(1, {
+              itemId: "shared-item-1",
+              type: "command_execution",
+              status: "completed",
+              sourceThreadId: threadId,
+              text: "$ echo synthetic\nSYNTHETIC_TOOL_STDOUT_NEVER_CHAT",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      return basePage;
+    };
+
+    const historyAdapter = new T3ThreadAdapter({ threadId, fetcher: cmdContFetcher });
+    const [historySession] = await historyAdapter.discoverSessions();
+    await expect(historyAdapter.readHistory(historySession!)).rejects.toThrow(
+      /continuation chunk type does not match/i,
+    );
+
+    const watchEvents: RawAgentEvent[] = [];
+    const watchErrors: Error[] = [];
+    const watchAdapter = new T3ThreadAdapter({
+      threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: cmdContFetcher,
+    });
+    const [watchSession] = await watchAdapter.discoverSessions();
+    await expect(
+      watchAdapter.watch(
+        watchSession!,
+        (ev) => watchEvents.push(ev),
+        (err) => watchErrors.push(err),
+      ),
+    ).rejects.toThrow(/continuation chunk type does not match/i);
+    expect(watchEvents).toEqual([]);
+
+    // 2. Continuation returning user_message for an assistant_message base item also fails closed.
+    const roleMismatchAdapter = new T3ThreadAdapter({
+      threadId,
+      fetcher: async (req) => {
+        if (req.itemId === "shared-item-1") {
+          return {
+            threadId,
+            items: [
+              threadItem(1, {
+                itemId: "shared-item-1",
+                type: "user_message",
+                status: "completed",
+                sourceThreadId: threadId,
+                text: " WRONG ROLE TEXT",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return basePage;
+      },
+    });
+    const [roleSession] = await roleMismatchAdapter.discoverSessions();
+    await expect(roleMismatchAdapter.readHistory(roleSession!)).rejects.toThrow(
+      /continuation chunk type does not match/i,
+    );
+
+    // 3. When continuation contains BOTH a command_execution AND a matching assistant_message
+    //    with the same itemId and sourceThreadId, selects ONLY the assistant_message chunk.
+    const mixedTypeAdapter = new T3ThreadAdapter({
+      threadId,
+      fetcher: async (req) => {
+        if (req.itemId === "shared-item-1") {
+          return {
+            threadId,
+            items: [
+              threadItem(1, {
+                itemId: "shared-item-1",
+                type: "command_execution",
+                status: "completed",
+                sourceThreadId: threadId,
+                text: "$ echo synthetic\nSYNTHETIC_TOOL_STDOUT_NEVER_CHAT",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+              threadItem(2, {
+                itemId: "shared-item-1",
+                type: "assistant_message",
+                status: "completed",
+                sourceThreadId: threadId,
+                text: " + valid assistant suffix",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return basePage;
+      },
+    });
+    const [mixedSession] = await mixedTypeAdapter.discoverSessions();
+    const mixedHistory = await mixedTypeAdapter.readHistory(mixedSession!);
+    expect(mixedHistory).toHaveLength(1);
+    expect(mixedHistory[0]).toMatchObject({
+      id: "shared-item-1",
+      kind: "message",
+      role: "assistant",
+      text: "Assistant prefix + valid assistant suffix",
+    });
+  });
+
+  test("Astra R3-2: T3IngestState retains completion markers across 5,001+ items so stale running replays never emit or rewind cursor", () => {
+    // 1. Exact Astra repro: ingest 5,001 completed messages (positions 0..5000), then replay an
+    //    older running revision of message 0. Must emit 0 updates and preserve nextAfterPosition=5000.
+    const ingest = new T3IngestState();
+    const thread = { threadId: "synthetic-completed-retention" };
+    const count = MAX_TRACKED_ITEMS_PER_THREAD + 1; // 5001 (positions 0..5000)
+    const completedItems: T3ThreadItem[] = Array.from({ length: count }, (_, pos) =>
+      threadItem(pos, {
+        itemId: `msg-${pos}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `Final message ${pos}`,
+      }),
+    );
+
+    const first = ingest.ingestPage(
+      {
+        thread,
+        items: completedItems,
+        hasMore: false,
+        nextPosition: count - 1,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(first.updates).toHaveLength(count);
+    expect(first.nextAfterPosition).toBe(count - 1);
+
+    const staleRunning = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(0, {
+            itemId: "msg-0",
+            type: "assistant_message",
+            status: "running",
+            text: "Stale partial draft 0",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 0,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(staleRunning.updates).toEqual([]);
+    expect(staleRunning.skipped).toBe(1);
+    expect(staleRunning.nextAfterPosition).toBe(count - 1);
+
+    // Stale truncated completed snapshot of msg-0 must also be ignored without rewinding cursor.
+    const staleTruncated = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(0, {
+            itemId: "msg-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "Final",
+            textTruncated: true,
+            nextTextOffset: 5,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 0,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(staleTruncated.updates).toEqual([]);
+    expect(staleTruncated.skipped).toBe(1);
+    expect(staleTruncated.nextAfterPosition).toBe(count - 1);
+
+    // 2. Crossing MAX_REPLAY_WINDOW_REVISIONS (10,001 completed messages, positions 0..10000):
+    //    both the evicted oldest item (pos 0, caught via prunedThroughPosition) and the oldest
+    //    retained item (pos 1, still in completedPositions) reject stale running replays.
+    const overCapIngest = new T3IngestState();
+    const overCapThread = { threadId: "synthetic-completed-overcap" };
+    const overCapCount = MAX_REPLAY_WINDOW_REVISIONS + 1; // 10001 (positions 0..10000)
+    const overCapItems: T3ThreadItem[] = Array.from({ length: overCapCount }, (_, pos) =>
+      threadItem(pos, {
+        itemId: `overcap-${pos}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `Settled ${pos}`,
+      }),
+    );
+
+    const overFirst = overCapIngest.ingestPage(
+      {
+        thread: overCapThread,
+        items: overCapItems,
+        hasMore: false,
+        nextPosition: overCapCount - 1,
+      },
+      { threadId: overCapThread.threadId },
+    );
+    expect(overFirst.updates).toHaveLength(overCapCount);
+    expect(overFirst.nextAfterPosition).toBe(overCapCount - 1);
+
+    const staleEvictedAndRetained = overCapIngest.ingestPage(
+      {
+        thread: overCapThread,
+        items: [
+          threadItem(0, {
+            itemId: "overcap-0",
+            type: "assistant_message",
+            status: "running",
+            text: "Stale evicted partial 0",
+          }),
+          threadItem(1, {
+            itemId: "overcap-1",
+            type: "assistant_message",
+            status: "running",
+            text: "Stale retained partial 1",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: overCapThread.threadId },
+    );
+    expect(staleEvictedAndRetained.updates).toEqual([]);
+    expect(staleEvictedAndRetained.skipped).toBe(2);
+    expect(staleEvictedAndRetained.nextAfterPosition).toBe(overCapCount - 1);
+
+    // 3. Non-baseline completed item (e.g., empty completed message at pos 0) followed by 5,000
+    //    completed messages still rejects a stale running replay of pos 0 without rewinding cursor.
+    const nonBaselineIngest = new T3IngestState();
+    const nonBaselineThread = { threadId: "synthetic-nonbaseline-completed" };
+    const nonBaselineItems: T3ThreadItem[] = [
+      threadItem(0, {
+        itemId: "empty-0",
+        type: "assistant_message",
+        status: "completed",
+        text: "",
+      }),
+      ...Array.from({ length: MAX_TRACKED_ITEMS_PER_THREAD }, (_, idx) => {
+        const pos = idx + 1;
+        return threadItem(pos, {
+          itemId: `normal-${pos}`,
+          type: "assistant_message",
+          status: "completed",
+          text: `Normal message ${pos}`,
+        });
+      }),
+    ];
+    const nbFirst = nonBaselineIngest.ingestPage(
+      {
+        thread: nonBaselineThread,
+        items: nonBaselineItems,
+        hasMore: false,
+        nextPosition: MAX_TRACKED_ITEMS_PER_THREAD,
+      },
+      { threadId: nonBaselineThread.threadId },
+    );
+    expect(nbFirst.updates).toHaveLength(MAX_TRACKED_ITEMS_PER_THREAD);
+    expect(nbFirst.nextAfterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD);
+
+    const nbStale = nonBaselineIngest.ingestPage(
+      {
+        thread: nonBaselineThread,
+        items: [
+          threadItem(0, {
+            itemId: "empty-0",
+            type: "assistant_message",
+            status: "running",
+            text: "Stale draft before clear",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 0,
+      },
+      { threadId: nonBaselineThread.threadId },
+    );
+    expect(nbStale.updates).toEqual([]);
+    expect(nbStale.skipped).toBe(1);
+    expect(nbStale.nextAfterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD);
+  });
 });
 
 describe("Antigravity transcript adapter hardening", () => {
