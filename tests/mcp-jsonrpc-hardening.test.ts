@@ -5,8 +5,10 @@ import {
   handleMcpJsonRpcRequest,
   MAX_MCP_STDIO_IN_FLIGHT_REQUESTS,
   MAX_MCP_STDIO_REQUEST_BYTES,
+  serveJsonRpcOverStdio,
   serveMcpOverStdio,
   type ReadOnlyStreamClient,
+  type StdioJsonRpcServerOptions,
 } from "../src/mcp/server.ts";
 
 const client: ReadOnlyStreamClient = {
@@ -764,5 +766,249 @@ describe("MCP JSON-RPC hardening: bounded stdio concurrency and output backpress
     } finally {
       handle.close();
     }
+  });
+});
+
+describe("MCP JSON-RPC hardening: async output errors, fallback error IDs, and EOF cleanup", () => {
+  const waitTick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+
+  async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error("Timed out waiting for condition");
+      }
+      await waitTick(5);
+    }
+  }
+
+  for (const [label, startServer] of [
+    [
+      "serveMcpOverStdio",
+      (i: PassThrough, o: Writable, opts?: StdioJsonRpcServerOptions) =>
+        serveMcpOverStdio(client, i, o, opts),
+    ],
+    [
+      "servePublisherMcpOverStdio",
+      (i: PassThrough, o: Writable, opts?: StdioJsonRpcServerOptions) =>
+        servePublisherMcpOverStdio({ env: {} }, i, o, opts),
+    ],
+  ] as const) {
+    test(`${label} handles async output write error without crashing, detaches reader, and discards pending writes`, async () => {
+      const input = new PassThrough();
+      let writeCalls = 0;
+      const pendingWriteCallbacks: Array<(err?: Error | null) => void> = [];
+
+      const failingOutput = new Writable({
+        highWaterMark: 1,
+        write(_chunk, _enc, cb) {
+          pendingWriteCallbacks.push(cb);
+        },
+      });
+      const origWrite = failingOutput.write.bind(failingOutput);
+      failingOutput.write = ((...args: Parameters<Writable["write"]>) => {
+        writeCalls += 1;
+        return origWrite(...args);
+      }) as Writable["write"];
+
+      // Attach server without any external error listener on failingOutput; an unhandled
+      // error event would crash the process / fail the test.
+      startServer(input, failingOutput);
+      expect(failingOutput.listenerCount("error")).toBe(1);
+
+      input.write(
+        '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' +
+          '{"jsonrpc":"2.0","id":2,"method":"ping"}\n' +
+          '{"jsonrpc":"2.0","id":3,"method":"ping"}\n',
+      );
+      await waitUntil(() => pendingWriteCallbacks.length === 1);
+      // Let additional responses queue in pendingWrites behind the stalled write.
+      await waitTick(25);
+      expect(writeCalls).toBe(1);
+
+      // Fail the write callback asynchronously, which emits 'error' on failingOutput.
+      const failWrite = pendingWriteCallbacks.shift()!;
+      failWrite(new Error("synthetic broken pipe"));
+
+      await waitUntil(
+        () =>
+          input.listenerCount("data") === 0 &&
+          input.listenerCount("end") === 0 &&
+          failingOutput.listenerCount("error") === 0 &&
+          failingOutput.listenerCount("close") === 0 &&
+          failingOutput.listenerCount("drain") === 0,
+      );
+
+      // Pending writes were discarded and subsequent input produces no further writes.
+      input.write('{"jsonrpc":"2.0","id":4,"method":"ping"}\n');
+      await waitTick(30);
+      expect(writeCalls).toBe(1);
+    });
+
+    test(`${label} handles delayed async output error even after input EOF without premature listener removal`, async () => {
+      const input = new PassThrough();
+      const failingOutput = new Writable({
+        // Default highWaterMark ensures write() returns true while _write fails asynchronously later.
+        write(_chunk, _enc, cb) {
+          setTimeout(() => cb(new Error("synthetic delayed EPIPE")), 15);
+        },
+      });
+
+      startServer(input, failingOutput);
+      input.write('{"jsonrpc":"2.0","id":1,"method":"ping"}');
+      input.end();
+
+      await waitUntil(
+        () =>
+          input.listenerCount("data") === 0 &&
+          input.listenerCount("end") === 0 &&
+          failingOutput.listenerCount("error") === 0 &&
+          failingOutput.listenerCount("close") === 0 &&
+          failingOutput.listenerCount("drain") === 0,
+      );
+    });
+
+    test(`${label} preserves request ID on -32603 response-cap fallback and falls back to null for huge IDs`, async () => {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let buf = "";
+      output.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+      });
+
+      const hugeId = "x".repeat(200);
+      const handle = startServer(input, output, { maxResponseFrameBytes: 160 });
+      try {
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 42, method: "tools/list" })}\n` +
+            `${JSON.stringify({ jsonrpc: "2.0", id: hugeId, method: "tools/list" })}\n` +
+            `${JSON.stringify({ jsonrpc: "2.0", id: 43, method: "ping" })}\n`,
+        );
+        input.end();
+
+        await waitUntil(() => buf.split("\n").filter(Boolean).length === 3);
+      } finally {
+        handle.close();
+      }
+
+      const rawLines = buf.split("\n").filter(Boolean);
+      expect(rawLines).toHaveLength(3);
+      for (const line of rawLines) {
+        expect(Buffer.byteLength(line, "utf8")).toBeLessThanOrEqual(160);
+      }
+      const parsed = rawLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(parsed).toContainEqual({
+        jsonrpc: "2.0",
+        id: 42,
+        error: { code: -32603, message: "Internal error" },
+      });
+      expect(parsed).toContainEqual({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32603, message: "Internal error" },
+      });
+      expect(parsed).toContainEqual({
+        jsonrpc: "2.0",
+        id: 43,
+        result: {},
+      });
+    });
+
+    test(`${label} auto-detaches all input/output listeners after EOF and final write/drain without close()`, async () => {
+      const writtenFrames: string[] = [];
+      const pendingCbs: Array<() => void> = [];
+      const reusedOutput = new Writable({
+        highWaterMark: 1,
+        write(chunk, _enc, cb) {
+          writtenFrames.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+          pendingCbs.push(() => cb());
+        },
+      });
+
+      // Run two sequential sessions against the same long-lived output stream without ever calling handle.close().
+      for (const reqId of [101, 102]) {
+        const input = new PassThrough();
+        startServer(input, reusedOutput);
+
+        // Send an unterminated final request (no trailing newline) and end input immediately.
+        input.write(JSON.stringify({ jsonrpc: "2.0", id: reqId, method: "ping" }));
+        input.end();
+
+        await waitUntil(() => pendingCbs.length === 1);
+        expect(reusedOutput.listenerCount("drain")).toBe(1);
+
+        // Complete write + drain; server must automatically detach every listener on input and output.
+        pendingCbs.shift()!();
+
+        await waitUntil(
+          () =>
+            input.listenerCount("data") === 0 &&
+            input.listenerCount("end") === 0 &&
+            reusedOutput.listenerCount("close") === 0 &&
+            reusedOutput.listenerCount("error") === 0 &&
+            reusedOutput.listenerCount("drain") === 0,
+        );
+      }
+
+      const parsed = writtenFrames
+        .join("")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(parsed).toEqual([
+        { jsonrpc: "2.0", id: 101, result: {} },
+        { jsonrpc: "2.0", id: 102, result: {} },
+      ]);
+    });
+  }
+
+  test("serveJsonRpcOverStdio preserves validated request ID on handler throw and rejects invalid IDs to null", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let buf = "";
+    output.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+    });
+
+    serveJsonRpcOverStdio(
+      async () => {
+        throw new Error("synthetic handler failure");
+      },
+      input,
+      output,
+      { maxResponseFrameBytes: 160 },
+    );
+
+    input.write(
+      '{"jsonrpc":"2.0","id":"req-9","method":"ping"}\n' +
+        '{"jsonrpc":"2.0","id":{"bad":true},"method":"ping"}\n' +
+        '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+    );
+    input.end();
+
+    await waitUntil(
+      () =>
+        buf.split("\n").filter(Boolean).length === 2 &&
+        input.listenerCount("data") === 0 &&
+        input.listenerCount("end") === 0 &&
+        output.listenerCount("close") === 0 &&
+        output.listenerCount("error") === 0 &&
+        output.listenerCount("drain") === 0,
+    );
+
+    const parsed = buf
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(parsed).toContainEqual({
+      jsonrpc: "2.0",
+      id: "req-9",
+      error: { code: -32603, message: "Internal error" },
+    });
+    expect(parsed).toContainEqual({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32603, message: "Internal error" },
+    });
   });
 });

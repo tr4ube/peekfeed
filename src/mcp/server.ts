@@ -1,3 +1,4 @@
+import { Writable } from "node:stream";
 import type {
   AdmissionMode,
   AttachmentPolicy,
@@ -1419,6 +1420,7 @@ export interface BoundedStdioLineReaderOptions {
   maxLineBytes?: number;
   onLine: (line: string) => void;
   onOversizedLine: (maxLineBytes: number) => void;
+  onEofComplete?: () => void;
 }
 
 export interface BoundedStdioLineReaderHandle {
@@ -1455,6 +1457,7 @@ export function attachBoundedStdioLineReader(
   let paused = false;
   let inputPaused = false;
   let endPending = false;
+  let eofNotified = false;
   let draining = false;
   let closed = false;
 
@@ -1579,6 +1582,10 @@ export function attachBoundedStdioLineReader(
       resetBuffer();
       discarding = false;
     }
+    if (!closed && !eofNotified) {
+      eofNotified = true;
+      options.onEofComplete?.();
+    }
   };
 
   const drainPending = () => {
@@ -1607,7 +1614,14 @@ export function attachBoundedStdioLineReader(
       draining = false;
     }
 
-    if (!paused && !closed && pendingChunks.length === 0 && !endPending && inputPaused) {
+    if (
+      !paused &&
+      !closed &&
+      !eofNotified &&
+      pendingChunks.length === 0 &&
+      !endPending &&
+      inputPaused
+    ) {
       inputPaused = false;
       if (typeof input.resume === "function") {
         input.resume();
@@ -1678,9 +1692,18 @@ export function attachBoundedStdioLineReader(
       pendingChunks.length = 0;
       resetBuffer();
       discarding = false;
-      input.off("data", onData);
-      input.off("end", onEnd);
-      if (typeof input.pause === "function" && input.listenerCount("data") === 0) {
+      if (typeof input.off === "function") {
+        input.off("data", onData);
+        input.off("end", onEnd);
+      } else if (typeof input.removeListener === "function") {
+        input.removeListener("data", onData);
+        input.removeListener("end", onEnd);
+      }
+      if (
+        typeof input.pause === "function" &&
+        typeof input.listenerCount === "function" &&
+        input.listenerCount("data") === 0
+      ) {
         input.pause();
       }
     },
@@ -1691,6 +1714,43 @@ export interface StdioJsonRpcServerOptions {
   maxLineBytes?: number;
   maxResponseFrameBytes?: number;
   maxInFlightRequests?: number;
+}
+
+function extractValidatedJsonRpcId(
+  resp: JsonRpcResponse | null | undefined,
+  req: unknown,
+): string | number | null {
+  if (isPlainObject(resp) && "id" in resp && resp.id !== undefined && isValidJsonRpcId(resp.id)) {
+    return resp.id;
+  }
+  if (isPlainObject(req) && "id" in req && req.id !== undefined && isValidJsonRpcId(req.id)) {
+    return req.id;
+  }
+  return null;
+}
+
+function buildFallbackInternalErrorFrame(
+  id: string | number | null,
+  maxResponseFrameBytes: number,
+): string {
+  if (id !== null) {
+    const withIdResp: JsonRpcResponse = {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32603, message: "Internal error" },
+    };
+    try {
+      return `${serializeBoundedCompactJson(withIdResp, maxResponseFrameBytes)}\n`;
+    } catch {
+      // Fall back to id: null if even the error response with the request id exceeds the frame cap.
+    }
+  }
+  const fallbackResp: JsonRpcResponse = {
+    jsonrpc: "2.0",
+    id: null,
+    error: { code: -32603, message: "Internal error" },
+  };
+  return `${JSON.stringify(fallbackResp)}\n`;
 }
 
 /**
@@ -1722,9 +1782,13 @@ export function serveJsonRpcOverStdio(
       ? options.maxInFlightRequests
       : MAX_MCP_STDIO_IN_FLIGHT_REQUESTS;
 
+  const tracksWriteCallbacks = output instanceof Writable;
   let closed = false;
+  let eofComplete = false;
   let inFlight = 0;
   let waitingForDrain = false;
+  let unflushedWrites = 0;
+  let inWriteCall = false;
   const pendingWrites: string[] = [];
 
   let reader: BoundedStdioLineReaderHandle | undefined;
@@ -1735,7 +1799,7 @@ export function serveJsonRpcOverStdio(
     }
     if (inFlight >= maxInFlight || waitingForDrain || pendingWrites.length > 0) {
       reader.pause();
-    } else {
+    } else if (!eofComplete) {
       reader.resume();
     }
   };
@@ -1746,18 +1810,39 @@ export function serveJsonRpcOverStdio(
     }
     closed = true;
     waitingForDrain = false;
+    unflushedWrites = 0;
     pendingWrites.length = 0;
     if (typeof output.off === "function") {
       output.off("drain", onDrain);
       output.off("close", onOutputClose);
+      output.off("error", onOutputError);
     } else if (typeof output.removeListener === "function") {
       output.removeListener("drain", onDrain);
       output.removeListener("close", onOutputClose);
+      output.removeListener("error", onOutputError);
     }
     reader?.close();
   };
 
+  const maybeCloseOnEofComplete = () => {
+    if (
+      !closed &&
+      eofComplete &&
+      !inWriteCall &&
+      inFlight === 0 &&
+      pendingWrites.length === 0 &&
+      !waitingForDrain &&
+      unflushedWrites === 0
+    ) {
+      close();
+    }
+  };
+
   const onOutputClose = () => {
+    close();
+  };
+
+  const onOutputError = () => {
     close();
   };
 
@@ -1765,19 +1850,52 @@ export function serveJsonRpcOverStdio(
     if (closed) {
       return;
     }
+    inWriteCall = true;
+    let settled = false;
     try {
-      const ok = output.write(frame);
+      let ok: boolean;
+      if (tracksWriteCallbacks) {
+        unflushedWrites += 1;
+        ok = output.write(frame, (err?: Error | null) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          unflushedWrites = Math.max(0, unflushedWrites - 1);
+          if (err) {
+            // If output was cleanly destroyed before this write, no error event will follow;
+            // otherwise defer close() to onOutputError so removing the error listener never leaves
+            // the stream's error event uncaught.
+            if (
+              (output as { destroyed?: boolean }).destroyed &&
+              !(output as { errored?: unknown }).errored
+            ) {
+              close();
+            }
+            return;
+          }
+          maybeCloseOnEofComplete();
+        });
+      } else {
+        ok = output.write(frame);
+      }
       if (ok === false && !closed && typeof output.once === "function") {
         waitingForDrain = true;
         output.once("drain", onDrain);
       }
     } catch {
       // Output stream is gone; nothing more to do.
+      if (tracksWriteCallbacks && !settled) {
+        settled = true;
+        unflushedWrites = Math.max(0, unflushedWrites - 1);
+      }
       pendingWrites.length = 0;
       waitingForDrain = false;
       if ((output as { destroyed?: boolean }).destroyed) {
         close();
       }
+    } finally {
+      inWriteCall = false;
     }
   };
 
@@ -1795,6 +1913,7 @@ export function serveJsonRpcOverStdio(
     waitingForDrain = false;
     flushPendingWrites();
     updateBackpressure();
+    maybeCloseOnEofComplete();
   };
 
   const enqueueWrite = (frame: string) => {
@@ -1807,14 +1926,24 @@ export function serveJsonRpcOverStdio(
       writeRawFrame(frame);
     }
     updateBackpressure();
+    maybeCloseOnEofComplete();
   };
 
+  if (typeof output.on === "function") {
+    output.on("error", onOutputError);
+  } else if (typeof output.once === "function") {
+    output.once("error", onOutputError);
+  }
   if (typeof output.once === "function") {
     output.once("close", onOutputClose);
   }
 
   reader = attachBoundedStdioLineReader(input, {
     maxLineBytes,
+    onEofComplete: () => {
+      eofComplete = true;
+      maybeCloseOnEofComplete();
+    },
     onOversizedLine: (limit) => {
       const errResp: JsonRpcResponse = {
         jsonrpc: "2.0",
@@ -1848,8 +1977,9 @@ export function serveJsonRpcOverStdio(
       updateBackpressure();
 
       void (async () => {
+        let resp: JsonRpcResponse | null | undefined;
         try {
-          const resp = await handleRequest(req);
+          resp = await handleRequest(req);
           if (resp && !closed) {
             enqueueWrite(`${serializeBoundedCompactJson(resp, maxResponseFrameBytes)}\n`);
           }
@@ -1860,22 +1990,23 @@ export function serveJsonRpcOverStdio(
             req.jsonrpc === "2.0" &&
             typeof req.method === "string" &&
             (!("id" in req) || req.id === undefined);
-          if (!isValidNotification && !closed) {
+          if ((resp != null || !isValidNotification) && !closed) {
             // Never let a malformed or unexpected request become an unhandled rejection.
-            const errResp: JsonRpcResponse = {
-              jsonrpc: "2.0",
-              id: null,
-              error: { code: -32603, message: "Internal error" },
-            };
-            enqueueWrite(`${JSON.stringify(errResp)}\n`);
+            const errId = extractValidatedJsonRpcId(resp, req);
+            enqueueWrite(buildFallbackInternalErrorFrame(errId, maxResponseFrameBytes));
           }
         } finally {
           inFlight = Math.max(0, inFlight - 1);
           updateBackpressure();
+          maybeCloseOnEofComplete();
         }
       })();
     },
   });
+
+  if (closed) {
+    reader.close();
+  }
 
   return { close };
 }
