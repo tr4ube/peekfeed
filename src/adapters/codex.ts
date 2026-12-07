@@ -10,6 +10,7 @@ import {
   stampParsedTimestamp,
   type ParsedRecordTimestamp,
   type ParseLineOptions,
+  type RecordTimestampPolicy,
 } from "./timestamp.ts";
 
 export interface CodexAdapterOptions {
@@ -301,6 +302,17 @@ const MIRROR_NEUTRAL_EVENT_MSGS = new Set([
 ]);
 const MIRROR_NEUTRAL_RESPONSE_ITEMS = new Set(["message", "reasoning"]);
 
+export interface CodexSessionParserOptions {
+  /** Default timestamp policy used when `parseLine` is called without explicit options. */
+  timestampPolicy?: RecordTimestampPolicy;
+  /**
+   * When true, context-dependent events whose effective `context.repoPath` is unknown
+   * (no prior `session_meta`/`turn_context` cwd and no explicit call `workdir`/`cwd`)
+   * are withheld rather than emitted with an empty context.
+   */
+  requireKnownCwd?: boolean;
+}
+
 /**
  * Stateful parser for Codex CLI rollout JSONL records (`session_meta`, `turn_context`,
  * `response_item`, `event_msg`).
@@ -323,6 +335,31 @@ export class CodexSessionParser {
    */
   private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
   private seq = 0;
+  private defaultTimestampPolicy: RecordTimestampPolicy;
+  private readonly requireKnownCwd: boolean;
+
+  constructor(options?: CodexSessionParserOptions) {
+    this.defaultTimestampPolicy = options?.timestampPolicy ?? "live";
+    this.requireKnownCwd = options?.requireKnownCwd === true;
+  }
+
+  /** Switches the default timestamp policy (e.g. `"history"` -> `"live"`) without resetting session state. */
+  setTimestampPolicy(policy: RecordTimestampPolicy): void {
+    this.defaultTimestampPolicy = policy;
+  }
+
+  /** Returns the currently active working directory tracked from `session_meta` / `turn_context`. */
+  get currentCwd(): string | undefined {
+    return this.context.repoPath;
+  }
+
+  /** Clears the tracked working directory when prior context could not be established reliably. */
+  markContextUnknown(): void {
+    this.context = {
+      ...this.context,
+      repoPath: undefined,
+    };
+  }
 
   private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
     const dir = resolveCallDir(pickString(...dirs), this.context.repoPath);
@@ -517,8 +554,18 @@ export class CodexSessionParser {
       return [];
     }
 
-    const parsedTs = parseRecordTimestamp(record.timestamp, fallbackOrOptions);
-    return stampParsedTimestamp(this.parseRecord(record, parsedTs), parsedTs);
+    const effectiveOptions =
+      fallbackOrOptions !== undefined
+        ? fallbackOrOptions
+        : this.defaultTimestampPolicy === "history"
+          ? { timestampPolicy: "history" as const }
+          : undefined;
+    const parsedTs = parseRecordTimestamp(record.timestamp, effectiveOptions);
+    const events = this.parseRecord(record, parsedTs);
+    const filtered = this.requireKnownCwd
+      ? events.filter((ev) => typeof ev.context?.repoPath === "string" && ev.context.repoPath.length > 0)
+      : events;
+    return stampParsedTimestamp(filtered, parsedTs);
   }
 
   private parseRecord(record: CodexRolloutLine, parsedTs: ParsedRecordTimestamp): RawAgentEvent[] {

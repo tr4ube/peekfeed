@@ -414,37 +414,192 @@ function parseStartBody(body: Record<string, unknown>): StartRequest {
   };
 }
 
+interface RecordParserHandle {
+  parseLine(line: string): RawAgentEvent[];
+  setTimestampPolicy(policy: "history" | "live"): void;
+  markContextUnknown?(): void;
+}
+
+const MAX_CODEX_PRIME_LINE_BYTES = 16 * 1024 * 1024;
+
 function createRecordParser(
   agent: DiscoveredAgentKind,
-  options?: { history?: boolean },
-): (line: string) => RawAgentEvent[] {
-  const history = options?.history === true;
+  options?: { history?: boolean; requireKnownCwd?: boolean },
+): RecordParserHandle {
+  let history = options?.history === true;
   if (agent === "claude") {
     const parser = new ClaudeSessionParser();
-    return history
-      ? (line: string) => parser.parseLine(line, { timestampPolicy: "history" })
-      : (line: string) => parser.parseLine(line);
+    return {
+      parseLine: (line: string) =>
+        history ? parser.parseLine(line, { timestampPolicy: "history" }) : parser.parseLine(line),
+      setTimestampPolicy: (policy) => {
+        history = policy === "history";
+      },
+    };
   }
   if (agent === "codex") {
-    const parser = new CodexSessionParser();
-    return history
-      ? (line: string) => parser.parseLine(line, { timestampPolicy: "history" })
-      : (line: string) => parser.parseLine(line);
+    const parser = new CodexSessionParser({
+      timestampPolicy: history ? "history" : "live",
+      requireKnownCwd: options?.requireKnownCwd === true,
+    });
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      setTimestampPolicy: (policy) => {
+        parser.setTimestampPolicy(policy);
+      },
+      markContextUnknown: () => {
+        parser.markContextUnknown();
+      },
+    };
   }
   if (agent === "antigravity") {
     const parser = new AntigravitySessionParser();
-    return history
-      ? (line: string) => parser.parseLine(line, { timestampPolicy: "history" })
-      : (line: string) => parser.parseLine(line);
+    return {
+      parseLine: (line: string) =>
+        history ? parser.parseLine(line, { timestampPolicy: "history" }) : parser.parseLine(line),
+      setTimestampPolicy: (policy) => {
+        history = policy === "history";
+      },
+    };
   }
   let seq = 0;
-  return (line: string) => {
-    seq += 1;
-    const ev = history
-      ? parseGenericEventLine(line, seq, Number.NaN)
-      : parseGenericEventLine(line, seq);
-    return ev ? [ev] : [];
+  return {
+    parseLine: (line: string) => {
+      seq += 1;
+      const ev = history
+        ? parseGenericEventLine(line, seq, Number.NaN)
+        : parseGenericEventLine(line, seq);
+      return ev ? [ev] : [];
+    },
+    setTimestampPolicy: (policy) => {
+      history = policy === "history";
+    },
   };
+}
+
+/**
+ * Streams an already-opened, identity-verified Codex rollout fd from byte 0 to `maxBytes`
+ * to prime `parser`'s session/turn working directory and pending call state before `from_now`
+ * live tailing begins. Never emits historical events; returns the safe byte offset for live tailing.
+ */
+function primeCodexParserFromOpenFd(
+  fd: number,
+  maxBytes: number,
+  parser: RecordParserHandle,
+): number {
+  if (maxBytes <= 0) {
+    return 0;
+  }
+  const chunkSize = Math.min(64 * 1024, maxBytes);
+  const readBuf = Buffer.allocUnsafe(chunkSize);
+  let total = 0;
+  let lineStartOffset = 0;
+  let pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
+  let lineOversized = false;
+
+  const flushCompleteLine = (segment: Buffer) => {
+    if (lineOversized) {
+      parser.markContextUnknown?.();
+      pendingChunks = [];
+      pendingBytes = 0;
+      lineOversized = false;
+      return;
+    }
+    let lineBuf: Buffer;
+    if (pendingChunks.length > 0) {
+      if (pendingBytes + segment.length > MAX_CODEX_PRIME_LINE_BYTES) {
+        parser.markContextUnknown?.();
+        pendingChunks = [];
+        pendingBytes = 0;
+        return;
+      }
+      if (segment.length > 0) {
+        pendingChunks.push(segment);
+        pendingBytes += segment.length;
+      }
+      lineBuf =
+        pendingChunks.length === 1
+          ? pendingChunks[0]!
+          : Buffer.concat(pendingChunks, pendingBytes);
+      pendingChunks = [];
+      pendingBytes = 0;
+    } else {
+      lineBuf = segment;
+    }
+
+    let lineEnd = lineBuf.length;
+    if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    const trimmed = lineBuf.subarray(0, lineEnd).toString("utf8").trim();
+    if (trimmed) {
+      parser.parseLine(trimmed);
+    }
+  };
+
+  while (total < maxBytes) {
+    const toRead = Math.min(chunkSize, maxBytes - total);
+    const n = readSync(fd, readBuf, 0, toRead, total);
+    if (n <= 0) {
+      throw new HttpError(409, "stale_selection", "source_shrunk");
+    }
+    const chunkStart = total;
+    total += n;
+    const incoming = readBuf.subarray(0, n);
+    let cursor = 0;
+    let nlIdx = incoming.indexOf(0x0a, cursor);
+    while (nlIdx !== -1) {
+      flushCompleteLine(incoming.subarray(cursor, nlIdx));
+      cursor = nlIdx + 1;
+      lineStartOffset = chunkStart + cursor;
+      nlIdx = incoming.indexOf(0x0a, cursor);
+    }
+    if (cursor < incoming.length) {
+      const tail = incoming.subarray(cursor);
+      if (lineOversized || pendingBytes + tail.length > MAX_CODEX_PRIME_LINE_BYTES) {
+        lineOversized = true;
+        pendingChunks = [];
+        pendingBytes = 0;
+      } else {
+        pendingChunks.push(Buffer.from(tail));
+        pendingBytes += tail.length;
+      }
+    }
+  }
+
+  if (lineOversized) {
+    parser.markContextUnknown?.();
+    return total;
+  }
+  if (pendingBytes > 0) {
+    const lineBuf =
+      pendingChunks.length === 1
+        ? pendingChunks[0]!
+        : Buffer.concat(pendingChunks, pendingBytes);
+    let lineEnd = lineBuf.length;
+    if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    const trimmed = lineBuf.subarray(0, lineEnd).toString("utf8").trim();
+    if (trimmed) {
+      let isValidJson = false;
+      try {
+        JSON.parse(trimmed);
+        isValidJson = true;
+      } catch {
+        isValidJson = false;
+      }
+      if (isValidJson) {
+        parser.parseLine(trimmed);
+      } else {
+        // Rewind to the start of an incomplete trailing write so live tail parses it once complete.
+        return lineStartOffset;
+      }
+    }
+  }
+
+  return total;
 }
 
 function checkRecordBatchContainment(
@@ -573,7 +728,7 @@ function canonicalDir(dirPath: string): string {
 
 function readWorkspaceIdentity(dirPath: string): PosixWorkspaceIdentity | undefined {
   try {
-    const st = statSync(dirPath);
+    const st = statSync(dirPath, { bigint: true });
     if (st.isDirectory()) {
       return { dev: st.dev, ino: st.ino };
     }
@@ -581,6 +736,16 @@ function readWorkspaceIdentity(dirPath: string): PosixWorkspaceIdentity | undefi
     // Directory may not exist at launcher construction time.
   }
   return undefined;
+}
+
+function toLosslessIdentityBigInt(value: number | bigint): bigint | null {
+  if (typeof value === "bigint") {
+    return value >= 0n ? value : null;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return BigInt(value);
+  }
+  return null;
 }
 
 export class PeekfeedLauncherServer {
@@ -975,8 +1140,8 @@ export class PeekfeedLauncherServer {
     size: number;
     dev: number;
     ino: number;
-    wsDev: number;
-    wsIno: number;
+    wsDev: bigint;
+    wsIno: bigint;
     canonicalWorkspaceRoot: string;
     workspaceAliases: string[];
   } {
@@ -1025,15 +1190,21 @@ export class PeekfeedLauncherServer {
       }
 
       const wsReal = realpathSync.native(session.resolvedWorkspaceDir);
-      const wsStat = statSync(wsReal);
+      const wsStat = statSync(wsReal, { bigint: true });
       if (!wsStat.isDirectory()) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (session.wsDev !== undefined && wsStat.dev !== session.wsDev) {
-        throw new HttpError(409, "stale_selection", "workspace_changed");
+      if (session.wsDev !== undefined) {
+        const expectedWsDev = toLosslessIdentityBigInt(session.wsDev);
+        if (expectedWsDev === null || wsStat.dev !== expectedWsDev) {
+          throw new HttpError(409, "stale_selection", "workspace_changed");
+        }
       }
-      if (session.wsIno !== undefined && wsStat.ino !== session.wsIno) {
-        throw new HttpError(409, "stale_selection", "workspace_changed");
+      if (session.wsIno !== undefined) {
+        const expectedWsIno = toLosslessIdentityBigInt(session.wsIno);
+        if (expectedWsIno === null || wsStat.ino !== expectedWsIno) {
+          throw new HttpError(409, "stale_selection", "workspace_changed");
+        }
       }
 
       return {
@@ -1121,8 +1292,8 @@ export class PeekfeedLauncherServer {
           size: number;
           dev: number;
           ino: number;
-          wsDev: number;
-          wsIno: number;
+          wsDev: bigint;
+          wsIno: bigint;
           canonicalWorkspaceRoot: string;
           workspaceAliases: string[];
         }
@@ -1300,6 +1471,10 @@ export class PeekfeedLauncherServer {
 
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
+        const recordParser = createRecordParser(discovered.agent, {
+          history: true,
+          requireKnownCwd: discovered.agent === "codex",
+        });
         try {
           if (shareAll && boundPreview) {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
@@ -1312,12 +1487,11 @@ export class PeekfeedLauncherServer {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
             initialOffset = bytesRead;
-            const parseLine = createRecordParser(discovered.agent, { history: true });
             let ingested = 0;
             for (const rawLine of raw.split(/\r?\n/)) {
               const trimmed = rawLine.trim();
               if (!trimmed) continue;
-              const recordEvents = parseLine(trimmed);
+              const recordEvents = recordParser.parseLine(trimmed);
               if (recordEvents.length === 0) continue;
               // Record-level drift guard BEFORE emitting any event from this record (H3).
               const batchCheck = checkRecordBatchContainment(recordEvents, driftGuard);
@@ -1334,6 +1508,11 @@ export class PeekfeedLauncherServer {
               // Continue scanning all remaining records in the bounded history buffer
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
             }
+          } else if (discovered.agent === "codex") {
+            // Prime Codex session/turn cwd and pending call state from historical records up to
+            // initialOffset before starting live tailing so `from_now` cannot miss prior out-of-scope
+            // `turn_context` transitions.
+            initialOffset = primeCodexParserFromOpenFd(openFd, initialOffset, recordParser);
           }
         } finally {
           // Single-owner fd release: clears openFd immediately so outer catch can never double-close (H5).
@@ -1341,7 +1520,7 @@ export class PeekfeedLauncherServer {
         }
 
         if (!share.paused) {
-          const liveParser = createRecordParser(discovered.agent);
+          recordParser.setTimestampPolicy("live");
           const tailer = new JsonlFileTailer(discovered.sourceLocation, {
             startFrom: "end",
             pollIntervalMs: 100,
@@ -1352,7 +1531,7 @@ export class PeekfeedLauncherServer {
           const stopTailer = tailer.start(
             (line) => {
               if (share.paused) return;
-              const recordEvents = liveParser(line);
+              const recordEvents = recordParser.parseLine(line);
               if (recordEvents.length === 0) return;
               // Validate ALL events from the complete record BEFORE emitting its first event (H3).
               const batchCheck = checkRecordBatchContainment(recordEvents, driftGuard);
@@ -1562,13 +1741,16 @@ export class PeekfeedLauncherServer {
       workspaceAliases: opened.workspaceAliases,
       workspaceIdentity: { dev: opened.wsDev, ino: opened.wsIno },
     });
-    const parseLine = createRecordParser(candidate.session.agent, { history: true });
+    const previewParser = createRecordParser(candidate.session.agent, {
+      history: true,
+      requireKnownCwd: candidate.session.agent === "codex",
+    });
     let safeEventCount = 0;
     try {
       for (const rawLine of raw.split(/\r?\n/)) {
         const trimmed = rawLine.trim();
         if (!trimmed) continue;
-        const recordEvents = parseLine(trimmed);
+        const recordEvents = previewParser.parseLine(trimmed);
         if (recordEvents.length === 0) continue;
         const batchCheck = checkRecordBatchContainment(recordEvents, previewDriftGuard);
         if (!batchCheck.allowed) {

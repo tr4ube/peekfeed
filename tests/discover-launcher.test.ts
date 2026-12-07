@@ -1014,4 +1014,215 @@ describe("launcher HTTP server", () => {
     expect(failRes.status).toBeGreaterThanOrEqual(500);
     expect(countOpenFdsToTarget(canonicalWs)).toBe(baselineFds);
   });
+
+  test("preserves Codex turn_context workspace cwd across shareAll history-to-live handoff and pauses on out-of-scope live messages", async () => {
+    const codexLivePath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-shareall-turn-context.jsonl",
+    );
+    const nowTs = Date.now();
+    writeJsonl(
+      codexLivePath,
+      nowTs,
+      { type: "session_meta", timestamp: nowTs - 3000, payload: { cwd: data.workspaceDir, git: { branch: "main" } } },
+      { type: "event_msg", timestamp: nowTs - 2000, payload: { type: "agent_message", message: "Safe in-scope history message" } },
+      // History ends with an out-of-scope turn_context (emits zero events during history replay).
+      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.foreignWorkspace } },
+    );
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const codexId = rawSessions.find((s) => s.sourceLocation === codexLivePath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === codexId)!.pin;
+
+    const previewRes = await post(
+      `${localUrl}${api}/preview`,
+      { pin, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(previewRes.status).toBe(200);
+    const { previewId } = (await previewRes.json()) as { previewId: string };
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: true,
+        previewId,
+      },
+      client.postHeaders,
+    );
+    expect(share.paused).toBe(false);
+
+    const guest = await knock(share);
+    const beforeEvents = (await getEvents(share, guest)) as Array<{ kind: string; payload: Record<string, unknown> }>;
+    expect(beforeEvents.some((e) => e.kind === "chat" && e.payload.text === "Safe in-scope history message")).toBe(true);
+
+    // Append a live message without explicit cwd — it inherits the historical out-of-scope turn_context!
+    appendFileSync(
+      codexLivePath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 1000,
+        payload: { type: "agent_message", message: "SYNTHETIC_OUT_OF_SCOPE_LIVE_AFTER_SHAREALL" },
+      })}\n`,
+      "utf8",
+    );
+
+    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      activeState = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(activeState.active).toBe(true);
+    expect(activeState.share?.paused).toBe(true);
+    expect(activeState.share?.pauseReason).toBe("workspace_drift");
+
+    const afterEvents = await getEvents(share, guest);
+    expect(JSON.stringify(afterEvents)).not.toContain("SYNTHETIC_OUT_OF_SCOPE_LIVE_AFTER_SHAREALL");
+  });
+
+  test("primes Codex historical turn_context before from_now start offset so prior out-of-scope cwd pauses live tail", async () => {
+    const codexFromNowPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-fromnow-turn-context.jsonl",
+    );
+    const nowTs = Date.now();
+    writeJsonl(
+      codexFromNowPath,
+      nowTs,
+      { type: "session_meta", timestamp: nowTs - 3000, payload: { cwd: data.workspaceDir, git: { branch: "main" } } },
+      { type: "event_msg", timestamp: nowTs - 2000, payload: { type: "agent_message", message: "Pre-cutoff history" } },
+      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.foreignWorkspace } },
+    );
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const codexId = rawSessions.find((s) => s.sourceLocation === codexFromNowPath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === codexId)!.pin;
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    expect(share.paused).toBe(false);
+
+    const guest = await knock(share);
+    const initialEvents = await getEvents(share, guest);
+    expect(initialEvents).toEqual([]);
+
+    // Append a live message without explicit cwd — primed parser retains foreignWorkspace from before startOffset.
+    appendFileSync(
+      codexFromNowPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 1000,
+        payload: { type: "agent_message", message: "SYNTHETIC_OUT_OF_SCOPE_LIVE_FROM_NOW" },
+      })}\n`,
+      "utf8",
+    );
+
+    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      activeState = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(activeState.active).toBe(true);
+    expect(activeState.share?.paused).toBe(true);
+    expect(activeState.share?.pauseReason).toBe("workspace_drift");
+
+    const afterEvents = await getEvents(share, guest);
+    expect(JSON.stringify(afterEvents)).not.toContain("SYNTHETIC_OUT_OF_SCOPE_LIVE_FROM_NOW");
+
+    // Positive control: a fresh in-scope turn_context in from_now allows subsequent in-scope live messages.
+    const codexReturnPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-fromnow-return-inscope.jsonl",
+    );
+    writeJsonl(
+      codexReturnPath,
+      nowTs + 2000,
+      { type: "session_meta", timestamp: nowTs - 3000, payload: { cwd: data.workspaceDir } },
+      { type: "turn_context", timestamp: nowTs - 2000, payload: { cwd: data.foreignWorkspace } },
+      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.workspaceDir } },
+    );
+
+    const rawSessions2 = await discoverSessions(data.discoverOptions);
+    const listRes2 = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const returnId = rawSessions2.find((s) => s.sourceLocation === codexReturnPath)!.id;
+    const returnPin = listRes2.sessions.find((s) => s.id === returnId)!.pin;
+
+    const share2 = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin: returnPin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    const guest2 = await knock(share2);
+    appendFileSync(
+      codexReturnPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 2000,
+        payload: { type: "agent_message", message: "Safe in-scope live message after return" },
+      })}\n`,
+      "utf8",
+    );
+
+    let events2: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    const deadline2 = Date.now() + 3_000;
+    while (Date.now() < deadline2) {
+      events2 = (await getEvents(share2, guest2)) as Array<{ kind: string; payload: Record<string, unknown> }>;
+      if (events2.length > 0) break;
+      await Bun.sleep(40);
+    }
+    expect(events2.some((e) => e.kind === "chat" && e.payload.text === "Safe in-scope live message after return")).toBe(
+      true,
+    );
+  });
 });

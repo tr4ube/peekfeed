@@ -42,6 +42,7 @@ interface ClaudeRawLine {
   isSidechain?: boolean;
   agentId?: string;
   summary?: string;
+  content?: string | ClaudeContentBlock[];
   message?: {
     role?: string;
     content?: string | ClaudeContentBlock[];
@@ -298,6 +299,33 @@ export class ClaudeSessionParser {
       return events;
     }
 
+    // Enforce system/developer role classification BEFORE sidechain conversion so a
+    // sidechain system/developer record can NEVER be wrapped into a `subagent_event`
+    // whose `rawTranscript` would bypass Stage 1 system-message exclusion when
+    // chat disclosure and expanded subagent logs are enabled.
+    const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+    const rawRole =
+      typeof parsed.message?.role === "string" ? parsed.message.role.trim().toLowerCase() : "";
+    if (
+      rawType === "system" ||
+      rawType === "developer" ||
+      rawRole === "system" ||
+      rawRole === "developer"
+    ) {
+      const text = extractTextFromContent(parsed.message?.content ?? parsed.content);
+      if (text) {
+        events.push({
+          id: `${baseId}:sys`,
+          ts,
+          kind: "message",
+          role: rawType === "developer" || rawRole === "developer" ? "developer" : "system",
+          text,
+          context,
+        });
+      }
+      return events;
+    }
+
     // Sidechain records belong to a subagent track — collapse into subagent summary events
     if (parsed.isSidechain) {
       const childId = parsed.agentId ?? parsed.parentUuid ?? `sidechain-${this.lineSeq}`;
@@ -325,21 +353,6 @@ export class ClaudeSessionParser {
         rawTranscript: text || undefined,
         context,
       });
-      return events;
-    }
-
-    if (parsed.type === "system") {
-      const text = extractTextFromContent(parsed.message?.content);
-      if (text) {
-        events.push({
-          id: `${baseId}:sys`,
-          ts,
-          kind: "message",
-          role: "system",
-          text,
-          context,
-        });
-      }
       return events;
     }
 

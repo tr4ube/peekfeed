@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, type Stats,
+  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync,
+  type BigIntStats, type Stats,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -30,8 +31,8 @@ export interface DiscoveredSession {
   resolvable?: boolean;
   dev?: number;
   ino?: number;
-  wsDev?: number;
-  wsIno?: number;
+  wsDev?: bigint;
+  wsIno?: bigint;
   sourceLocation: string;
 }
 
@@ -61,6 +62,11 @@ const ANTIGRAVITY_METADATA_BYTES = 1024 * 1024;
 interface VerifiedPath {
   path: string;
   stat: Stats;
+}
+
+interface VerifiedDirectory {
+  path: string;
+  stat: BigIntStats;
 }
 
 function withVerifiedSource<T>(
@@ -114,10 +120,10 @@ function metadataForFile(
   return { cwd, branch };
 }
 
-function canonicalDirectory(path: string): VerifiedPath | undefined {
+function canonicalDirectory(path: string): VerifiedDirectory | undefined {
   try {
     const canonical = realpathSync.native(path);
-    const stat = lstatSync(canonical);
+    const stat = lstatSync(canonical, { bigint: true });
     if (stat.isDirectory()) return { path: canonical, stat };
   } catch {
     // Directories can disappear during discovery.
@@ -148,8 +154,8 @@ function absoluteToolPath(value: unknown): string | undefined {
 function metadataForAntigravity(
   fd: number,
   size: number,
-  workspace: VerifiedPath | undefined,
-): { root?: VerifiedPath; allPathsInWorkspace: boolean } {
+  workspace: VerifiedDirectory | undefined,
+): { root?: VerifiedDirectory; allPathsInWorkspace: boolean } {
   const length = Math.min(size, ANTIGRAVITY_METADATA_BYTES);
   const start = size - length;
   const buffer = Buffer.alloc(length);
@@ -201,8 +207,8 @@ function metadataForAntigravity(
 }
 
 function matchesAntigravityWorkspace(
-  workspace: VerifiedPath | undefined,
-  project: VerifiedPath | undefined,
+  workspace: VerifiedDirectory | undefined,
+  project: VerifiedDirectory | undefined,
   allPathsInWorkspace: boolean,
 ): boolean {
   return Boolean(workspace && project && (
@@ -216,7 +222,7 @@ function describeSession(
   agent: DiscoveredAgentKind,
   source: VerifiedPath,
   matchesWorkspace: boolean,
-  workspace?: VerifiedPath,
+  workspace?: VerifiedDirectory,
   branch?: string,
   workspaceHint = workspace ? basename(workspace.path) : undefined,
   lexicalWorkspaceDir?: string,

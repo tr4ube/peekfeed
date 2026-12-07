@@ -399,7 +399,10 @@ export class RedactionPipeline {
       }
 
       case "message": {
-        // system / developer already dropped in Stage 1
+        // Defense in depth: system / developer / memory messages are dropped in Stage 1.
+        if (rawEvent.role === "system" || rawEvent.role === "developer" || rawEvent.isMemory) {
+          return { status: "dropped", reason: "blocked_source" };
+        }
         const safeRole = rawEvent.role === "user" ? "user" : "assistant";
         const defaultSpeakerName = safeRole === "user" ? "user" : "assistant";
         const defaultSpeakerKind: EventSpeaker["kind"] = safeRole === "user" ? "human" : "agent";

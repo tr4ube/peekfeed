@@ -3,7 +3,7 @@ import { chmodSync, closeSync, constants, fstatSync, mkdirSync, mkdtempSync, ope
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
-import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
+import { ClaudeCodeAdapter, ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { CodexCliAdapter } from "../src/adapters/codex.ts";
 import {
   ATTACHMENTS_OVERFLOW_OFFENDING_PATH,
@@ -14286,6 +14286,711 @@ describe("scope repoPath/sourcePath mismatch and adapter historical timestamp ha
       expect(liveEv.tsOmitted).toBeUndefined();
     } finally {
       stop();
+    }
+  });
+});
+
+describe("Astra re-review findings: Claude sidechain system exclusion, Win32 bridge pin retirement, bigint inodes, Win32 junction aliases, and POSIX root", () => {
+  test("Claude sidechain system and developer messages never leak into expanded subagent logs", () => {
+    const parser = new ClaudeSessionParser();
+    const ws = createFixtureDir();
+    const baseTs = "2026-12-07T12:00:00.000Z";
+
+    const records = [
+      {
+        type: "system",
+        uuid: "sc-sys-1",
+        parentUuid: "parent-1",
+        isSidechain: true,
+        agentId: "sub-alpha",
+        timestamp: baseTs,
+        cwd: ws,
+        message: { role: "system", content: "SYNTHETIC_SIDECHAIN_SYSTEM_SECRET_1" },
+      },
+      {
+        type: "developer",
+        uuid: "sc-dev-1",
+        parentUuid: "parent-1",
+        isSidechain: true,
+        agentId: "sub-alpha",
+        timestamp: baseTs,
+        cwd: ws,
+        message: { role: "developer", content: "SYNTHETIC_SIDECHAIN_DEV_SECRET_2" },
+      },
+      {
+        type: "user",
+        uuid: "sc-role-sys-1",
+        parentUuid: "parent-1",
+        isSidechain: true,
+        agentId: "sub-alpha",
+        timestamp: baseTs,
+        cwd: ws,
+        message: { role: "system", content: "SYNTHETIC_SIDECHAIN_ROLE_SYSTEM_SECRET_3" },
+      },
+      {
+        type: "system",
+        uuid: "sc-top-content-1",
+        parentUuid: "parent-1",
+        isSidechain: true,
+        agentId: "sub-alpha",
+        timestamp: baseTs,
+        cwd: ws,
+        content: "SYNTHETIC_SIDECHAIN_TOPLEVEL_SYSTEM_SECRET_4",
+      },
+      {
+        type: "assistant",
+        uuid: "sc-safe-1",
+        parentUuid: "parent-1",
+        isSidechain: true,
+        agentId: "sub-alpha",
+        timestamp: baseTs,
+        cwd: ws,
+        message: { role: "assistant", content: "Safe subagent assistant reply" },
+      },
+    ];
+
+    const parsed = records.flatMap((rec) => parser.parseLine(JSON.stringify(rec)));
+    // System/developer sidechain records MUST NOT be converted to subagent_event.
+    expect(parsed.filter((ev) => ev.kind === "subagent_event")).toHaveLength(1);
+    expect(parsed.filter((ev) => ev.kind === "message" && (ev.role === "system" || ev.role === "developer"))).toHaveLength(4);
+
+    const disclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      level: "activity_plus_chat" as const,
+      includeSubagentLogs: true,
+    };
+    const pipeline = new RedactionPipeline({ workspaceRoot: ws });
+    const projected: unknown[] = [];
+    for (let i = 0; i < parsed.length; i += 1) {
+      const res = pipeline.project(parsed[i]!, i + 1, disclosure, {
+        expandedSubagentIds: new Set(["sub-alpha"]),
+      });
+      if (parsed[i]!.kind === "message") {
+        expect(res).toEqual({ status: "dropped", reason: "blocked_source" });
+      } else {
+        expect(res.status).toBe("emitted");
+        if (res.status === "emitted") projected.push(res.event);
+      }
+    }
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "claude", sessionId: "sidechain-sys-test" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure,
+      workspaceRoot: ws,
+    });
+    session.ingestBatch(parsed);
+    const streamEvents = session.getHostPreviewEvents();
+    const serialized = JSON.stringify({ projected, streamEvents });
+    expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_SYSTEM_SECRET_1");
+    expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_DEV_SECRET_2");
+    expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_ROLE_SYSTEM_SECRET_3");
+    expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_TOPLEVEL_SYSTEM_SECRET_4");
+    expect(streamEvents).toHaveLength(1);
+    expect(streamEvents[0]!.kind).toBe("subagent_summary");
+    expect(streamEvents[0]!.payload.transcript).toBe("Safe subagent assistant reply");
+  });
+
+  test("retired Win32 PowerShell sync-worker bridge generation permanently invalidates pinned directory guard", () => {
+    const dir = createFixtureDir();
+    const spawnCountPath = join(dir, "gen-count.txt");
+    writeFileSync(spawnCountPath, "0", "utf8");
+    const bridgeChildPath = join(dir, "retire-gen-child.cjs");
+    writeFileSync(
+      bridgeChildPath,
+      [
+        'const fs = require("node:fs");',
+        'const readline = require("node:readline");',
+        `const countPath = ${JSON.stringify(spawnCountPath)};`,
+        'const gen = Number(fs.readFileSync(countPath, "utf8").trim() || "0") + 1;',
+        'fs.writeFileSync(countPath, String(gen), "utf8");',
+        'let nextHandle = 10;',
+        'const handles = new Map();',
+        'process.stdout.write(JSON.stringify({ ready: true }) + "\\n", "utf8");',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  if (req.op === "openRoot") {',
+        '    const h = nextHandle++;',
+        '    handles.set(h, "C:\\\\");',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: h, finalPath: "\\\\\\\\?\\\\C:\\\\", volumeSerialNumber: 2002, fileIndexHigh: 0, fileIndexLow: 5 }) + "\\n", "utf8");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step") {',
+        '    const parent = handles.get(req.handle);',
+        '    if (req.segment === "trigger-fatal") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: false, code: "BRIDGE_DEAD" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (parent === "C:\\\\" && req.segment === "work") {',
+        '      const h = nextHandle++;',
+        '      handles.set(h, "C:\\\\work");',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: h, finalPath: "\\\\\\\\?\\\\C:\\\\work", volumeSerialNumber: 2002, fileIndexHigh: 0, fileIndexLow: 50 }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (parent === "C:\\\\work" && req.segment === "repo") {',
+        '      const h = nextHandle++;',
+        '      handles.set(h, "C:\\\\work\\\\repo");',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: h, finalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo", volumeSerialNumber: 2002, fileIndexHigh: 0, fileIndexLow: 100 }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (parent === "C:\\\\work\\\\repo" && req.segment === "safe.txt") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo\\\\safe.txt" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: false, status: 0xC0000034, parentFinalPath: "\\\\\\\\?\\\\" + (parent || "C:\\\\") }) + "\\n", "utf8");',
+        '    return;',
+        '  }',
+        '  if (req.op === "close") {',
+        '    handles.delete(req.handle);',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n", "utf8");',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const psOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [bridgeChildPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 2_000,
+    });
+    expect(psOps).toBeDefined();
+
+    const safeEv: RawAgentEvent = {
+      id: "win-gen-safe",
+      ts: 1,
+      kind: "file_change",
+      filePath: "C:\\work\\repo\\safe.txt",
+      changeType: "modify",
+    };
+    const pathlessEv: RawAgentEvent = {
+      id: "win-gen-msg",
+      ts: 2,
+      kind: "message",
+      role: "assistant",
+      text: "Synthetic pathless event",
+    };
+
+    try {
+      const guard = createWorkspaceDriftGuard("C:\\work\\repo", {
+        platform: "win32",
+        fsOps: { win32HandleOps: psOps! },
+      });
+      try {
+        expect(Number(readFileSync(spawnCountPath, "utf8").trim())).toBe(1);
+        expect(guard.verifyEvent(safeEv)).toEqual({ allowed: true });
+        expect(guard.verifyBatch([])).toEqual({ allowed: true });
+
+        // Force bridge generation 1 to retire via a fatal response on an independent handle call.
+        const probeRoot = psOps!.openRootDir("C:\\");
+        if (probeRoot.kind !== "dir") throw new Error("expected C:\\ root");
+        expect(psOps!.isHandleAlive!(probeRoot.handle)).toBe(true);
+        const fatalRes = psOps!.stepComponent(probeRoot.handle, "trigger-fatal");
+        expect(fatalRes).toEqual({ kind: "error", code: "BRIDGE_DEAD" });
+        expect(psOps!.isHandleAlive!(probeRoot.handle)).toBe(false);
+
+        // Even after a brand-new bridge generation 2 starts and serves identical paths & identities,
+        // the guard that pinned its handle on retired generation 1 MUST fail closed permanently!
+        const gen2Root = psOps!.openRootDir("C:\\");
+        expect(gen2Root.kind).toBe("dir");
+        if (gen2Root.kind === "dir") {
+          psOps!.closeHandle(gen2Root.handle);
+        }
+        expect(Number(readFileSync(spawnCountPath, "utf8").trim())).toBe(2);
+
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          expect(guard.verifyEvent(safeEv)).toEqual({
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: "C:\\work\\repo",
+          });
+          expect(guard.verifyEvent(pathlessEv)).toEqual({
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: "C:\\work\\repo",
+          });
+          expect(guard.verifyBatch([])).toEqual({
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: "C:\\work\\repo",
+          });
+        }
+      } finally {
+        guard.close();
+      }
+    } finally {
+      psOps!.shutdown();
+    }
+  });
+
+  test("workspace identity comparisons preserve 64-bit bigint inode/fileIndex precision (2^53 vs 2^53+1) and reject unsafe JS numbers", () => {
+    const INO_A = 9007199254740992n; // 2^53 (0x00200000_00000000)
+    const INO_B = 9007199254740993n; // 2^53 + 1 (0x00200000_00000001)
+    expect(Number(INO_A)).toBe(Number(INO_B)); // Demonstrates why JS Number loses precision here.
+
+    // Part A: POSIX lossless bigint comparison + unsafe JS number rejection.
+    let livePosixIno = INO_A;
+    const posixFsOps: Partial<ScopeFsOps> = {
+      realpathSync: (p) => p,
+      lstatSync: (p) => {
+        if (p === "/work/repo" || p === "/work" || p === "/") {
+          return {
+            isSymbolicLink: () => false,
+            isDirectory: () => true,
+            dev: 7n,
+            ino: p === "/work/repo" ? livePosixIno : 1n,
+            nlink: 2n,
+          };
+        }
+        if (p === "/work/repo/file.ts") {
+          return { isSymbolicLink: () => false, isDirectory: () => false, dev: 7n, ino: 42n, nlink: 1n };
+        }
+        return undefined;
+      },
+      readlinkSync: () => {
+        throw new Error("not a symlink");
+      },
+      openDirFdSync: (p) => (p === "/work/repo" ? 101 : -1),
+      fstatSync: () => ({
+        isSymbolicLink: () => false,
+        isDirectory: () => true,
+        dev: 7n,
+        ino: livePosixIno,
+        nlink: 2n,
+      }),
+      closeSync: () => {},
+    };
+    const posixEv: RawAgentEvent = {
+      id: "posix-64bit",
+      ts: 1,
+      kind: "file_change",
+      filePath: "/work/repo/file.ts",
+      changeType: "modify",
+    };
+
+    // Matching bigint 2^53 passes; distinct 2^53+1 and unsafe JS number 2^53 both fail closed.
+    expect(
+      verifyEventWorkspaceContainment(posixEv, "/work/repo", {
+        platform: "linux",
+        fsOps: posixFsOps,
+        workspaceIdentity: { dev: 7n, ino: INO_A },
+      }),
+    ).toEqual({ allowed: true });
+    expect(
+      verifyEventWorkspaceContainment(posixEv, "/work/repo", {
+        platform: "linux",
+        fsOps: posixFsOps,
+        workspaceIdentity: { dev: 7n, ino: INO_B },
+      }),
+    ).toEqual({ allowed: false, reason: "workspace_drift", offendingPath: "/work/repo" });
+    expect(
+      verifyEventWorkspaceContainment(posixEv, "/work/repo", {
+        platform: "linux",
+        fsOps: posixFsOps,
+        workspaceIdentity: { dev: 7, ino: Number(INO_A) },
+      }),
+    ).toEqual({ allowed: false, reason: "workspace_drift", offendingPath: "/work/repo" });
+
+    // Pinned POSIX guard rejects 2^53+1 at creation and rejects unsafe JS number at creation,
+    // and detects live inode replacement from 2^53 to 2^53+1!
+    const badPosixGuard = createWorkspaceDriftGuard("/work/repo", {
+      platform: "linux",
+      fsOps: posixFsOps,
+      workspaceIdentity: { dev: 7n, ino: INO_B },
+    });
+    expect(badPosixGuard.verifyEvent(posixEv)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/work/repo",
+    });
+    badPosixGuard.close();
+
+    const unsafeNumPosixGuard = createWorkspaceDriftGuard("/work/repo", {
+      platform: "linux",
+      fsOps: posixFsOps,
+      workspaceIdentity: { dev: 7, ino: Number(INO_A) },
+    });
+    expect(unsafeNumPosixGuard.verifyEvent(posixEv)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/work/repo",
+    });
+    unsafeNumPosixGuard.close();
+
+    const goodPosixGuard = createWorkspaceDriftGuard("/work/repo", {
+      platform: "linux",
+      fsOps: posixFsOps,
+      workspaceIdentity: { dev: 7n, ino: INO_A },
+    });
+    try {
+      expect(goodPosixGuard.verifyEvent(posixEv)).toEqual({ allowed: true });
+      livePosixIno = INO_B;
+      expect(goodPosixGuard.verifyEvent(posixEv)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "/work/repo",
+      });
+    } finally {
+      goodPosixGuard.close();
+    }
+
+    // Part B: Win32 64-bit fileIndex (2^53 vs 2^53+1) + unsafe JS number rejection.
+    const VOL_SERIAL = 0x1a2b3c4d;
+    let liveWinFileIndexLow = 0x00000000;
+    const winFileIndexHigh = 0x00200000; // 0x00200000 << 32 === 9007199254740992n (2^53)
+    let nextH = 1;
+    const handlePath = new Map<number, string>();
+    const winOps: Win32HandleTraversalOps = {
+      openRootDir(driveRoot) {
+        if (driveRoot.toUpperCase() !== "C:\\") return { kind: "missing" };
+        const h = nextH++;
+        handlePath.set(h, "C:\\");
+        return {
+          kind: "dir",
+          handle: h,
+          canonicalPath: "C:\\",
+          fileIdentity: { volumeSerialNumber: VOL_SERIAL, fileIndexHigh: 0, fileIndexLow: 5 },
+        };
+      },
+      stepComponent(dirHandle, segment) {
+        const parent = handlePath.get(dirHandle as number);
+        if (!parent) return { kind: "error", code: "INVALID_HANDLE" };
+        const low = segment.toLowerCase();
+        if (parent === "C:\\" && low === "work") {
+          const h = nextH++;
+          handlePath.set(h, "C:\\work");
+          return {
+            kind: "dir",
+            handle: h,
+            canonicalName: "work",
+            fileIdentity: { volumeSerialNumber: VOL_SERIAL, fileIndexHigh: 0, fileIndexLow: 50 },
+          };
+        }
+        if (parent === "C:\\work" && low === "repo") {
+          const h = nextH++;
+          handlePath.set(h, "C:\\work\\repo");
+          return {
+            kind: "dir",
+            handle: h,
+            canonicalName: "repo",
+            fileIdentity: {
+              volumeSerialNumber: VOL_SERIAL,
+              fileIndexHigh: winFileIndexHigh,
+              fileIndexLow: liveWinFileIndexLow,
+            },
+          };
+        }
+        if (parent === "C:\\work\\repo" && low === "file.ts") {
+          return { kind: "file", canonicalName: "file.ts" };
+        }
+        return { kind: "missing" };
+      },
+      closeHandle(handle) {
+        handlePath.delete(handle as number);
+      },
+    };
+    const winEv: RawAgentEvent = {
+      id: "win-64bit",
+      ts: 1,
+      kind: "file_change",
+      filePath: "C:\\work\\repo\\file.ts",
+      changeType: "modify",
+    };
+
+    expect(
+      verifyEventWorkspaceContainment(winEv, "C:\\work\\repo", {
+        platform: "win32",
+        fsOps: { win32HandleOps: winOps },
+        workspaceIdentity: { dev: BigInt(VOL_SERIAL), ino: INO_A },
+      }),
+    ).toEqual({ allowed: true });
+    expect(
+      verifyEventWorkspaceContainment(winEv, "C:\\work\\repo", {
+        platform: "win32",
+        fsOps: { win32HandleOps: winOps },
+        workspaceIdentity: { dev: BigInt(VOL_SERIAL), ino: INO_B },
+      }),
+    ).toEqual({ allowed: false, reason: "workspace_drift", offendingPath: "C:\\work\\repo" });
+    // Unsafe JS number (2^53) MUST be rejected fail-closed instead of rounding fileIndex to Number!
+    expect(
+      verifyEventWorkspaceContainment(winEv, "C:\\work\\repo", {
+        platform: "win32",
+        fsOps: { win32HandleOps: winOps },
+        workspaceIdentity: { dev: VOL_SERIAL, ino: Number(INO_A) },
+      }),
+    ).toEqual({ allowed: false, reason: "workspace_drift", offendingPath: "C:\\work\\repo" });
+
+    const winGuard = createWorkspaceDriftGuard("C:\\work\\repo", {
+      platform: "win32",
+      fsOps: { win32HandleOps: winOps },
+      workspaceIdentity: { dev: BigInt(VOL_SERIAL), ino: INO_A },
+    });
+    try {
+      expect(winGuard.verifyEvent(winEv)).toEqual({ allowed: true });
+      liveWinFileIndexLow = 0x00000001; // Replace directory with 2^53 + 1
+      expect(winGuard.verifyEvent(winEv)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "C:\\work\\repo",
+      });
+    } finally {
+      winGuard.close();
+    }
+  });
+
+  test("verified Win32 junction alias admits contained descendants while symlink/junction and dot-dot escapes beneath it still trigger drift", () => {
+    const VOL = 0x55aa55aa;
+    let aliasTarget = "C:\\work\\repo";
+    let nextH = 1;
+    const handlePath = new Map<number, string>();
+    const openHandles = new Set<number>();
+
+    const dirId = (low: number): Win32FileIdentity => ({
+      volumeSerialNumber: VOL,
+      fileIndexHigh: 0,
+      fileIndexLow: low,
+    });
+
+    const winOps: Win32HandleTraversalOps = {
+      openRootDir(driveRoot) {
+        if (driveRoot.toUpperCase() !== "C:\\") return { kind: "missing" };
+        const h = nextH++;
+        openHandles.add(h);
+        handlePath.set(h, "C:\\");
+        return { kind: "dir", handle: h, canonicalPath: "C:\\", fileIdentity: dirId(1) };
+      },
+      stepComponent(dirHandle, segment) {
+        const parent = handlePath.get(dirHandle as number);
+        if (!parent || !openHandles.has(dirHandle as number)) {
+          return { kind: "error", code: "INVALID_HANDLE" };
+        }
+        const low = segment.toLowerCase();
+        if (parent === "C:\\" && low === "alias") {
+          return { kind: "reparse", target: aliasTarget };
+        }
+        if (parent === "C:\\" && low === "work") {
+          const h = nextH++;
+          openHandles.add(h);
+          handlePath.set(h, "C:\\work");
+          return { kind: "dir", handle: h, canonicalName: "work", fileIdentity: dirId(2) };
+        }
+        if (parent === "C:\\work" && low === "repo") {
+          const h = nextH++;
+          openHandles.add(h);
+          handlePath.set(h, "C:\\work\\repo");
+          return { kind: "dir", handle: h, canonicalName: "repo", fileIdentity: dirId(3) };
+        }
+        if (parent === "C:\\work\\repo" && low === "sub") {
+          const h = nextH++;
+          openHandles.add(h);
+          handlePath.set(h, "C:\\work\\repo\\sub");
+          return { kind: "dir", handle: h, canonicalName: "sub", fileIdentity: dirId(4) };
+        }
+        if (parent === "C:\\work\\repo\\sub" && low === "file.ts") {
+          return { kind: "file", canonicalName: "file.ts" };
+        }
+        if (parent === "C:\\work\\repo" && low === "escape") {
+          return { kind: "reparse", target: "C:\\outside" };
+        }
+        if (parent === "C:\\" && low === "outside") {
+          const h = nextH++;
+          openHandles.add(h);
+          handlePath.set(h, "C:\\outside");
+          return { kind: "dir", handle: h, canonicalName: "outside", fileIdentity: dirId(99) };
+        }
+        if (parent === "C:\\outside" && low === "secret.txt") {
+          return { kind: "file", canonicalName: "secret.txt" };
+        }
+        return { kind: "missing" };
+      },
+      closeHandle(handle) {
+        openHandles.delete(handle as number);
+        handlePath.delete(handle as number);
+      },
+    };
+
+    const makeEv = (filePath: string, repoPath?: string): RawAgentEvent => ({
+      id: "win-alias-ev",
+      ts: 1,
+      kind: "file_change",
+      filePath,
+      changeType: "modify",
+      context: repoPath ? { repoPath } : undefined,
+    });
+
+    // Guard constructed directly from the junction alias AND guard constructed from canonical + workspaceAliases.
+    const aliasGuard = createWorkspaceDriftGuard("C:\\alias", {
+      platform: "win32",
+      fsOps: { win32HandleOps: winOps },
+    });
+    const canonicalGuard = createWorkspaceDriftGuard("C:\\work\\repo", {
+      platform: "win32",
+      workspaceAliases: ["C:\\alias"],
+      requirePinnedAliases: true,
+      fsOps: { win32HandleOps: winOps },
+    });
+
+    try {
+      expect(aliasGuard.canonicalWorkspaceRoot).toBe("C:\\work\\repo");
+      expect(aliasGuard.workspaceAliases).toEqual(["C:\\alias"]);
+      expect(canonicalGuard.workspaceAliases).toEqual(["C:\\alias"]);
+
+      // Valid paths under the verified Win32 junction alias (including alternate case & relative repoPath) are admitted.
+      for (const ev of [
+        makeEv("C:\\alias\\sub\\file.ts"),
+        makeEv("c:\\ALIAS\\sub\\file.ts"),
+        makeEv("C:\\alias\\sub\\new-uncreated.ts"),
+        makeEv("sub\\file.ts", "C:\\alias"),
+        makeEv("file.ts", "C:\\alias\\sub"),
+      ]) {
+        expect(aliasGuard.verifyEvent(ev)).toEqual({ allowed: true });
+        expect(canonicalGuard.verifyEvent(ev)).toEqual({ allowed: true });
+        expect(
+          verifyEventWorkspaceContainment(ev, "C:\\work\\repo", {
+            platform: "win32",
+            workspaceAliases: ["C:\\alias"],
+            fsOps: { win32HandleOps: winOps },
+          }),
+        ).toEqual({ allowed: true });
+      }
+
+      // Symlink/junction escape AND `..` escape beneath the verified alias MUST still trigger drift!
+      for (const escapeEv of [
+        makeEv("C:\\alias\\escape\\secret.txt"),
+        makeEv("escape\\secret.txt", "C:\\alias"),
+        makeEv("C:\\alias\\..\\outside\\secret.txt"),
+        makeEv("..\\outside\\secret.txt", "C:\\alias"),
+        makeEv("..\\..\\outside\\secret.txt", "C:\\alias\\sub"),
+      ]) {
+        expect(aliasGuard.verifyEvent(escapeEv).allowed).toBe(false);
+        expect(canonicalGuard.verifyEvent(escapeEv).allowed).toBe(false);
+        expect(
+          verifyEventWorkspaceContainment(escapeEv, "C:\\work\\repo", {
+            platform: "win32",
+            workspaceAliases: ["C:\\alias"],
+            fsOps: { win32HandleOps: winOps },
+          }).allowed,
+        ).toBe(false);
+      }
+
+      // Repointing the junction alias outside the canonical root causes subsequent checks to fail closed.
+      aliasTarget = "C:\\outside";
+      expect(aliasGuard.verifyEvent(makeEv("C:\\alias\\secret.txt"))).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "C:\\alias",
+      });
+      expect(canonicalGuard.verifyEvent(makeEv("C:\\work\\repo\\sub\\file.ts"))).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "C:\\alias",
+      });
+    } finally {
+      aliasGuard.close();
+      canonicalGuard.close();
+    }
+    // Zero handle leaks after closing both guards.
+    expect(openHandles.size).toBe(0);
+  });
+
+  test("POSIX filesystem root `/` is accepted as its own alias without false workspace_drift while non-root workspaces still reject `/` as an alias", () => {
+    const posixRootFsOps: Partial<ScopeFsOps> = {
+      realpathSync: (p) => {
+        if (p === "/" || p === "/work" || p === "/work/repo" || p === "/sub" || p === "/sub/file.ts") {
+          return p;
+        }
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      lstatSync: (p) => {
+        if (p === "/" || p === "/work" || p === "/work/repo" || p === "/sub") {
+          return { isSymbolicLink: () => false, isDirectory: () => true, dev: 1n, ino: p === "/" ? 2n : 20n, nlink: 2n };
+        }
+        if (p === "/sub/file.ts") {
+          return { isSymbolicLink: () => false, isDirectory: () => false, dev: 1n, ino: 99n, nlink: 1n };
+        }
+        return undefined;
+      },
+      readlinkSync: () => {
+        throw new Error("not a symlink");
+      },
+      openDirFdSync: (p) => (p === "/" ? 50 : p === "/work/repo" ? 51 : -1),
+      fstatSync: (fd) => ({
+        isSymbolicLink: () => false,
+        isDirectory: () => true,
+        dev: 1n,
+        ino: fd === 50 ? 2n : 20n,
+        nlink: 2n,
+      }),
+      closeSync: () => {},
+    };
+
+    const rootEv: RawAgentEvent = {
+      id: "posix-root-ev",
+      ts: 1,
+      kind: "file_change",
+      filePath: "/sub/file.ts",
+      changeType: "modify",
+    };
+
+    // Synthetic POSIX root `/` with workspaceAliases: ["/"] and requirePinnedAliases: true (exact workspace_live path).
+    const rootGuard = createWorkspaceDriftGuard("/", {
+      platform: "linux",
+      workspaceAliases: ["/"],
+      workspaceIdentity: { dev: 1n, ino: 2n },
+      requirePinnedAliases: true,
+      fsOps: posixRootFsOps,
+    });
+    try {
+      expect(rootGuard.canonicalWorkspaceRoot).toBe("/");
+      expect(rootGuard.verifyBatch([])).toEqual({ allowed: true });
+      expect(rootGuard.verifyEvent(rootEv)).toEqual({ allowed: true });
+    } finally {
+      rootGuard.close();
+    }
+
+    expect(
+      verifyEventWorkspaceContainment(rootEv, "/", {
+        platform: "linux",
+        workspaceAliases: ["/"],
+        workspaceIdentity: { dev: 1n, ino: 2n },
+        requirePinnedAliases: true,
+        fsOps: posixRootFsOps,
+      }),
+    ).toEqual({ allowed: true });
+
+    // On real POSIX hosts, real `/` is also accepted with workspaceAliases: ["/"] and requirePinnedAliases: true.
+    if (process.platform !== "win32") {
+      const realRootGuard = createWorkspaceDriftGuard("/", {
+        workspaceAliases: ["/"],
+        requirePinnedAliases: true,
+      });
+      try {
+        expect(realRootGuard.canonicalWorkspaceRoot).toBe("/");
+        expect(realRootGuard.verifyBatch([])).toEqual({ allowed: true });
+      } finally {
+        realRootGuard.close();
+      }
+    }
+
+    // Negative control: a non-root workspace `/work/repo` MUST still reject `/` as a required alias.
+    const nonRootGuard = createWorkspaceDriftGuard("/work/repo", {
+      platform: "linux",
+      workspaceAliases: ["/"],
+      requirePinnedAliases: true,
+      fsOps: posixRootFsOps,
+    });
+    try {
+      expect(nonRootGuard.verifyBatch([])).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "/",
+      });
+    } finally {
+      nonRootGuard.close();
     }
   });
 });

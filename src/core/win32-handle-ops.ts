@@ -1017,6 +1017,11 @@ export function createWin32HandleOpsFromNativeBackend(
       handlePaths.delete(nativeHandle);
       backend.closeHandle(nativeHandle);
     },
+
+    isHandleAlive(handle: unknown): boolean {
+      const nativeHandle = parseCallerHandle(handle);
+      return nativeHandle !== null && handlePaths.has(nativeHandle);
+    },
   };
 }
 
@@ -2013,6 +2018,8 @@ interface ActiveWorkerBridge {
   retired: boolean;
   nextReqId: number;
   handlePaths: Map<number, string>;
+  handleRefCounts: Map<number, number>;
+  liveHandles: Set<WorkerBridgeHandle>;
 }
 
 function isFatalBridgeResponse(parsed: PowerShellBridgeResponse): boolean {
@@ -2078,6 +2085,8 @@ export function createSyncWorkerWin32HandleOps(
       }
       bridge.retired = true;
       bridge.handlePaths.clear();
+      bridge.handleRefCounts.clear();
+      bridge.liveHandles.clear();
       if (activeBridge === bridge) {
         activeBridge = null;
       }
@@ -2136,6 +2145,8 @@ export function createSyncWorkerWin32HandleOps(
         retired: false,
         nextReqId: 0,
         handlePaths: new Map<number, string>(),
+        handleRefCounts: new Map<number, number>(),
+        liveHandles: new Set<WorkerBridgeHandle>(),
       };
       if (typeof worker.on === "function") {
         worker.on("error", () => {
@@ -2273,11 +2284,13 @@ export function createSyncWorkerWin32HandleOps(
           return { kind: "error", code: "NON_LOCAL_ROOT" };
         }
         bridge.handlePaths.set(res.handle, canonicalPath);
+        bridge.handleRefCounts.set(res.handle, (bridge.handleRefCounts.get(res.handle) ?? 0) + 1);
         const fileIdentity = extractBridgeFileIdentity(res);
         const taggedHandle: WorkerBridgeHandle = Object.freeze({
           __win32BridgeGen: bridge.generation,
           id: res.handle,
         });
+        bridge.liveHandles.add(taggedHandle);
         return fileIdentity
           ? { kind: "dir", handle: taggedHandle, canonicalPath, fileIdentity }
           : { kind: "dir", handle: taggedHandle, canonicalPath };
@@ -2359,11 +2372,13 @@ export function createSyncWorkerWin32HandleOps(
           res.handle > 0
         ) {
           bridge.handlePaths.set(res.handle, extracted.canonicalPath);
+          bridge.handleRefCounts.set(res.handle, (bridge.handleRefCounts.get(res.handle) ?? 0) + 1);
           const fileIdentity = extractBridgeFileIdentity(res);
           const taggedHandle: WorkerBridgeHandle = Object.freeze({
             __win32BridgeGen: bridge.generation,
             id: res.handle,
           });
+          bridge.liveHandles.add(taggedHandle);
           return fileIdentity
             ? { kind: "dir", handle: taggedHandle, canonicalName: extracted.segment, fileIdentity }
             : { kind: "dir", handle: taggedHandle, canonicalName: extracted.segment };
@@ -2382,8 +2397,28 @@ export function createSyncWorkerWin32HandleOps(
         if (!bridge || bridge.retired || bridge.generation !== handle.__win32BridgeGen) {
           return;
         }
-        bridge.handlePaths.delete(handle.id);
+        if (!bridge.liveHandles.delete(handle)) {
+          return;
+        }
+        const remaining = (bridge.handleRefCounts.get(handle.id) ?? 1) - 1;
+        if (remaining <= 0) {
+          bridge.handleRefCounts.delete(handle.id);
+          bridge.handlePaths.delete(handle.id);
+        } else {
+          bridge.handleRefCounts.set(handle.id, remaining);
+        }
         callBridge(bridge, { op: "close", handle: handle.id });
+      },
+
+      isHandleAlive(handle: unknown): boolean {
+        if (!isWorkerBridgeHandle(handle)) {
+          return false;
+        }
+        const bridge = activeBridge;
+        if (!bridge || bridge.retired || bridge.generation !== handle.__win32BridgeGen) {
+          return false;
+        }
+        return bridge.liveHandles.has(handle);
       },
 
       shutdown(): void {

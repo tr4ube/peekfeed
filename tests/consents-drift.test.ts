@@ -159,7 +159,7 @@ describe("Antigravity discovery", () => {
     expect(await discoverSessions({ ...options, antigravityBrainDir: brain })).toEqual([]);
     const grant = consentStore.grant("antigravity", brain);
     const sessions = await discoverSessions(options);
-    const workspaceStat = lstatSync(workspaceDir);
+    const workspaceStat = lstatSync(workspaceDir, { bigint: true });
     const fileStat = lstatSync(source);
     expect(sessions).toHaveLength(3);
     expect(sessions[0]).toMatchObject({

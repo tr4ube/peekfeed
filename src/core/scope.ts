@@ -40,6 +40,11 @@ export interface Win32HandleTraversalOps {
   openRootDir: (driveRoot: string) => Win32RootOpenResult;
   stepComponent: (dirHandle: unknown, segment: string) => Win32HandleStepResult;
   closeHandle: (handle: unknown) => void;
+  /**
+   * Optional liveness check for a previously opened directory handle (e.g. to detect when
+   * a worker/bridge generation holding native OS handles has retired or exited).
+   */
+  isHandleAlive?: (handle: unknown) => boolean;
 }
 
 export interface ScopeLstatResult {
