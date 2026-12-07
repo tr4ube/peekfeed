@@ -11320,4 +11320,406 @@ describe("Antigravity transcript adapter hardening", () => {
     expect(page3.runningItemIds).toEqual([]);
     expect(page3.nextAfterPosition).toBe(5);
   });
+
+  test("T3IngestState does not falsely suppress truncated revisions differing past the 256-char prefix sample", () => {
+    const ingest = new T3IngestState();
+    const thread = { threadId: "synthetic-long-prefix-diff-257" };
+    const sharedPrefix = "a".repeat(256);
+    const completedText = `${sharedPrefix}${"b".repeat(64)}`; // 320 chars (> 300)
+    const editedTruncatedText = `${sharedPrefix}X${"b".repeat(23)}`; // 280 chars (> 256, < 320), differs at char 257
+    const editedFullText = `${sharedPrefix}X${"c".repeat(100)}`; // 357 chars
+
+    // Page 1: timestamp-free completed message (>300 chars) + settled item at position 6.
+    const page1 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-long",
+            type: "assistant_message",
+            status: "completed",
+            text: completedText,
+            updatedAt: undefined,
+          }),
+          threadItem(6, {
+            itemId: "item-settled",
+            type: "assistant_message",
+            status: "completed",
+            text: "Later settled item",
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 6,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page1.updates).toHaveLength(2);
+    expect(page1.truncatedItemIds).toEqual([]);
+    expect(page1.nextAfterPosition).toBe(6);
+
+    // Control: a timestamp-free truncated snapshot <= 256 chars that is an exact verified prefix
+    // of the completed text is still suppressed as stale without rewinding the cursor.
+    const exactPrefix256 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-long",
+            type: "assistant_message",
+            status: "completed",
+            text: sharedPrefix,
+            textTruncated: true,
+            nextTextOffset: 256,
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(exactPrefix256.updates).toEqual([]);
+    expect(exactPrefix256.truncatedItemIds).toEqual([]);
+    expect(exactPrefix256.skipped).toBe(1);
+    expect(exactPrefix256.nextAfterPosition).toBe(6);
+
+    // Regression: timestamp-free truncated revision (>256 chars, shorter than completed) differing
+    // at character 257 must NOT be falsely discarded as a stale replay; it must emit and pin cursor.
+    const page2 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-long",
+            type: "assistant_message",
+            status: "completed",
+            text: editedTruncatedText,
+            textTruncated: true,
+            nextTextOffset: editedTruncatedText.length,
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page2.updates).toMatchObject([
+      { id: "item-long", kind: "message", text: editedTruncatedText },
+    ]);
+    expect(page2.truncatedItemIds).toEqual(["item-long"]);
+    expect(page2.skipped).toBe(0);
+    expect(page2.nextAfterPosition).toBe(4);
+
+    // Page 3: full hydrated revision completes and advances cursor back past position 6.
+    const page3 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-long",
+            type: "assistant_message",
+            status: "completed",
+            text: editedFullText,
+            textTruncated: false,
+            nextTextOffset: null,
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page3.updates).toMatchObject([
+      { id: "item-long", kind: "message", text: editedFullText },
+    ]);
+    expect(page3.truncatedItemIds).toEqual([]);
+    expect(page3.nextAfterPosition).toBe(6);
+
+    // Control: exact full-length hash match with textTruncated=true is still suppressed.
+    const exactFullHashReplay = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-long",
+            type: "assistant_message",
+            status: "completed",
+            text: editedFullText,
+            textTruncated: true,
+            nextTextOffset: editedFullText.length,
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(exactFullHashReplay.updates).toEqual([]);
+    expect(exactFullHashReplay.truncatedItemIds).toEqual([]);
+    expect(exactFullHashReplay.skipped).toBe(1);
+    expect(exactFullHashReplay.nextAfterPosition).toBe(6);
+
+    // Same-timestamp variant: completed (>300 chars) followed by same-timestamp truncated revision
+    // differing at char 257 is also accepted and keeps cursor eligible for re-read.
+    const sameTsThread = { threadId: "synthetic-long-prefix-diff-257-same-ts" };
+    const t1 = "2026-12-07T08:30:00.000Z";
+    const sameTsPage1 = ingest.ingestPage(
+      {
+        thread: sameTsThread,
+        items: [
+          threadItem(10, {
+            itemId: "item-same-ts",
+            type: "assistant_message",
+            status: "completed",
+            text: completedText,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 10,
+      },
+      { threadId: sameTsThread.threadId },
+    );
+    expect(sameTsPage1.nextAfterPosition).toBe(10);
+
+    const sameTsPage2 = ingest.ingestPage(
+      {
+        thread: sameTsThread,
+        items: [
+          threadItem(10, {
+            itemId: "item-same-ts",
+            type: "assistant_message",
+            status: "completed",
+            text: editedTruncatedText,
+            textTruncated: true,
+            nextTextOffset: editedTruncatedText.length,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 10,
+      },
+      { threadId: sameTsThread.threadId },
+    );
+    expect(sameTsPage2.updates).toMatchObject([
+      { id: "item-same-ts", kind: "message", text: editedTruncatedText },
+    ]);
+    expect(sameTsPage2.truncatedItemIds).toEqual(["item-same-ts"]);
+    expect(sameTsPage2.skipped).toBe(0);
+    expect(sameTsPage2.nextAfterPosition).toBe(9);
+  });
+
+  test("T3IngestState ignores older running revision after a completed item in the same page and commits staged state atomically", () => {
+    const t1 = "2026-12-07T08:01:00.000Z";
+    const t2 = "2026-12-07T08:02:00.000Z";
+
+    // 1. Exact Astra scenario: single fresh page contains a completed item followed by an older
+    //    running version of the same ID and position.
+    const ingest = new T3IngestState();
+    const thread = { threadId: "synthetic-inpage-completed-then-stale-running" };
+    const page1 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-race",
+            type: "assistant_message",
+            status: "completed",
+            text: "Final completed answer",
+            updatedAt: t2,
+          }),
+          threadItem(5, {
+            itemId: "item-race",
+            type: "assistant_message",
+            status: "running",
+            text: "Older running draft",
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page1.updates).toMatchObject([
+      { id: "item-race", kind: "message", text: "Final completed answer" },
+    ]);
+    expect(page1.skipped).toBe(1);
+    expect(page1.runningItemIds).toEqual([]);
+    expect(page1.truncatedItemIds).toEqual([]);
+    expect(page1.nextAfterPosition).toBe(5);
+
+    // 2. Preserves highest in-page running timestamp even when a later undated running item
+    //    appears in the same page, so a subsequent page with an older timestamp (t1 < t2) is skipped.
+    const tsCarryThread = { threadId: "synthetic-inpage-running-ts-carry" };
+    const tsCarryPage1 = ingest.ingestPage(
+      {
+        thread: tsCarryThread,
+        items: [
+          threadItem(7, {
+            itemId: "item-carry",
+            type: "assistant_message",
+            status: "running",
+            text: "Timestamped running draft t2",
+            updatedAt: t2,
+          }),
+          threadItem(7, {
+            itemId: "item-carry",
+            type: "assistant_message",
+            status: "running",
+            text: "Undated running continuation",
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 7,
+      },
+      { threadId: tsCarryThread.threadId },
+    );
+    expect(tsCarryPage1.updates).toHaveLength(2);
+    expect(tsCarryPage1.nextAfterPosition).toBe(6);
+
+    const tsCarryStale = ingest.ingestPage(
+      {
+        thread: tsCarryThread,
+        items: [
+          threadItem(7, {
+            itemId: "item-carry",
+            type: "assistant_message",
+            status: "completed",
+            text: "Stale older completed t1",
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 7,
+      },
+      { threadId: tsCarryThread.threadId },
+    );
+    expect(tsCarryStale.updates).toEqual([]);
+    expect(tsCarryStale.skipped).toBe(1);
+    expect(tsCarryStale.nextAfterPosition).toBe(6);
+
+    // 3. Control: normal forward progression in a single page (older running t1 -> newer completed t2)
+    //    still accepts both transitions and advances cursor past the completed item.
+    const forwardThread = { threadId: "synthetic-inpage-forward-progress" };
+    const forwardPage = ingest.ingestPage(
+      {
+        thread: forwardThread,
+        items: [
+          threadItem(15, {
+            itemId: "item-forward",
+            type: "assistant_message",
+            status: "running",
+            text: "Streaming draft...",
+            updatedAt: t1,
+          }),
+          threadItem(15, {
+            itemId: "item-forward",
+            type: "assistant_message",
+            status: "completed",
+            text: "Streaming complete!",
+            updatedAt: t2,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 15,
+      },
+      { threadId: forwardThread.threadId },
+    );
+    expect(forwardPage.updates).toMatchObject([
+      { id: "item-forward", kind: "message", text: "Streaming draft..." },
+      { id: "item-forward", kind: "message", text: "Streaming complete!" },
+    ]);
+    expect(forwardPage.skipped).toBe(0);
+    expect(forwardPage.nextAfterPosition).toBe(15);
+
+    // 4. Capacity validation atomicity: when a page containing completed + older running exceeds
+    //    MAX_REPLAY_WINDOW_REVISIONS with a pinned running item, state is NOT mutated on throw.
+    const atomicIngest = new T3IngestState();
+    const atomicThread = { threadId: "synthetic-inpage-atomic-cap" };
+    const pinned = atomicIngest.ingestPage(
+      {
+        thread: atomicThread,
+        items: [
+          threadItem(0, {
+            itemId: "pin-0",
+            type: "assistant_message",
+            status: "running",
+            text: "Pinned item",
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 0,
+      },
+      { threadId: atomicThread.threadId },
+    );
+    expect(pinned.nextAfterPosition).toBe(-1);
+
+    const overflowBatch: T3ThreadItem[] = [
+      threadItem(1, {
+        itemId: "race-1",
+        type: "assistant_message",
+        status: "completed",
+        text: "Completed before throw",
+        updatedAt: t2,
+      }),
+      threadItem(1, {
+        itemId: "race-1",
+        type: "assistant_message",
+        status: "running",
+        text: "Stale running before throw",
+        updatedAt: t1,
+      }),
+      ...Array.from({ length: MAX_REPLAY_WINDOW_REVISIONS }, (_, idx) =>
+        threadItem(idx + 2, {
+          itemId: `fill-${idx + 2}`,
+          type: "assistant_message",
+          status: "completed",
+          text: `Fill ${idx + 2}`,
+          updatedAt: t2,
+        }),
+      ),
+    ];
+    expect(() =>
+      atomicIngest.ingestPage(
+        {
+          thread: atomicThread,
+          items: overflowBatch,
+          hasMore: false,
+          nextPosition: MAX_REPLAY_WINDOW_REVISIONS + 1,
+        },
+        { threadId: atomicThread.threadId },
+      ),
+    ).toThrow(/exceeded maximum tracked revisions/);
+
+    // Because the failed page rolled back cleanly, ingesting race-1 at t1 on a later valid page
+    // is NOT poisoned by uncommitted t2 staged state from the failed page.
+    const afterThrow = atomicIngest.ingestPage(
+      {
+        thread: atomicThread,
+        items: [
+          threadItem(1, {
+            itemId: "race-1",
+            type: "assistant_message",
+            status: "completed",
+            text: "Fresh valid item after rollback",
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: atomicThread.threadId },
+    );
+    expect(afterThrow.updates).toMatchObject([
+      { id: "race-1", kind: "message", text: "Fresh valid item after rollback" },
+    ]);
+    expect(afterThrow.skipped).toBe(0);
+  });
 });

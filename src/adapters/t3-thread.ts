@@ -1700,7 +1700,9 @@ function isTruncatedSnapshotOfCompleted(
   if (incomingText.length <= completed.textPrefixSample.length) {
     return completed.textPrefixSample.startsWith(incomingText);
   }
-  return incomingText.startsWith(completed.textPrefixSample);
+  // Incoming text exceeds the bounded prefix sample, so its tail cannot be verified as an exact
+  // prefix of the completed text; fail open so changed revisions are never falsely discarded.
+  return false;
 }
 
 function applyPageMutableItems(
@@ -2051,6 +2053,7 @@ export class T3IngestState {
       if (
         !state.baseline.has(key) &&
         !pageCompletedItems.has(key) &&
+        !pageRunningTimestamps.has(key) &&
         !state.completedItems.has(key) &&
         item.position <= state.prunedThroughPosition
       ) {
@@ -2113,6 +2116,14 @@ export class T3IngestState {
       nextRunningTimestamps,
     );
     const overflow = finalizeOverflowPoll(nextRunningPositions, overflowTracker);
+    for (const [key, ts] of pageRunningTimestamps) {
+      if (!nextRunningPositions.has(key)) continue;
+      if (ts !== null) {
+        nextRunningTimestamps.set(key, ts);
+      } else {
+        nextRunningTimestamps.delete(key);
+      }
+    }
     for (const key of nextRunningTimestamps.keys()) {
       if (!nextRunningPositions.has(key)) {
         nextRunningTimestamps.delete(key);
