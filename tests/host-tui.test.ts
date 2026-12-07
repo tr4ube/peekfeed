@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -416,8 +416,9 @@ describe("CLI watch event formatting and sanitization", () => {
     expect(ansiOnlySeqLine).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
   });
 
-  test("peekfeed watch strips ANSI escapes from malicious string ev.seq and does not corrupt cursor", async () => {
+  test("peekfeed watch strips ANSI escapes, scrubs echoed guest tokens, strips unknown fields, and rejects malicious string ev.seq", async () => {
     const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const guestToken = "tok-synthetic";
     const seenAfterSeqs: string[] = [];
     let pollCount = 0;
 
@@ -425,7 +426,7 @@ describe("CLI watch event formatting and sanitization", () => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       res.setHeader("Content-Type", "application/json");
       if (req.method === "POST" && url.pathname === "/api/knock") {
-        res.end(JSON.stringify({ guestId: "g-1", guestToken: "tok-synthetic", state: "approved" }));
+        res.end(JSON.stringify({ guestId: "g-1", guestToken, state: "approved" }));
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/stream/events") {
@@ -437,15 +438,16 @@ describe("CLI watch event formatting and sanitization", () => {
               events: [
                 {
                   seq: 2,
+                  id: "evt-2",
                   ts: 1_700_000_000_000,
                   kind: "chat",
-                  payload: { text: "first" },
-                },
-                {
-                  seq: "\x1b]0;EvilWatchTitle\x07\x1b[31m99\x1b[0m",
-                  ts: "invalid-ts",
-                  kind: "chat\x9b31m",
-                  payload: { text: "\x9d0;EvilPayload\x9chello\x9b2J" },
+                  extraTopLevel: "drop-me",
+                  payload: {
+                    role: "assistant",
+                    speaker: { name: "Bot\x9d0;EvilWatchTitle\x9c\x9b31m", kind: "agent" },
+                    text: `\x9d0;EvilPayload\x9chello ${guestToken}\x9b2J`,
+                    unknownField: "drop-me",
+                  },
                 },
               ],
             }),
@@ -458,9 +460,10 @@ describe("CLI watch event formatting and sanitization", () => {
               events: [
                 {
                   seq: 5,
+                  id: "evt-5",
                   ts: 1_700_000_001_000,
-                  kind: "chat",
-                  payload: { text: "safe" },
+                  kind: "goal_update",
+                  payload: { goal: `safe ${guestToken}`, extraGoalField: "drop-me" },
                 },
               ],
             }),
@@ -515,7 +518,7 @@ describe("CLI watch event formatting and sanitization", () => {
       });
 
       const deadline = Date.now() + 8_000;
-      while (!stdoutText.includes('#5 (chat) {"text":"safe"}') && Date.now() < deadline) {
+      while (!stdoutText.includes('#5 (goal_update) {"goal":"safe [REDACTED:TOKEN]"}') && Date.now() < deadline) {
         await Bun.sleep(50);
       }
 
@@ -523,12 +526,14 @@ describe("CLI watch event formatting and sanitization", () => {
       await Promise.allSettled([proc.exited, stdoutPump, stderrPump]);
 
       expect(seenAfterSeqs.slice(0, 2)).toEqual(["0", "2"]);
-      expect(stdoutText).toContain('[22:13:20] #2 (chat) {"text":"first"}');
-      expect(stdoutText).toContain('[--:--:--] #? (chat) {"text":"hello"}');
-      expect(stdoutText).not.toContain("#99");
-      expect(stdoutText).toContain('[22:13:21] #5 (chat) {"text":"safe"}');
+      expect(stdoutText).toContain('[22:13:20] #2 (chat) {"role":"assistant","speaker":{"name":"Bot","kind":"agent"},"text":"hello [REDACTED:TOKEN]"}');
+      expect(stdoutText).toContain('[22:13:21] #5 (goal_update) {"goal":"safe [REDACTED:TOKEN]"}');
+      expect(stdoutText).not.toContain(guestToken);
       expect(stdoutText).not.toContain("EvilWatchTitle");
       expect(stdoutText).not.toContain("EvilPayload");
+      expect(stdoutText).not.toContain("unknownField");
+      expect(stdoutText).not.toContain("extraTopLevel");
+      expect(stdoutText).not.toContain("extraGoalField");
       expect(stdoutText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
       expect(stderrText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
     } finally {
@@ -538,6 +543,53 @@ describe("CLI watch event formatting and sanitization", () => {
         // already exited
       }
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+
+    // Malicious string ev.seq is rejected strictly by peekfeed watch instead of corrupting cursor or printing escapes.
+    const badServer: Server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "POST" && url.pathname === "/api/knock") {
+        res.end(JSON.stringify({ guestId: "g-bad", guestToken, state: "approved" }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/stream/events") {
+        res.end(
+          JSON.stringify({
+            events: [
+              {
+                seq: "\x1b]0;EvilWatchTitle\x07\x1b[31m99\x1b[0m",
+                ts: 1_700_000_000_000,
+                kind: "goal_update",
+                payload: { goal: "nope" },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((resolveListen) => badServer.listen(0, "127.0.0.1", resolveListen));
+    const badAddr = badServer.address();
+    const badPort = typeof badAddr === "object" && badAddr ? badAddr.port : 0;
+    try {
+      const badProc = Bun.spawn(["bun", "run", cliPath, "watch", `http://127.0.0.1:${badPort}`], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [badOut, badErr, exitCode] = await Promise.all([
+        new Response(badProc.stdout).text(),
+        new Response(badProc.stderr).text(),
+        badProc.exited,
+      ]);
+      expect(exitCode).not.toBe(0);
+      expect(badOut).toBe("");
+      expect(badErr).toMatch(/Invalid JSON response/i);
+      expect(badErr).not.toContain("EvilWatchTitle");
+    } finally {
+      await new Promise<void>((resolveClose) => badServer.close(() => resolveClose()));
     }
   });
 
@@ -555,25 +607,46 @@ describe("CLI watch event formatting and sanitization", () => {
     expect(stringifySafeJsonLine(undefined)).toBe("null");
   });
 
-  test("peekfeed watch --json escapes C1 controls on stdout and stays valid JSON", async () => {
+  test("peekfeed watch --json escapes C1 controls on stdout, redacts echoed tokens, strips unknown fields, and stays valid JSON", async () => {
     const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-    const original = {
+    const guestToken = "tok-synthetic";
+    const wireEvent = {
       seq: 1,
+      id: "evt-c1",
       ts: 1_700_000_000_000,
-      kind: "chat\x9b31m",
-      payload: { text: "\x9d0;pwn\x9c\x7fdone" },
+      kind: "chat",
+      redactions: { count: 0, categories: [] },
+      unvalidatedExtra: `secret-${guestToken}`,
+      payload: {
+        role: "assistant",
+        speaker: { name: "bot\x9b31m", kind: "agent" },
+        text: `\x9d0;pwn\x9c\x7fdone ${guestToken}`,
+        extraPayloadField: "must-strip",
+      },
+    };
+    const expected = {
+      seq: 1,
+      id: "evt-c1",
+      ts: 1_700_000_000_000,
+      kind: "chat",
+      redactions: { count: 0, categories: [] },
+      payload: {
+        role: "assistant",
+        speaker: { name: "bot\x9b31m", kind: "agent" },
+        text: "\x9d0;pwn\x9c\x7fdone [REDACTED:TOKEN]",
+      },
     };
     let pollCount = 0;
     const server: Server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       res.setHeader("Content-Type", "application/json");
       if (req.method === "POST" && url.pathname === "/api/knock") {
-        res.end(JSON.stringify({ guestId: "g-1", guestToken: "tok-synthetic", state: "approved" }));
+        res.end(JSON.stringify({ guestId: "g-1", guestToken, state: "approved" }));
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/stream/events") {
         pollCount += 1;
-        res.end(JSON.stringify({ events: pollCount === 1 ? [original] : [] }));
+        res.end(JSON.stringify({ events: pollCount === 1 ? [wireEvent] : [] }));
         return;
       }
       res.statusCode = 404;
@@ -614,10 +687,13 @@ describe("CLI watch event formatting and sanitization", () => {
       const stdoutText = raw.toString("utf8");
       expect(stdoutText).not.toMatch(/[\x7f-\x9f]/);
       expect(stdoutText).toContain("\\u009b31m");
-      expect(stdoutText).toContain("\\u009d0;pwn\\u009c\\u007fdone");
+      expect(stdoutText).toContain("\\u009d0;pwn\\u009c\\u007fdone [REDACTED:TOKEN]");
+      expect(stdoutText).not.toContain(guestToken);
+      expect(stdoutText).not.toContain("unvalidatedExtra");
+      expect(stdoutText).not.toContain("extraPayloadField");
       const lines = stdoutText.split("\n").filter((l) => l.startsWith("{"));
       expect(lines.length).toBeGreaterThanOrEqual(1);
-      expect(JSON.parse(lines[0] as string)).toEqual(original);
+      expect(JSON.parse(lines[0] as string)).toEqual(expected);
     } finally {
       try {
         proc.kill("SIGKILL");
@@ -627,4 +703,244 @@ describe("CLI watch event formatting and sanitization", () => {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
   });
+});
+
+describe("HostTerminalTui startup rollback & runShare guarded TUI startup", () => {
+  function patchProcessTty(overrides: {
+    setRawMode: (mode: boolean) => unknown;
+    resume?: () => unknown;
+    pause?: () => unknown;
+    setEncoding?: (enc: BufferEncoding) => unknown;
+    stdoutWrite?: typeof process.stdout.write;
+  }) {
+    const stdin = process.stdin as unknown as Record<string, unknown>;
+    const stdout = process.stdout as unknown as Record<string, unknown>;
+    const saved = {
+      stdinIsTTY: Object.getOwnPropertyDescriptor(process.stdin, "isTTY"),
+      stdoutIsTTY: Object.getOwnPropertyDescriptor(process.stdout, "isTTY"),
+      setRawMode: stdin.setRawMode,
+      resume: stdin.resume,
+      pause: stdin.pause,
+      setEncoding: stdin.setEncoding,
+      stdoutWrite: process.stdout.write,
+    };
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+    stdin.setRawMode = overrides.setRawMode;
+    if (overrides.resume) stdin.resume = overrides.resume;
+    if (overrides.pause) stdin.pause = overrides.pause;
+    if (overrides.setEncoding) stdin.setEncoding = overrides.setEncoding;
+    if (overrides.stdoutWrite) process.stdout.write = overrides.stdoutWrite;
+
+    return () => {
+      if (saved.stdinIsTTY) Object.defineProperty(process.stdin, "isTTY", saved.stdinIsTTY);
+      else delete stdin.isTTY;
+      if (saved.stdoutIsTTY) Object.defineProperty(process.stdout, "isTTY", saved.stdoutIsTTY);
+      else delete stdout.isTTY;
+      stdin.setRawMode = saved.setRawMode;
+      stdin.resume = saved.resume;
+      stdin.pause = saved.pause;
+      stdin.setEncoding = saved.setEncoding;
+      process.stdout.write = saved.stdoutWrite as typeof process.stdout.write;
+    };
+  }
+
+  test("HostTerminalTui.start() rolls back cleanly when setRawMode(true) throws", () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      admissionMode: "auto",
+    });
+    const tui = new HostTerminalTui({
+      session,
+      shareUrl: "https://share.example.invalid/s/demo",
+      hostUiUrl: "http://127.0.0.1:41234",
+      onStop: () => {},
+      copyToClipboard: () => false,
+    });
+
+    const calls: string[] = [];
+    const beforeListeners = process.stdin.listenerCount("data");
+    const restore = patchProcessTty({
+      setRawMode: (mode) => {
+        calls.push(`setRawMode(${mode})`);
+        if (mode) throw new Error("ENOTTY: setRawMode failed");
+      },
+      resume: () => {
+        calls.push("resume");
+      },
+      pause: () => {
+        calls.push("pause");
+      },
+      setEncoding: () => {
+        calls.push("setEncoding");
+      },
+    });
+
+    try {
+      expect(() => tui.start()).toThrow("ENOTTY: setRawMode failed");
+      expect(calls).toEqual(["setRawMode(true)"]);
+      expect(process.stdin.listenerCount("data")).toBe(beforeListeners);
+    } finally {
+      restore();
+    }
+  });
+
+  test("HostTerminalTui.start() rolls back raw mode, stdin listener, and pause when initial render() throws", () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      admissionMode: "auto",
+    });
+    const tui = new HostTerminalTui({
+      session,
+      shareUrl: "https://share.example.invalid/s/demo",
+      hostUiUrl: "http://127.0.0.1:41234",
+      onStop: () => {},
+      copyToClipboard: () => false,
+    });
+
+    const calls: string[] = [];
+    const beforeListeners = process.stdin.listenerCount("data");
+    const restore = patchProcessTty({
+      setRawMode: (mode) => {
+        calls.push(`setRawMode(${mode})`);
+      },
+      resume: () => {
+        calls.push("resume");
+      },
+      pause: () => {
+        calls.push("pause");
+      },
+      setEncoding: (enc) => {
+        calls.push(`setEncoding(${enc})`);
+      },
+      stdoutWrite: (() => {
+        calls.push("stdout.write");
+        throw new Error("EPIPE: stdout closed during render");
+      }) as unknown as typeof process.stdout.write,
+    });
+
+    try {
+      expect(() => tui.start()).toThrow("EPIPE: stdout closed during render");
+      expect(calls[0]).toBe("setRawMode(true)");
+      expect(calls.slice(-3)).toEqual(["stdout.write", "setRawMode(false)", "pause"]);
+      expect(calls.filter((c) => c.startsWith("setRawMode"))).toEqual([
+        "setRawMode(true)",
+        "setRawMode(false)",
+      ]);
+      expect(process.stdin.listenerCount("data")).toBe(beforeListeners);
+    } finally {
+      restore();
+    }
+  });
+
+  for (const failureMode of ["setRawMode", "render"] as const) {
+    test(`runShare() cleans up host.json, terminates detached tunnel, and rolls back terminal when TUI ${failureMode} fails`, async () => {
+      const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+      const workDir = mkdtempSync(join(tmpdir(), `peekfeed-tui-fail-${failureMode}-`));
+      const tunnelPidFile = join(workDir, "tunnel.pid");
+      const traceFile = join(workDir, "tty-trace.json");
+      const tunnelCmd =
+        process.platform === "win32"
+          ? `echo https://tui-fail.example.test && ping -n 30 127.0.0.1 >NUL`
+          : `sh -c 'echo $$ > "${tunnelPidFile}"; echo "https://tui-fail.example.test"; exec sleep 30'`;
+
+      const harness = `
+        import { writeFileSync } from "node:fs";
+        import { runShare } from ${JSON.stringify(cliPath)};
+        const mode = ${JSON.stringify(failureMode)};
+        const trace = { rawModeCalls: [], paused: false, listenersAfter: -1 };
+        const beforeListeners = process.stdin.listenerCount("data");
+        Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+        Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+        process.stdin.setRawMode = (flag) => {
+          trace.rawModeCalls.push(flag);
+          if (mode === "setRawMode" && flag) {
+            throw new Error("synthetic setRawMode failure");
+          }
+          return process.stdin;
+        };
+        process.stdin.resume = () => process.stdin;
+        process.stdin.setEncoding = () => process.stdin;
+        process.stdin.pause = () => {
+          trace.paused = true;
+          return process.stdin;
+        };
+        if (mode === "render") {
+          process.stdout.write = () => {
+            throw new Error("synthetic render failure");
+          };
+        }
+        const origExit = process.exit.bind(process);
+        process.exit = ((code) => {
+          trace.listenersAfter = process.stdin.listenerCount("data") - beforeListeners;
+          writeFileSync(${JSON.stringify(traceFile)}, JSON.stringify(trace));
+          origExit(code);
+        });
+        await runShare({ demo: true, "tunnel-cmd": ${JSON.stringify(tunnelCmd)} });
+      `;
+
+      const proc = Bun.spawn(["bun", "--no-env-file", "-e", harness], {
+        cwd: workDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      try {
+        const [exitCode, stderr] = await Promise.all([
+          proc.exited,
+          new Response(proc.stderr).text(),
+        ]);
+        expect(exitCode).toBe(1);
+        expect(stderr).toContain(
+          failureMode === "setRawMode"
+            ? "synthetic setRawMode failure"
+            : "synthetic render failure",
+        );
+
+        // Host metadata must have been cleaned up by handleShareStartupFailure().
+        expect(existsSync(join(workDir, ".peekfeed", "host.json"))).toBe(false);
+
+        // Terminal state must be rolled back with zero leaked stdin listeners.
+        expect(existsSync(traceFile)).toBe(true);
+        const trace = JSON.parse(readFileSync(traceFile, "utf8")) as {
+          rawModeCalls: boolean[];
+          paused: boolean;
+          listenersAfter: number;
+        };
+        expect(trace.listenersAfter).toBe(0);
+        if (failureMode === "setRawMode") {
+          expect(trace.rawModeCalls).toEqual([true]);
+          expect(trace.paused).toBe(false);
+        } else {
+          expect(trace.rawModeCalls).toEqual([true, false]);
+          expect(trace.paused).toBe(true);
+        }
+
+        // Detached tunnel child process must have been terminated.
+        if (process.platform !== "win32" && existsSync(tunnelPidFile)) {
+          const tunnelPid = Number.parseInt(readFileSync(tunnelPidFile, "utf8").trim(), 10);
+          expect(Number.isInteger(tunnelPid) && tunnelPid > 0).toBe(true);
+          let alive = true;
+          try {
+            process.kill(tunnelPid, 0);
+          } catch {
+            alive = false;
+          }
+          expect(alive).toBe(false);
+        }
+      } finally {
+        if (process.platform !== "win32" && existsSync(tunnelPidFile)) {
+          const pid = Number.parseInt(readFileSync(tunnelPidFile, "utf8").trim(), 10);
+          if (Number.isInteger(pid) && pid > 0) {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // already gone
+            }
+          }
+        }
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    });
+  }
 });
