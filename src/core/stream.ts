@@ -108,6 +108,27 @@ export interface DiffFileSummary {
   lastUpdatedAt: number;
 }
 
+export interface CompactStreamStatusSnapshot {
+  streamId: string;
+  title?: string;
+  publisher: StreamPublisher;
+  state: StreamLifecycleState;
+  admissionMode: AdmissionMode;
+  disclosure: DisclosureConfig;
+  disclosureRevision?: number;
+  allowedGuestViews: GuestViewMode[];
+  freshness?: StreamFreshness;
+  createdAt: number;
+  expiresAt: number;
+  remainingMs: number;
+  viewerCount: number;
+  pendingKnockCount: number;
+  currentGoal?: string;
+  activeFileCount: number;
+  subagentCount: number;
+  latestSeq: number;
+}
+
 export interface StreamStatusSnapshot {
   streamId: string;
   title?: string;
@@ -942,16 +963,20 @@ export class SharedStreamSession {
     return this.getHostPreviewDiffSummary();
   }
 
-  searchEventsForGuest(guestId: string, query: string): ProjectedStreamEvent[] {
+  searchEventsForGuest(
+    guestId: string,
+    query: string,
+    options?: { limit?: number },
+  ): ProjectedStreamEvent[] {
     this.assertGuestAuthorized(guestId);
-    return this.searchHostPreviewEvents(query);
+    return this.searchHostPreviewEvents(query, options);
   }
 
   redactForDisplay(text: string): string {
     return this.pipeline.redactText(text, this.stream.disclosure);
   }
 
-  getHostPreviewStatus(): StreamStatusSnapshot {
+  private buildBaseStatusSnapshot() {
     this.syncLifecycle();
     const { level } = this.stream.disclosure;
     const now = this.clock();
@@ -976,24 +1001,43 @@ export class SharedStreamSession {
       : undefined;
 
     return {
-      streamId: this.stream.id,
-      title: this.stream.title ? this.redactForDisplay(this.stream.title) : undefined,
-      publisher: safePublisher,
-      state: this.stream.state,
-      admissionMode: this.stream.admissionMode,
-      disclosure: { ...this.stream.disclosure },
-      disclosureRevision: this.disclosureRevision,
-      allowedGuestViews: allowedGuestViewsForDisclosure(level),
-      freshness: safeFreshness,
-      createdAt: this.stream.createdAt,
-      expiresAt: this.stream.expiresAt,
-      remainingMs,
-      viewerCount: this.admission.listApproved().length,
-      pendingKnockCount: this.admission.listPending().length,
-      currentGoal: this.currentGoal,
+      level,
+      base: {
+        streamId: this.stream.id,
+        title: this.stream.title ? this.redactForDisplay(this.stream.title) : undefined,
+        publisher: safePublisher,
+        state: this.stream.state,
+        admissionMode: this.stream.admissionMode,
+        disclosure: { ...this.stream.disclosure },
+        disclosureRevision: this.disclosureRevision,
+        allowedGuestViews: allowedGuestViewsForDisclosure(level),
+        freshness: safeFreshness,
+        createdAt: this.stream.createdAt,
+        expiresAt: this.stream.expiresAt,
+        remainingMs,
+        viewerCount: this.admission.listApproved().length,
+        pendingKnockCount: this.admission.listPending().length,
+        currentGoal: this.currentGoal,
+        latestSeq: this.nextSeq - 1,
+      },
+    };
+  }
+
+  getCompactHostStatus(): CompactStreamStatusSnapshot {
+    const { level, base } = this.buildBaseStatusSnapshot();
+    return {
+      ...base,
+      activeFileCount: level === "chat_only" ? 0 : this.fileSummaries.size,
+      subagentCount: level === "chat_only" ? 0 : this.subagents.getCount(),
+    };
+  }
+
+  getHostPreviewStatus(): StreamStatusSnapshot {
+    const { level, base } = this.buildBaseStatusSnapshot();
+    return {
+      ...base,
       activeFiles: level === "chat_only" ? [] : Array.from(this.fileSummaries.keys()).sort(),
       subagents: level === "chat_only" ? [] : this.subagents.getTree(),
-      latestSeq: this.nextSeq - 1,
     };
   }
 
@@ -1130,9 +1174,19 @@ export class SharedStreamSession {
       .map((s) => ({ ...s }));
   }
 
-  searchHostPreviewEvents(query: string): ProjectedStreamEvent[] {
+  searchHostPreviewEvents(
+    query: string,
+    options?: { limit?: number },
+  ): ProjectedStreamEvent[] {
     const needle = query.trim().toLowerCase();
     if (!needle) {
+      return [];
+    }
+    const maxResults =
+      options?.limit !== undefined && Number.isFinite(options.limit) && options.limit >= 0
+        ? Math.floor(options.limit)
+        : undefined;
+    if (maxResults === 0) {
       return [];
     }
     const { level } = this.stream.disclosure;
@@ -1144,6 +1198,9 @@ export class SharedStreamSession {
       const cached = this.getCachedSanitizedRetainedEvent(event);
       if (JSON.stringify(cached.payload).toLowerCase().includes(needle)) {
         matches.push(cloneProjectedStreamEvent(cached));
+        if (maxResults !== undefined && matches.length >= maxResults) {
+          break;
+        }
       }
     }
     return matches;

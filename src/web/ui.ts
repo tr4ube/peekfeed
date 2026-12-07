@@ -2947,6 +2947,38 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
       color: var(--text);
       border-color: var(--line-strong);
     }
+    .mcp-shell-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .mcp-shell-label {
+      font-size: 11px;
+      color: var(--text-3);
+      font-family: var(--mono);
+    }
+    .mcp-shell-tabs {
+      display: flex;
+      gap: 4px;
+    }
+    .mcp-shell-tabs button {
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--text-2);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .mcp-shell-tabs button.active {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--line-strong);
+    }
     .code-box {
       position: relative;
       background: var(--bg);
@@ -3037,6 +3069,7 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
         </div>
         <div class="top-actions">
           <button class="btn-agent hidden" id="btn-copy-agent" type="button" title="自分のAgentに渡すプロンプトをコピー（Agentにはホスト許可範囲のフルストリームが渡されます）">Agent用にコピー</button>
+          <button class="btn-agent-secondary hidden" id="btn-copy-agent-cmd" type="button" title="Windows cmd.exe 向けの MCP 接続コマンドをコピー">cmd.exe用にコピー</button>
           <button class="btn-agent-secondary hidden" id="btn-open-agent" type="button" title="MCP / CLI の詳細接続方法を開く">MCP</button>
         </div>
       </div>
@@ -3108,6 +3141,13 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
         <button data-tab="cursor" type="button">HTTP MCP</button>
         <button data-tab="cli" type="button">CLI Watch</button>
       </div>
+      <div class="mcp-shell-bar hidden" id="mcp-shell-bar">
+        <span class="mcp-shell-label" id="mcp-shell-label"></span>
+        <div class="mcp-shell-tabs" id="mcp-shell-tabs">
+          <button class="active" data-shell="powershell" type="button">PowerShell</button>
+          <button data-shell="cmd" type="button">cmd.exe</button>
+        </div>
+      </div>
       <div class="code-box">
         <button class="copy-mini" id="copy-cmd" type="button">Copy</button>
         <pre id="mcp-cmd-text"></pre>
@@ -3128,7 +3168,25 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
   <script>
 ${BROWSER_MARKDOWN_SCRIPT}
 ${SHARED_VIEWER_JS}
-    const baseUrl = (document.body.dataset.shareUrl || location.origin).replace(/\\/+$/, "");
+    function normalizeShareBaseUrl(raw) {
+      const loc = (typeof window !== "undefined" && window.location) || (typeof location !== "undefined" ? location : { origin: "", href: "" });
+      const locOrigin = loc.origin || "";
+      const input = String(raw || locOrigin);
+      try {
+        const parsed = new URL(input, locOrigin || undefined);
+        const isBareRoot = !parsed.search && !parsed.hash && parsed.pathname === "/";
+        const pathPart = isBareRoot ? "" : parsed.pathname;
+        return parsed.origin + pathPart + parsed.search + parsed.hash;
+      } catch {
+        return input;
+      }
+    }
+
+    const baseUrl = normalizeShareBaseUrl(
+      document.body.dataset.shareUrl ||
+        ((typeof window !== "undefined" && window.location && window.location.origin) ||
+          (typeof location !== "undefined" ? location.origin : "")),
+    );
     let guestId = null;
     let guestToken = null;
     let admissionMode = "manual";
@@ -3824,6 +3882,11 @@ ${SHARED_VIEWER_JS}
         streamState === "active" ? "LIVE" : streamState === "expired" ? "EXPIRED" : "STOPPED";
       const copyAgentBtn = document.getElementById("btn-copy-agent");
       if (copyAgentBtn) copyAgentBtn.disabled = !isActive;
+      const copyAgentCmdBtn = document.getElementById("btn-copy-agent-cmd");
+      if (copyAgentCmdBtn) copyAgentCmdBtn.disabled = !isActive;
+      if (typeof syncGuestCopyButtons === "function") {
+        syncGuestCopyButtons();
+      }
       if (!isActive) {
         syncEpoch += 1;
         stopLiveBackgroundTasks();
@@ -3853,46 +3916,500 @@ ${SHARED_VIEWER_JS}
       updateTtlDisplay();
     }
 
-    function buildGuestAgentCopyText() {
-      if (streamState !== "active") return "";
-      if (admissionMode === "auto") {
-        return "この共有セッションを読んで今の作業状況を教えて: " + baseUrl + "/context.md";
+    function getAdvertisedMountPath() {
+      const rawAdvertised = document.body && document.body.dataset ? document.body.dataset.shareUrl : "";
+      if (!rawAdvertised) return "";
+      try {
+        const locOrigin =
+          (typeof window !== "undefined" && window.location && window.location.origin) ||
+          (typeof location !== "undefined" ? location.origin : "");
+        return new URL(rawAdvertised, locOrigin || undefined).pathname.replace(/\\/+$/, "");
+      } catch {
+        return "";
       }
-      return "bun run src/cli.ts mcp " + baseUrl;
+    }
+
+    function buildGuestRuntimeUrl(endpointPath, extraParams) {
+      const loc =
+        (typeof window !== "undefined" && window.location) ||
+        (typeof location !== "undefined" ? location : { origin: "", href: "" });
+      const runtimeHref = loc.href || loc.origin;
+      const u = new URL(runtimeHref);
+      let mountPath = u.pathname.replace(/\\/+$/, "");
+      const advertisedMount = getAdvertisedMountPath();
+      if (
+        mountPath &&
+        mountPath !== advertisedMount &&
+        (mountPath === "/guest" ||
+          mountPath === "/live" ||
+          mountPath.endsWith("/guest") ||
+          mountPath.endsWith("/live"))
+      ) {
+        mountPath = mountPath.replace(/\\/(?:guest|live)$/, "");
+      }
+      const ep = splitEndpointPathAndQuery(endpointPath);
+      const parsedEndpoint = new URL(ep.rawPath, "http://peekfeed.invalid");
+      const target = new URL(u.origin);
+      target.pathname = mountPath + parsedEndpoint.pathname;
+      const rawBaseQuery = u.search.startsWith("?") ? u.search.slice(1) : "";
+      const stripBaseKeys = isStreamEventsPath(parsedEndpoint.pathname)
+        ? getStreamEventsOwnedQueryKeys()
+        : null;
+      target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams, stripBaseKeys);
+      target.hash = "";
+      return target.toString();
+    }
+
+    function buildGuestShareEndpointUrl(endpointPath, extraParams) {
+      const ep = splitEndpointPathAndQuery(endpointPath);
+      const locOrigin =
+        (typeof window !== "undefined" && window.location && window.location.origin) ||
+        (typeof location !== "undefined" ? location.origin : "");
+      const rawBase = document.body.dataset.shareUrl || locOrigin;
+      try {
+        const parsed = new URL(rawBase, locOrigin || undefined);
+        const parsedEp = new URL(ep.rawPath, "http://peekfeed.invalid");
+        const basePath = parsed.pathname.replace(/\\/+$/, "");
+        const target = new URL(parsed.origin);
+        target.pathname = basePath + parsedEp.pathname;
+        const rawBaseQuery = parsed.search.startsWith("?") ? parsed.search.slice(1) : "";
+        const stripBaseKeys = isStreamEventsPath(parsedEp.pathname)
+          ? getStreamEventsOwnedQueryKeys()
+          : null;
+        target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams, stripBaseKeys);
+        target.hash = "";
+        return target.toString();
+      } catch {
+        const fallback = baseUrl + ep.rawPath;
+        const merged = mergeRawQuery("", ep.rawQuery, extraParams, null);
+        return merged ? fallback + merged : fallback;
+      }
+    }
+
+    function getStreamEventsOwnedQueryKeys() {
+      return ["afterSeq", "limit", "waitMs"];
+    }
+
+    function isStreamEventsPath(pathname) {
+      return pathname === "/api/stream/events" || pathname.endsWith("/api/stream/events");
+    }
+
+    function decodeRawQueryKey(rawSegment) {
+      if (!rawSegment) return undefined;
+      const eqIdx = rawSegment.indexOf("=");
+      const rawKey = eqIdx === -1 ? rawSegment : rawSegment.slice(0, eqIdx);
+      if (rawKey.length === 0) return "";
+      const parsedKey = new URLSearchParams("?" + rawKey).keys().next().value;
+      return parsedKey ?? "";
+    }
+
+    function deleteRawQueryKey(segments, key) {
+      for (let i = segments.length - 1; i >= 0; i -= 1) {
+        if (decodeRawQueryKey(segments[i]) === key) {
+          segments.splice(i, 1);
+        }
+      }
+    }
+
+    function setRawQuerySegment(segments, key, encodedSegment) {
+      let replaced = false;
+      for (let i = 0; i < segments.length; i += 1) {
+        if (decodeRawQueryKey(segments[i]) === key) {
+          if (!replaced) {
+            segments[i] = encodedSegment;
+            replaced = true;
+          } else {
+            segments.splice(i, 1);
+            i -= 1;
+          }
+        }
+      }
+      if (!replaced) {
+        segments.push(encodedSegment);
+      }
+    }
+
+    function mergeRawQuery(rawBaseQuery, rawEndpointQuery, extraParams, stripBaseKeys) {
+      const hasExtra = Boolean(extraParams) && Object.keys(extraParams).length > 0;
+      const hasStrip = Boolean(stripBaseKeys && stripBaseKeys.length > 0 && rawBaseQuery.length > 0);
+      if (!rawEndpointQuery && !hasExtra && !hasStrip) {
+        return rawBaseQuery ? "?" + rawBaseQuery : "";
+      }
+      const segments = rawBaseQuery ? rawBaseQuery.split("&") : [];
+      const suppliedKeys = new Set();
+      if (rawEndpointQuery) {
+        const epSegs = rawEndpointQuery.split("&");
+        const epKeys = new Set();
+        for (let i = 0; i < epSegs.length; i += 1) {
+          const rawSeg = epSegs[i];
+          if (!rawSeg) continue;
+          const key = decodeRawQueryKey(rawSeg);
+          if (key !== undefined) {
+            epKeys.add(key);
+            suppliedKeys.add(key);
+          }
+        }
+        if (epKeys.size > 0) {
+          for (let i = segments.length - 1; i >= 0; i -= 1) {
+            const key = decodeRawQueryKey(segments[i]);
+            if (key !== undefined && epKeys.has(key)) {
+              segments.splice(i, 1);
+            }
+          }
+        }
+        for (let i = 0; i < epSegs.length; i += 1) {
+          const rawSeg = epSegs[i];
+          if (!rawSeg) continue;
+          segments.push(rawSeg);
+        }
+      }
+      if (extraParams) {
+        for (const [k, v] of Object.entries(extraParams)) {
+          if (v === undefined || v === null) {
+            deleteRawQueryKey(segments, k);
+          } else {
+            suppliedKeys.add(k);
+            const encoded = new URLSearchParams([[k, String(v)]]).toString();
+            setRawQuerySegment(segments, k, encoded);
+          }
+        }
+      }
+      if (hasStrip) {
+        for (let i = 0; i < stripBaseKeys.length; i += 1) {
+          if (!suppliedKeys.has(stripBaseKeys[i])) {
+            deleteRawQueryKey(segments, stripBaseKeys[i]);
+          }
+        }
+      }
+      return segments.length > 0 ? "?" + segments.join("&") : "";
+    }
+
+    function splitEndpointPathAndQuery(endpointPath) {
+      const rawEndpoint = String(endpointPath || "");
+      const normalizedEndpoint = rawEndpoint.startsWith("/") ? rawEndpoint : "/" + rawEndpoint;
+      const safeEndpoint = "/" + normalizedEndpoint.replace(/^\\/+/, "");
+      const hashIdx = safeEndpoint.indexOf("#");
+      const withoutHash = hashIdx === -1 ? safeEndpoint : safeEndpoint.slice(0, hashIdx);
+      const qIdx = withoutHash.indexOf("?");
+      return {
+        rawPath: qIdx === -1 ? withoutHash : withoutHash.slice(0, qIdx),
+        rawQuery: qIdx === -1 ? "" : withoutHash.slice(qIdx + 1),
+      };
+    }
+
+    function isCrossShellSafeArg(arg) {
+      const s = String(arg);
+      return s.length > 0 && /^[A-Za-z0-9._:/-][A-Za-z0-9._~:/@-]*$/.test(s);
+    }
+
+    function isWindowsClient() {
+      if (typeof navigator === "undefined" || !navigator) return false;
+      const plat =
+        (navigator.userAgentData && typeof navigator.userAgentData.platform === "string"
+          ? navigator.userAgentData.platform
+          : "") ||
+        (typeof navigator.platform === "string" ? navigator.platform : "") ||
+        (typeof navigator.userAgent === "string" ? navigator.userAgent : "");
+      return /win/i.test(plat);
+    }
+
+    function shellQuotePosix(arg) {
+      const s = String(arg);
+      if (isCrossShellSafeArg(s)) return s;
+      return "'" + s.replace(/'/g, "'\\\\''") + "'";
+    }
+
+    const POWERSHELL_SINGLE_QUOTE_RE = /['\\u2018\\u2019\\u201a\\u201b]/g;
+    const POWERSHELL_NATIVE_UNSAFE_RE = /["\\r\\n\\0]/;
+    const POWERSHELL_WHITESPACE_TRAILING_BS_RE = /\\s[\\s\\S]*\\\\$/;
+    const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$\`%!\\\\\\r\\n\\0\\u201c\\u201d\\u201e\\u201f]+$/;
+
+    function canShellQuotePowerShell(arg) {
+      const s = String(arg);
+      return (
+        s.length > 0 &&
+        !POWERSHELL_NATIVE_UNSAFE_RE.test(s) &&
+        !POWERSHELL_WHITESPACE_TRAILING_BS_RE.test(s)
+      );
+    }
+
+    function shellQuotePowerShell(arg) {
+      const s = String(arg);
+      if (isCrossShellSafeArg(s)) return s;
+      if (!canShellQuotePowerShell(s)) {
+        throw new Error("Argument cannot be safely quoted for PowerShell native commands");
+      }
+      return "'" + s.replace(POWERSHELL_SINGLE_QUOTE_RE, (q) => q + q) + "'";
+    }
+
+    function canShellQuoteCmd(arg) {
+      const s = String(arg);
+      return s.length > 0 && !/["!\\r\\n\\0]/.test(s);
+    }
+
+    function wrapCmdDoubleQuotedSegment(segment) {
+      if (!segment) return '""';
+      return '"' + segment.replace(/\\\\+$/g, (m) => m + m) + '"';
+    }
+
+    function shellQuoteCmd(arg) {
+      const s = String(arg);
+      if (isCrossShellSafeArg(s)) return s;
+      if (!canShellQuoteCmd(s)) {
+        throw new Error("Argument cannot be safely quoted for cmd.exe");
+      }
+      if (!s.includes("%")) {
+        return wrapCmdDoubleQuotedSegment(s);
+      }
+      const parts = s.split("%");
+      const out = [];
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        const isEdge = i === 0 || i === parts.length - 1;
+        if (part.length > 0 || !isEdge) {
+          out.push(wrapCmdDoubleQuotedSegment(part));
+        }
+        if (i < parts.length - 1) {
+          out.push("%");
+        }
+      }
+      return out.join("");
+    }
+
+    function isWindowsDualShellSafeArg(arg) {
+      const s = String(arg);
+      return isCrossShellSafeArg(s) || DOUBLE_QUOTE_WIN_DUAL_SAFE_RE.test(s);
+    }
+
+    function shellQuoteWindows(arg) {
+      const s = String(arg);
+      if (isCrossShellSafeArg(s)) return s;
+      if (DOUBLE_QUOTE_WIN_DUAL_SAFE_RE.test(s)) {
+        return '"' + s + '"';
+      }
+      return shellQuotePowerShell(s);
+    }
+
+    function shellQuote(arg) {
+      return isWindowsClient() ? shellQuoteWindows(arg) : shellQuotePosix(arg);
+    }
+
+    let activeWindowsShell = "powershell";
+
+    function getGuestAgentCopyMeta(preferredShell) {
+      if (streamState !== "active") {
+        return { text: "", shell: null, buttonLabel: "Agent用にコピー", showCmdButton: false };
+      }
+      if (admissionMode === "auto") {
+        return {
+          text: "この共有セッションを読んで今の作業状況を教えて: " + buildGuestShareEndpointUrl("/context.md"),
+          shell: null,
+          buttonLabel: "Agent用にコピー",
+          showCmdButton: false,
+        };
+      }
+      if (!isWindowsClient()) {
+        return {
+          text: "bun run src/cli.ts mcp " + shellQuotePosix(baseUrl),
+          shell: isCrossShellSafeArg(baseUrl) ? "any" : "posix",
+          buttonLabel: "Agent用にコピー",
+          showCmdButton: false,
+        };
+      }
+      if (isWindowsDualShellSafeArg(baseUrl)) {
+        return {
+          text: "bun run src/cli.ts mcp " + shellQuoteWindows(baseUrl),
+          shell: isCrossShellSafeArg(baseUrl) ? "any" : "windows",
+          buttonLabel: "Agent用にコピー",
+          showCmdButton: false,
+        };
+      }
+      const psSupported = canShellQuotePowerShell(baseUrl);
+      const cmdSupported = canShellQuoteCmd(baseUrl);
+      if (!psSupported && !cmdSupported) {
+        return {
+          text: "",
+          shell: null,
+          buttonLabel: "Agent用にコピー不可 (手動設定)",
+          showCmdButton: false,
+          unsupportedReason: "windows_shell_unsafe",
+        };
+      }
+      const targetShell =
+        preferredShell === "cmd" && cmdSupported
+          ? "cmd"
+          : psSupported
+            ? "powershell"
+            : "cmd";
+      if (targetShell === "cmd") {
+        return {
+          text: "bun run src/cli.ts mcp " + shellQuoteCmd(baseUrl),
+          shell: "cmd",
+          buttonLabel: "cmd.exe用にコピー",
+          showCmdButton: psSupported && cmdSupported,
+        };
+      }
+      return {
+        text: "bun run src/cli.ts mcp " + shellQuotePowerShell(baseUrl),
+        shell: "powershell",
+        buttonLabel: "Agent用にコピー (PowerShell)",
+        showCmdButton: cmdSupported,
+      };
+    }
+
+    function buildGuestAgentCopyText(preferredShell) {
+      return getGuestAgentCopyMeta(preferredShell).text;
+    }
+
+    function syncGuestCopyButtons() {
+      const meta = getGuestAgentCopyMeta("powershell");
+      const copyBtn = document.getElementById("btn-copy" + "-agent");
+      if (copyBtn) {
+        copyBtn.textContent = meta.buttonLabel;
+      }
+      const cmdBtn = document.getElementById("btn-copy-agent-cmd");
+      if (cmdBtn && cmdBtn.classList && typeof cmdBtn.classList.toggle === "function") {
+        const isLiveShown = Boolean(
+          copyBtn &&
+            copyBtn.classList &&
+            (typeof copyBtn.classList.contains === "function"
+              ? !copyBtn.classList.contains("hidden")
+              : typeof liveStarted !== "undefined" && liveStarted),
+        );
+        cmdBtn.classList.toggle("hidden", !(isLiveShown && meta.showCmdButton));
+      }
     }
 
     function updateAgentSheet() {
       const ctxUrl = admissionMode === "auto"
-        ? baseUrl + "/context.md"
-        : baseUrl + "/context.md?token=" + encodeURIComponent(guestToken || "");
+        ? buildGuestShareEndpointUrl("/context.md")
+        : buildGuestShareEndpointUrl("/context.md", { token: guestToken || "" });
       document.getElementById("agent-prompt-text").textContent =
         "この共有セッションを読んで今の作業状況を教えて: " + ctxUrl;
       document.getElementById("qr-url").textContent = baseUrl;
 
-      const tokenFlag = guestToken ? " --token " + guestToken : "";
-      const cmds = {
-        claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
-        codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
-        cursor: "POST " + baseUrl + "/mcp\\nAuthorization: Bearer " + (guestToken || "<token>"),
-        cli: "bun run src/cli.ts watch " + baseUrl + " --json"
-      };
-      document.getElementById("mcp-cmd-text").textContent = cmds[activeTab];
+      const isWin = isWindowsClient();
+      const usesToken = activeTab === "claude" || activeTab === "codex";
+      const argsToQuote = usesToken && guestToken ? [baseUrl, guestToken] : [baseUrl];
+      const dualSafeWin = argsToQuote.every((a) => isWindowsDualShellSafeArg(a));
+      const psSafeWin = argsToQuote.every((a) => canShellQuotePowerShell(a));
+      const cmdSafeWin = argsToQuote.every((a) => canShellQuoteCmd(a));
+      const needsWinShellChoice = isWin && activeTab !== "cursor" && !dualSafeWin;
+      const winShellUnsupported = needsWinShellChoice && !psSafeWin && !cmdSafeWin;
+      if (needsWinShellChoice && !cmdSafeWin && activeWindowsShell === "cmd") {
+        activeWindowsShell = "powershell";
+      }
+      if (needsWinShellChoice && !psSafeWin && cmdSafeWin && activeWindowsShell === "powershell") {
+        activeWindowsShell = "cmd";
+      }
+
+      const cursorCmd =
+        "POST " + buildGuestShareEndpointUrl("/mcp") + "\\nAuthorization: Bearer " + (guestToken || "<token>");
+      let cmdText = cursorCmd;
+      if (activeTab !== "cursor") {
+        if (winShellUnsupported) {
+          const fallbackLines = [
+            "# Windows PowerShell / cmd.exe cannot safely quote this URL or token without mutating native arguments.",
+            "# Configure manually (or use the HTTP/Bearer tab) with these exact values:",
+            "URL: " + baseUrl,
+          ];
+          if (usesToken && guestToken) {
+            fallbackLines.push("Token: " + guestToken);
+          }
+          cmdText = fallbackLines.join("\\n");
+        } else {
+          const quoteFn = !isWin
+            ? shellQuotePosix
+            : dualSafeWin
+              ? shellQuoteWindows
+              : activeWindowsShell === "cmd"
+                ? shellQuoteCmd
+                : shellQuotePowerShell;
+          const quotedBaseUrl = quoteFn(baseUrl);
+          const tokenFlag = usesToken && guestToken ? " --token " + quoteFn(guestToken) : "";
+          const cmds = {
+            claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
+            codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
+            cli: "bun run src/cli.ts watch " + quotedBaseUrl + " --json"
+          };
+          cmdText = cmds[activeTab];
+        }
+      }
+      document.getElementById("mcp-cmd-text").textContent = cmdText;
+      const copyCmdBtn = document.getElementById("copy-cmd");
+      if (copyCmdBtn) {
+        copyCmdBtn.disabled = winShellUnsupported;
+      }
+
+      const shellBar = document.getElementById("mcp-shell-bar");
+      const shellLabel = document.getElementById("mcp-shell-label");
+      if (shellBar && shellBar.classList) {
+        shellBar.classList.toggle("hidden", !needsWinShellChoice);
+      }
+      if (shellLabel) {
+        if (needsWinShellChoice) {
+          shellLabel.textContent = winShellUnsupported
+            ? "Shell: Windowsコマンド生成不可 (手動設定が必要)"
+            : activeWindowsShell === "cmd"
+              ? (psSafeWin ? "Shell: cmd.exe" : "Shell: cmd.exe (PowerShell不可)")
+              : cmdSafeWin
+                ? "Shell: PowerShell"
+                : "Shell: PowerShell (cmd.exe不可)";
+        } else {
+          shellLabel.textContent = "";
+        }
+      }
+      document.querySelectorAll("#mcp-shell-tabs button").forEach((b) => {
+        if (b.dataset.shell === "cmd" && b.classList) {
+          b.classList.toggle("hidden", !cmdSafeWin);
+        }
+        if (b.dataset.shell === "powershell" && b.classList) {
+          b.classList.toggle("hidden", !psSafeWin);
+        }
+        if (b.classList) {
+          b.classList.toggle("active", !winShellUnsupported && b.dataset.shell === activeWindowsShell);
+        }
+      });
       document.querySelectorAll(".mcp-tabs button").forEach((b) => {
         b.classList.toggle("active", b.dataset.tab === activeTab);
       });
+      syncGuestCopyButtons();
     }
 
     document.getElementById("btn-copy-agent").addEventListener("click", async (e) => {
       const btn = e.currentTarget || e.target;
-      const text = buildGuestAgentCopyText();
-      if (!text) {
-        btn.textContent = "共有終了済み";
-        setTimeout(() => { btn.textContent = "Agent用にコピー"; }, 1400);
+      const meta = getGuestAgentCopyMeta("powershell");
+      if (!meta.text) {
+        btn.textContent = meta.unsupportedReason ? "手動設定が必要" : "共有終了済み";
+        setTimeout(() => { btn.textContent = getGuestAgentCopyMeta("powershell").buttonLabel; }, 1400);
         return;
       }
-      const ok = await copyTextStrict(text);
+      const ok = await copyTextStrict(meta.text);
       btn.textContent = ok ? "コピー済み ✓" : "コピー失敗";
-      setTimeout(() => { btn.textContent = "Agent用にコピー"; }, 1400);
+      setTimeout(() => { btn.textContent = getGuestAgentCopyMeta("powershell").buttonLabel; }, 1400);
+    });
+
+    const copyAgentCmdEl = document.getElementById("btn-copy-agent-cmd");
+    if (copyAgentCmdEl) {
+      copyAgentCmdEl.addEventListener("click", async (e) => {
+        const btn = e.currentTarget || e.target;
+        const meta = getGuestAgentCopyMeta("cmd");
+        if (!meta.text || meta.shell !== "cmd") {
+          btn.textContent = "共有終了済み";
+          setTimeout(() => { btn.textContent = "cmd.exe用にコピー"; }, 1400);
+          return;
+        }
+        const ok = await copyTextStrict(meta.text);
+        btn.textContent = ok ? "コピー済み ✓" : "コピー失敗";
+        setTimeout(() => { btn.textContent = "cmd.exe用にコピー"; }, 1400);
+      });
+    }
+
+    document.querySelectorAll("#mcp-shell-tabs button").forEach((b) => {
+      b.addEventListener("click", () => {
+        activeWindowsShell = b.dataset.shell === "cmd" ? "cmd" : "powershell";
+        updateAgentSheet();
+      });
     });
 
     document.querySelectorAll(".mcp-tabs button").forEach((b) => {
@@ -4307,7 +4824,7 @@ ${SHARED_VIEWER_JS}
         const infoFetchOpts = refineTimeout.signal ? { signal: refineTimeout.signal } : {};
         let infoFetchPromise;
         try {
-          infoFetchPromise = fetch("/api/info", infoFetchOpts);
+          infoFetchPromise = fetch(buildGuestRuntimeUrl("/api/info"), infoFetchOpts);
         } catch {
           cleanupRefinement(false);
           return Promise.resolve();
@@ -4434,7 +4951,7 @@ ${SHARED_VIEWER_JS}
         );
         try {
           const infoFetchOpts = infoTimeout.signal ? { signal: infoTimeout.signal } : {};
-          const infoRes = await infoTimeout.race(fetch("/api/info", infoFetchOpts));
+          const infoRes = await infoTimeout.race(fetch(buildGuestRuntimeUrl("/api/info"), infoFetchOpts));
           if (abortedByTeardown || syncEpoch !== stoppedEpoch || streamState !== "stopped") return;
           if (infoRes && infoRes.ok) {
             const info = await infoTimeout.race(infoRes.json());
@@ -5154,7 +5671,7 @@ ${SHARED_VIEWER_JS}
             if (pageTimeout.signal) fetchOpts.signal = pageTimeout.signal;
             const eventsRes = await pageTimeout.race(
               fetch(
-                "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
+                buildGuestRuntimeUrl("/api/stream/events", { afterSeq: cursor, limit: pageLimit, waitMs: undefined }),
                 fetchOpts,
               ),
             );
@@ -5572,7 +6089,9 @@ ${SHARED_VIEWER_JS}
         try {
           const statusFetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
           if (statusTimeout.signal) statusFetchOpts.signal = statusTimeout.signal;
-          statusRes = await statusTimeout.race(fetch("/api/stream/status", statusFetchOpts));
+          statusRes = await statusTimeout.race(
+            fetch(buildGuestRuntimeUrl("/api/stream/status"), statusFetchOpts),
+          );
           if (activeEpoch !== syncEpoch || streamState !== "active") return;
           if (isTerminalStreamStatus(statusRes.status)) {
             terminalAuthError = true;
@@ -6116,7 +6635,9 @@ ${SHARED_VIEWER_JS}
                   try {
                     const trailingOpts = { headers: { "Authorization": "Bearer " + guestToken } };
                     if (trailingTimeout.signal) trailingOpts.signal = trailingTimeout.signal;
-                    trailingRes = await trailingTimeout.race(fetch("/api/stream/status", trailingOpts));
+                    trailingRes = await trailingTimeout.race(
+                      fetch(buildGuestRuntimeUrl("/api/stream/status"), trailingOpts),
+                    );
                     if (activeEpoch !== syncEpoch || streamState !== "active") return;
                     if (!trailingRes.ok) {
                       if (isTerminalStreamStatus(trailingRes.status)) {
@@ -6366,7 +6887,9 @@ ${SHARED_VIEWER_JS}
       try {
         const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
         if (statusTimeout.signal) fetchOpts.signal = statusTimeout.signal;
-        const res = await statusTimeout.race(fetch("/api/stream/status", fetchOpts));
+        const res = await statusTimeout.race(
+          fetch(buildGuestRuntimeUrl("/api/stream/status"), fetchOpts),
+        );
         if (epoch !== syncEpoch || streamState !== "active") return;
         if (isTerminalStreamStatus(res.status)) {
           releaseStatusRefresh();
@@ -6425,7 +6948,6 @@ ${SHARED_VIEWER_JS}
       if (!isSseStale()) return;
 
       const waitMs = opts && typeof opts.waitMs === "number" && opts.waitMs > 0 ? opts.waitMs : 0;
-      const waitParam = waitMs > 0 ? "&waitMs=" + encodeURIComponent(String(waitMs)) : "";
       const pollTimeoutMs = waitMs + POLL_FETCH_TIMEOUT_BUFFER_MS;
       clearPollRearmTimer();
       const pollController = typeof AbortController === "function" ? new AbortController() : null;
@@ -6449,11 +6971,14 @@ ${SHARED_VIEWER_JS}
       const activeEpoch = syncEpoch;
       try {
         const requestedCursor = getMaxSeq();
+        const pollParams = waitMs > 0
+          ? { afterSeq: requestedCursor, limit: 200, waitMs }
+          : { afterSeq: requestedCursor, limit: 200, waitMs: undefined };
         const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
         if (pollTimeout.signal) fetchOpts.signal = pollTimeout.signal;
         const res = await pollTimeout.race(
           fetch(
-            "/api/stream/events?afterSeq=" + encodeURIComponent(String(getMaxSeq())) + "&limit=200" + waitParam,
+            buildGuestRuntimeUrl("/api/stream/events", pollParams),
             fetchOpts,
           ),
         );
@@ -6666,7 +7191,7 @@ ${SHARED_VIEWER_JS}
         const safeAttPath = buildGuestAttachmentPath(att.id);
         if (!safeAttPath || att.url !== safeAttPath) return;
         const img = document.createElement("img");
-        img.src = safeAttPath + "?token=" + encodeURIComponent(guestToken || "");
+        img.src = buildGuestRuntimeUrl(safeAttPath, { token: guestToken || "" });
         img.alt = typeof att.summary === "string" && att.summary
           ? att.summary
           : (typeof att.name === "string" ? att.name : "");
@@ -6712,7 +7237,7 @@ ${SHARED_VIEWER_JS}
       if (btn) btn.disabled = true;
       clearSuspendedApprovalPoll();
       try {
-        const res = await fetch("/api/knock", {
+        const res = await fetch(buildGuestRuntimeUrl("/api/knock"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ guestName: name || "Guest", agentName: "Web Viewer" }),
@@ -6811,7 +7336,10 @@ ${SHARED_VIEWER_JS}
         const fetchOpts = { headers: { "Authorization": "Bearer " + pollGuestToken } };
         if (pollTimeout.signal) fetchOpts.signal = pollTimeout.signal;
         const res = await pollTimeout.race(
-          fetch("/api/knock/" + encodeURIComponent(pollGuestId) + "/status", fetchOpts),
+          fetch(
+            buildGuestRuntimeUrl("/api/knock/" + encodeURIComponent(pollGuestId) + "/status"),
+            fetchOpts,
+          ),
         );
         if (!isCurrentPoll()) return;
         if (res.status === 403 || res.status === 404) {
@@ -6896,7 +7424,7 @@ ${SHARED_VIEWER_JS}
       }
       if (streamState !== "active") return;
       sseOpenedAt = Date.now();
-      const es = new EventSource("/api/stream/sse?token=" + encodeURIComponent(guestToken || ""));
+      const es = new EventSource(buildGuestRuntimeUrl("/api/stream/sse", { token: guestToken || "" }));
       activeEventSource = es;
       let sseConnectionRevision = null;
 
@@ -7122,7 +7650,7 @@ ${SHARED_VIEWER_JS}
 
     async function boot() {
       try {
-        const res = await fetch("/api/info");
+        const res = await fetch(buildGuestRuntimeUrl("/api/info"));
         if (res.ok) {
           const info = await res.json();
           admissionMode = info.admissionMode || "manual";

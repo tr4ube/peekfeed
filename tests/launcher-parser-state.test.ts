@@ -2573,9 +2573,9 @@ describe("Launcher L1 GET /api/host/state and malformed URL/URI hardening", () =
     const started = await createLauncher().start();
     const { postHeaders } = await bootstrapLauncher(started);
 
-    // No active share -> 409 (and Origin rejected with 403)
+    // No active share -> 403 (fail closed without leaking active-share state; Origin also rejected with 403)
     const noShareRes = await fetch(`${started.localUrl}/api/host/state`);
-    expect(noShareRes.status).toBe(409);
+    expect(noShareRes.status).toBe(403);
 
     const originBeforeStart = await fetch(`${started.localUrl}/api/host/state`, {
       headers: { Origin: started.localUrl },
@@ -2647,7 +2647,7 @@ describe("Launcher L1 GET /api/host/state and malformed URL/URI hardening", () =
     expect(result.structuredContent.shareUrl).toBe(share.shareUrl);
     expect(result.content[0]!.text).not.toContain(hostMeta.hostToken);
 
-    // Stop share -> GET /api/host/state returns 409 again
+    // Stop share -> GET /api/host/state rejects stale host token with 403
     const stopRes = await fetch(`${started.localUrl}/api/host/shares/${share.shareId}/stop`, {
       method: "POST",
       headers: postHeaders,
@@ -2658,7 +2658,7 @@ describe("Launcher L1 GET /api/host/state and malformed URL/URI hardening", () =
     const afterStop = await fetch(`${started.localUrl}/api/host/state`, {
       headers: { Authorization: `Bearer ${hostMeta.hostToken}` },
     });
-    expect(afterStop.status).toBe(409);
+    expect(afterStop.status).toBe(403);
   });
 
   test("returns 400 (not 500) on malformed percent-encoding and malformed request URLs", async () => {

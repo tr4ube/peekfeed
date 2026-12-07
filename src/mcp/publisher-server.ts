@@ -1,6 +1,5 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
-import { createInterface } from "node:readline";
-import { resolve } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import type {
   RawGoalUpdateEvent,
@@ -9,7 +8,20 @@ import type {
   SubagentStatus,
 } from "../core/model.ts";
 import { DEFAULT_HOST_FILE } from "../server/host-meta.ts";
-import type { JsonRpcRequest, JsonRpcResponse } from "./server.ts";
+import {
+  isValidJsonRpcParamsEnvelope,
+  MAX_MCP_STDIO_REQUEST_BYTES,
+  MAX_MCP_TOOL_OUTPUT_BYTES,
+  MAX_REMOTE_RESPONSE_BYTES,
+  readBoundedResponseText,
+  ResponseTooLargeError,
+  serializeBoundedCompactJson,
+  serveJsonRpcOverStdio,
+  validateMcpMethodParams,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type StdioJsonRpcServerOptions,
+} from "./server.ts";
 
 /**
  * Host-side publisher MCP server. Lets any MCP-capable host agent narrate goals, milestones
@@ -24,7 +36,14 @@ const MAX_TEXT_CHARS = 4000;
 const MAX_SPEAKER_CHARS = 100;
 const MAX_TITLE_CHARS = 200;
 const MAX_CHILD_ID_CHARS = 128;
+const MAX_HOST_META_BYTES = 64 * 1024;
+const MAX_PUBLISHER_RESPONSE_BYTES = MAX_REMOTE_RESPONSE_BYTES;
+const MAX_PUBLISHER_STDIO_FRAME_BYTES = MAX_MCP_TOOL_OUTPUT_BYTES * 3 + 64 * 1024;
 const REQUEST_TIMEOUT_MS = 5000;
+const TOP_LEVEL_OS_SYMLINKS = new Set(["/tmp", "/var", "/etc"]);
+const STREAM_LIFECYCLE_STATES = new Set<string>(["active", "paused", "expired", "stopped"]);
+const DISCLOSURE_LEVELS = new Set<string>(["activity_only", "chat_only", "activity_plus_chat"]);
+const ADMISSION_MODES = new Set<string>(["auto", "manual"]);
 
 export interface PublisherMcpOptions {
   /** Explicit loopback sidecar URL (takes precedence over env and host.json). */
@@ -79,10 +98,31 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function hasDisallowedSymlinkAlongPath(filePath: string): boolean {
+  const parentDir = dirname(filePath);
+  const parentStat = lstatSync(parentDir);
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    return true;
+  }
+  let current = dirname(parentDir);
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) {
+      break;
+    }
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink() && !TOP_LEVEL_OS_SYMLINKS.has(current)) {
+      return true;
+    }
+    current = parent;
+  }
+  return false;
+}
+
 /**
  * Resolves the local host connection from options, then env, then host.json.
  * Returns `undefined` when no share metadata exists; throws `PublisherConfigError`
- * when metadata exists but the URL is not a safe loopback URL.
+ * when metadata exists with unsafe permissions/ownership or a non-loopback URL.
  */
 export function resolveLocalHostConnection(
   options: PublisherMcpOptions = {},
@@ -105,22 +145,85 @@ export function resolveLocalHostConnection(
   const filePath = options.hostFilePath
     ? resolve(options.hostFilePath)
     : resolve(defaultWorkspaceDir, DEFAULT_HOST_FILE);
+  const parentDir = dirname(filePath);
   let parsed: unknown;
   let fd: number | undefined;
   try {
-    if (!options.hostFilePath) {
-      const dirStat = lstatSync(resolve(defaultWorkspaceDir, ".peekfeed"));
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-        return undefined;
-      }
+    if (hasDisallowedSymlinkAlongPath(filePath)) {
+      return undefined;
+    }
+    const dirStatBeforeOpen = lstatSync(parentDir);
+    if (dirStatBeforeOpen.isSymbolicLink() || !dirStatBeforeOpen.isDirectory()) {
+      return undefined;
     }
     fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
     const stat = fstatSync(fd);
     if (!stat.isFile()) {
       return undefined;
     }
-    parsed = JSON.parse(readFileSync(fd, "utf8"));
-  } catch {
+    const dirStat = lstatSync(parentDir);
+    if (
+      dirStat.isSymbolicLink() ||
+      !dirStat.isDirectory() ||
+      dirStat.ino !== dirStatBeforeOpen.ino ||
+      dirStat.dev !== dirStatBeforeOpen.dev
+    ) {
+      return undefined;
+    }
+    const pathStat = lstatSync(filePath);
+    if (pathStat.isSymbolicLink() || pathStat.ino !== stat.ino || pathStat.dev !== stat.dev) {
+      return undefined;
+    }
+    if (typeof process.getuid === "function") {
+      const currentUid = process.getuid();
+      if (stat.uid !== currentUid) {
+        throw new PublisherConfigError(
+          "Refusing to read peekfeed host metadata not owned by current user",
+        );
+      }
+      if ((stat.mode & 0o077) !== 0) {
+        const permDesc =
+          (stat.mode & 0o022) !== 0
+            ? "group- or world-writable"
+            : "group- or world-accessible";
+        throw new PublisherConfigError(
+          `Refusing to read peekfeed host metadata with ${permDesc} permissions (owner-only 0600 required)`,
+        );
+      }
+      const isStickyRootDir = dirStat.uid === 0 && (dirStat.mode & 0o1000) !== 0;
+      if (!isStickyRootDir) {
+        if (dirStat.uid !== currentUid) {
+          throw new PublisherConfigError(
+            "Refusing to read peekfeed host metadata from a directory not owned by current user",
+          );
+        }
+        if ((dirStat.mode & 0o022) !== 0) {
+          throw new PublisherConfigError(
+            "Refusing to read peekfeed host metadata from a group- or world-writable directory",
+          );
+        }
+      }
+    }
+    if (stat.size > MAX_HOST_META_BYTES) {
+      return undefined;
+    }
+    const buf = Buffer.allocUnsafe(MAX_HOST_META_BYTES + 1);
+    let totalRead = 0;
+    while (totalRead < buf.length) {
+      const bytesRead = readSync(fd, buf, totalRead, buf.length - totalRead, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalRead += bytesRead;
+    }
+    if (totalRead > MAX_HOST_META_BYTES) {
+      return undefined;
+    }
+    parsed = JSON.parse(buf.subarray(0, totalRead).toString("utf8"));
+  } catch (err) {
+    if (err instanceof PublisherConfigError) {
+      throw err;
+    }
     return undefined;
   } finally {
     if (fd !== undefined) {
@@ -131,7 +234,7 @@ export function resolveLocalHostConnection(
       }
     }
   }
-  if (!parsed || typeof parsed !== "object") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return undefined;
   }
   const meta = parsed as Record<string, unknown>;
@@ -223,8 +326,9 @@ function slugify(input: string): string {
 }
 
 function textResult(data: unknown, isError = false) {
+  const serializedText = serializeBoundedCompactJson(data, MAX_MCP_TOOL_OUTPUT_BYTES);
   return {
-    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+    content: [{ type: "text", text: serializedText }],
     structuredContent: data,
     isError,
   };
@@ -232,6 +336,17 @@ function textResult(data: unknown, isError = false) {
 
 function errorResult(message: string) {
   return { isError: true, content: [{ type: "text", text: message }] };
+}
+
+function isValidJsonRpcId(id: unknown): id is string | number | null | undefined {
+  if (id === undefined || id === null || typeof id === "string") {
+    return true;
+  }
+  return typeof id === "number" && Number.isFinite(id);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export class PeekfeedPublisherMcpServer {
@@ -246,17 +361,40 @@ export class PeekfeedPublisherMcpServer {
     if (!request || typeof request !== "object" || Array.isArray(request)) {
       return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
     }
-    const isNotification = request.id === undefined;
+    if (!isValidJsonRpcId((request as { id?: unknown }).id)) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request id" } };
+    }
+    const isNotification = !("id" in request) || request.id === undefined;
     const id = request.id ?? null;
 
     if (request.jsonrpc !== "2.0" || typeof request.method !== "string") {
       return { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" } };
     }
+    const reply = (response: JsonRpcResponse): JsonRpcResponse | null =>
+      isNotification ? null : response;
+
     if (request.method === "notifications/initialized" || request.method === "notifications/cancelled") {
-      return null;
+      return reply({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32600,
+          message: `Notification method must not include an id: ${request.method}`,
+        },
+      });
     }
+
+    const rawParams: unknown = (request as { params?: unknown }).params;
+    if (!isValidJsonRpcParamsEnvelope(rawParams)) {
+      return reply({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
+    }
+    const validated = validateMcpMethodParams(request.method, rawParams);
+    if (!validated.ok) {
+      return reply({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
+    }
+
     if (request.method === "initialize") {
-      return {
+      return reply({
         jsonrpc: "2.0",
         id,
         result: {
@@ -264,30 +402,25 @@ export class PeekfeedPublisherMcpServer {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "peekfeed-publisher-mcp", version: "0.0.1" },
         },
-      };
+      });
     }
     if (request.method === "ping") {
-      return { jsonrpc: "2.0", id, result: {} };
+      return reply({ jsonrpc: "2.0", id, result: {} });
     }
     if (request.method === "tools/list") {
-      return { jsonrpc: "2.0", id, result: { tools: PUBLISHER_MCP_TOOLS } };
+      return reply({ jsonrpc: "2.0", id, result: { tools: PUBLISHER_MCP_TOOLS } });
     }
     if (request.method === "tools/call") {
-      const params = request.params ?? {};
-      const toolName = typeof params.name === "string" ? params.name : "";
-      const args =
-        params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
-          ? (params.arguments as Record<string, unknown>)
-          : {};
+      const params = validated.params;
+      const rawArgs: unknown = params.arguments;
+      const toolName = params.name as string;
+      const args = isPlainObject(rawArgs) ? rawArgs : {};
       if (!PUBLISHER_MCP_TOOLS.some((tool) => tool.name === toolName)) {
-        return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${toolName}` } };
+        return reply({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${toolName}` } });
       }
-      return { jsonrpc: "2.0", id, result: await this.callTool(toolName, args) };
+      return reply({ jsonrpc: "2.0", id, result: await this.callTool(toolName, args) });
     }
-    if (isNotification) {
-      return null;
-    }
-    return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${request.method}` } };
+    return reply({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${request.method}` } });
   }
 
   private async callTool(name: string, args: Record<string, unknown>) {
@@ -303,15 +436,18 @@ export class PeekfeedPublisherMcpServer {
     try {
       switch (name) {
         case "peek_publish_status":
-          return await this.publishStatus(connection);
+          return await this.publishStatus(connection, scrub);
         case "peek_set_goal":
-          return await this.setGoal(connection, args);
+          return await this.setGoal(connection, args, scrub);
         default:
-          return await this.postUpdate(connection, args);
+          return await this.postUpdate(connection, args, scrub);
       }
     } catch (err) {
       if (err instanceof ToolInputError) {
         return errorResult(err.message);
+      }
+      if (err instanceof ResponseTooLargeError) {
+        return errorResult(`MCP tool output exceeded ${err.maxBytes} byte limit`);
       }
       return errorResult(scrub(err instanceof Error ? err.message : "peekfeed publisher request failed"));
     }
@@ -343,43 +479,126 @@ export class PeekfeedPublisherMcpServer {
       throw new ConnectionError();
     }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`peekfeed host rejected the request (HTTP ${res.status})`);
     }
-    return res.json();
+    let text: string;
+    try {
+      text = await readBoundedResponseText(res, MAX_PUBLISHER_RESPONSE_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`Response from peekfeed host exceeded size limit (${res.status})`);
+      }
+      throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+    }
   }
 
-  private async publishStatus(connection: LocalHostConnection | undefined) {
+  private async publishStatus(
+    connection: LocalHostConnection | undefined,
+    scrub: (text: string) => string,
+  ) {
     const inactive = () => textResult({ active: false, message: NO_ACTIVE_SHARE_MESSAGE });
     if (!connection) {
       return inactive();
     }
     let state: unknown;
     try {
-      // Note: the sidecar exposes host status through GET /api/host/state.
-      state = await this.request(connection, "GET", "/api/host/state");
+      // Request status-only host state (omitting the 100-event preview payload) so
+      // populated sessions stay well within the 2 MiB response cap while remaining
+      // compatible with older hosts serving /api/host/state.
+      state = await this.request(connection, "GET", "/api/host/state?includePreview=0");
     } catch (err) {
       if (err instanceof ConnectionError) return inactive();
       throw err;
     }
-    const root = (state && typeof state === "object" ? state : {}) as Record<string, any>;
-    const status = (root.status && typeof root.status === "object" ? root.status : {}) as Record<string, any>;
-    if (typeof status.state !== "string") {
+    if (!isPlainObject(state)) {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    const rawStatus = state.status;
+    if (rawStatus === undefined) {
       return inactive();
     }
+    if (!isPlainObject(rawStatus)) {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    if (rawStatus.state === undefined) {
+      return inactive();
+    }
+    if (typeof rawStatus.state !== "string" || !STREAM_LIFECYCLE_STATES.has(rawStatus.state)) {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    if (state.shareUrl !== undefined && typeof state.shareUrl !== "string") {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    if (rawStatus.title !== undefined && typeof rawStatus.title !== "string") {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    if (rawStatus.disclosure !== undefined && !isPlainObject(rawStatus.disclosure)) {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    const rawDisclosureLevel = isPlainObject(rawStatus.disclosure)
+      ? rawStatus.disclosure.level
+      : undefined;
+    if (
+      rawDisclosureLevel !== undefined &&
+      (typeof rawDisclosureLevel !== "string" || !DISCLOSURE_LEVELS.has(rawDisclosureLevel))
+    ) {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    if (
+      rawStatus.admissionMode !== undefined &&
+      (typeof rawStatus.admissionMode !== "string" || !ADMISSION_MODES.has(rawStatus.admissionMode))
+    ) {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    const rawCurrentGoal = rawStatus.currentGoal;
+    if (
+      rawCurrentGoal !== undefined &&
+      rawCurrentGoal !== null &&
+      typeof rawCurrentGoal !== "string"
+    ) {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    if (
+      rawStatus.viewerCount !== undefined &&
+      (typeof rawStatus.viewerCount !== "number" ||
+        !Number.isSafeInteger(rawStatus.viewerCount) ||
+        rawStatus.viewerCount < 0)
+    ) {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+    if (
+      rawStatus.remainingMs !== undefined &&
+      (typeof rawStatus.remainingMs !== "number" ||
+        !Number.isFinite(rawStatus.remainingMs) ||
+        rawStatus.remainingMs < 0)
+    ) {
+      throw new Error("Invalid status response from peekfeed host");
+    }
+
     return textResult({
-      active: status.state === "active",
-      shareUrl: typeof root.shareUrl === "string" ? root.shareUrl : undefined,
-      title: typeof status.title === "string" ? status.title : undefined,
-      state: status.state,
-      disclosureLevel: status.disclosure?.level,
-      admissionMode: status.admissionMode,
-      currentGoal: status.currentGoal,
-      viewerCount: status.viewerCount,
-      remainingMs: status.remainingMs,
+      active: rawStatus.state === "active",
+      shareUrl: typeof state.shareUrl === "string" ? scrub(state.shareUrl) : undefined,
+      title: typeof rawStatus.title === "string" ? scrub(rawStatus.title) : undefined,
+      state: rawStatus.state,
+      disclosureLevel: rawDisclosureLevel,
+      admissionMode: rawStatus.admissionMode,
+      currentGoal: typeof rawCurrentGoal === "string" ? scrub(rawCurrentGoal) : rawCurrentGoal,
+      viewerCount: rawStatus.viewerCount,
+      remainingMs: rawStatus.remainingMs,
     });
   }
 
-  private async ingest(connection: LocalHostConnection | undefined, event: unknown) {
+  private async ingest(
+    connection: LocalHostConnection | undefined,
+    event: unknown,
+    scrub: (text: string) => string,
+  ) {
     if (!connection) {
       return errorResult(NO_ACTIVE_SHARE_MESSAGE);
     }
@@ -390,17 +609,26 @@ export class PeekfeedPublisherMcpServer {
       if (err instanceof ConnectionError) return errorResult(NO_ACTIVE_SHARE_MESSAGE);
       throw err;
     }
-    const status = (result as { status?: unknown } | null)?.status;
-    return textResult({ ok: status === "emitted", status: typeof status === "string" ? status : "unknown" });
+    const rawStatus = isPlainObject(result) ? result.status : undefined;
+    const status = typeof rawStatus === "string" ? scrub(rawStatus) : "unknown";
+    return textResult({ ok: status === "emitted", status });
   }
 
-  private async setGoal(connection: LocalHostConnection | undefined, args: Record<string, unknown>) {
+  private async setGoal(
+    connection: LocalHostConnection | undefined,
+    args: Record<string, unknown>,
+    scrub: (text: string) => string,
+  ) {
     const goal = readBoundedString(args, "goal", MAX_GOAL_CHARS, true)!;
     const event: RawGoalUpdateEvent = { id: newEventId("pub-goal"), ts: Date.now(), kind: "goal_update", goal };
-    return this.ingest(connection, event);
+    return this.ingest(connection, event, scrub);
   }
 
-  private async postUpdate(connection: LocalHostConnection | undefined, args: Record<string, unknown>) {
+  private async postUpdate(
+    connection: LocalHostConnection | undefined,
+    args: Record<string, unknown>,
+    scrub: (text: string) => string,
+  ) {
     const text = readBoundedString(args, "text", MAX_TEXT_CHARS, true)!;
     const role = args.role;
     if (role !== undefined && role !== "assistant" && role !== "human") {
@@ -431,7 +659,7 @@ export class PeekfeedPublisherMcpServer {
         status: (subagentStatus ?? "running") as SubagentStatus,
         summary: text,
       };
-      return this.ingest(connection, event);
+      return this.ingest(connection, event, scrub);
     }
 
     const event: RawMessageEvent = {
@@ -445,7 +673,7 @@ export class PeekfeedPublisherMcpServer {
         ? { name: speakerName, kind: role === "human" ? "human" : "agent" }
         : undefined,
     };
-    return this.ingest(connection, event);
+    return this.ingest(connection, event, scrub);
   }
 }
 
@@ -460,44 +688,18 @@ export function servePublisherMcpOverStdio(
   options: PublisherMcpOptions = {},
   input: NodeJS.ReadableStream = process.stdin,
   output: NodeJS.WritableStream = process.stdout,
+  stdioOptions?: StdioJsonRpcServerOptions,
 ): { close: () => void } {
   const server = new PeekfeedPublisherMcpServer(options);
-  const rl = createInterface({ input, crlfDelay: Infinity });
 
-  rl.on("line", async (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return;
-    }
-    try {
-      let req: JsonRpcRequest;
-      try {
-        req = JSON.parse(trimmed) as JsonRpcRequest;
-      } catch {
-        output.write(
-          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`,
-        );
-        return;
-      }
-      const resp = await server.handle(req);
-      if (resp) {
-        output.write(`${JSON.stringify(resp)}\n`);
-      }
-    } catch {
-      // Never let a malformed or unexpected request become an unhandled rejection.
-      try {
-        output.write(
-          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } })}\n`,
-        );
-      } catch {
-        // Output stream is gone; nothing more to do.
-      }
-    }
-  });
-
-  return {
-    close: () => {
-      rl.close();
+  return serveJsonRpcOverStdio(
+    (req) => server.handle(req),
+    input,
+    output,
+    {
+      maxLineBytes: MAX_MCP_STDIO_REQUEST_BYTES,
+      maxResponseFrameBytes: MAX_PUBLISHER_STDIO_FRAME_BYTES,
+      ...stdioOptions,
     },
-  };
+  );
 }
