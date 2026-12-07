@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { ChildProcess, spawn } from "node:child_process";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
+  createWindowsJobStderrFramer,
   spawnWindowsJobCommand,
   terminate,
   TunnelTerminationError,
@@ -713,6 +714,285 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
     expect(typeof retryClose).toBe("function");
     await expect(retryClose!()).resolves.toBeUndefined();
     expect(terminateCalls).toBe(2);
+  });
+
+  test("Windows Job Object supervisor C# monitor loop stops waiting on signaled shell handle and sleeps between job polls", () => {
+    let capturedScript = "";
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const proc = new EventEmitter() as ChildProcess;
+    Object.defineProperty(proc, "pid", { value: 65435 });
+    Object.defineProperty(proc, "stdin", { value: stdin });
+    Object.defineProperty(proc, "stdout", { value: stdout });
+    Object.defineProperty(proc, "stderr", { value: stderr });
+    Object.defineProperty(proc, "exitCode", { get: () => null });
+    Object.defineProperty(proc, "signalCode", { get: () => null });
+    proc.kill = (() => true) as ChildProcess["kill"];
+
+    spawnWindowsJobCommand("my-tunnel --port 4173", {
+      env: { SystemRoot: "C:\\Windows" },
+      spawnImpl: ((_exe: string, args: string[]) => {
+        capturedScript = args[args.length - 1] ?? "";
+        return proc;
+      }) as unknown as typeof spawn,
+    });
+
+    // Isolate the main monitor loop AFTER `ctrlThread.Start();` so checks cannot match `ctrlThread`'s Thread.Sleep.
+    const marker = "ctrlThread.Start();";
+    const markerIdx = capturedScript.indexOf(marker);
+    expect(markerIdx).toBeGreaterThan(-1);
+    const monitorSection = capturedScript.slice(markerIdx + marker.length);
+
+    // Must track shell exit once, guard WaitForSingleObject behind `!shellExited`,
+    // and sleep between IsJobEmpty polls after shell exit.
+    expect(monitorSection).toContain("bool shellExited = false;");
+    expect(monitorSection).toMatch(
+      /if\s*\(\s*!shellExited\s*\)\s*\{[\s\S]*?WaitForSingleObject\(pi\.hProcess,\s*50u\)[\s\S]*?shellExited\s*=\s*true;/,
+    );
+    expect(monitorSection).toContain("if (waitRes != 0x00000102u) Thread.Sleep(50);");
+    expect(monitorSection).toContain("if (IsJobEmpty(hJob))");
+    expect(monitorSection).toMatch(/if\s*\(IsJobEmpty\(hJob\)\)\s*\{[\s\S]*?\}\s*Thread\.Sleep\(50\);/);
+    // Ensure the old busy-spin pattern (`if (waitRes == 0u && IsJobEmpty(hJob))`) is completely gone.
+    expect(monitorSection).not.toContain("waitRes == 0u && IsJobEmpty(hJob)");
+
+    // Deterministic state-transition check of the two-phase monitor loop:
+    // 2 ticks shell running (WAIT_TIMEOUT) -> shell exits (WAIT_OBJECT_0, exitCode=7) while descendant stays alive
+    // for 3 polls -> descendant exits (ActiveProcesses == 0).
+    let waitCalls = 0;
+    let jobPollCalls = 0;
+    let sleepCalls = 0;
+    let shellStillRunning = true;
+    let activeProcesses = 2;
+    const stepLog: string[] = [];
+
+    const simulateMonitorLoop = (): number => {
+      let shellExited = false;
+      let exitCode = 0;
+      for (let iter = 0; iter < 20; iter += 1) {
+        if (!shellExited) {
+          waitCalls += 1;
+          // Shell runs for first 2 wait calls, exits on the 3rd.
+          if (waitCalls >= 3) {
+            shellStillRunning = false;
+          }
+          const waitRes = shellStillRunning ? 0x00000102 : 0;
+          stepLog.push(`wait:${waitRes}`);
+          if (waitRes === 0) {
+            exitCode = 7;
+            shellExited = true;
+          } else {
+            continue;
+          }
+        }
+        jobPollCalls += 1;
+        if (jobPollCalls >= 4) {
+          activeProcesses = 0;
+        }
+        stepLog.push(`poll:${activeProcesses}`);
+        if (activeProcesses === 0) {
+          return exitCode;
+        }
+        sleepCalls += 1;
+        stepLog.push("sleep:50");
+      }
+      throw new Error("Monitor simulation did not terminate");
+    };
+
+    expect(simulateMonitorLoop()).toBe(7);
+    // WaitForSingleObject is never called again once shellExited flips true (3 calls total, 0 after shell exit).
+    expect(waitCalls).toBe(3);
+    // 3 non-empty job polls each incur a bounded 50ms sleep before the 4th poll sees ActiveProcesses == 0.
+    expect(jobPollCalls).toBe(4);
+    expect(sleepCalls).toBe(3);
+    expect(stepLog).toEqual([
+      "wait:258",
+      "wait:258",
+      "wait:0",
+      "poll:2",
+      "sleep:50",
+      "poll:2",
+      "sleep:50",
+      "poll:2",
+      "sleep:50",
+      "poll:0",
+    ]);
+  });
+
+  test("Windows stderr framing forwards unterminated URLs immediately without stalling startup and strips subsequent JOB_GONE", async () => {
+    let realToken = "";
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const rawStderr = new PassThrough();
+    const proc = new EventEmitter() as ChildProcess;
+    let exitCode: number | null = null;
+    Object.defineProperty(proc, "pid", { value: 65436 });
+    Object.defineProperty(proc, "stdin", { value: stdin });
+    Object.defineProperty(proc, "stdout", { value: stdout });
+    Object.defineProperty(proc, "stderr", { value: rawStderr });
+    Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+    Object.defineProperty(proc, "signalCode", { get: () => null });
+    proc.kill = (() => true) as ChildProcess["kill"];
+
+    stdin.on("data", (chunk) => {
+      if (chunk.toString("utf8").includes("TERMINATE")) {
+        // Supervisor's EmitControl always prepends `\n` before the control frame.
+        rawStderr.write(`\n[peekfeed-job:${realToken}:JOB_GONE]\n`);
+        exitCode = 0;
+        proc.emit("exit", 0, null);
+        rawStderr.end();
+      }
+    });
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-no-newline-tunnel --port {port}",
+      startupTimeoutMs: 500,
+      isWindows: true,
+      windowsJobSpawnImpl: (command) =>
+        spawnWindowsJobCommand(command, {
+          env: { SystemRoot: "C:\\Windows" },
+          termTimeoutMs: 500,
+          spawnImpl: ((_exe: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+            realToken = opts.env?.PEEKFEED_JOB_TOKEN ?? "";
+            setTimeout(() => {
+              // Emit URL on stderr WITHOUT any trailing newline and keep running!
+              rawStderr.write("Forwarding https://unterminated-stderr.example.test");
+            }, 10);
+            return proc;
+          }) as unknown as typeof spawn,
+        }),
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "win-unterminated-url" });
+    expect(handle.publicUrl).toBe("https://unterminated-stderr.example.test");
+    expect(realToken).toMatch(/^[0-9a-f]{32}$/);
+
+    await expect(handle.close()).resolves.toBeUndefined();
+  });
+
+  test("Windows stderr framing handles control frames split arbitrarily across chunks and bounds unterminated stderr memory", async () => {
+    let realToken = "";
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const rawStderr = new PassThrough();
+    const proc = new EventEmitter() as ChildProcess;
+    let exitCode: number | null = null;
+    Object.defineProperty(proc, "pid", { value: 65437 });
+    Object.defineProperty(proc, "stdin", { value: stdin });
+    Object.defineProperty(proc, "stdout", { value: stdout });
+    Object.defineProperty(proc, "stderr", { value: rawStderr });
+    Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+    Object.defineProperty(proc, "signalCode", { get: () => null });
+    proc.kill = (() => true) as ChildProcess["kill"];
+
+    const spawned = spawnWindowsJobCommand("my-tunnel --port 4173", {
+      env: { SystemRoot: "C:\\Windows" },
+      termTimeoutMs: 500,
+      spawnImpl: ((_exe: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+        realToken = opts.env?.PEEKFEED_JOB_TOKEN ?? "";
+        return proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let forwarded = "";
+    spawned.stderr?.on("data", (chunk: Buffer | string) => {
+      forwarded += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+
+    // (a) Forged control frame split across chunks WITHOUT newline flushes immediately once token diverges.
+    const forgedPrefix = "[peekfeed-job:00000000000000000000000000000000:JOB_GONE]";
+    for (let i = 0; i < forgedPrefix.length; i += 3) {
+      rawStderr.write(forgedPrefix.slice(i, i + 3));
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    expect(spawned.job.isJobGone?.()).toBe(false);
+    expect(forwarded).toBe(forgedPrefix);
+
+    // (b) Authentic TERM_FAILED and JOB_GONE frames split 1 byte at a time (with \r\n and \n).
+    const term1 = spawned.job.terminateJob();
+    await new Promise((r) => setTimeout(r, 5));
+    const termFailedFrame = `\n[peekfeed-job:${realToken}:TERM_FAILED:win32_5]\r\n`;
+    for (const ch of termFailedFrame) {
+      rawStderr.write(Buffer.from(ch, "utf8"));
+    }
+    const res1 = await term1;
+    expect(res1.terminated).toBe(false);
+    expect(res1.error?.message).toMatch(/win32_5/);
+    expect(forwarded).not.toContain(realToken);
+
+    // Interleaved ordinary unterminated bracket text (starts with `[` like a frame, then diverges).
+    rawStderr.write("[");
+    rawStderr.write("INFO] still running");
+    await new Promise((r) => setTimeout(r, 5));
+    expect(forwarded).toContain("[INFO] still running");
+
+    // Authentic JOB_GONE split across arbitrary 2-byte chunks.
+    const term2 = spawned.job.terminateJob();
+    await new Promise((r) => setTimeout(r, 5));
+    const jobGoneFrame = `\n[peekfeed-job:${realToken}:JOB_GONE]\n`;
+    for (let i = 0; i < jobGoneFrame.length; i += 2) {
+      rawStderr.write(Buffer.from(jobGoneFrame.slice(i, i + 2), "utf8"));
+    }
+    exitCode = 0;
+    proc.emit("exit", 0, null);
+    rawStderr.end();
+    const res2 = await term2;
+    expect(res2.terminated).toBe(true);
+    expect(spawned.job.isJobGone?.()).toBe(true);
+    expect(forwarded).not.toContain(realToken);
+
+    // (c) Direct framer test verifying a large unterminated stderr stream stays strictly bounded.
+    const testPrefix = `[peekfeed-job:${"ab".repeat(16)}:`;
+    let emittedBytes = 0;
+    let maxObservedCandidate = 0;
+    const controlLines: string[] = [];
+    const framer = createWindowsJobStderrFramer({
+      controlPrefix: testPrefix,
+      onControlLine: (line) => {
+        if (line === `${testPrefix}JOB_GONE]`) {
+          controlLines.push(line);
+          return true;
+        }
+        return false;
+      },
+      onOutput: (text) => {
+        emittedBytes += text.length;
+      },
+    });
+
+    // Stream 256 KB of unterminated progress output with zero newlines, starting with `[`
+    // and later testing an overlong pseudo-control prefix.
+    framer.push("[");
+    maxObservedCandidate = Math.max(maxObservedCandidate, framer.getBufferedCandidateLength());
+    const progressChunk = ".".repeat(1024);
+    for (let i = 0; i < 256; i += 1) {
+      framer.push(progressChunk);
+      maxObservedCandidate = Math.max(maxObservedCandidate, framer.getBufferedCandidateLength());
+    }
+    expect(emittedBytes).toBe(1 + 256 * 1024);
+    expect(framer.getBufferedCandidateLength()).toBe(0);
+    expect(maxObservedCandidate).toBeLessThanOrEqual(framer.maxBufferedCandidateLength);
+
+    // Even a line beginning with the exact controlPrefix + valid tag prefix without newline
+    // flushes as soon as it exceeds maxBufferedCandidateLength and never grows unbounded.
+    framer.push("\n");
+    const overlongPrefix = `${testPrefix}TERM_FAILED:`;
+    framer.push(overlongPrefix);
+    maxObservedCandidate = Math.max(maxObservedCandidate, framer.getBufferedCandidateLength());
+    for (let i = 0; i < 64; i += 1) {
+      framer.push("z".repeat(512));
+      maxObservedCandidate = Math.max(maxObservedCandidate, framer.getBufferedCandidateLength());
+      expect(framer.getBufferedCandidateLength()).toBeLessThanOrEqual(
+        framer.maxBufferedCandidateLength,
+      );
+    }
+    expect(framer.getBufferedCandidateLength()).toBe(0);
+    expect(maxObservedCandidate).toBeLessThanOrEqual(framer.maxBufferedCandidateLength);
+
+    // Control frame after the huge unterminated line still parses cleanly once `\n` resets line start.
+    framer.push(`\n${testPrefix}JOB_GONE]\n`);
+    framer.finish();
+    expect(controlLines).toEqual([`${testPrefix}JOB_GONE]`]);
   });
 });
 

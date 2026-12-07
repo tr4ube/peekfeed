@@ -5190,9 +5190,22 @@ interface StagedHostMetadata {
   publishedIno: number;
 }
 
+interface HostMetadataSnapshot {
+  readonly hostToken: string;
+  readonly serializedPayload: Buffer;
+}
+
+function snapshotHostMetadata(metadata: HostMetadata): HostMetadataSnapshot {
+  const copied: HostMetadata = { ...metadata };
+  return {
+    hostToken: copied.hostToken,
+    serializedPayload: Buffer.from(`${JSON.stringify(copied)}\n`, "utf8"),
+  };
+}
+
 function stageHostMetadata(
   validatedDir: DirectoryIdentity,
-  metadata: HostMetadata,
+  metadataSnapshot: HostMetadataSnapshot,
   options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): StagedHostMetadata {
@@ -5247,7 +5260,7 @@ function stageHostMetadata(
       }
     }
     temporaryFile = resolve(temporaryDirectory, "host.json");
-    const payload = Buffer.from(`${JSON.stringify(metadata)}\n`, "utf8");
+    const payload = metadataSnapshot.serializedPayload;
     assertValidatedDirectory(validatedDir, aclPass);
     assertValidatedDirectoryStatOnly(validatedDir);
     assertStagingDirectoryMatches(temporaryDirectory, stageDirIdentity, validatedDir.validationOptions);
@@ -5340,7 +5353,7 @@ function stageHostMetadata(
 
 async function stageHostMetadataAsync(
   validatedDir: DirectoryIdentity,
-  metadata: HostMetadata,
+  metadataSnapshot: HostMetadataSnapshot,
   options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): Promise<StagedHostMetadata> {
@@ -5396,7 +5409,7 @@ async function stageHostMetadataAsync(
       }
     }
     temporaryFile = resolve(temporaryDirectory, "host.json");
-    const payload = Buffer.from(`${JSON.stringify(metadata)}\n`, "utf8");
+    const payload = metadataSnapshot.serializedPayload;
     await assertValidatedDirectoryAsync(validatedDir, aclPass);
     // Zero awaits between final synchronous `.peekfeed` + `stageDir` verification and `openSync`.
     assertValidatedDirectoryStatOnly(validatedDir);
@@ -5959,13 +5972,14 @@ export function publishHostMetadata(
 ): () => void {
   resolveLockTimeoutMs(options?.lockTimeoutMs);
   throwIfPublishAborted(options?.signal);
+  const metadataSnapshot = snapshotHostMetadata(metadata);
   const publishAclPass = new DirectoryAclCheckPass();
   const validatedDir = ensureValidatedHostDirectory(
     resolve(baseDir, ".peekfeed"),
     extractDirectoryValidationOptions(options),
     publishAclPass,
   );
-  const staged = stageHostMetadata(validatedDir, metadata, options, publishAclPass);
+  const staged = stageHostMetadata(validatedDir, metadataSnapshot, options, publishAclPass);
   const cleanupOptions: PublishHostMetadataOptions | undefined = options?.signal
     ? { ...options, signal: undefined }
     : options;
@@ -5984,7 +5998,7 @@ export function publishHostMetadata(
             staged.hostMetaPath,
             staged.publishedDev,
             staged.publishedIno,
-            metadata.hostToken,
+            metadataSnapshot.hostToken,
             cleanupOptions,
             cleanupAclPass,
           );
@@ -6038,13 +6052,19 @@ export async function publishHostMetadataAsync(
 ): Promise<() => Promise<void>> {
   resolveLockTimeoutMs(options?.lockTimeoutMs);
   throwIfPublishAborted(options?.signal);
+  const metadataSnapshot = snapshotHostMetadata(metadata);
   const publishAclPass = new DirectoryAclCheckPass();
   const validatedDir = await ensureValidatedHostDirectoryAsync(
     resolve(baseDir, ".peekfeed"),
     extractDirectoryValidationOptions(options),
     publishAclPass,
   );
-  const staged = await stageHostMetadataAsync(validatedDir, metadata, options, publishAclPass);
+  const staged = await stageHostMetadataAsync(
+    validatedDir,
+    metadataSnapshot,
+    options,
+    publishAclPass,
+  );
   const cleanupOptions: PublishHostMetadataOptions | undefined = options?.signal
     ? { ...options, signal: undefined }
     : options;
@@ -6063,7 +6083,7 @@ export async function publishHostMetadataAsync(
             staged.hostMetaPath,
             staged.publishedDev,
             staged.publishedIno,
-            metadata.hostToken,
+            metadataSnapshot.hostToken,
             cleanupOptions,
             cleanupAclPass,
           );

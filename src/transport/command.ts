@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import {
   TunnelTerminationError,
   type StreamTransportAdapter,
@@ -198,16 +199,27 @@ const WINDOWS_JOB_SUPERVISOR_PS_SCRIPT = [
   "    });",
   "    ctrlThread.IsBackground = true;",
   "    ctrlThread.Start();",
+  "    bool shellExited = false;",
+  "    uint exitCode = 0;",
   "    while (true) {",
-  "      uint waitRes = WaitForSingleObject(pi.hProcess, 50u);",
-  "      if (waitRes == 0u && IsJobEmpty(hJob)) {",
+  "      lock (gate) { if (done) return 0; }",
+  "      if (!shellExited) {",
+  "        uint waitRes = WaitForSingleObject(pi.hProcess, 50u);",
+  "        if (waitRes == 0u) {",
+  "          GetExitCodeProcess(pi.hProcess, out exitCode);",
+  "          shellExited = true;",
+  "        } else {",
+  "          if (waitRes != 0x00000102u) Thread.Sleep(50);",
+  "          continue;",
+  "        }",
+  "      }",
+  "      if (IsJobEmpty(hJob)) {",
   "        lock (gate) { if (done) return 0; done = true; }",
-  "        uint exitCode = 0;",
-  "        GetExitCodeProcess(pi.hProcess, out exitCode);",
   "        CloseHandle(pi.hProcess); CloseHandle(hJob);",
   "        EmitControl(tok, \"JOB_GONE\");",
   "        return (int)exitCode;",
   "      }",
+  "      Thread.Sleep(50);",
   "    }",
   "  }",
   "}",
@@ -242,6 +254,142 @@ function resolveWindowsSystemExe(relPath: string, env: NodeJS.ProcessEnv = proce
     );
   }
   return `${trustedRoot}\\${relPath}`;
+}
+
+const WINDOWS_JOB_CONTROL_PAYLOAD_MAX_LEN = 128;
+
+/** @internal Exported for deterministic unit testing of bounded incremental Windows stderr framing. */
+export interface WindowsJobStderrFramer {
+  push(chunk: Buffer | string): void;
+  finish(): void;
+  getBufferedCandidateLength(): number;
+  readonly maxBufferedCandidateLength: number;
+}
+
+/**
+ * Incrementally forwards ordinary Windows tunnel stderr without waiting for newlines,
+ * retaining at most a bounded line-start candidate prefix that could still match a
+ * supervisor control frame (`[peekfeed-job:<token>:<tag>]\n`).
+ *
+ * @internal Exported for deterministic unit testing.
+ */
+export function createWindowsJobStderrFramer(options: {
+  controlPrefix: string;
+  onControlLine: (line: string) => boolean;
+  onOutput: (text: string) => void;
+}): WindowsJobStderrFramer {
+  const { controlPrefix, onControlLine, onOutput } = options;
+  const maxCandidateLen = controlPrefix.length + WINDOWS_JOB_CONTROL_PAYLOAD_MAX_LEN;
+  const decoder = new StringDecoder("utf8");
+  let atLineStart = true;
+  let candidate = "";
+  let finished = false;
+
+  const isCandidatePrefix = (buf: string): boolean => {
+    if (buf.length === 0) return true;
+    if (buf.length > maxCandidateLen) return false;
+    if (buf.length <= controlPrefix.length) {
+      return controlPrefix.startsWith(buf);
+    }
+    if (!buf.startsWith(controlPrefix)) {
+      return false;
+    }
+    const rest = buf.slice(controlPrefix.length);
+    return (
+      "JOB_GONE]".startsWith(rest) ||
+      "JOB_GONE]\r".startsWith(rest) ||
+      "TERM_FAILED:".startsWith(rest) ||
+      rest.startsWith("TERM_FAILED:") ||
+      "ERROR:".startsWith(rest) ||
+      rest.startsWith("ERROR:")
+    );
+  };
+
+  const processText = (text: string): void => {
+    let pos = 0;
+    while (pos < text.length) {
+      const nlIdx = text.indexOf("\n", pos);
+      if (!atLineStart) {
+        if (nlIdx === -1) {
+          onOutput(pos === 0 ? text : text.slice(pos));
+          return;
+        }
+        onOutput(text.slice(pos, nlIdx + 1));
+        pos = nlIdx + 1;
+        atLineStart = true;
+        continue;
+      }
+
+      if (nlIdx !== -1) {
+        const lineLen = nlIdx - pos;
+        if (candidate.length + lineLen > maxCandidateLen) {
+          if (candidate.length > 0) {
+            onOutput(candidate);
+            candidate = "";
+          }
+          onOutput(text.slice(pos, nlIdx + 1));
+        } else {
+          const fullLine = candidate + text.slice(pos, nlIdx);
+          candidate = "";
+          if (!onControlLine(fullLine)) {
+            onOutput(`${fullLine}\n`);
+          }
+        }
+        pos = nlIdx + 1;
+        atLineStart = true;
+        continue;
+      }
+
+      const piece = pos === 0 ? text : text.slice(pos);
+      if (candidate.length + piece.length > maxCandidateLen) {
+        if (candidate.length > 0) {
+          onOutput(candidate);
+          candidate = "";
+        }
+        onOutput(piece);
+        atLineStart = false;
+        return;
+      }
+      const nextCandidate = candidate + piece;
+      if (isCandidatePrefix(nextCandidate)) {
+        candidate = nextCandidate;
+      } else {
+        candidate = "";
+        atLineStart = false;
+        onOutput(nextCandidate);
+      }
+      return;
+    }
+  };
+
+  return {
+    push(chunk: Buffer | string): void {
+      if (finished) return;
+      const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+      if (text.length > 0) {
+        processText(text);
+      }
+    },
+    finish(): void {
+      if (finished) return;
+      finished = true;
+      const tailDecoded = decoder.end();
+      if (tailDecoded.length > 0) {
+        processText(tailDecoded);
+      }
+      if (candidate.length > 0) {
+        const tail = candidate;
+        candidate = "";
+        if (!onControlLine(tail)) {
+          onOutput(tail);
+        }
+      }
+    },
+    getBufferedCandidateLength(): number {
+      return candidate.length;
+    },
+    maxBufferedCandidateLength: maxCandidateLen,
+  };
 }
 
 /**
@@ -341,34 +489,28 @@ export function spawnWindowsJobCommand(
     return false;
   };
 
-  let stderrCarry = "";
+  const stderrFramer = createWindowsJobStderrFramer({
+    controlPrefix,
+    onControlLine: handleControlLine,
+    onOutput: (text: string) => {
+      if (!filteredStderr.destroyed && !filteredStderr.writableEnded) {
+        filteredStderr.write(text);
+      }
+    },
+  });
   const finishStderr = () => {
     if (stderrEnded) return;
     stderrEnded = true;
-    if (stderrCarry.length > 0) {
-      const tail = stderrCarry;
-      stderrCarry = "";
-      if (!handleControlLine(tail)) {
-        filteredStderr.write(tail);
-      }
+    stderrFramer.finish();
+    if (!filteredStderr.destroyed && !filteredStderr.writableEnded) {
+      filteredStderr.end();
     }
-    filteredStderr.end();
     maybeSettleStopped();
   };
 
   if (child.stderr) {
     child.stderr.on("data", (chunk: Buffer | string) => {
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      stderrCarry += text;
-      let newlineIdx = stderrCarry.indexOf("\n");
-      while (newlineIdx !== -1) {
-        const line = stderrCarry.slice(0, newlineIdx);
-        stderrCarry = stderrCarry.slice(newlineIdx + 1);
-        if (!handleControlLine(line)) {
-          filteredStderr.write(`${line}\n`);
-        }
-        newlineIdx = stderrCarry.indexOf("\n");
-      }
+      stderrFramer.push(chunk);
     });
     child.stderr.once("end", finishStderr);
     child.stderr.once("close", finishStderr);
@@ -978,6 +1120,9 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
               ),
           );
         } else {
+          if (childStderr && childStderr !== child.stderr && typeof childStderr.resume === "function") {
+            childStderr.resume();
+          }
           resolveUrl(url!);
         }
       };

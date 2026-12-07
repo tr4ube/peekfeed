@@ -676,18 +676,25 @@ export async function runShare(
       reportCleanupError("host server stop", err);
     }
 
-    const transportCloseFn = transportHandle
-      ? () => transportHandle!.close()
+    const rawTransportClose = transportHandle
+      ? (() => {
+          const handle = transportHandle!;
+          return () => handle.close();
+        })()
       : pendingTunnelRetryClose
-        ? () => {
+        ? (() => {
             const retryFn = pendingTunnelRetryClose!;
             pendingTunnelRetryClose = undefined;
-            return retryTunnelClose(retryFn, {
-              maxAttempts: internalDeps?.tunnelTeardownRetryAttempts,
-              retryDelayMs: internalDeps?.tunnelTeardownRetryDelayMs,
-            });
-          }
+            return retryFn;
+          })()
         : undefined;
+    const transportCloseFn = rawTransportClose
+      ? () =>
+          retryTunnelClose(rawTransportClose, {
+            maxAttempts: internalDeps?.tunnelTeardownRetryAttempts,
+            retryDelayMs: internalDeps?.tunnelTeardownRetryDelayMs,
+          })
+      : undefined;
 
     const cleanupTasks: Array<{ label: string; run: () => Promise<unknown> }> = [
       {

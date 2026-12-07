@@ -10959,6 +10959,302 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       rmSync(dirC, { recursive: true, force: true });
     }
   });
+
+  test("Astra Finding 3: direct runShare shutdown retries transient post-URL transportHandle.close() failure cleanly", async () => {
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    // Case A: Established tunnel (post-URL) fails transiently on 1st close() attempt,
+    // succeeds on 2nd attempt via retryTunnelClose -> exits 0 with child terminated.
+    const dirA = makeTempDir("cli-share-posturl-retry-ok");
+    const cmdPid = 545460;
+    let cmdAlive = true;
+    let cmdTermAttempts = 0;
+    let cmdExitCode: number | null = null;
+    const cmdChild = new EventEmitter() as ChildProcess;
+    const cmdStdout = new PassThrough();
+    const cmdStderr = new PassThrough();
+    Object.defineProperty(cmdChild, "pid", { value: cmdPid });
+    Object.defineProperty(cmdChild, "stdout", { value: cmdStdout });
+    Object.defineProperty(cmdChild, "stderr", { value: cmdStderr });
+    Object.defineProperty(cmdChild, "exitCode", { get: () => cmdExitCode });
+    Object.defineProperty(cmdChild, "signalCode", { get: () => null });
+    cmdChild.kill = (() => true) as ChildProcess["kill"];
+
+    let resolveExitA!: (code: number) => void;
+    const exitPromiseA = new Promise<number>((resolveExit) => {
+      resolveExitA = resolveExit;
+    });
+    const savedConsoleError = console.error;
+    const savedConsoleLog = console.log;
+    const errorLogsA: string[] = [];
+    const stdoutLogsA: string[] = [];
+    console.error = (...args: unknown[]) => {
+      errorLogsA.push(args.map(String).join(" "));
+    };
+    console.log = (...args: unknown[]) => {
+      stdoutLogsA.push(args.map(String).join(" "));
+    };
+
+    try {
+      await runShare(
+        {
+          demo: true,
+          workspace: dirA,
+          "tunnel-cmd": "synthetic-established-tunnel --port {port}",
+          "no-tui": true,
+          json: true,
+          port: "0",
+        },
+        {
+          commandTunnelOptions: {
+            startupTimeoutMs: 5_000,
+            termGraceMs: 25,
+            killWaitMs: 25,
+            isWindows: false,
+            spawnImpl: (() => {
+              setTimeout(() => {
+                cmdStdout.write("Forwarding https://established-retry.example.test\n");
+              }, 5);
+              return cmdChild;
+            }) as unknown as typeof spawn,
+            processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+              if (target === -cmdPid) {
+                if (signal === "SIGTERM") {
+                  cmdTermAttempts += 1;
+                }
+                if (!cmdAlive) {
+                  throw makeErrno("ESRCH", "No such process group");
+                }
+                if (signal === 0) {
+                  return true;
+                }
+                if (cmdTermAttempts <= 1) {
+                  throw makeErrno("EPERM", `transient post-URL kill(${target}, ${String(signal)}) EPERM`);
+                }
+                cmdAlive = false;
+                cmdExitCode = 0;
+                queueMicrotask(() =>
+                  cmdChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+                );
+                return true;
+              }
+              throw makeErrno("ESRCH", "No such process group");
+            }) as typeof process.kill,
+          },
+          tunnelTeardownRetryAttempts: 2,
+          tunnelTeardownRetryDelayMs: 10,
+          exit: (code: number) => {
+            resolveExitA(code);
+          },
+        },
+      );
+
+      // Tunnel URL is already established and share is live. Trigger shutdown via SIGTERM.
+      const startedPayloadA = JSON.parse(stdoutLogsA[0]!) as { shareUrl: string; tunnelActive: boolean };
+      expect(startedPayloadA.tunnelActive).toBe(true);
+      expect(startedPayloadA.shareUrl).toBe("https://established-retry.example.test");
+
+      process.emit("SIGTERM", "SIGTERM");
+      const exitCodeA = await exitPromiseA;
+
+      expect(exitCodeA).toBe(0);
+      expect(cmdAlive).toBe(false);
+      expect(cmdTermAttempts).toBe(2);
+      expect(errorLogsA.some((line) => line.includes("tunnel teardown failed"))).toBe(false);
+    } finally {
+      console.error = savedConsoleError;
+      console.log = savedConsoleLog;
+      rmSync(dirA, { recursive: true, force: true });
+    }
+
+    // Case B: Established tunnel fails persistently across all bounded close() attempts ->
+    // stops after maxAttempts, logs diagnostic, and exits 1.
+    const dirB = makeTempDir("cli-share-posturl-retry-fail");
+    const stuckPid = 545461;
+    let stuckTermAttempts = 0;
+    const stuckChild = new EventEmitter() as ChildProcess;
+    const stuckStdout = new PassThrough();
+    const stuckStderr = new PassThrough();
+    Object.defineProperty(stuckChild, "pid", { value: stuckPid });
+    Object.defineProperty(stuckChild, "stdout", { value: stuckStdout });
+    Object.defineProperty(stuckChild, "stderr", { value: stuckStderr });
+    Object.defineProperty(stuckChild, "exitCode", { get: () => null });
+    Object.defineProperty(stuckChild, "signalCode", { get: () => null });
+    stuckChild.kill = (() => true) as ChildProcess["kill"];
+
+    let resolveExitB!: (code: number) => void;
+    const exitPromiseB = new Promise<number>((resolveExit) => {
+      resolveExitB = resolveExit;
+    });
+    const errorLogsB: string[] = [];
+    const stdoutLogsB: string[] = [];
+    console.error = (...args: unknown[]) => {
+      errorLogsB.push(args.map(String).join(" "));
+    };
+    console.log = (...args: unknown[]) => {
+      stdoutLogsB.push(args.map(String).join(" "));
+    };
+
+    try {
+      await runShare(
+        {
+          demo: true,
+          workspace: dirB,
+          "tunnel-cmd": "synthetic-established-stuck --port {port}",
+          "no-tui": true,
+          json: true,
+          port: "0",
+        },
+        {
+          commandTunnelOptions: {
+            startupTimeoutMs: 5_000,
+            termGraceMs: 20,
+            killWaitMs: 20,
+            isWindows: false,
+            spawnImpl: (() => {
+              setTimeout(() => {
+                stuckStdout.write("Forwarding https://established-stuck.example.test\n");
+              }, 5);
+              return stuckChild;
+            }) as unknown as typeof spawn,
+            processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+              if (target === -stuckPid) {
+                if (signal === "SIGTERM") {
+                  stuckTermAttempts += 1;
+                }
+                if (signal === 0) {
+                  return true;
+                }
+                throw makeErrno("EPERM", `persistent post-URL kill(${target}, ${String(signal)}) EPERM`);
+              }
+              throw makeErrno("ESRCH", "No such process group");
+            }) as typeof process.kill,
+          },
+          tunnelTeardownRetryAttempts: 2,
+          tunnelTeardownRetryDelayMs: 10,
+          exit: (code: number) => {
+            resolveExitB(code);
+          },
+        },
+      );
+
+      const startedPayloadB = JSON.parse(stdoutLogsB[0]!) as { shareUrl: string; tunnelActive: boolean };
+      expect(startedPayloadB.tunnelActive).toBe(true);
+      expect(startedPayloadB.shareUrl).toBe("https://established-stuck.example.test");
+
+      process.emit("SIGTERM", "SIGTERM");
+      const exitCodeB = await exitPromiseB;
+
+      expect(exitCodeB).toBe(1);
+      expect(stuckTermAttempts).toBe(2);
+      expect(errorLogsB.some((line) => line.includes("tunnel teardown failed"))).toBe(true);
+    } finally {
+      console.error = savedConsoleError;
+      console.log = savedConsoleLog;
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra Finding 4: publishHostMetadata and publishHostMetadataAsync snapshot metadata so caller mutations cannot break cleanup", async () => {
+    // Case A: Synchronous publishHostMetadata -> caller mutates metadata.hostToken after publish.
+    const dirSync = makeTempDir("host-meta-snapshot-sync");
+    try {
+      const metadata: HostMetadata = {
+        localUrl: "http://127.0.0.1:4101",
+        hostToken: "synthetic-sync-token-1",
+        ingestUrl: "http://127.0.0.1:4101/api/host/ingest",
+        t3IngestUrl: "http://127.0.0.1:4101/api/host/ingest/t3",
+        shareUrl: "http://127.0.0.1:4102/s/sync-1",
+        startedAt: 1700000001000,
+      };
+      const hostMetaPath = join(dirSync, ".peekfeed", "host.json");
+      const removeSync = publishHostMetadata(metadata, dirSync);
+
+      // Mutate caller's metadata object after publication.
+      metadata.hostToken = "synthetic-sync-token-mutated";
+      metadata.shareUrl = "http://127.0.0.1:9999/mutated";
+
+      const published = JSON.parse(readFileSync(hostMetaPath, "utf8")) as HostMetadata;
+      expect(published.hostToken).toBe("synthetic-sync-token-1");
+
+      removeSync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+    } finally {
+      rmSync(dirSync, { recursive: true, force: true });
+    }
+
+    // Case B: Async publishHostMetadataAsync -> caller mutates metadata BOTH immediately
+    // before the first await resolves AND after publication resolves.
+    const dirAsync = makeTempDir("host-meta-snapshot-async");
+    try {
+      const metadata: HostMetadata = {
+        localUrl: "http://127.0.0.1:4201",
+        hostToken: "synthetic-async-token-1",
+        ingestUrl: "http://127.0.0.1:4201/api/host/ingest",
+        t3IngestUrl: "http://127.0.0.1:4201/api/host/ingest/t3",
+        shareUrl: "http://127.0.0.1:4202/s/async-1",
+        startedAt: 1700000002000,
+      };
+      const hostMetaPath = join(dirAsync, ".peekfeed", "host.json");
+      const publishPromise = publishHostMetadataAsync(metadata, dirAsync);
+
+      // Mutate synchronously before the async publication settles.
+      metadata.hostToken = "synthetic-async-token-in-flight";
+      metadata.shareUrl = "http://127.0.0.1:9999/in-flight";
+
+      const removeAsync = await publishPromise;
+      const published = JSON.parse(readFileSync(hostMetaPath, "utf8")) as HostMetadata;
+      expect(published.hostToken).toBe("synthetic-async-token-1");
+      expect(published.shareUrl).toBe("http://127.0.0.1:4202/s/async-1");
+
+      // Mutate again after publication resolves.
+      metadata.hostToken = "synthetic-async-token-post-publish";
+
+      await removeAsync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+    } finally {
+      rmSync(dirAsync, { recursive: true, force: true });
+    }
+
+    // Case C: Reusing the same mutable metadata object for two sequential shares preserves
+    // share 2 when share 1 cleans up, and removes share 2 cleanly even after another mutation.
+    const dirReuse = makeTempDir("host-meta-snapshot-reuse");
+    try {
+      const sharedObj: HostMetadata = {
+        localUrl: "http://127.0.0.1:4301",
+        hostToken: "synthetic-reuse-token-1",
+        ingestUrl: "http://127.0.0.1:4301/api/host/ingest",
+        t3IngestUrl: "http://127.0.0.1:4301/api/host/ingest/t3",
+        shareUrl: "http://127.0.0.1:4302/s/reuse-1",
+        startedAt: 1700000003000,
+      };
+      const hostMetaPath = join(dirReuse, ".peekfeed", "host.json");
+      const removeFirst = await publishHostMetadataAsync(sharedObj, dirReuse);
+
+      sharedObj.hostToken = "synthetic-reuse-token-2";
+      sharedObj.shareUrl = "http://127.0.0.1:4302/s/reuse-2";
+      const removeSecond = await publishHostMetadataAsync(sharedObj, dirReuse);
+
+      sharedObj.hostToken = "synthetic-reuse-token-3";
+
+      // Share 1 cleanup must NOT remove Share 2's host.json.
+      await removeFirst();
+      expect(existsSync(hostMetaPath)).toBe(true);
+      expect((JSON.parse(readFileSync(hostMetaPath, "utf8")) as HostMetadata).hostToken).toBe(
+        "synthetic-reuse-token-2",
+      );
+
+      // Share 2 cleanup MUST still remove its own host.json despite sharedObj being mutated to token 3.
+      await removeSecond();
+      expect(existsSync(hostMetaPath)).toBe(false);
+    } finally {
+      rmSync(dirReuse, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("SubagentTracker.getTree() cycle safety", () => {
