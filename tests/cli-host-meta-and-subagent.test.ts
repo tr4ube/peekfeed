@@ -37,6 +37,10 @@ import {
   type LockProcessIdentity,
 } from "../src/server/host-meta.ts";
 import { PeekfeedLauncherServer, type ActiveShareSummary } from "../src/server/launcher.ts";
+import {
+  ensureCloudflaredBinary,
+  ensureCloudflaredBinDirectory,
+} from "../src/transport/cloudflare.ts";
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const HOST_META_MODULE_PATH = fileURLToPath(new URL("../src/server/host-meta.ts", import.meta.url));
@@ -3282,6 +3286,616 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     } finally {
       await launcher?.close();
       await new Promise<void>((resolveClose) => pingServer.close(() => resolveClose()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("publishHostMetadataAsync and PeekfeedLauncherServer keep HTTP requests responsive during delayed async Darwin ACL checks and deduplicate ancestor checks", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("host-meta-async-darwin-acl");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const hostMetaPath = resolve(peekfeedDir, "host.json");
+
+    const pingServer = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("pong");
+    });
+    await new Promise<void>((resolveListen) => pingServer.listen(0, "127.0.0.1", resolveListen));
+    const pingAddr = pingServer.address();
+    const pingPort = typeof pingAddr === "object" && pingAddr ? pingAddr.port : 0;
+
+    let launcher: PeekfeedLauncherServer | undefined;
+    let releaseCurrentGate: (() => void) | undefined;
+    try {
+      // Part A: Direct publishHostMetadataAsync stays non-blocking while an async Darwin ACL
+      // check is pending, deduplicates unchanged ancestor checks, and catches mid-await chmods.
+      const publishCounts = new Map<string, number>();
+      const cleanupCounts = new Map<string, number>();
+      let phase: "publish" | "cleanup" = "publish";
+      let pauseNextAclCheck = true;
+      let notifyAclEntered: (() => void) | undefined;
+      let aclEnteredPromise = new Promise<void>((resolveEntered) => {
+        notifyAclEntered = resolveEntered;
+      });
+      let aclGatePromise = new Promise<void>((resolveGate) => {
+        releaseCurrentGate = resolveGate;
+      });
+
+      const resetAclGate = () => {
+        pauseNextAclCheck = true;
+        aclEnteredPromise = new Promise<void>((resolveEntered) => {
+          notifyAclEntered = resolveEntered;
+        });
+        aclGatePromise = new Promise<void>((resolveGate) => {
+          releaseCurrentGate = resolveGate;
+        });
+      };
+
+      let publishResolved = false;
+      const publishPromise = publishHostMetadataAsync(
+        sampleMeta("dummy-token-async-darwin-acl", 46301),
+        dir,
+        {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAclAsync: async (checkedPath) => {
+            const counts = phase === "publish" ? publishCounts : cleanupCounts;
+            counts.set(checkedPath, (counts.get(checkedPath) ?? 0) + 1);
+            if (pauseNextAclCheck && checkedPath === dir) {
+              pauseNextAclCheck = false;
+              notifyAclEntered?.();
+              await aclGatePromise;
+            }
+            return "none";
+          },
+        },
+      ).then((cleanup) => {
+        publishResolved = true;
+        return cleanup;
+      });
+
+      await aclEnteredPromise;
+      expect(publishResolved).toBe(false);
+
+      // While Darwin ACL validation is pending, HTTP requests and timers must complete promptly.
+      let timerTicks = 0;
+      const timer = setInterval(() => {
+        timerTicks += 1;
+      }, 15);
+      try {
+        const startedAt = Date.now();
+        const pingRes = await fetch(`http://127.0.0.1:${pingPort}/ping`, {
+          signal: AbortSignal.timeout(500),
+        });
+        expect(pingRes.status).toBe(200);
+        expect(await pingRes.text()).toBe("pong");
+        expect(Date.now() - startedAt).toBeLessThan(250);
+        await Bun.sleep(60);
+        expect(timerTicks).toBeGreaterThanOrEqual(2);
+        expect(publishResolved).toBe(false);
+      } finally {
+        clearInterval(timer);
+      }
+
+      releaseCurrentGate?.();
+      const cleanupAsync = await publishPromise;
+      expect(publishResolved).toBe(true);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-async-darwin-acl",
+      );
+      // Unchanged ancestors are checked at most twice (entry + fresh pre-rename commit), and the
+      // workspace dir itself is checked at most 3 times when newly creating `.peekfeed` bumps its
+      // ctime — instead of 16 redundant subprocess checks across staging/locking/release/cleanup.
+      expect(publishCounts.get("/") ?? 0).toBeGreaterThanOrEqual(1);
+      expect(publishCounts.get("/") ?? 0).toBeLessThanOrEqual(2);
+      expect(publishCounts.get(dir) ?? 0).toBeGreaterThanOrEqual(1);
+      expect(publishCounts.get(dir) ?? 0).toBeLessThanOrEqual(3);
+
+      // Cleanup also keeps the event loop responsive during pending async Darwin ACL checks
+      // and deduplicates redundant ancestor re-checks.
+      phase = "cleanup";
+      resetAclGate();
+      let cleanupResolved = false;
+      const cleanupPromise = cleanupAsync().then(() => {
+        cleanupResolved = true;
+      });
+
+      await aclEnteredPromise;
+      expect(cleanupResolved).toBe(false);
+      const cleanupPingStarted = Date.now();
+      const cleanupPingRes = await fetch(`http://127.0.0.1:${pingPort}/ping`, {
+        signal: AbortSignal.timeout(500),
+      });
+      expect(cleanupPingRes.status).toBe(200);
+      expect(Date.now() - cleanupPingStarted).toBeLessThan(250);
+      expect(cleanupResolved).toBe(false);
+
+      releaseCurrentGate?.();
+      await cleanupPromise;
+      expect(cleanupResolved).toBe(true);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(cleanupCounts.get(dir) ?? 0).toBeGreaterThanOrEqual(1);
+      expect(cleanupCounts.get(dir) ?? 0).toBeLessThanOrEqual(2);
+
+      // Mid-await TOCTOU check: if a directory's mode changes while async ACL inspection is pending,
+      // publishHostMetadataAsync must reject fail-closed without writing host.json.
+      const toctouWs = resolve(dir, "toctou-ws");
+      mkdirSync(toctouWs, { mode: 0o755 });
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-async-toctou", 46302), toctouWs, {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAclAsync: async (checkedPath) => {
+            if (checkedPath === toctouWs) {
+              chmodSync(toctouWs, 0o777);
+            }
+            return "none";
+          },
+        }),
+      ).rejects.toThrow(/verified absence of unsafe extended ACL/);
+      expect(existsSync(resolve(toctouWs, ".peekfeed", "host.json"))).toBe(false);
+      chmodSync(toctouWs, 0o755);
+
+      if (process.platform !== "darwin") {
+        // Without a hook on non-Darwin, async `/bin/ls -ldeq` fails closed without throwing unhandled errors.
+        await expect(
+          publishHostMetadataAsync(sampleMeta("dummy-token-async-darwin-ls-fail", 46303), dir, {
+            platformOverride: "darwin",
+          }),
+        ).rejects.toThrow(/verified absence of unsafe extended ACL/);
+      }
+
+      // Part B: Real PeekfeedLauncherServer keeps HTTP requests to the launcher and active share
+      // responsive while Darwin ACL validation is pending during share start/replacement and stop.
+      const launcherWs = resolve(dir, "launcher-darwin-ws");
+      mkdirSync(launcherWs, { mode: 0o700 });
+      const launcherHostMetaPath = resolve(launcherWs, ".peekfeed", "host.json");
+
+      let launcherPauseActive = false;
+      let notifyLauncherAclEntered: (() => void) | undefined;
+      let launcherAclEntered = new Promise<void>((resolveEntered) => {
+        notifyLauncherAclEntered = resolveEntered;
+      });
+      let launcherAclGate = Promise.resolve();
+      let releaseLauncherAclGate: (() => void) | undefined;
+
+      const armLauncherAclDelay = () => {
+        launcherPauseActive = true;
+        launcherAclEntered = new Promise<void>((resolveEntered) => {
+          notifyLauncherAclEntered = resolveEntered;
+        });
+        launcherAclGate = new Promise<void>((resolveGate) => {
+          releaseLauncherAclGate = resolveGate;
+        });
+      };
+
+      launcher = new PeekfeedLauncherServer({
+        workspaceDir: launcherWs,
+        discoverOptions: {
+          workspaceDir: launcherWs,
+          includeDefaultAgentDirs: false,
+        },
+        renderHtml: () => "<!doctype html><html><body>picker</body></html>",
+        consentConfigDir: resolve(dir, "launcher-darwin-consents"),
+        controlFilePath: resolve(dir, "launcher-darwin-control.json"),
+        hostMetaOptions: {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAclAsync: async (checkedPath) => {
+            if (launcherPauseActive && checkedPath === launcherWs) {
+              launcherPauseActive = false;
+              notifyLauncherAclEntered?.();
+              await launcherAclGate;
+            }
+            return "none";
+          },
+        },
+      });
+
+      const started = await launcher.start();
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(bootstrapRes.status).toBe(200);
+      const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+      const getHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Sec-Fetch-Site": "same-origin",
+      };
+      const postHeaders = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+      };
+
+      // Start Share A immediately.
+      const startARes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "demo", title: "Synthetic Darwin Share A" },
+          level: "activity_only",
+          admissionMode: "auto",
+          online: false,
+        }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(startARes.status).toBe(200);
+      const shareA = (await startARes.json()) as ActiveShareSummary;
+      expect(existsSync(launcherHostMetaPath)).toBe(true);
+
+      // Arm delayed async Darwin ACL validation and start Share B replacement.
+      armLauncherAclDelay();
+      let startBSettled = false;
+      const startBPromise = fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "demo", title: "Synthetic Darwin Share B" },
+          level: "activity_only",
+          admissionMode: "auto",
+          online: false,
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).then((response) => {
+        startBSettled = true;
+        return response;
+      });
+
+      let shareBId = "";
+      try {
+        await launcherAclEntered;
+        expect(startBSettled).toBe(false);
+
+        // Launcher HTTP endpoint and active Share A endpoint must both respond promptly while
+        // Darwin ACL validation is pending.
+        const reqStartedAt = Date.now();
+        const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: getHeaders,
+          signal: AbortSignal.timeout(500),
+        });
+        expect(sessionsRes.status).toBe(200);
+        const shareAInfoRes = await fetch(`${shareA.localUrl}/api/info`, {
+          signal: AbortSignal.timeout(500),
+        });
+        expect(shareAInfoRes.status).toBe(200);
+        expect(Date.now() - reqStartedAt).toBeLessThan(350);
+        expect(startBSettled).toBe(false);
+
+        releaseLauncherAclGate?.();
+        const startBRes = await startBPromise;
+        expect(startBRes.status).toBe(200);
+        const shareB = (await startBRes.json()) as ActiveShareSummary;
+        shareBId = shareB.shareId;
+        expect(shareB.shareId).not.toBe(shareA.shareId);
+        expect(JSON.parse(readFileSync(launcherHostMetaPath, "utf8")).shareUrl).toBe(
+          shareB.shareUrl,
+        );
+      } finally {
+        releaseLauncherAclGate?.();
+        await startBPromise.catch(() => undefined);
+      }
+
+      // Also verify launcher remains responsive while async Darwin ACL validation is pending during stop.
+      armLauncherAclDelay();
+      let stopSettled = false;
+      const stopPromise = fetch(
+        `${started.localUrl}/api/host/shares/${encodeURIComponent(shareBId)}/stop`,
+        {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({}),
+          signal: AbortSignal.timeout(4000),
+        },
+      ).then((response) => {
+        stopSettled = true;
+        return response;
+      });
+      try {
+        await launcherAclEntered;
+        expect(stopSettled).toBe(false);
+        const stopCheckStarted = Date.now();
+        const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: getHeaders,
+          signal: AbortSignal.timeout(500),
+        });
+        expect(sessionsRes.status).toBe(200);
+        expect(Date.now() - stopCheckStarted).toBeLessThan(350);
+        expect(stopSettled).toBe(false);
+
+        releaseLauncherAclGate?.();
+        const stopRes = await stopPromise;
+        expect(stopRes.status).toBe(200);
+        expect(existsSync(launcherHostMetaPath)).toBe(false);
+      } finally {
+        releaseLauncherAclGate?.();
+        await stopPromise.catch(() => undefined);
+      }
+    } finally {
+      releaseCurrentGate?.();
+      await launcher?.close();
+      await new Promise<void>((resolveClose) => pingServer.close(() => resolveClose()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("root-owned sticky ancestors (e.g. /tmp) still undergo Darwin extended ACL validation and reject unsafe grants like writesecurity", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const stickyRoot = realpathSync.native("/tmp");
+    const stickyStat = lstatSync(stickyRoot);
+    if (stickyStat.uid !== 0 || (stickyStat.mode & 0o1000) === 0) {
+      return;
+    }
+
+    const ws = realpathSync.native(mkdtempSync(join(stickyRoot, "peekfeed-sticky-acl-")));
+    const peekfeedDir = resolve(ws, ".peekfeed");
+    const hostMetaPath = resolve(peekfeedDir, "host.json");
+    try {
+      chmodSync(ws, 0o755);
+
+      // 1. A root-owned sticky ancestor with `writesecurity` (or other unsafe grants) MUST be
+      // inspected and rejected by both sync and async publication.
+      for (const unsafePerm of [
+        "writesecurity",
+        "takeownership",
+        "writeattr",
+        "writeextattr",
+        "delete",
+        "chown",
+      ]) {
+        const inspectedSync: string[] = [];
+        const stickyUnsafeLsOutput =
+          `drwxrwxrwt+ 10 root wheel 320 Dec  7 16:00 ${stickyRoot}\n` +
+          ` 0: user:mallory allow ${unsafePerm}\n`;
+        const cleanLsOutput = (p: string, isTargetDir: boolean) =>
+          isTargetDir
+            ? `drwx------  2 alice staff 64 Dec  7 16:00 ${p}\n`
+            : `drwxr-xr-x  3 alice staff 96 Dec  7 16:00 ${p}\n`;
+
+        expect(() =>
+          publishHostMetadata(sampleMeta(`dummy-token-sticky-${unsafePerm}-sync`, 46310), ws, {
+            platformOverride: "darwin",
+            checkDirectoryExtendedAcl: (p, ctx) => {
+              inspectedSync.push(p);
+              if (p === stickyRoot) {
+                return parseDarwinLsExtendedAclStatus(stickyUnsafeLsOutput, ctx);
+              }
+              return parseDarwinLsExtendedAclStatus(
+                cleanLsOutput(p, Boolean(ctx?.isTargetDir)),
+                ctx,
+              );
+            },
+          }),
+        ).toThrow(/unsafe extended ACL/);
+        expect(inspectedSync).toContain(stickyRoot);
+        expect(existsSync(hostMetaPath)).toBe(false);
+
+        const inspectedAsync: string[] = [];
+        await expect(
+          publishHostMetadataAsync(
+            sampleMeta(`dummy-token-sticky-${unsafePerm}-async`, 46311),
+            ws,
+            {
+              platformOverride: "darwin",
+              checkDirectoryExtendedAclAsync: async (p, ctx) => {
+                inspectedAsync.push(p);
+                if (p === stickyRoot) {
+                  return parseDarwinLsExtendedAclStatus(stickyUnsafeLsOutput, ctx);
+                }
+                return parseDarwinLsExtendedAclStatus(
+                  cleanLsOutput(p, Boolean(ctx?.isTargetDir)),
+                  ctx,
+                );
+              },
+            },
+          ),
+        ).rejects.toThrow(/unsafe extended ACL/);
+        expect(inspectedAsync).toContain(stickyRoot);
+        expect(existsSync(hostMetaPath)).toBe(false);
+      }
+
+      // 2. Unknown/failed ACL inspection on a root-owned sticky ancestor MUST fail closed.
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-sticky-unknown", 46312), ws, {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAclAsync: async (p) => (p === stickyRoot ? "unknown" : "none"),
+        }),
+      ).rejects.toThrow(/verified absence of unsafe extended ACL/);
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      // 3. Clean root-owned sticky ancestor (no ACL or benign `deny delete`) still PASSES
+      // because the POSIX sticky write-bit exception is preserved.
+      const inspectedClean = new Set<string>();
+      const stickyCleanLsOutput = `drwxrwxrwt  10 root wheel 320 Dec  7 16:00 ${stickyRoot}\n`;
+      const cleanupAsync = await publishHostMetadataAsync(
+        sampleMeta("dummy-token-sticky-clean", 46313),
+        ws,
+        {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAclAsync: async (p, ctx) => {
+            inspectedClean.add(p);
+            if (p === stickyRoot) {
+              return parseDarwinLsExtendedAclStatus(stickyCleanLsOutput, ctx);
+            }
+            return "none";
+          },
+        },
+      );
+      expect(inspectedClean.has(stickyRoot)).toBe(true);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-sticky-clean",
+      );
+      await cleanupAsync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test("normalizes newly created .peekfeed to exact 0700 under a Linux setgid (02755) workspace while still rejecting pre-existing 02700 .peekfeed", async () => {
+    if (process.platform !== "linux" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("host-meta-setgid-ws");
+    const ws = resolve(dir, "setgid-workspace");
+    const peekfeedDir = resolve(ws, ".peekfeed");
+    const hostMetaPath = resolve(peekfeedDir, "host.json");
+    try {
+      mkdirSync(ws, { mode: 0o755 });
+      chmodSync(ws, 0o2755);
+      expect(lstatSync(ws).mode & 0o7777).toBe(0o2755);
+
+      // Confirm Linux kernel setgid inheritance is active in this workspace.
+      const probeDir = resolve(ws, "setgid-probe");
+      mkdirSync(probeDir, { mode: 0o700 });
+      expect(lstatSync(probeDir).mode & 0o7777).toBe(0o2700);
+      rmSync(probeDir, { recursive: true, force: true });
+
+      // 1. Sync publication newly creating .peekfeed strips inherited setgid to exact 0700.
+      const cleanupSync = publishHostMetadata(
+        sampleMeta("dummy-token-setgid-sync", 46320),
+        ws,
+      );
+      expect(lstatSync(peekfeedDir).mode & 0o7777).toBe(0o700);
+      expect(lstatSync(hostMetaPath).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-setgid-sync",
+      );
+      cleanupSync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(lstatSync(peekfeedDir).mode & 0o7777).toBe(0o700);
+
+      // 2. Async publication newly creating .peekfeed also strips inherited setgid to exact 0700,
+      // and subsequent retries/publications succeed cleanly.
+      rmSync(peekfeedDir, { recursive: true, force: true });
+      const cleanupAsync = await publishHostMetadataAsync(
+        sampleMeta("dummy-token-setgid-async", 46321),
+        ws,
+      );
+      expect(lstatSync(peekfeedDir).mode & 0o7777).toBe(0o700);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-setgid-async",
+      );
+      await cleanupAsync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      // 3. Pre-existing 02700 .peekfeed (NOT created by publishHostMetadata) MUST still be
+      // rejected by both sync and async publication without silently mutating its mode.
+      rmSync(peekfeedDir, { recursive: true, force: true });
+      mkdirSync(peekfeedDir, { mode: 0o700 });
+      expect(lstatSync(peekfeedDir).mode & 0o7777).toBe(0o2700);
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-preexisting-setgid-sync", 46322), ws),
+      ).toThrow(/strict 0700 permissions \(got 02700\)/);
+      expect(lstatSync(peekfeedDir).mode & 0o7777).toBe(0o2700);
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-preexisting-setgid-async", 46323), ws),
+      ).rejects.toThrow(/strict 0700 permissions \(got 02700\)/);
+      expect(lstatSync(peekfeedDir).mode & 0o7777).toBe(0o2700);
+      expect(existsSync(hostMetaPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tunnel installer creates .peekfeed with strict 0700 permissions under default umask 022 and setgid workspaces so subsequent host metadata publication succeeds", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("host-meta-tunnel-install-share");
+    const savedUmask = process.umask(0o022);
+    const savedPath = process.env.PATH;
+    try {
+      // 1. Fresh 0755 checkout with default umask 022: install cloudflared into .peekfeed/bin,
+      // then publish host metadata in the same workspace.
+      const freshCheckout = resolve(dir, "fresh-checkout");
+      mkdirSync(freshCheckout, { mode: 0o755 });
+      const peekfeedDir = resolve(freshCheckout, ".peekfeed");
+      const hostMetaPath = resolve(peekfeedDir, "host.json");
+
+      if (process.platform === "linux") {
+        process.env.PATH = "";
+        const installedBin = await ensureCloudflaredBinary({
+          workspaceDir: freshCheckout,
+          fetchImpl: (async () =>
+            new Response(new Uint8Array([0x23, 0x21, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x73, 0x68, 0x0a]), {
+              status: 200,
+            })) as typeof fetch,
+        });
+        expect(installedBin).toBe(resolve(peekfeedDir, "bin", "cloudflared"));
+        expect(existsSync(installedBin)).toBe(true);
+      } else {
+        const binDir = ensureCloudflaredBinDirectory(freshCheckout);
+        expect(binDir).toBe(resolve(peekfeedDir, "bin"));
+      }
+      expect(lstatSync(peekfeedDir).mode & 0o7777).toBe(0o700);
+      expect(lstatSync(resolve(peekfeedDir, "bin")).mode & 0o7777).toBe(0o700);
+
+      // Publishing host metadata into the same checkout must succeed (sync + async).
+      const cleanupSync = publishHostMetadata(
+        sampleMeta("dummy-token-after-tunnel-install-sync", 46330),
+        freshCheckout,
+      );
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-after-tunnel-install-sync",
+      );
+      cleanupSync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      const cleanupAsync = await publishHostMetadataAsync(
+        sampleMeta("dummy-token-after-tunnel-install-async", 46331),
+        freshCheckout,
+      );
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-after-tunnel-install-async",
+      );
+      await cleanupAsync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      // 2. Under a Linux 02755 setgid workspace with default umask 022, tunnel installer also
+      // strips inherited setgid on newly created .peekfeed so subsequent sharing succeeds.
+      if (process.platform === "linux") {
+        const setgidCheckout = resolve(dir, "setgid-checkout");
+        mkdirSync(setgidCheckout, { mode: 0o755 });
+        chmodSync(setgidCheckout, 0o2755);
+        expect(lstatSync(setgidCheckout).mode & 0o7777).toBe(0o2755);
+
+        const setgidPeekfeed = resolve(setgidCheckout, ".peekfeed");
+        const binDir = ensureCloudflaredBinDirectory(setgidCheckout);
+        expect(binDir).toBe(resolve(setgidPeekfeed, "bin"));
+        expect(lstatSync(setgidPeekfeed).mode & 0o7777).toBe(0o700);
+        expect(lstatSync(binDir).mode & 0o7777).toBe(0o700);
+
+        const cleanupSetgid = await publishHostMetadataAsync(
+          sampleMeta("dummy-token-after-setgid-tunnel-install", 46332),
+          setgidCheckout,
+        );
+        expect(
+          JSON.parse(readFileSync(resolve(setgidPeekfeed, "host.json"), "utf8")).hostToken,
+        ).toBe("dummy-token-after-setgid-tunnel-install");
+        await cleanupSetgid();
+      }
+    } finally {
+      process.umask(savedUmask);
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });

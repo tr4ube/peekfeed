@@ -1,6 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import { normalizeNewlyCreatedPrivateDirectory } from "../server/host-meta.ts";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
@@ -77,12 +86,72 @@ export function getCloudflaredDownloadUrl(
 }
 
 /**
+ * Ensures `<workspaceDir>/.peekfeed/bin` exists while creating `<workspaceDir>/.peekfeed`
+ * with strict private `0700` permissions (and stripping any inherited setgid/special bits
+ * when newly created under a setgid parent) so subsequent `host.json` publication in the
+ * same workspace remains compatible with strict `0700` validation.
+ */
+export function ensureCloudflaredBinDirectory(workspaceDir = process.cwd()): string {
+  const wsDir = resolve(workspaceDir);
+  if (!existsSync(wsDir)) {
+    mkdirSync(wsDir, { recursive: true });
+  }
+
+  const currentUid =
+    process.platform !== "win32" && typeof process.getuid === "function"
+      ? process.getuid()
+      : undefined;
+
+  const peekfeedDir = resolve(wsDir, ".peekfeed");
+  let createdPeekfeedDir = false;
+  try {
+    mkdirSync(peekfeedDir, { mode: 0o700 });
+    createdPeekfeedDir = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+      throw err;
+    }
+  }
+
+  let peekfeedStat = lstatSync(peekfeedDir);
+  if (peekfeedStat.isSymbolicLink() || !peekfeedStat.isDirectory()) {
+    throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${peekfeedDir}`);
+  }
+  if (createdPeekfeedDir && currentUid !== undefined && (peekfeedStat.mode & 0o7777) !== 0o700) {
+    peekfeedStat = normalizeNewlyCreatedPrivateDirectory(peekfeedDir, peekfeedStat, currentUid);
+  }
+
+  const binDir = resolve(peekfeedDir, "bin");
+  let createdBinDir = false;
+  try {
+    mkdirSync(binDir, { mode: 0o700 });
+    createdBinDir = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+      throw err;
+    }
+  }
+
+  let binStat = lstatSync(binDir);
+  if (binStat.isSymbolicLink() || !binStat.isDirectory()) {
+    throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${binDir}`);
+  }
+  if (createdBinDir && currentUid !== undefined && (binStat.mode & 0o7777) !== 0o700) {
+    binStat = normalizeNewlyCreatedPrivateDirectory(binDir, binStat, currentUid);
+  }
+
+  return binDir;
+}
+
+/**
  * Downloads the official cloudflared binary into `<workspaceDir>/.peekfeed/bin/cloudflared`
  * (gitignored, repo-local) without touching global system directories.
  */
 export async function ensureCloudflaredBinary(options: {
   workspaceDir?: string;
   onLog?: (msg: string) => void;
+  /** Optional custom fetch implementation (for deterministic synthetic tests). */
+  fetchImpl?: typeof fetch;
 } = {}): Promise<string> {
   const existing = resolveCloudflaredBinary({ workspaceDir: options.workspaceDir });
   if (existing) {
@@ -96,12 +165,13 @@ export async function ensureCloudflaredBinary(options: {
     );
   }
 
+  ensureCloudflaredBinDirectory(options.workspaceDir);
   const dest = getLocalCloudflaredPath(options.workspaceDir);
-  mkdirSync(dirname(dest), { recursive: true });
   const tmpDest = `${dest}.tmp-${process.pid}`;
 
   options.onLog?.(`[peekfeed] Downloading cloudflared to ${dest}...`);
-  const res = await fetch(url, { redirect: "follow" });
+  const fetchFn = options.fetchImpl ?? fetch;
+  const res = await fetchFn(url, { redirect: "follow" });
   if (!res.ok) {
     throw new Error(`Failed to download cloudflared (${res.status} ${res.statusText})`);
   }

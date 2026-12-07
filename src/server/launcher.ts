@@ -39,7 +39,11 @@ import {
   defaultLauncherControlFilePath,
   writeLauncherControlFile,
 } from "./control-file.ts";
-import { DEFAULT_HOST_FILE, publishHostMetadataAsync } from "./host-meta.ts";
+import {
+  DEFAULT_HOST_FILE,
+  publishHostMetadataAsync,
+  type PublishHostMetadataOptions,
+} from "./host-meta.ts";
 import {
   handleHostControlRoute,
   isValidRawEvent,
@@ -98,6 +102,8 @@ export interface LauncherServerOptions {
   bootstrapTtlMs?: number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
+  /** @internal Optional host metadata publication options (e.g., synthetic Darwin ACL test hooks). */
+  hostMetaOptions?: PublishHostMetadataOptions;
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
@@ -1349,9 +1355,22 @@ export class PeekfeedLauncherServer {
         }
 
         // H7: Complete fallible metadata publication BEFORE stopping active share A.
-        // Use async lock acquisition so lock contention waits stay off the serving event loop,
-        // and re-check closing/revocation inside the lock immediately before atomic rename.
+        // Use async lock acquisition & Darwin ACL inspection so waits stay off the serving event
+        // loop, and re-check closing/revocation synchronously right before atomic rename.
         const ingestUrl = `${this.localUrl}/api/host/ingest`;
+        const assertCanPublish = () => {
+          if (this.closing) {
+            throw new HttpError(503, "Launcher is closing");
+          }
+          if (
+            inFlightMeta.cancelledByRevoke ||
+            (discovered?.agent === "antigravity" &&
+              !this.isAntigravitySourceAuthorized(discovered.sourceLocation))
+          ) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
+        };
+        const extraHostMetaOptions = this.options.hostMetaOptions;
         prepared.removeHostMetadata = await publishHostMetadataAsync(
           {
             localUrl: this.localUrl,
@@ -1363,18 +1382,12 @@ export class PeekfeedLauncherServer {
           },
           this.workspaceDir,
           {
-            onBeforeMetadataPublish: () => {
-              if (this.closing) {
-                throw new HttpError(503, "Launcher is closing");
-              }
-              if (
-                inFlightMeta.cancelledByRevoke ||
-                (discovered?.agent === "antigravity" &&
-                  !this.isAntigravitySourceAuthorized(discovered.sourceLocation))
-              ) {
-                throw new HttpError(409, "consent_revoked", "consent_revoked");
-              }
+            ...extraHostMetaOptions,
+            onBeforeMetadataPublish: (publication) => {
+              extraHostMetaOptions?.onBeforeMetadataPublish?.(publication);
+              assertCanPublish();
             },
+            assertCanPublishMetadata: assertCanPublish,
           },
         );
         prepared.hostMetaPath = DEFAULT_HOST_FILE;
