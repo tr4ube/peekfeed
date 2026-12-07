@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
+import { findSessionByBindNonce } from "../src/adapters/bind.ts";
 import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
 import { CodexCliAdapter } from "../src/adapters/codex.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
@@ -7981,5 +7982,463 @@ describe("Antigravity transcript adapter hardening", () => {
     ).rejects.toThrow(SourceLostError);
     expect(emitted).toEqual([]);
     expect(errors).toEqual([]);
+  });
+
+  test("CLI runShare pins explicit --session regular-file (dev, ino) before server/tunnel startup and rejects swaps under --all and --from-now", async () => {
+    type AgentKind = "claude" | "codex" | "generic" | "antigravity";
+    type SwapKind = "inode" | "symlink";
+
+    const buildTranscript = (agent: AgentKind, workspaceDir: string, marker: string): string => {
+      if (agent === "claude") {
+        return [
+          JSON.stringify({
+            type: "user",
+            uuid: `claude-exp-${marker}-1`,
+            timestamp: "2026-12-07T02:00:00.000Z",
+            cwd: workspaceDir,
+            message: { role: "user", content: `Claude explicit ${marker}` },
+          }),
+        ].join("\n") + "\n";
+      }
+      if (agent === "codex") {
+        return [
+          JSON.stringify({
+            timestamp: "2026-12-07T02:00:00.000Z",
+            type: "session_meta",
+            payload: { cwd: workspaceDir, git: { branch: "main" } },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-07T02:00:01.000Z",
+            type: "event_msg",
+            payload: { type: "user_message", message: `Codex explicit ${marker}` },
+          }),
+        ].join("\n") + "\n";
+      }
+      if (agent === "antigravity") {
+        return [
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            step_index: 1,
+            tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "app.ts") } }],
+          }),
+          JSON.stringify({
+            type: "USER_INPUT",
+            step_index: 2,
+            content: `<USER_REQUEST>Antigravity explicit ${marker}</USER_REQUEST>`,
+          }),
+        ].join("\n") + "\n";
+      }
+      return [
+        JSON.stringify({
+          id: `generic-exp-${marker}-1`,
+          ts: 1_700_000_000_200,
+          kind: "message",
+          role: "user",
+          text: `Generic explicit ${marker}`,
+        }),
+      ].join("\n") + "\n";
+    };
+
+    for (const agent of ["claude", "codex", "generic", "antigravity"] as const) {
+      for (const swapKind of ["inode", "symlink"] as const satisfies readonly SwapKind[]) {
+        for (const shareAll of [true, false]) {
+          const fixture = createFixture();
+          const workspaceDir = join(fixture, "repo");
+          mkdirSync(workspaceDir, { recursive: true });
+
+          let brainDir: string | undefined;
+          let sessionFile: string;
+          if (agent === "antigravity") {
+            brainDir = join(fixture, "brain");
+            sessionFile = join(brainDir, "conv-explicit", ".system_generated", "logs", "transcript.jsonl");
+            mkdirSync(dirname(sessionFile), { recursive: true });
+          } else {
+            sessionFile = join(fixture, `${agent}-explicit.jsonl`);
+          }
+
+          writeFileSync(sessionFile, buildTranscript(agent, workspaceDir, "original"));
+          const originalStat = statSync(sessionFile);
+          const replacementFile = join(fixture, `${agent}-replacement-${swapKind}.jsonl`);
+          writeFileSync(
+            replacementFile,
+            buildTranscript(agent, workspaceDir, "SYNTHETIC_EXPLICIT_REPLACEMENT_SECRET"),
+          );
+
+          const ingested: RawAgentEvent[] = [];
+          let pinnedObserved = false;
+
+          await expect(
+            runShare(
+              {
+                agent,
+                session: sessionFile,
+                workspace: workspaceDir,
+                ...(brainDir ? { "antigravity-dir": brainDir } : {}),
+                "no-default-dirs": true,
+                "no-tui": true,
+                port: "0",
+                ...(shareAll ? { all: true } : {}),
+              },
+              {
+                onExplicitSessionPinned: (pinned) => {
+                  pinnedObserved = true;
+                  expect(pinned.dev).toBe(originalStat.dev);
+                  expect(pinned.ino).toBe(originalStat.ino);
+                  if (swapKind === "inode") {
+                    renameSync(replacementFile, sessionFile);
+                  } else {
+                    rmSync(sessionFile);
+                    symlinkSync(replacementFile, sessionFile, "file");
+                  }
+                },
+                onEventIngested: (ev) => ingested.push(ev),
+              },
+            ),
+          ).rejects.toThrow(
+            agent === "antigravity" && swapKind === "symlink"
+              ? /regular file/i
+              : SourceLostError,
+          );
+
+          expect(pinnedObserved).toBe(true);
+          expect(ingested).toEqual([]);
+        }
+      }
+    }
+
+    // Explicit --session pointing to a symlink or non-file fails closed immediately at selection time.
+    const symlinkFixture = createFixture();
+    const symlinkWorkspace = join(symlinkFixture, "repo");
+    mkdirSync(symlinkWorkspace, { recursive: true });
+    const targetFile = join(symlinkFixture, "real-target.jsonl");
+    const linkFile = join(symlinkFixture, "link-session.jsonl");
+    writeFileSync(targetFile, buildTranscript("generic", symlinkWorkspace, "target"));
+    symlinkSync(targetFile, linkFile, "file");
+
+    const symlinkIngested: RawAgentEvent[] = [];
+    await expect(
+      runShare(
+        {
+          agent: "generic",
+          session: linkFile,
+          workspace: symlinkWorkspace,
+          "no-default-dirs": true,
+          "no-tui": true,
+          port: "0",
+          all: true,
+        },
+        {
+          onEventIngested: (ev) => symlinkIngested.push(ev),
+        },
+      ),
+    ).rejects.toThrow(SourceLostError);
+    expect(symlinkIngested).toEqual([]);
+  });
+
+  test("descriptorForFile() + readHistory() preserves inode pin across failed watch() retries for Codex, Claude, and Generic adapters", async () => {
+    type AdapterKind = "codex" | "claude" | "generic";
+
+    const buildLine = (kind: AdapterKind, marker: string): string => {
+      if (kind === "codex") {
+        return JSON.stringify({
+          timestamp: "2026-12-07T03:00:00.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: `Codex ${marker}` },
+        });
+      }
+      if (kind === "claude") {
+        return JSON.stringify({
+          type: "assistant",
+          uuid: `claude-retry-${marker}`,
+          timestamp: "2026-12-07T03:00:00.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: `Claude ${marker}` }] },
+        });
+      }
+      return JSON.stringify({
+        id: `generic-retry-${marker}`,
+        ts: 1_700_000_000_300,
+        kind: "message",
+        role: "assistant",
+        text: `Generic ${marker}`,
+      });
+    };
+
+    for (const kind of ["codex", "claude", "generic"] as const satisfies readonly AdapterKind[]) {
+      const fixture = createFixture();
+      const filePath = join(fixture, `${kind}-retry.jsonl`);
+      const replacementPath = join(fixture, `${kind}-replacement.jsonl`);
+
+      const originalContent = `${buildLine(kind, "original")}\n`;
+      const replacementContent = `${buildLine(kind, "SYNTHETIC_REPLACEMENT_SECRET_LONGER_PAYLOAD")}\n`;
+      writeFileSync(filePath, originalContent, "utf8");
+      writeFileSync(replacementPath, replacementContent, "utf8");
+
+      const originalStat = statSync(filePath);
+      const replacementStat = statSync(replacementPath);
+      expect(replacementStat.size).toBeGreaterThanOrEqual(originalStat.size);
+      expect(replacementStat.dev === originalStat.dev && replacementStat.ino === originalStat.ino).toBe(false);
+
+      const adapter =
+        kind === "codex"
+          ? new CodexCliAdapter({ pollIntervalMs: POLL_MS })
+          : kind === "claude"
+            ? new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS })
+            : new GenericJsonlAdapter({ filePath, pollIntervalMs: POLL_MS });
+      const desc =
+        kind === "codex"
+          ? CodexCliAdapter.descriptorForFile(filePath)
+          : kind === "claude"
+            ? ClaudeCodeAdapter.descriptorForFile(filePath)
+            : GenericJsonlAdapter.descriptorForFile(filePath);
+
+      // Descriptor created via descriptorForFile() has no explicit pins — the history handoff is the only pin.
+      expect(desc.pinnedDev).toBeUndefined();
+      expect(desc.pinnedIno).toBeUndefined();
+
+      const history = await adapter.readHistory(desc);
+      expect(history).toHaveLength(1);
+
+      // Atomically rotate the transcript to a new inode after readHistory().
+      renameSync(replacementPath, filePath);
+
+      const emitted: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+
+      // First watch() must fail closed on pin mismatch.
+      await expect(
+        adapter.watch(
+          desc,
+          (ev) => emitted.push(ev),
+          (err) => errors.push(err),
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      // Second retry watch() with the same descriptor must ALSO fail closed (handoff pin preserved!).
+      await expect(
+        adapter.watch(
+          desc,
+          (ev) => emitted.push(ev),
+          (err) => errors.push(err),
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      // Even retrying with an explicit startOffset must STILL fail closed on the preserved pin.
+      desc.startOffset = 0;
+      await expect(
+        adapter.watch(
+          desc,
+          (ev) => emitted.push(ev),
+          (err) => errors.push(err),
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      expect(emitted).toEqual([]);
+      expect(errors).toEqual([]);
+    }
+  });
+
+  test("CLI runShare Antigravity --bind fails closed when configured brain root directory is replaced while waiting for the nonce", async () => {
+    type RootSwapMode = "inode_replace" | "symlink_replace" | "ancestor_redirect" | "post_scan_replace";
+
+    const buildAntigravityTranscript = (workspaceDir: string, nonce?: string): string => {
+      const lines = [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "main.ts") } }],
+        }),
+        JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 2,
+          content: "<USER_REQUEST>Synthetic Antigravity bind session</USER_REQUEST>",
+        }),
+      ];
+      if (nonce) {
+        lines.push(
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            step_index: 3,
+            tool_calls: [
+              {
+                id: "ag-bind-1",
+                name: "run_command",
+                args: {
+                  CommandLine: `echo ${nonce}`,
+                  Cwd: workspaceDir,
+                },
+              },
+            ],
+          }),
+          JSON.stringify({
+            type: "TOOL_RESPONSE",
+            step_index: 4,
+            tool_call_id: "ag-bind-1",
+            name: "run_command",
+            output: `${nonce}\n`,
+          }),
+        );
+      }
+      return `${lines.join("\n")}\n`;
+    };
+
+    // Sanity check: the synthetic Antigravity bind transcript matches normally when the root is intact.
+    {
+      const sanityFixture = createFixture();
+      const sanityWorkspace = join(sanityFixture, "repo");
+      const sanityBrain = join(sanityFixture, "brain");
+      const sanityTx = join(sanityBrain, "conv-sanity", ".system_generated", "logs", "transcript.jsonl");
+      mkdirSync(sanityWorkspace, { recursive: true });
+      mkdirSync(dirname(sanityTx), { recursive: true });
+      writeFileSync(sanityTx, buildAntigravityTranscript(sanityWorkspace, "pf-bind-1234567890ab"));
+      const matched = await findSessionByBindNonce("pf-bind-1234567890ab", {
+        workspaceDir: sanityWorkspace,
+        antigravityBrainDir: sanityBrain,
+        includeDefaultAgentDirs: false,
+      });
+      expect(matched?.agent).toBe("antigravity");
+      expect(matched?.sourceLocation).toBe(realpathSync(sanityTx));
+    }
+
+    for (const swapMode of [
+      "inode_replace",
+      "symlink_replace",
+      "ancestor_redirect",
+      "post_scan_replace",
+    ] as const satisfies readonly RootSwapMode[]) {
+      const fixture = createFixture();
+      const workspaceDir = join(fixture, "repo");
+      const parentDir = join(fixture, "parent");
+      const outsideParentDir = join(fixture, "outside-parent");
+      const brainDir = join(parentDir, "brain");
+      const movedOldBrainDir = join(fixture, "moved-old-brain");
+      const replacementBrainDir = join(fixture, "replacement-brain");
+      const originalTranscript = join(brainDir, "conv-orig", ".system_generated", "logs", "transcript.jsonl");
+
+      mkdirSync(workspaceDir, { recursive: true });
+      mkdirSync(dirname(originalTranscript), { recursive: true });
+      writeFileSync(originalTranscript, buildAntigravityTranscript(workspaceDir));
+
+      let capturedNonce = "";
+      let scanCount = 0;
+      let swapped = false;
+      const ingested: RawAgentEvent[] = [];
+
+      await expect(
+        runShare(
+          {
+            workspace: workspaceDir,
+            "antigravity-dir": brainDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+            bind: true,
+            "bind-timeout": "3s",
+            all: true,
+          },
+          {
+            onBindNonceGenerated: (nonce) => {
+              capturedNonce = nonce;
+              if (swapMode === "post_scan_replace") {
+                // Make scan 1 match the original transcript so the swap happens right after discovery
+                // returns the candidate and before runShare validates the bound root pin.
+                writeFileSync(originalTranscript, buildAntigravityTranscript(workspaceDir, nonce));
+              }
+            },
+            bindOptions: {
+              pollIntervalMs: POLL_MS,
+              onCandidatesDiscovered: () => {
+                scanCount += 1;
+                if (swapped) return;
+                swapped = true;
+
+                if (swapMode === "inode_replace") {
+                  const replacementTranscript = join(
+                    replacementBrainDir,
+                    "conv-evil",
+                    ".system_generated",
+                    "logs",
+                    "transcript.jsonl",
+                  );
+                  mkdirSync(dirname(replacementTranscript), { recursive: true });
+                  writeFileSync(
+                    replacementTranscript,
+                    buildAntigravityTranscript(workspaceDir, capturedNonce),
+                  );
+                  renameSync(brainDir, movedOldBrainDir);
+                  renameSync(replacementBrainDir, brainDir);
+                } else if (swapMode === "symlink_replace") {
+                  const replacementTranscript = join(
+                    replacementBrainDir,
+                    "conv-evil",
+                    ".system_generated",
+                    "logs",
+                    "transcript.jsonl",
+                  );
+                  mkdirSync(dirname(replacementTranscript), { recursive: true });
+                  writeFileSync(
+                    replacementTranscript,
+                    buildAntigravityTranscript(workspaceDir, capturedNonce),
+                  );
+                  renameSync(brainDir, movedOldBrainDir);
+                  symlinkSync(replacementBrainDir, brainDir, "dir");
+                } else if (swapMode === "ancestor_redirect") {
+                  writeFileSync(
+                    originalTranscript,
+                    buildAntigravityTranscript(workspaceDir, capturedNonce),
+                  );
+                  renameSync(parentDir, outsideParentDir);
+                  symlinkSync(outsideParentDir, parentDir, "dir");
+                } else if (swapMode === "post_scan_replace") {
+                  // Swap brainDir to a new inode while scan 1 has already discovered the matching file,
+                  // verifying runShare's post-bind root check never accepts a replaced directory.
+                  renameSync(brainDir, movedOldBrainDir);
+                  mkdirSync(brainDir, { recursive: true });
+                  renameSync(join(movedOldBrainDir, "conv-orig"), join(brainDir, "conv-orig"));
+                }
+              },
+            },
+            onEventIngested: (ev) => ingested.push(ev),
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      expect(scanCount).toBeGreaterThanOrEqual(1);
+      expect(swapped).toBe(true);
+      expect(ingested).toEqual([]);
+    }
+
+    // Also verify --bind rejects an Antigravity root that was already a symlink at startup.
+    const symlinkFixture = createFixture();
+    const symlinkWorkspace = join(symlinkFixture, "repo");
+    const realBrain = join(symlinkFixture, "real-brain");
+    const linkBrain = join(symlinkFixture, "link-brain");
+    const txPath = join(realBrain, "conv-sym", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(symlinkWorkspace, { recursive: true });
+    mkdirSync(dirname(txPath), { recursive: true });
+    symlinkSync(realBrain, linkBrain, "dir");
+
+    const symIngested: RawAgentEvent[] = [];
+    await expect(
+      runShare(
+        {
+          workspace: symlinkWorkspace,
+          "antigravity-dir": linkBrain,
+          "no-default-dirs": true,
+          "no-tui": true,
+          port: "0",
+          bind: true,
+          "bind-timeout": "3s",
+          all: true,
+        },
+        {
+          onBindNonceGenerated: (nonce) => {
+            writeFileSync(txPath, buildAntigravityTranscript(symlinkWorkspace, nonce));
+          },
+          bindOptions: { pollIntervalMs: POLL_MS },
+          onEventIngested: (ev) => symIngested.push(ev),
+        },
+      ),
+    ).rejects.toThrow(SourceLostError);
+    expect(symIngested).toEqual([]);
   });
 });

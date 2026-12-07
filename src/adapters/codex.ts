@@ -3,7 +3,7 @@ import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer, readPinnedFile } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, readPinnedFile, SourceLostError } from "./jsonl-tailer.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -738,6 +738,10 @@ export class CodexCliAdapter implements PublisherAdapter {
   readonly kind = "codex" as const;
   private readonly sessionsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyPins = new WeakMap<
+    SessionDescriptor,
+    { path: string; dev: number; ino: number }
+  >();
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, CodexHistoryHandoff>();
 
   constructor(options: CodexAdapterOptions = {}) {
@@ -792,7 +796,6 @@ export class CodexCliAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    this.historyHandoffs.delete(session);
     const { raw: fullBuffer, stat: st } = readPinnedFile(session.sourceLocation, {
       pinnedDev: session.pinnedDev,
       pinnedIno: session.pinnedIno,
@@ -835,6 +838,11 @@ export class CodexCliAdapter implements PublisherAdapter {
       }
     }
 
+    this.historyPins.set(session, {
+      path: session.sourceLocation,
+      dev: st.dev,
+      ino: st.ino,
+    });
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
@@ -851,20 +859,32 @@ export class CodexCliAdapter implements PublisherAdapter {
     onError?: (error: Error) => void,
   ): Promise<() => void> {
     const pendingHandoff = this.historyHandoffs.get(session);
-    this.historyHandoffs.delete(session);
+    const historyPin = this.historyPins.get(session);
+    const matchingHistoryPin =
+      historyPin?.path === session.sourceLocation ? historyPin : undefined;
+    const matchingPinHandoff =
+      pendingHandoff !== undefined &&
+      pendingHandoff.sourceLocation === session.sourceLocation
+        ? pendingHandoff
+        : undefined;
+    const hasExplicitPin =
+      session.pinnedDev !== undefined || session.pinnedIno !== undefined;
+    const pinnedDev = hasExplicitPin
+      ? session.pinnedDev
+      : (matchingPinHandoff?.dev ?? matchingHistoryPin?.dev);
+    const pinnedIno = hasExplicitPin
+      ? session.pinnedIno
+      : (matchingPinHandoff?.ino ?? matchingHistoryPin?.ino);
+    const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
 
     const handoff =
       session.startOffset === undefined &&
-      pendingHandoff !== undefined &&
-      pendingHandoff.sourceLocation === session.sourceLocation &&
-      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
-      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
-        ? pendingHandoff
+      matchingPinHandoff !== undefined &&
+      (session.pinnedDev === undefined || session.pinnedDev === matchingPinHandoff.dev) &&
+      (session.pinnedIno === undefined || session.pinnedIno === matchingPinHandoff.ino)
+        ? matchingPinHandoff
         : undefined;
 
-    const pinnedDev = session.pinnedDev ?? handoff?.dev;
-    const pinnedIno = session.pinnedIno ?? handoff?.ino;
-    const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
     const parser = handoff?.parser ?? new CodexSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
@@ -875,24 +895,35 @@ export class CodexCliAdapter implements PublisherAdapter {
     });
     let starting = true;
     let startupError: Error | undefined;
-    const stop = tailer.start(
-      (line) => {
-        for (const ev of parser.parseLine(line)) {
-          onEvent(ev);
-        }
-      },
-      (err) => {
-        if (starting && strictPin) {
-          startupError = err;
-          return;
-        }
-        onError?.(err);
-      },
-    );
+    let stop: () => void;
+    try {
+      stop = tailer.start(
+        (line) => {
+          for (const ev of parser.parseLine(line)) {
+            onEvent(ev);
+          }
+        },
+        (err) => {
+          if (starting && strictPin) {
+            startupError = err;
+            return;
+          }
+          onError?.(err);
+        },
+      );
+    } catch (err) {
+      tailer.stop();
+      throw err;
+    }
     starting = false;
-    if (startupError) {
+    if (startupError || (strictPin && !tailer.isOpen)) {
       stop();
-      throw startupError;
+      throw startupError ?? new SourceLostError("Codex transcript failed to open during startup");
+    }
+    // Only consume the one-shot offset/parser handoff AFTER the pinned tailer has opened and
+    // validated the file identity; failed watch() attempts keep the pin and handoff intact.
+    if (pendingHandoff !== undefined) {
+      this.historyHandoffs.delete(session);
     }
     return stop;
   }

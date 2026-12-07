@@ -10,6 +10,7 @@ import { CodexCliAdapter } from "./codex.ts";
 import type { DirectoryConsentStore } from "./consents.ts";
 import { canonicalizePath, isWithin } from "./drift-guard.ts";
 import { GenericJsonlAdapter } from "./generic.ts";
+import { SourceLostError } from "./jsonl-tailer.ts";
 import type { SessionDescriptor } from "./types.ts";
 
 export type DiscoveredAgentKind = "claude" | "codex" | "antigravity" | "generic";
@@ -45,6 +46,12 @@ export interface DiscoverSessionsOptions {
   codexSessionsDir?: string;
   /** Explicit Antigravity root. When a consent store is supplied, this limits scanning to that grant. */
   antigravityBrainDir?: string;
+  /**
+   * Startup-captured canonical root identity for `antigravityBrainDir`.
+   * When set, discovery fails closed with SourceLostError if `antigravityBrainDir` no longer
+   * resolves to this exact real directory (path, dev, ino).
+   */
+  antigravityBrainDirPin?: { path: string; dev: number; ino: number };
   consentStore?: DirectoryConsentStore;
   genericDirs?: string[];
   includeDefaultAgentDirs?: boolean;
@@ -292,7 +299,45 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
   };
 
   const discoverAntigravity = async (dir: string) => {
-    const root = canonicalDirectory(dir);
+    const pin =
+      options.antigravityBrainDir !== undefined && dir === options.antigravityBrainDir
+        ? options.antigravityBrainDirPin
+        : undefined;
+    let root: VerifiedPath | undefined;
+    if (pin !== undefined) {
+      let dirStat: Stats;
+      try {
+        dirStat = lstatSync(dir);
+      } catch {
+        throw new SourceLostError("Antigravity brainDir disappeared during discovery");
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new SourceLostError(
+          "Antigravity brainDir became a symlink or non-directory during discovery",
+        );
+      }
+      let canonical: string;
+      let canonicalStat: Stats;
+      try {
+        canonical = realpathSync.native(dir);
+        canonicalStat = lstatSync(canonical);
+      } catch {
+        throw new SourceLostError("Antigravity brainDir disappeared during discovery");
+      }
+      if (
+        !canonicalStat.isDirectory() ||
+        canonicalStat.dev !== dirStat.dev ||
+        canonicalStat.ino !== dirStat.ino ||
+        canonical !== pin.path ||
+        canonicalStat.dev !== pin.dev ||
+        canonicalStat.ino !== pin.ino
+      ) {
+        throw new SourceLostError("Antigravity brainDir changed during discovery");
+      }
+      root = { path: canonical, stat: canonicalStat };
+    } else {
+      root = canonicalDirectory(dir);
+    }
     if (!root || (options.consentStore && !options.consentStore.hasValidConsent("antigravity", dir))) return;
     const adapter = new AntigravityTranscriptAdapter({
       brainDir: root.path,

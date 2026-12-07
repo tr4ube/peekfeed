@@ -2,7 +2,7 @@ import { lstatSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer, readPinnedFile } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, readPinnedFile, SourceLostError } from "./jsonl-tailer.ts";
 
 const VALID_KINDS = new Set([
   "goal_update",
@@ -127,26 +127,32 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     });
     let starting = true;
     let startupError: Error | undefined;
-    const stop = tailer.start(
-      (line) => {
-        seq += 1;
-        const ev = parseGenericEventLine(line, seq);
-        if (ev) {
-          onEvent(ev);
-        }
-      },
-      (err) => {
-        if (starting && strictPin) {
-          startupError = err;
-          return;
-        }
-        onError?.(err);
-      },
-    );
+    let stop: () => void;
+    try {
+      stop = tailer.start(
+        (line) => {
+          seq += 1;
+          const ev = parseGenericEventLine(line, seq);
+          if (ev) {
+            onEvent(ev);
+          }
+        },
+        (err) => {
+          if (starting && strictPin) {
+            startupError = err;
+            return;
+          }
+          onError?.(err);
+        },
+      );
+    } catch (err) {
+      tailer.stop();
+      throw err;
+    }
     starting = false;
-    if (startupError) {
+    if (startupError || (strictPin && !tailer.isOpen)) {
       stop();
-      throw startupError;
+      throw startupError ?? new SourceLostError("Generic transcript failed to open during startup");
     }
     return stop;
   }

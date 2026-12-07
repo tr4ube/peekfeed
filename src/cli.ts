@@ -1,13 +1,18 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
-import { formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
+import {
+  formatBindCommand,
+  generateBindNonce,
+  waitForBindNonce,
+  type BindWaitOptions,
+} from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
 import {
@@ -17,6 +22,7 @@ import {
   type DiscoverSessionsOptions,
 } from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
+import { SourceLostError } from "./adapters/jsonl-tailer.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
 import { WorkspaceSensorAdapter } from "./adapters/workspace-sensor.ts";
@@ -349,9 +355,140 @@ function captureCanonicalDirPin(
   }
 }
 
+function capturePinnedRegularFile(
+  filePath: string,
+): { path: string; dev: number; ino: number } {
+  let pathStat;
+  try {
+    pathStat = lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new SourceLostError("Session transcript file does not exist");
+    }
+    throw err;
+  }
+  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+    throw new SourceLostError("Session transcript file is a symlink or non-file");
+  }
+  let fd: number;
+  try {
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP") {
+      throw new SourceLostError("Session transcript file is a symlink or non-file");
+    }
+    if (code === "ENOENT") {
+      throw new SourceLostError("Session transcript file disappeared during selection");
+    }
+    throw err;
+  }
+  try {
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+      throw new SourceLostError("Session transcript file identity changed during selection");
+    }
+    if (fdStat.nlink === 0) {
+      throw new SourceLostError("Session transcript file has been unlinked");
+    }
+    let canonicalPath: string;
+    let canonicalStat;
+    try {
+      canonicalPath = realpathSync.native(filePath);
+      canonicalStat = lstatSync(canonicalPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new SourceLostError("Session transcript file disappeared during selection");
+      }
+      throw err;
+    }
+    if (
+      canonicalStat.isSymbolicLink() ||
+      !canonicalStat.isFile() ||
+      canonicalStat.dev !== fdStat.dev ||
+      canonicalStat.ino !== fdStat.ino
+    ) {
+      throw new SourceLostError("Session transcript file identity changed during selection");
+    }
+    return { path: canonicalPath, dev: fdStat.dev, ino: fdStat.ino };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function resolveVerifiedAntigravityRootPin(
+  selected: DiscoveredSession,
+  configuredBrainDir: string | undefined,
+  initialPin: { path: string; dev: number; ino: number } | undefined,
+): {
+  authorizedRoot: string | undefined;
+  pinnedBrainDir: string | undefined;
+  dev: number | undefined;
+  ino: number | undefined;
+} {
+  if (configuredBrainDir !== undefined) {
+    if (!initialPin) {
+      throw new SourceLostError(
+        "Antigravity brainDir was not an existing real directory at startup",
+      );
+    }
+    if (
+      selected.authorizedRoot !== initialPin.path ||
+      selected.authorizedRootDev !== initialPin.dev ||
+      selected.authorizedRootIno !== initialPin.ino
+    ) {
+      throw new SourceLostError(
+        "Antigravity brainDir changed during session selection",
+      );
+    }
+    const currentPin = captureCanonicalDirPin(configuredBrainDir);
+    if (
+      !currentPin ||
+      currentPin.path !== initialPin.path ||
+      currentPin.dev !== initialPin.dev ||
+      currentPin.ino !== initialPin.ino
+    ) {
+      throw new SourceLostError(
+        "Antigravity brainDir changed during session selection",
+      );
+    }
+    return {
+      authorizedRoot: initialPin.path,
+      pinnedBrainDir: initialPin.path,
+      dev: initialPin.dev,
+      ino: initialPin.ino,
+    };
+  }
+
+  if (selected.authorizedRoot !== undefined) {
+    return {
+      authorizedRoot: selected.authorizedRoot,
+      pinnedBrainDir: selected.authorizedRoot,
+      dev: selected.authorizedRootDev,
+      ino: selected.authorizedRootIno,
+    };
+  }
+
+  return {
+    authorizedRoot: undefined,
+    pinnedBrainDir: undefined,
+    dev: undefined,
+    ino: undefined,
+  };
+}
+
 export interface RunShareHooks {
   /** Test seam: override discovery roots (e.g. synthetic claudeProjectsDir / codexSessionsDir / genericDirs). */
   discoverOptions?: Pick<DiscoverSessionsOptions, "claudeProjectsDir" | "codexSessionsDir" | "genericDirs">;
+  /** Test seam: override bind polling options (e.g. fast pollIntervalMs or onCandidatesDiscovered). */
+  bindOptions?: Pick<BindWaitOptions, "pollIntervalMs" | "onCandidatesDiscovered">;
+  /** Test seam: invoked right after --bind generates its nonce and before polling starts. */
+  onBindNonceGenerated?: (nonce: string) => void | Promise<void>;
+  /** Test seam: invoked right after explicit --session pins a regular file, before server/tunnel startup. */
+  onExplicitSessionPinned?: (pinned: { path: string; dev: number; ino: number }) => void | Promise<void>;
   /** Test seam: invoked right after automatic or bind selection pins a session, before startup reads or watches it. */
   onSessionSelected?: (selected: DiscoveredSession) => void | Promise<void>;
   /** Test seam: invoked right before adapter.watch() starts (after any readHistory() under --all). */
@@ -486,16 +623,33 @@ export async function runShare(
     );
   }
 
+  // Pin explicit --session regular-file identity at selection time, before server/tunnel startup.
+  if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
+    const pinned = capturePinnedRegularFile(sessionPath);
+    sessionPath = pinned.path;
+    pinnedSourceDev = pinned.dev;
+    pinnedSourceIno = pinned.ino;
+    if (agent === "antigravity" && antigravityBrainDir !== undefined && !initialAntigravityRootPin) {
+      throw new SourceLostError(
+        "Antigravity brainDir was not an existing real directory at startup",
+      );
+    }
+    await hooks?.onExplicitSessionPinned?.(pinned);
+  }
+
   // Zero-Patch Nonce Bind: let the host agent echo a random nonce once to auto-pin its exact session log.
   if (bindMode && !sessionPath && !isDemo && !workspaceLiveOnly) {
     const nonce = generateBindNonce();
     const bindCommand = formatBindCommand(nonce);
     console.error(`[peekfeed] Zero-patch Nonce Bind active (timeout ${Math.ceil(bindTimeoutMs / 1000)}s).`);
     console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
+    await hooks?.onBindNonceGenerated?.(nonce);
     const bound = await waitForBindNonce(nonce, {
       workspaceDir,
       antigravityBrainDir,
+      antigravityBrainDirPin: initialAntigravityRootPin,
       ...hooks?.discoverOptions,
+      ...hooks?.bindOptions,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
       timeoutMs: bindTimeoutMs,
     });
@@ -511,17 +665,15 @@ export async function runShare(
     pinnedSourceDev = bound.dev;
     pinnedSourceIno = bound.ino;
     if (bound.agent === "antigravity") {
-      if (bound.authorizedRoot !== undefined) {
-        antigravityAuthorizedRoot = bound.authorizedRoot;
-        antigravityPinnedBrainDir = bound.authorizedRoot;
-        antigravityAuthorizedRootDev = bound.authorizedRootDev;
-        antigravityAuthorizedRootIno = bound.authorizedRootIno;
-      } else {
-        antigravityAuthorizedRoot = initialAntigravityRootPin?.path ?? antigravityBrainDir;
-        antigravityPinnedBrainDir = initialAntigravityRootPin?.path;
-        antigravityAuthorizedRootDev = initialAntigravityRootPin?.dev;
-        antigravityAuthorizedRootIno = initialAntigravityRootPin?.ino;
-      }
+      const verifiedRoot = resolveVerifiedAntigravityRootPin(
+        bound,
+        antigravityBrainDir,
+        initialAntigravityRootPin,
+      );
+      antigravityAuthorizedRoot = verifiedRoot.authorizedRoot;
+      antigravityPinnedBrainDir = verifiedRoot.pinnedBrainDir;
+      antigravityAuthorizedRootDev = verifiedRoot.dev;
+      antigravityAuthorizedRootIno = verifiedRoot.ino;
     }
     await hooks?.onSessionSelected?.(bound);
     console.error(formatBindAnnouncement(bound));
@@ -532,6 +684,7 @@ export async function runShare(
     const discovered = await discoverSessions({
       workspaceDir,
       antigravityBrainDir,
+      antigravityBrainDirPin: initialAntigravityRootPin,
       ...hooks?.discoverOptions,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
     });
@@ -547,17 +700,15 @@ export async function runShare(
       pinnedSourceDev = best.dev;
       pinnedSourceIno = best.ino;
       if (best.agent === "antigravity") {
-        if (best.authorizedRoot !== undefined) {
-          antigravityAuthorizedRoot = best.authorizedRoot;
-          antigravityPinnedBrainDir = best.authorizedRoot;
-          antigravityAuthorizedRootDev = best.authorizedRootDev;
-          antigravityAuthorizedRootIno = best.authorizedRootIno;
-        } else {
-          antigravityAuthorizedRoot = initialAntigravityRootPin?.path ?? antigravityBrainDir;
-          antigravityPinnedBrainDir = initialAntigravityRootPin?.path;
-          antigravityAuthorizedRootDev = initialAntigravityRootPin?.dev;
-          antigravityAuthorizedRootIno = initialAntigravityRootPin?.ino;
-        }
+        const verifiedRoot = resolveVerifiedAntigravityRootPin(
+          best,
+          antigravityBrainDir,
+          initialAntigravityRootPin,
+        );
+        antigravityAuthorizedRoot = verifiedRoot.authorizedRoot;
+        antigravityPinnedBrainDir = verifiedRoot.pinnedBrainDir;
+        antigravityAuthorizedRootDev = verifiedRoot.dev;
+        antigravityAuthorizedRootIno = verifiedRoot.ino;
       }
       await hooks?.onSessionSelected?.(best);
     } else if (!explicitAgent) {

@@ -2,7 +2,7 @@ import { lstatSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer, readPinnedFile } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, readPinnedFile, SourceLostError } from "./jsonl-tailer.ts";
 
 export interface ClaudeAdapterOptions {
   /**
@@ -672,24 +672,30 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     });
     let starting = true;
     let startupError: Error | undefined;
-    const stop = tailer.start(
-      (line) => {
-        for (const ev of parser.parseLine(line)) {
-          onEvent(ev);
-        }
-      },
-      (err) => {
-        if (starting && strictPin) {
-          startupError = err;
-          return;
-        }
-        onError?.(err);
-      },
-    );
+    let stop: () => void;
+    try {
+      stop = tailer.start(
+        (line) => {
+          for (const ev of parser.parseLine(line)) {
+            onEvent(ev);
+          }
+        },
+        (err) => {
+          if (starting && strictPin) {
+            startupError = err;
+            return;
+          }
+          onError?.(err);
+        },
+      );
+    } catch (err) {
+      tailer.stop();
+      throw err;
+    }
     starting = false;
-    if (startupError) {
+    if (startupError || (strictPin && !tailer.isOpen)) {
       stop();
-      throw startupError;
+      throw startupError ?? new SourceLostError("Claude transcript failed to open during startup");
     }
     return stop;
   }
