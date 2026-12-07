@@ -52,7 +52,7 @@ import {
   quotePosixShellArg,
   quotePowerShellArg,
 } from "../src/core/url.ts";
-import { RemoteHttpStreamClient } from "../src/mcp/server.ts";
+import { handleMcpJsonRpcRequest, RemoteHttpStreamClient } from "../src/mcp/server.ts";
 import { handleHostControlRoute, PeekfeedSidecarServer } from "../src/server/http.ts";
 import { publishHostMetadata } from "../src/server/host-meta.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
@@ -11919,6 +11919,456 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
+    }
+  });
+});
+
+describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardown & MCP share URL query stripping)", () => {
+  test("Finding 1: CloudflareTunnelAdapter awaits child termination before rejecting when onSpawnedCleanup throws or rejects", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-reg-throw-"));
+    try {
+      const fakeBin = join(tempDir, "fake-cloudflared");
+      writeFileSync(fakeBin, "#!/bin/sh\nsleep 30\n");
+      chmodSync(fakeBin, 0o755);
+
+      // Case 1: Synchronous throw with a real spawned process — child must exit BEFORE start() rejects.
+      let realChild: ChildProcess | undefined;
+      const realAdapter = new CloudflareTunnelAdapter({
+        binaryPath: fakeBin,
+        startupTimeoutMs: 5_000,
+        terminateOptions: { termGraceMs: 300, killGraceMs: 500 },
+        spawnImpl: ((cmd: string, args: readonly string[], opts: Parameters<typeof realSpawn>[2]) => {
+          realChild = realSpawn(cmd, args, opts);
+          return realChild;
+        }) as unknown as typeof spawn,
+      });
+
+      const syncErr = new Error("synthetic cloudflared sync registration failure");
+      let caughtSync: unknown;
+      try {
+        await realAdapter.start({
+          localPort: 4173,
+          streamId: "stream-cf-sync-throw",
+          onSpawnedCleanup: () => {
+            throw syncErr;
+          },
+        });
+      } catch (err) {
+        caughtSync = err;
+      }
+
+      expect(caughtSync).toBe(syncErr);
+      expect(realChild).toBeDefined();
+      expect(realChild!.exitCode !== null || realChild!.signalCode !== null).toBe(true);
+      if (realChild!.pid !== undefined) {
+        expect(pidAlive(realChild!.pid)).toBe(false);
+      }
+
+      // Case 2: Controlled fake child with delayed exit — start() must wait for exit before rejecting.
+      const fakeDelayed = createControlledFakeChild({ pid: 61001, exitOnTermDelayMs: 40 });
+      const delayedAdapter = new CloudflareTunnelAdapter({
+        binaryPath: fakeBin,
+        startupTimeoutMs: 5_000,
+        terminateOptions: { termGraceMs: 500, killGraceMs: 500 },
+        spawnImpl: (() => fakeDelayed.proc) as unknown as typeof spawn,
+      });
+      const delayedErr = new Error("synthetic cloudflared delayed sync throw");
+      await expect(
+        delayedAdapter.start({
+          localPort: 4173,
+          streamId: "stream-cf-delayed",
+          onSpawnedCleanup: () => {
+            throw delayedErr;
+          },
+        }),
+      ).rejects.toBe(delayedErr);
+      expect(fakeDelayed.signals).toEqual(["SIGTERM"]);
+      expect(fakeDelayed.hasExited()).toBe(true);
+
+      // Case 3: Async rejecting onSpawnedCleanup (both before URL and after URL is emitted).
+      for (const emitUrlFirst of [false, true]) {
+        const fakeAsync = createControlledFakeChild({ pid: emitUrlFirst ? 61003 : 61002, exitOnTermDelayMs: 30 });
+        const asyncAdapter = new CloudflareTunnelAdapter({
+          binaryPath: fakeBin,
+          startupTimeoutMs: 5_000,
+          terminateOptions: { termGraceMs: 500, killGraceMs: 500 },
+          spawnImpl: (() => fakeAsync.proc) as unknown as typeof spawn,
+        });
+        const asyncErr = new Error(`synthetic cloudflared async rejection (urlFirst=${emitUrlFirst})`);
+        let caughtAsync: unknown;
+        try {
+          await asyncAdapter.start({
+            localPort: 4173,
+            streamId: `stream-cf-async-${emitUrlFirst}`,
+            onSpawnedCleanup: (() => {
+              if (emitUrlFirst) {
+                setTimeout(() => {
+                  fakeAsync.stderr.write("https://demo-async-reg.trycloudflare.com\n");
+                }, 5);
+                return new Promise<void>((_, reject) => setTimeout(() => reject(asyncErr), 35));
+              }
+              return Promise.reject(asyncErr);
+            }) as unknown as (cleanup: () => Promise<void>) => void,
+          });
+        } catch (err) {
+          caughtAsync = err;
+        }
+        expect(caughtAsync).toBe(asyncErr);
+        expect(fakeAsync.signals).toEqual(["SIGTERM"]);
+        expect(fakeAsync.hasExited()).toBe(true);
+      }
+
+      // Case 4: Throwing onSpawnedCleanup + failing teardown surfaces TransportTeardownError cleanly.
+      const fakeFailTeardown = createControlledFakeChild({
+        pid: 61004,
+        onKill: () => false,
+      });
+      const failTeardownAdapter = new CloudflareTunnelAdapter({
+        binaryPath: fakeBin,
+        startupTimeoutMs: 5_000,
+        terminateOptions: { termGraceMs: 200, killGraceMs: 200 },
+        spawnImpl: (() => fakeFailTeardown.proc) as unknown as typeof spawn,
+      });
+      let teardownErr: TransportTeardownError | undefined;
+      try {
+        await failTeardownAdapter.start({
+          localPort: 4173,
+          streamId: "stream-cf-teardown-fail",
+          onSpawnedCleanup: () => {
+            throw new Error("synthetic cloudflared reg boom");
+          },
+        });
+      } catch (err) {
+        teardownErr = err as TransportTeardownError;
+      }
+      expect(teardownErr).toBeInstanceOf(Error);
+      expect(teardownErr!.message).toContain("synthetic cloudflared reg boom");
+      expect(teardownErr!.message).toContain("Failed to send SIGTERM");
+      expect(teardownErr!.teardownFailed).toBe(true);
+      expect(typeof teardownErr!.retryCleanup).toBe("function");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 1: CommandTunnelAdapter awaits child termination before rejecting when onSpawnedCleanup throws or rejects", async () => {
+    // Case 1: Synchronous throw with a real spawned process (injected spawnImpl wrapper) — child exited before reject.
+    let realChild: ChildProcess | undefined;
+    const realAdapter = new CommandTunnelAdapter({
+      commandTemplate: "sleep 30",
+      startupTimeoutMs: 5_000,
+      terminateOptions: { termGraceMs: 300, killWaitMs: 500 },
+      spawnImpl: ((cmd: string, opts: Parameters<typeof realSpawn>[1]) => {
+        realChild = realSpawn(cmd, opts);
+        return realChild;
+      }) as unknown as typeof spawn,
+    });
+
+    const syncErr = new Error("synthetic command sync registration failure");
+    let caughtSync: unknown;
+    try {
+      await realAdapter.start({
+        localPort: 4173,
+        streamId: "stream-cmd-sync-throw",
+        onSpawnedCleanup: () => {
+          throw syncErr;
+        },
+      });
+    } catch (err) {
+      caughtSync = err;
+    }
+
+    expect(caughtSync).toBe(syncErr);
+    expect(realChild).toBeDefined();
+    expect(realChild!.exitCode !== null || realChild!.signalCode !== null).toBe(true);
+    if (realChild!.pid !== undefined) {
+      expect(pidAlive(realChild!.pid)).toBe(false);
+    }
+
+    // Case 2: Controlled fake child with delayed exit — start() must await exit before rejecting.
+    const fakeDelayed = createControlledFakeChild({ exitOnTermDelayMs: 40 });
+    const delayedAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      terminateOptions: { termGraceMs: 500, killWaitMs: 500 },
+      spawnImpl: (() => fakeDelayed.proc) as unknown as typeof spawn,
+    });
+    const delayedErr = new Error("synthetic command delayed sync throw");
+    await expect(
+      delayedAdapter.start({
+        localPort: 4173,
+        streamId: "stream-cmd-delayed",
+        onSpawnedCleanup: () => {
+          throw delayedErr;
+        },
+      }),
+    ).rejects.toBe(delayedErr);
+    expect(fakeDelayed.signals).toEqual(["SIGTERM"]);
+    expect(fakeDelayed.hasExited()).toBe(true);
+
+    // Case 3: Async rejecting onSpawnedCleanup (both before URL and after URL is emitted).
+    for (const emitUrlFirst of [false, true]) {
+      const fakeAsync = createControlledFakeChild({ exitOnTermDelayMs: 30 });
+      const asyncAdapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 5_000,
+        terminateOptions: { termGraceMs: 500, killWaitMs: 500 },
+        spawnImpl: (() => fakeAsync.proc) as unknown as typeof spawn,
+      });
+      const asyncErr = new Error(`synthetic command async rejection (urlFirst=${emitUrlFirst})`);
+      let caughtAsync: unknown;
+      try {
+        await asyncAdapter.start({
+          localPort: 4173,
+          streamId: `stream-cmd-async-${emitUrlFirst}`,
+          onSpawnedCleanup: (() => {
+            if (emitUrlFirst) {
+              setTimeout(() => {
+                fakeAsync.stdout.write("https://demo-cmd-async.example.test\n");
+              }, 5);
+              return new Promise<void>((_, reject) => setTimeout(() => reject(asyncErr), 35));
+            }
+            return Promise.reject(asyncErr);
+          }) as unknown as (cleanup: () => Promise<void>) => void,
+        });
+      } catch (err) {
+        caughtAsync = err;
+      }
+      expect(caughtAsync).toBe(asyncErr);
+      expect(fakeAsync.signals).toEqual(["SIGTERM"]);
+      expect(fakeAsync.hasExited()).toBe(true);
+    }
+
+    // Case 4: Throwing onSpawnedCleanup + failing teardown surfaces TransportTeardownError cleanly.
+    const fakeFailTeardown = createControlledFakeChild({
+      onKill: () => false,
+    });
+    const failTeardownAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      terminateOptions: { termGraceMs: 200, killWaitMs: 200 },
+      spawnImpl: (() => fakeFailTeardown.proc) as unknown as typeof spawn,
+    });
+    let teardownErr: TransportTeardownError | undefined;
+    try {
+      await failTeardownAdapter.start({
+        localPort: 4173,
+        streamId: "stream-cmd-teardown-fail",
+        onSpawnedCleanup: () => {
+          throw new Error("synthetic command reg boom");
+        },
+      });
+    } catch (err) {
+      teardownErr = err as TransportTeardownError;
+    }
+    expect(teardownErr).toBeInstanceOf(Error);
+    expect(teardownErr!.message).toContain("synthetic command reg boom");
+    expect(teardownErr!.message).toContain("Failed to send SIGTERM");
+    expect(teardownErr!.teardownFailed).toBe(true);
+    expect(typeof teardownErr!.retryCleanup).toBe("function");
+  });
+
+  test("Finding 2: appendUrlPath stripQueryKeys and MCP peek_recent_events strip inherited pagination/wait params while preserving routing params", async () => {
+    // 1. Unit checks for appendUrlPath stripQueryKeys with raw byte and empty-segment preservation.
+    expect(
+      appendUrlPath("https://example.test/?route=blue&afterSeq=10", "/api/stream/events?limit=50", {
+        stripQueryKeys: ["afterSeq", "limit", "waitMs"],
+      }),
+    ).toBe("https://example.test/api/stream/events?route=blue&limit=50");
+
+    expect(
+      appendUrlPath(
+        "https://example.test/prefix?route=a%20b&after%53eq=10&waitMs=25000&limit=1&sig=x%2Fy",
+        "/api/stream/events",
+        { stripQueryKeys: ["afterSeq", "limit", "waitMs"] },
+      ),
+    ).toBe("https://example.test/prefix/api/stream/events?route=a%20b&sig=x%2Fy");
+
+    expect(
+      appendUrlPath(
+        "https://example.test/prefix?afterSeq=10&limit=5&waitMs=25000",
+        "/api/stream/events",
+        { stripQueryKeys: ["afterSeq", "limit", "waitMs"] },
+      ),
+    ).toBe("https://example.test/prefix/api/stream/events");
+
+    expect(
+      appendUrlPath(
+        "https://example.test/prefix?r=a&&afterSeq=10&sig=b",
+        "/api/stream/events?limit=5",
+        { stripQueryKeys: ["afterSeq", "limit", "waitMs"] },
+      ),
+    ).toBe("https://example.test/prefix/api/stream/events?r=a&&sig=b&limit=5");
+
+    // 2. End-to-end: real PeekfeedSidecarServer behind a synthetic routing gateway with
+    //    `?route=blue&afterSeq=10&waitMs=25000&q=stale` in the base share URL.
+    const session = new SharedStreamSession({
+      title: "MCP Pagination Hardening",
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat" },
+      ttlMs: 60_000,
+    });
+    for (let i = 1; i <= 20; i += 1) {
+      session.ingest({
+        id: `evt-${i}`,
+        ts: Date.now() + i,
+        kind: "goal_update",
+        goal: `Milestone #${i}${i === 19 ? " needle-target" : ""}`,
+      });
+    }
+
+    const sidecar = new PeekfeedSidecarServer({ session });
+    const { localUrl } = await sidecar.start();
+
+    const receivedRequestUrls: string[] = [];
+    const gatewayServer = createServer(async (req, res) => {
+      const rawUrl = req.url ?? "/";
+      receivedRequestUrls.push(rawUrl);
+      const forwardUrl = new URL(rawUrl, localUrl);
+      try {
+        const headers: Record<string, string> = {};
+        if (typeof req.headers.authorization === "string") {
+          headers.authorization = req.headers.authorization;
+        }
+        if (typeof req.headers.accept === "string") {
+          headers.accept = req.headers.accept;
+        }
+        if (typeof req.headers["content-type"] === "string") {
+          headers["content-type"] = req.headers["content-type"];
+        }
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const upstream = await fetch(forwardUrl.toString(), {
+          method: req.method,
+          headers,
+          body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
+        });
+        const bodyBuf = Buffer.from(await upstream.arrayBuffer());
+        res.writeHead(upstream.status, {
+          "Content-Type": upstream.headers.get("content-type") ?? "application/json",
+        });
+        res.end(bodyBuf);
+      } catch (err) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(err) }));
+      }
+    });
+    await new Promise<void>((resolveListen) => gatewayServer.listen(0, "127.0.0.1", () => resolveListen()));
+    const addr = gatewayServer.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected numeric gateway port");
+
+    try {
+      const baseWithInjectedParams = `http://127.0.0.1:${addr.port}/?route=blue&afterSeq=10&limit=1&waitMs=25000&q=stale`;
+      const { guestToken } = await knockAndWaitForApproval(
+        baseWithInjectedParams,
+        "Guest",
+        "mcp-test",
+        () => {},
+      );
+      receivedRequestUrls.length = 0;
+
+      const client = new RemoteHttpStreamClient(baseWithInjectedParams, guestToken);
+
+      // 2a. peek_recent_events with omitted cursor MUST fetch the latest page (seqs 16..20),
+      //     strip afterSeq & waitMs from the base URL, and preserve route=blue.
+      const latestResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "peek_recent_events",
+            arguments: { limit: 5 },
+          },
+        },
+        client,
+      );
+      const latestStructured = (latestResp?.result as {
+        structuredContent: { events: Array<{ seq: number }>; nextCursor: number };
+      }).structuredContent;
+      expect(latestStructured.events.map((e) => e.seq)).toEqual([16, 17, 18, 19, 20]);
+      expect(latestStructured.nextCursor).toBe(20);
+      expect(receivedRequestUrls[0]).toBe("/api/stream/events?route=blue&q=stale&limit=5");
+
+      // 2b. Share URL with afterSeq=999 & waitMs=25000: omitted cursor must STILL return latest page
+      //     immediately (not empty [] and not hanging for 25s).
+      const highSeqClient = new RemoteHttpStreamClient(
+        `http://127.0.0.1:${addr.port}/?route=blue&afterSeq=999&waitMs=25000`,
+        guestToken,
+      );
+      const startedAt = Date.now();
+      const highSeqResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "peek_recent_events",
+            arguments: { limit: 3 },
+          },
+        },
+        highSeqClient,
+      );
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+      const highSeqStructured = (highSeqResp?.result as {
+        structuredContent: { events: Array<{ seq: number }>; nextCursor: number };
+      }).structuredContent;
+      expect(highSeqStructured.events.map((e) => e.seq)).toEqual([18, 19, 20]);
+      expect(receivedRequestUrls[1]).toBe("/api/stream/events?route=blue&limit=3");
+
+      // 2c. Direct client.getRecentEvents() with no options strips afterSeq, limit, and waitMs.
+      const defaultLatest = await client.getRecentEvents();
+      expect(defaultLatest.map((e) => e.seq)).toEqual(
+        Array.from({ length: 20 }, (_, idx) => idx + 1),
+      );
+      expect(receivedRequestUrls[2]).toBe("/api/stream/events?route=blue&q=stale");
+
+      // 2d. Explicit afterSeq forward pagination still works while preserving route=blue and stripping waitMs.
+      const forwardResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "peek_recent_events",
+            arguments: { afterSeq: 10, limit: 3 },
+          },
+        },
+        client,
+      );
+      const forwardStructured = (forwardResp?.result as {
+        structuredContent: { events: Array<{ seq: number }>; nextCursor: number };
+      }).structuredContent;
+      expect(forwardStructured.events.map((e) => e.seq)).toEqual([11, 12, 13]);
+      expect(receivedRequestUrls[3]).toBe("/api/stream/events?route=blue&q=stale&afterSeq=10&limit=3");
+
+      // 2e. peek_search overrides inherited q while preserving route=blue.
+      const searchResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "peek_search",
+            arguments: { query: "needle-target" },
+          },
+        },
+        client,
+      );
+      const searchStructured = (searchResp?.result as {
+        structuredContent: { count: number; events: Array<{ seq: number }> };
+      }).structuredContent;
+      expect(searchStructured.count).toBe(1);
+      expect(searchStructured.events[0]?.seq).toBe(19);
+      expect(receivedRequestUrls[4]).toBe(
+        "/api/stream/search?route=blue&afterSeq=10&limit=1&waitMs=25000&q=needle-target",
+      );
+    } finally {
+      await new Promise<void>((resolveClose) => gatewayServer.close(() => resolveClose()));
+      await sidecar.close();
     }
   });
 });

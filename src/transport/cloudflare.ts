@@ -529,6 +529,67 @@ export function terminateChild(
   return wrapped;
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as PromiseLike<unknown>).then === "function"
+  );
+}
+
+function buildCombinedTeardownError(
+  primaryErr: unknown,
+  teardownErr: unknown,
+  retryCleanup: () => Promise<void>,
+): TransportTeardownError {
+  const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+  const teardownMsg = teardownErr instanceof Error ? teardownErr.message : String(teardownErr);
+  const combined = new Error(`${primaryMsg}\n${teardownMsg}`) as TransportTeardownError;
+  combined.teardownFailed = true;
+  combined.retryCleanup = retryCleanup;
+  return combined;
+}
+
+async function failWithChildTeardown(
+  err: unknown,
+  cleanupChild: () => Promise<void>,
+): Promise<never> {
+  try {
+    await cleanupChild();
+  } catch (teardownErr) {
+    throw buildCombinedTeardownError(err, teardownErr, cleanupChild);
+  }
+  throw err;
+}
+
+async function awaitRegistrationOrAbort(
+  registrationPromise: Promise<unknown>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) {
+    await registrationPromise;
+    return;
+  }
+  await new Promise<void>((resolveReg, rejectReg) => {
+    if (signal.aborted) {
+      rejectReg(createAbortError(signal.reason));
+      return;
+    }
+    const onAbort = () => rejectReg(createAbortError(signal.reason));
+    signal.addEventListener("abort", onAbort, { once: true });
+    registrationPromise.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolveReg();
+      },
+      (regErr) => {
+        signal.removeEventListener("abort", onAbort);
+        rejectReg(regErr);
+      },
+    );
+  });
+}
+
 /**
  * Ephemeral Cloudflare Quick Tunnel adapter (`cloudflared tunnel --url ...`).
  * No account required, HTTPS/WSS out of the box, zero central persistence.
@@ -587,180 +648,208 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const cleanupChild = () => terminateChild(child, this.options.terminateOptions);
-    params.onSpawnedCleanup?.(cleanupChild);
+
+    let registrationPromise: Promise<unknown> | undefined;
+    try {
+      const registrationResult: unknown = params.onSpawnedCleanup?.(cleanupChild);
+      if (isPromiseLike(registrationResult)) {
+        registrationPromise = Promise.resolve(registrationResult);
+      }
+    } catch (err) {
+      child.once?.("error", () => {});
+      return await failWithChildTeardown(err, cleanupChild);
+    }
 
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
-      const diagnostics = new TunnelDiagnosticLog({ workspaceRoot: this.options.workspaceDir });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let diagnostics: TunnelDiagnosticLog | undefined;
       const streamCleanups: Array<() => void> = [];
 
       const detachListeners = () => {
         for (const cleanup of streamCleanups) {
           cleanup();
         }
-        params.signal?.removeEventListener("abort", onAbort);
+        try {
+          params.signal?.removeEventListener("abort", onAbort);
+        } catch {
+          // ignore
+        }
         child.off("error", onError);
         child.off("exit", onExit);
       };
 
-      const finish = (err: Error | null, url?: string) => {
+      const finishError = (err: unknown) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
-        detachListeners();
-        if (err) {
-          void cleanupChild().then(
-            () => rejectUrl(err),
-            (teardownErr) => {
-              const combined = new Error(
-                `${err.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-              ) as TransportTeardownError;
-              combined.teardownFailed = true;
-              combined.retryCleanup = cleanupChild;
-              rejectUrl(combined);
-            },
-          );
-        } else {
-          child.stdout?.resume();
-          child.stderr?.resume();
-          resolveUrl(url!);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
         }
+        detachListeners();
+        void cleanupChild().then(
+          () => rejectUrl(err),
+          (teardownErr) => rejectUrl(buildCombinedTeardownError(err, teardownErr, cleanupChild)),
+        );
+      };
+
+      const finishSuccess = (url: string) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        detachListeners();
+        child.stdout?.resume();
+        child.stderr?.resume();
+        resolveUrl(url);
       };
 
       const onAbort = () => {
-        finish(createAbortError(params.signal?.reason));
-      };
-
-      const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
-        if (!stream) return;
-        let streamClosed = false;
-        const decoder = new StringDecoder("utf8");
-        const streamDiagnostics = diagnostics.createStreamCollector();
-        let streamLogs = "";
-        let priorPrefix = "";
-        let priorActiveOuterUrl = false;
-        let pendingUrl: string | undefined;
-
-        const processText = (text: string) => {
-          if (settled || text.length === 0) return;
-          streamDiagnostics.push(text);
-          // Search each stream independently (never concatenate stdout with stderr) and require
-          // a standalone, delimited hostname before resolving.
-          const searchText = streamLogs + text;
-          const activePriorPrefix = priorPrefix;
-          const activePriorOuterUrl = priorActiveOuterUrl;
-          if (searchText.length > MAX_LOG_CHARS) {
-            const cutIndex = searchText.length - MAX_LOG_CHARS;
-            const dropped = searchText.slice(0, cutIndex);
-            priorActiveOuterUrl = computeTrailingActiveOuterUrl(
-              dropped,
-              priorPrefix,
-              priorActiveOuterUrl,
-            );
-            priorPrefix = (priorPrefix + dropped).slice(-CF_PRIOR_PREFIX_CHARS);
-            streamLogs = searchText.slice(cutIndex);
-          } else {
-            streamLogs = searchText;
-          }
-          const { delimited, pendingAtEnd } = scanTryCloudflareUrl(
-            searchText,
-            activePriorPrefix,
-            activePriorOuterUrl,
-          );
-          if (delimited) {
-            finish(null, delimited);
-            return;
-          }
-          pendingUrl = pendingAtEnd;
-        };
-
-        const onChunk = (chunk: Buffer | Uint8Array | string) => {
-          if (settled) return;
-          const text =
-            typeof chunk === "string"
-              ? decoder.end() + chunk
-              : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          processText(text);
-        };
-
-        const onStreamEnd = () => {
-          if (streamClosed) return;
-          streamClosed = true;
-          if (settled) return;
-          const flushed = decoder.end();
-          if (flushed.length > 0) {
-            processText(flushed);
-            if (settled) return;
-          }
-          if (pendingUrl) {
-            finish(null, pendingUrl);
-          }
-        };
-
-        stream.on("data", onChunk);
-        stream.once("end", onStreamEnd);
-        stream.once("close", onStreamEnd);
-
-        streamCleanups.push(() => {
-          stream.off("data", onChunk);
-          stream.off("end", onStreamEnd);
-          stream.off("close", onStreamEnd);
-        });
+        finishError(createAbortError(params.signal?.reason));
       };
 
       const formatDiagnosticSuffix = () => {
-        const output = diagnostics.format();
+        const output = diagnostics?.format() ?? "";
         return output ? ` Output (redacted):\n${output}` : "";
       };
 
       const onError = (err: Error) => {
-        finish(new Error(`Failed to launch cloudflared: ${err.message}`));
+        finishError(new Error(`Failed to launch cloudflared: ${err.message}`));
       };
 
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-        finish(
+        finishError(
           new Error(
             `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}).${formatDiagnosticSuffix()}`,
           ),
         );
       };
 
-      const timer = setTimeout(() => {
-        finish(
-          new Error(
-            `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL.${formatDiagnosticSuffix()}`,
-          ),
-        );
-      }, timeoutMs);
+      if (registrationPromise) {
+        registrationPromise.then(undefined, (regErr) => {
+          finishError(regErr);
+        });
+      }
 
-      attachStream(child.stdout);
-      attachStream(child.stderr);
-      child.once("error", onError);
-      child.once("exit", onExit);
-      if (params.signal) {
-        if (params.signal.aborted) {
-          onAbort();
-          return;
+      try {
+        diagnostics = new TunnelDiagnosticLog({ workspaceRoot: this.options.workspaceDir });
+
+        const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
+          if (!stream) return;
+          let streamClosed = false;
+          const decoder = new StringDecoder("utf8");
+          const streamDiagnostics = diagnostics!.createStreamCollector();
+          let streamLogs = "";
+          let priorPrefix = "";
+          let priorActiveOuterUrl = false;
+          let pendingUrl: string | undefined;
+
+          const processText = (text: string) => {
+            if (settled || text.length === 0) return;
+            streamDiagnostics.push(text);
+            // Search each stream independently (never concatenate stdout with stderr) and require
+            // a standalone, delimited hostname before resolving.
+            const searchText = streamLogs + text;
+            const activePriorPrefix = priorPrefix;
+            const activePriorOuterUrl = priorActiveOuterUrl;
+            if (searchText.length > MAX_LOG_CHARS) {
+              const cutIndex = searchText.length - MAX_LOG_CHARS;
+              const dropped = searchText.slice(0, cutIndex);
+              priorActiveOuterUrl = computeTrailingActiveOuterUrl(
+                dropped,
+                priorPrefix,
+                priorActiveOuterUrl,
+              );
+              priorPrefix = (priorPrefix + dropped).slice(-CF_PRIOR_PREFIX_CHARS);
+              streamLogs = searchText.slice(cutIndex);
+            } else {
+              streamLogs = searchText;
+            }
+            const { delimited, pendingAtEnd } = scanTryCloudflareUrl(
+              searchText,
+              activePriorPrefix,
+              activePriorOuterUrl,
+            );
+            if (delimited) {
+              finishSuccess(delimited);
+              return;
+            }
+            pendingUrl = pendingAtEnd;
+          };
+
+          const onChunk = (chunk: Buffer | Uint8Array | string) => {
+            if (settled) return;
+            const text =
+              typeof chunk === "string"
+                ? decoder.end() + chunk
+                : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            processText(text);
+          };
+
+          const onStreamEnd = () => {
+            if (streamClosed) return;
+            streamClosed = true;
+            if (settled) return;
+            const flushed = decoder.end();
+            if (flushed.length > 0) {
+              processText(flushed);
+              if (settled) return;
+            }
+            if (pendingUrl) {
+              finishSuccess(pendingUrl);
+            }
+          };
+
+          stream.on("data", onChunk);
+          stream.once("end", onStreamEnd);
+          stream.once("close", onStreamEnd);
+
+          streamCleanups.push(() => {
+            stream.off("data", onChunk);
+            stream.off("end", onStreamEnd);
+            stream.off("close", onStreamEnd);
+          });
+        };
+
+        timer = setTimeout(() => {
+          finishError(
+            new Error(
+              `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL.${formatDiagnosticSuffix()}`,
+            ),
+          );
+        }, timeoutMs);
+
+        attachStream(child.stdout);
+        attachStream(child.stderr);
+        child.once("error", onError);
+        child.once("exit", onExit);
+        if (params.signal) {
+          if (params.signal.aborted) {
+            onAbort();
+            return;
+          }
+          params.signal.addEventListener("abort", onAbort, { once: true });
         }
-        params.signal.addEventListener("abort", onAbort, { once: true });
+      } catch (setupErr) {
+        child.once?.("error", () => {});
+        finishError(setupErr);
       }
     });
 
-    if (params.signal?.aborted) {
-      const abortErr = createAbortError(params.signal.reason);
+    if (registrationPromise) {
       try {
-        await cleanupChild();
-      } catch (teardownErr) {
-        const combined = new Error(
-          `${abortErr.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-        ) as TransportTeardownError;
-        combined.teardownFailed = true;
-        combined.retryCleanup = cleanupChild;
-        throw combined;
+        await awaitRegistrationOrAbort(registrationPromise, params.signal);
+      } catch (regErr) {
+        return await failWithChildTeardown(regErr, cleanupChild);
       }
-      throw abortErr;
+    }
+
+    if (params.signal?.aborted) {
+      return await failWithChildTeardown(createAbortError(params.signal.reason), cleanupChild);
     }
 
     return {

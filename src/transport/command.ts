@@ -1254,6 +1254,67 @@ function stopProcess(
   return wrapped;
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as PromiseLike<unknown>).then === "function"
+  );
+}
+
+function buildCombinedTeardownError(
+  primaryErr: unknown,
+  teardownErr: unknown,
+  retryCleanup: () => Promise<void>,
+): TransportTeardownError {
+  const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+  const teardownMsg = teardownErr instanceof Error ? teardownErr.message : String(teardownErr);
+  const combined = new Error(`${primaryMsg}\n${teardownMsg}`) as TransportTeardownError;
+  combined.teardownFailed = true;
+  combined.retryCleanup = retryCleanup;
+  return combined;
+}
+
+async function failWithChildTeardown(
+  err: unknown,
+  cleanupChild: () => Promise<void>,
+): Promise<never> {
+  try {
+    await cleanupChild();
+  } catch (teardownErr) {
+    throw buildCombinedTeardownError(err, teardownErr, cleanupChild);
+  }
+  throw err;
+}
+
+async function awaitRegistrationOrAbort(
+  registrationPromise: Promise<unknown>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) {
+    await registrationPromise;
+    return;
+  }
+  await new Promise<void>((resolveReg, rejectReg) => {
+    if (signal.aborted) {
+      rejectReg(createAbortError(signal.reason));
+      return;
+    }
+    const onAbort = () => rejectReg(createAbortError(signal.reason));
+    signal.addEventListener("abort", onAbort, { once: true });
+    registrationPromise.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolveReg();
+      },
+      (regErr) => {
+        signal.removeEventListener("abort", onAbort);
+        rejectReg(regErr);
+      },
+    );
+  });
+}
+
 /**
  * Generic pluggable command tunnel adapter so any CLI tunnel tool (ngrok, bore,
  * localhost.run, tailscale funnel, corporate tunnel) works without modifying peekfeed.
@@ -1452,11 +1513,22 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         winJobProc?.dispose?.();
       });
     };
-    params.onSpawnedCleanup?.(cleanupChild);
+
+    let registrationPromise: Promise<unknown> | undefined;
+    try {
+      const registrationResult: unknown = params.onSpawnedCleanup?.(cleanupChild);
+      if (isPromiseLike(registrationResult)) {
+        registrationPromise = Promise.resolve(registrationResult);
+      }
+    } catch (err) {
+      child.once?.("error", () => {});
+      return await failWithChildTeardown(err, cleanupChild);
+    }
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
-      const diagnostics = new TunnelDiagnosticLog();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let diagnostics: TunnelDiagnosticLog | undefined;
       let openOutputStreams = 0;
       let pendingCommandExitCode: number | null | undefined;
       let commandExitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1486,51 +1558,58 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         }
         detachWinCommandExit?.();
         detachWinCommandExit = undefined;
-        params.signal?.removeEventListener("abort", onAbort);
+        try {
+          params.signal?.removeEventListener("abort", onAbort);
+        } catch {
+          // ignore
+        }
         child.off("error", onError);
         child.off("exit", onChildExit);
       };
 
-      const finish = (err: Error | null, url?: string) => {
+      const finishError = (err: unknown) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
-        detachListeners();
-        if (err) {
-          // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
-          void cleanupChild().then(
-            () => rejectUrl(err),
-            (teardownErr) => {
-              const combined = new Error(
-                `${err.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-              ) as TransportTeardownError;
-              combined.teardownFailed = true;
-              combined.retryCleanup = cleanupChild;
-              rejectUrl(combined);
-            },
-          );
-        } else {
-          child.stdout?.resume();
-          child.stderr?.resume();
-          statusStream?.resume();
-          resolveUrl(url!);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
         }
+        detachListeners();
+        // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
+        void cleanupChild().then(
+          () => rejectUrl(err),
+          (teardownErr) => rejectUrl(buildCombinedTeardownError(err, teardownErr, cleanupChild)),
+        );
+      };
+
+      const finishSuccess = (url: string) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        detachListeners();
+        child.stdout?.resume();
+        child.stderr?.resume();
+        statusStream?.resume();
+        resolveUrl(url);
       };
 
       const formatDiagnosticSuffix = () => {
-        const output = diagnostics.format();
+        const output = diagnostics?.format() ?? "";
         return output ? ` Output (redacted):\n${output}` : "";
       };
 
       const onError = (err: Error) => {
-        finish(err);
+        finishError(err);
       };
 
       const onExit = (code: number | null) => {
         if (code === 0 && pendingReaders.some((read) => read() !== undefined)) {
           return;
         }
-        finish(
+        finishError(
           new Error(`Tunnel command exited early (code=${code ?? "null"}).${formatDiagnosticSuffix()}`),
         );
       };
@@ -1585,15 +1664,21 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const onAbort = () => {
-        finish(createAbortError(params.signal?.reason));
+        finishError(createAbortError(params.signal?.reason));
       };
+
+      if (registrationPromise) {
+        registrationPromise.then(undefined, (regErr) => {
+          finishError(regErr);
+        });
+      }
 
       const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
         if (!stream) return;
         openOutputStreams += 1;
         let streamClosed = false;
         const decoder = new StringDecoder("utf8");
-        const streamDiagnostics = diagnostics.createStreamCollector();
+        const streamDiagnostics = diagnostics!.createStreamCollector();
         let streamLogs = "";
         let pendingUrl: string | undefined;
 
@@ -1640,7 +1725,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             const matchEnd = m.index + trimmed.length;
             const trailing = searchText.slice(matchEnd);
             if (URL_DELIMITER_RE.test(trailing)) {
-              finish(null, candidate);
+              finishSuccess(candidate);
               return;
             }
             if (matchEnd === searchText.length || TRAILING_SOFT_PUNCT_RE.test(trailing)) {
@@ -1670,7 +1755,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             if (settled) return;
           }
           if (pendingUrl) {
-            finish(null, pendingUrl);
+            finishSuccess(pendingUrl);
             return;
           }
           if (openOutputStreams === 0 && commandExitReported && pendingCommandExitCode !== undefined) {
@@ -1691,50 +1776,53 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         });
       };
 
-      const timer = setTimeout(() => {
-        finish(
-          new Error(
-            `Timed out after ${timeoutMs}ms waiting for tunnel URL.${formatDiagnosticSuffix()}`,
-          ),
-        );
-      }, timeoutMs);
+      try {
+        diagnostics = new TunnelDiagnosticLog();
+        timer = setTimeout(() => {
+          finishError(
+            new Error(
+              `Timed out after ${timeoutMs}ms waiting for tunnel URL.${formatDiagnosticSuffix()}`,
+            ),
+          );
+        }, timeoutMs);
 
-      attachStream(child.stdout);
-      attachStream(child.stderr);
-      if (statusStream) {
-        statusStream.on("data", onStatusData);
-        statusStream.once("end", onStatusEnd);
-        statusStream.once("close", onStatusEnd);
-      }
-      child.once("error", onError);
-      child.once("exit", onChildExit);
-      if (winJobProc?.onCommandExit) {
-        detachWinCommandExit = winJobProc.onCommandExit((code) => {
-          scheduleCommandExit(code);
-        });
-      }
-      if (params.signal) {
-        if (params.signal.aborted) {
-          onAbort();
-          return;
+        attachStream(child.stdout);
+        attachStream(child.stderr);
+        if (statusStream) {
+          statusStream.on("data", onStatusData);
+          statusStream.once("end", onStatusEnd);
+          statusStream.once("close", onStatusEnd);
         }
-        params.signal.addEventListener("abort", onAbort, { once: true });
+        child.once("error", onError);
+        child.once("exit", onChildExit);
+        if (winJobProc?.onCommandExit) {
+          detachWinCommandExit = winJobProc.onCommandExit((code) => {
+            scheduleCommandExit(code);
+          });
+        }
+        if (params.signal) {
+          if (params.signal.aborted) {
+            onAbort();
+            return;
+          }
+          params.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      } catch (setupErr) {
+        child.once?.("error", () => {});
+        finishError(setupErr);
       }
     });
 
-    if (params.signal?.aborted) {
-      const abortErr = createAbortError(params.signal.reason);
+    if (registrationPromise) {
       try {
-        await cleanupChild();
-      } catch (teardownErr) {
-        const combined = new Error(
-          `${abortErr.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-        ) as TransportTeardownError;
-        combined.teardownFailed = true;
-        combined.retryCleanup = cleanupChild;
-        throw combined;
+        await awaitRegistrationOrAbort(registrationPromise, params.signal);
+      } catch (regErr) {
+        return await failWithChildTeardown(regErr, cleanupChild);
       }
-      throw abortErr;
+    }
+
+    if (params.signal?.aborted) {
+      return await failWithChildTeardown(createAbortError(params.signal.reason), cleanupChild);
     }
 
     let closePromise: Promise<void> | undefined;

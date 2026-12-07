@@ -374,16 +374,25 @@ function decodeRawQueryKey(segment: string): string {
   }
 }
 
-function mergeRawQuery(baseSearch: string, extraQuery: string): string {
+function mergeRawQuery(
+  baseSearch: string,
+  extraQuery: string,
+  stripQueryKeys?: Iterable<string>,
+): string {
   const rawBase = baseSearch.startsWith("?") ? baseSearch.slice(1) : baseSearch;
   const rawExtra = extraQuery.replace(/^\?/, "");
   const extraSegments = rawExtra.split("&").filter((seg) => seg.length > 0);
-  if (extraSegments.length === 0) {
+  const removedKeys = new Set(extraSegments.map(decodeRawQueryKey));
+  if (stripQueryKeys) {
+    for (const key of stripQueryKeys) {
+      removedKeys.add(key);
+    }
+  }
+  if (extraSegments.length === 0 && removedKeys.size === 0) {
     return rawBase ? `?${rawBase}` : "";
   }
-  const extraKeys = new Set(extraSegments.map(decodeRawQueryKey));
   const keptBaseSegments = rawBase
-    ? rawBase.split("&").filter((seg) => seg.length === 0 || !extraKeys.has(decodeRawQueryKey(seg)))
+    ? rawBase.split("&").filter((seg) => seg.length === 0 || !removedKeys.has(decodeRawQueryKey(seg)))
     : [];
   const merged = [...keptBaseSegments, ...extraSegments].join("&");
   return merged ? `?${merged}` : "";
@@ -393,6 +402,9 @@ function mergeRawQuery(baseSearch: string, extraQuery: string): string {
  * Appends a path suffix (and optional query string on the suffix) to a base URL
  * without corrupting or re-encoding untouched query parameters on the base URL.
  *
+ * Callers can pass `options.stripQueryKeys` to strip inherited endpoint-owned query keys
+ * (such as `afterSeq`, `limit`, `waitMs`) from the base URL even when the suffix omits them.
+ *
  * Examples:
  * - appendUrlPath("https://demo.example.test?mode=live", "/context.md")
  *   -> "https://demo.example.test/context.md?mode=live"
@@ -401,7 +413,11 @@ function mergeRawQuery(baseSearch: string, extraQuery: string): string {
  * - appendUrlPath("https://demo.example.test?route=a%20b&sig=x%2Fy", "/api/stream/events?afterSeq=5")
  *   -> "https://demo.example.test/api/stream/events?route=a%20b&sig=x%2Fy&afterSeq=5"
  */
-export function appendUrlPath(baseUrl: string, suffixPath: string): string {
+export function appendUrlPath(
+  baseUrl: string,
+  suffixPath: string,
+  options?: { stripQueryKeys?: readonly string[] },
+): string {
   const trimmedBase = baseUrl.trim();
   const hashIndex = suffixPath.indexOf("#");
   const suffixWithoutHash = hashIndex === -1 ? suffixPath : suffixPath.slice(0, hashIndex);
@@ -415,8 +431,8 @@ export function appendUrlPath(baseUrl: string, suffixPath: string): string {
     const basePath = url.pathname.replace(/\/+$/, "");
     url.pathname = `${basePath}${normalizedSuffixPath}`;
     url.hash = "";
-    if (suffixQuery) {
-      url.search = mergeRawQuery(url.search, suffixQuery);
+    if (suffixQuery || (options?.stripQueryKeys && options.stripQueryKeys.length > 0)) {
+      url.search = mergeRawQuery(url.search, suffixQuery, options?.stripQueryKeys);
     }
     return url.toString();
   } catch {

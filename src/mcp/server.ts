@@ -44,6 +44,9 @@ export class LocalGuestStreamClient implements ReadOnlyStreamClient {
   }
 }
 
+const STREAM_EVENTS_OWNED_QUERY_KEYS = ["afterSeq", "limit", "waitMs"] as const;
+const STREAM_SEARCH_OWNED_QUERY_KEYS = ["q"] as const;
+
 export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
   private readonly baseUrl: string;
   private readonly guestToken: string;
@@ -53,8 +56,11 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     this.guestToken = guestToken;
   }
 
-  private async fetchJson<T>(path: string): Promise<T> {
-    const res = await fetch(appendUrlPath(this.baseUrl, path), {
+  private async fetchJson<T>(
+    path: string,
+    options?: { stripQueryKeys?: readonly string[] },
+  ): Promise<T> {
+    const res = await fetch(appendUrlPath(this.baseUrl, path, options), {
       headers: {
         Authorization: `Bearer ${this.guestToken}`,
         Accept: "application/json",
@@ -94,6 +100,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     const qs = params.toString();
     const res = await this.fetchJson<{ events: ProjectedStreamEvent[] }>(
       `/api/stream/events${qs ? `?${qs}` : ""}`,
+      { stripQueryKeys: STREAM_EVENTS_OWNED_QUERY_KEYS },
     );
     return res.events;
   }
@@ -107,6 +114,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     const params = new URLSearchParams({ q: query });
     const res = await this.fetchJson<{ events: ProjectedStreamEvent[] }>(
       `/api/stream/search?${params.toString()}`,
+      { stripQueryKeys: STREAM_SEARCH_OWNED_QUERY_KEYS },
     );
     return res.events;
   }
