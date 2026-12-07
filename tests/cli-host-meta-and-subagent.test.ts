@@ -94,6 +94,7 @@ function makeSubagentEvent(opts: {
 }): ProjectedStreamEvent {
   return {
     seq: opts.seq,
+    id: `proj-subagent-${opts.seq}`,
     ts: opts.ts,
     kind: "subagent_summary",
     payload: {
@@ -103,7 +104,9 @@ function makeSubagentEvent(opts: {
       title: opts.title ?? `Task ${opts.childId}`,
       status: opts.status ?? "running",
       touchedFiles: [],
+      logsHidden: true,
     },
+    redactions: { count: 0, categories: [] },
   };
 }
 
@@ -293,12 +296,25 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
     }
   });
 
-  test("peekfeed ingest t3 rejects partial env vars and handles non-JSON error responses cleanly", async () => {
+  test("peekfeed ingest t3 rejects partial env vars and handles non-JSON/malformed responses cleanly", async () => {
     const dir = makeTempDir("ingest-env-nonjson");
+    let responseMode: "502-text" | "200-malformed" | "200-empty" = "502-text";
     const fakeServer = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch() {
+        if (responseMode === "200-malformed") {
+          return new Response("<html>not json</html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        if (responseMode === "200-empty") {
+          return new Response("", {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         return new Response("Upstream Gateway Error", {
           status: 502,
           headers: { "Content-Type": "text/plain" },
@@ -335,7 +351,8 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
       expect(await onlyToken.exited).toBe(1);
       expect(await new Response(onlyToken.stderr).text()).toContain("PEEKFEED_HOST_TOKEN");
 
-      // Non-JSON error response does not crash with SyntaxError
+      // Non-JSON 502 error response does not crash with SyntaxError and exits non-zero
+      responseMode = "502-text";
       const nonJson = Bun.spawn(
         [process.execPath, CLI_PATH, "ingest", "t3", "--file", payloadPath],
         {
@@ -353,6 +370,46 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
       expect(await nonJson.exited).toBe(1);
       expect(stderr).toBe("");
       expect(JSON.parse(stdout)).toEqual({ error: "Upstream Gateway Error" });
+
+      // Malformed JSON on HTTP 200 prints error JSON and exits with non-zero code 1
+      responseMode = "200-malformed";
+      const malformed200 = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--file", payloadPath],
+        {
+          cwd: dir,
+          env: {
+            PEEKFEED_HOST_URL: `http://127.0.0.1:${fakeServer.port}`,
+            PEEKFEED_HOST_TOKEN: "dummy-token-malformed200",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const malformedStdout = await new Response(malformed200.stdout).text();
+      const malformedStderr = await new Response(malformed200.stderr).text();
+      expect(await malformed200.exited).toBe(1);
+      expect(malformedStderr).toBe("");
+      expect(JSON.parse(malformedStdout)).toEqual({ error: "<html>not json</html>" });
+
+      // Empty body on HTTP 200 prints error JSON and exits with non-zero code 1
+      responseMode = "200-empty";
+      const empty200 = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--file", payloadPath],
+        {
+          cwd: dir,
+          env: {
+            PEEKFEED_HOST_URL: `http://127.0.0.1:${fakeServer.port}`,
+            PEEKFEED_HOST_TOKEN: "dummy-token-empty200",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const emptyStdout = await new Response(empty200.stdout).text();
+      const emptyStderr = await new Response(empty200.stderr).text();
+      expect(await empty200.exited).toBe(1);
+      expect(emptyStderr).toBe("");
+      expect(JSON.parse(emptyStdout)).toEqual({ error: "HTTP 200" });
     } finally {
       fakeServer.stop(true);
       rmSync(dir, { recursive: true, force: true });
@@ -760,8 +817,8 @@ describe("SubagentTracker.getTree() cycle safety", () => {
     expect(tree[0]!.children[0]!.children.map((c) => c.childId)).toEqual(["gc1"]);
   });
 
-  test("builds and JSON-serializes a 12,000-node cycle without stack overflow and emits every childId exactly once", () => {
-    const count = 12_000;
+  test("builds and JSON-serializes a 16,000-node cycle without stack overflow and emits every childId exactly once", () => {
+    const count = 16_000;
     const tracker = new SubagentTracker();
     for (let i = 0; i < count; i++) {
       const parentIndex = i === 0 ? count - 1 : i - 1;
@@ -790,8 +847,8 @@ describe("SubagentTracker.getTree() cycle safety", () => {
     expect(unique.has(`cycle-${count - 1}`)).toBe(true);
   });
 
-  test("builds and JSON-serializes a 12,000-node deep linear chain with bounded depth and zero duplicates", () => {
-    const count = 12_000;
+  test("builds and JSON-serializes a 16,000-node deep linear chain with bounded depth and zero duplicates", () => {
+    const count = 16_000;
     const tracker = new SubagentTracker();
     for (let i = 0; i < count; i++) {
       tracker.applyProjectedEvent(

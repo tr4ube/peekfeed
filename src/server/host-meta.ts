@@ -124,15 +124,16 @@ function releaseOwnedLockFile(
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
       return;
     }
-    releaseFd = openSync(
+    const openedFd = openSync(
       lockPath,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
     );
-    const fdStat = fstatSync(releaseFd);
+    releaseFd = openedFd;
+    const fdStat = fstatSync(openedFd);
     if (!fdStat.isFile() || fdStat.dev !== lockDev || fdStat.ino !== lockIno) {
       return;
     }
-    const current = readLockPayloadSync(releaseFd);
+    const current = readLockPayloadSync(openedFd);
     if (!current || current.pid !== process.pid || !tokensMatch(current.token, lockToken)) {
       return;
     }
@@ -248,13 +249,14 @@ function acquireHostMetadataLock(
     let inspectFd: number | undefined;
     let recoveredStale = false;
     try {
-      inspectFd = openSync(
+      const openedFd = openSync(
         lockPath,
         constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
       );
-      const fdStat = fstatSync(inspectFd);
+      inspectFd = openedFd;
+      const fdStat = fstatSync(openedFd);
       if (fdStat.isFile() && fdStat.dev === existingStat.dev && fdStat.ino === existingStat.ino) {
-        const parsed = readLockPayloadSync(inspectFd);
+        const parsed = readLockPayloadSync(openedFd);
         const pid = parsed?.pid;
         const hasValidPid = typeof pid === "number" && Number.isInteger(pid) && pid > 0;
         const ageMs = Date.now() - fdStat.mtimeMs;

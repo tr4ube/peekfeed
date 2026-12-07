@@ -938,6 +938,7 @@ async function runT3Ingest(flags: Record<string, string | boolean>): Promise<voi
     console.log(JSON.stringify(parsed));
   } catch {
     console.log(JSON.stringify({ error: rawText || `HTTP ${response.status}` }));
+    process.exitCode = 1;
   }
   if (!response.ok) process.exitCode = 1;
 }
