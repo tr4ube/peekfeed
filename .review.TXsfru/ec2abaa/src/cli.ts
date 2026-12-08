@@ -1,0 +1,1755 @@
+#!/usr/bin/env bun
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { basename, dirname, resolve } from "node:path";
+import { text } from "node:stream/consumers";
+import { fileURLToPath } from "node:url";
+import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
+import { formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
+import { ClaudeCodeAdapter } from "./adapters/claude.ts";
+import { CodexCliAdapter } from "./adapters/codex.ts";
+import { discoverSessions, pickBestWorkspaceSession } from "./adapters/discover.ts";
+import { GenericJsonlAdapter } from "./adapters/generic.ts";
+import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
+import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
+import { WorkspaceSensorAdapter } from "./adapters/workspace-sensor.ts";
+import {
+  DEFAULT_TTL_MS,
+  type AdmissionMode,
+  type DisclosureLevel,
+  type ProjectedStreamEvent,
+  type RawAgentEvent,
+  type StreamFreshness,
+} from "./core/model.ts";
+import { SharedStreamSession } from "./core/stream.ts";
+import {
+  resolveLocalHostConnection,
+  servePublisherMcpOverStdio,
+} from "./mcp/publisher-server.ts";
+import {
+  buildEndpointUrl,
+  createTokenScrubber,
+  MAX_REMOTE_ERROR_BYTES,
+  MAX_REMOTE_RESPONSE_BYTES,
+  parseProjectedStreamEvent,
+  readBoundedResponseText,
+  RemoteHttpStreamClient,
+  ResponseTooLargeError,
+  serveMcpOverStdio,
+} from "./mcp/server.ts";
+import { loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
+import {
+  defaultLauncherControlFilePath,
+  readLauncherControlFile,
+} from "./server/control-file.ts";
+import {
+  DEFAULT_HOST_FILE,
+  publishHostMetadata,
+} from "./server/host-meta.ts";
+import {
+  parseFlexibleDurationMs,
+  PeekfeedSidecarServer,
+} from "./server/http.ts";
+import { PeekfeedLauncherServer } from "./server/launcher.ts";
+import {
+  CloudflareTunnelAdapter,
+  CommandTunnelAdapter,
+  ensureCloudflaredBinary,
+  resolveCloudflaredBinary,
+  type TransportHandle,
+} from "./transport/index.ts";
+import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
+import {
+  deriveDefaultContextUrl,
+  formatDiscordShareMessage,
+  shellQuotePosix,
+} from "./web/discord.ts";
+import { renderLauncherPickerHtml } from "./web/picker-ui.ts";
+
+export function formatShareCliCommands(
+  shareUrl: string,
+  options?: { token?: string },
+): {
+  mcpCommand: string;
+  watchCommand: string;
+} {
+  const quotedShareUrl = shellQuotePosix(shareUrl);
+  const tokenFlag = options?.token ? ` --token ${shellQuotePosix(options.token)}` : "";
+  return {
+    mcpCommand: `bun run src/cli.ts mcp ${quotedShareUrl}${tokenFlag}`,
+    watchCommand: `bun run src/cli.ts watch ${quotedShareUrl} --json`,
+  };
+}
+
+export function formatBindAnnouncement(bound: { agent: string; title: string }): string {
+  const safeAgent = sanitizeTerminalText(bound.agent).trim() || "session";
+  const safeTitle = sanitizeTerminalText(bound.title).trim();
+  return `[peekfeed] Bound to ${safeAgent} session: ${safeTitle}`;
+}
+
+export function formatRedactedShareUrlForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.origin ||
+      parsed.origin === "null"
+    ) {
+      return "[redacted-url]";
+    }
+    const querySuffix = parsed.search ? "?redacted" : "";
+    return sanitizeTerminalText(`${parsed.origin}${parsed.pathname}${querySuffix}`);
+  } catch {
+    return "[redacted-url]";
+  }
+}
+
+export function isValidWatchSeq(seq: unknown): seq is number {
+  return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0;
+}
+
+function sanitizeAndScrubToken(value: string, token: string): string {
+  const scrub = (text: string): string => (token ? text.split(token).join("[REDACTED]") : text);
+  return scrub(sanitizeTerminalText(scrub(value)));
+}
+
+/**
+ * JSON.stringify leaves DEL and C1 controls (U+007F–U+009F, e.g. CSI \x9b, OSC \x9d)
+ * as raw characters. Escape them as \uXXXX so the line stays valid JSON that decodes
+ * identically but cannot inject terminal escapes.
+ */
+export function stringifySafeJsonLine(value: unknown): string {
+  const json = JSON.stringify(value) ?? "null";
+  return json.replace(
+    /[\u007f-\u009f]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+function formatWatchTimestamp(ts: unknown): string {
+  if (typeof ts === "number" && Number.isFinite(ts)) {
+    const date = new Date(ts);
+    if (!Number.isNaN(date.getTime())) {
+      const iso = date.toISOString();
+      const tIdx = iso.indexOf("T");
+      if (tIdx !== -1) {
+        return iso.slice(tIdx + 1, tIdx + 9);
+      }
+    }
+  }
+  return "--:--:--";
+}
+
+export function formatWatchEventLine(
+  ev: unknown,
+  scrub: (value: string) => string = (value) => value,
+): string {
+  const sanitize = (value: string): string => scrub(sanitizeTerminalText(scrub(value)));
+  const record = ev && typeof ev === "object" ? (ev as Record<string, unknown>) : {};
+  const time = sanitize(formatWatchTimestamp(record.ts));
+  const seq = isValidWatchSeq(record.seq) ? String(record.seq) : "?";
+  const kind =
+    typeof record.kind === "string"
+      ? sanitize(record.kind).trim() || "unknown"
+      : "unknown";
+  let rawPayload: string;
+  try {
+    rawPayload = JSON.stringify(record.payload) ?? "null";
+  } catch {
+    rawPayload = "[unserializable]";
+  }
+  const payload = sanitize(rawPayload);
+  return sanitize(`[${time}] #${seq} (${kind}) ${payload}`);
+}
+
+export function parseDurationMs(input: string | undefined, fallback = DEFAULT_TTL_MS): number {
+  if (!input) {
+    return fallback;
+  }
+  return parseFlexibleDurationMs(input);
+}
+
+interface ParsedArgs {
+  command: string;
+  positionals: string[];
+  flags: Record<string, string | boolean>;
+}
+
+const TRUSTED_PEEKFEED_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+export function parseCliArgs(argv: string[]): ParsedArgs {
+  if (argv.length === 0) {
+    return { command: "picker", positionals: [], flags: {} };
+  }
+  if (argv.includes("-h") || argv.includes("--help") || argv[0] === "help") {
+    return { command: "help", positionals: [], flags: {} };
+  }
+  const first = argv[0]!;
+  const command = first.startsWith("--") ? "picker" : first;
+  const rest = first.startsWith("--") ? argv : argv.slice(1);
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i]!;
+    if (token.startsWith("--")) {
+      const eqIdx = token.indexOf("=");
+      if (eqIdx !== -1) {
+        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+      } else {
+        const key = token.slice(2);
+        const next = rest[i + 1];
+        if (next && !next.startsWith("--")) {
+          flags[key] = next;
+          i += 1;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positionals.push(token);
+    }
+  }
+
+  return { command, positionals, flags };
+}
+
+function openBrowserUrl(url: string): void {
+  try {
+    let cmd: string;
+    let args: string[];
+    if (process.platform === "darwin") {
+      cmd = "open";
+      args = [url];
+    } else if (process.platform === "win32") {
+      cmd = "cmd";
+      args = ["/c", "start", "", url];
+    } else {
+      cmd = "xdg-open";
+      args = [url];
+    }
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+    child.on("error", () => {
+      // Fall back quietly to the printed URL when no browser opener is available.
+    });
+    child.unref();
+  } catch {
+    // Printed URL remains available as fallback.
+  }
+}
+
+function getStringFlag(
+  flags: Record<string, string | boolean>,
+  key: string,
+): string | undefined {
+  const value = flags[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === true || value.trim().length === 0) {
+    throw new Error(`Missing value for --${key}`);
+  }
+  return value;
+}
+
+function printHelp(): void {
+  console.log(`peekfeed (working name) — Read-only live sharing for any AI coding agent
+
+Commands:
+  peekfeed [--port <port>] [--workspace <dir>] [--json]
+    Open the local 1-click Session Picker UI (127.0.0.1 only) to pick a running session
+    or start T3 push-ingest / demo sharing without CLI flags.
+
+  peekfeed share [--agent claude|codex|antigravity|t3|generic] [options]
+    With no --agent/--session, auto-detects the most recent session for this workspace.
+    --workspace-live        Live-watch workspace file changes, diffs & git (~300ms, zero patches, any harness)
+    --counts-only           With --workspace-live, emit aggregate change counts only (no filenames/diffs)
+    --bind                  Zero-patch Nonce Bind: print \`echo pf-bind-...\` and auto-pin the exact session log
+    --bind-timeout <dur>    Max wait time for --bind (default: 60s)
+    --with-workspace        Layer live Workspace Sensor alongside a transcript or push share
+    --antigravity-dir <dir> Opt-in Antigravity brain/transcripts directory for discovery and --bind
+    --session <path>        Path to session .jsonl file (optional with auto-detect, --bind, or --demo)
+    --thread <threadId>     T3 Code thread ID (optional with --source ingest)
+    --source poll|ingest    T3 event source (default: ingest; poll requires --experimental-t3-runtime)
+    --experimental-t3-runtime
+                            Enable experimental T3 ACP runtime polling (--agent t3 --source poll)
+    --env <environmentId>   Optional T3 environment ID (--agent t3)
+    --poll-ms <ms>          Poll interval for live thread sync (default: 2000)
+    --from-now | --all      Share from now (default) or include past history
+    --ttl <duration>        Auto-expire TTL (default: 4h; presets or custom e.g. 15m, 90m, 2h)
+    --level all|chat_only|activity
+                            Initial disclosure ceiling (default: all)
+                            Aliases: chat = all, chat-only = chat_only, logs = activity
+    --auto | --manual       Guest admission mode (default: manual knock)
+    --port <port>           Local sidecar port (default: 0 = ephemeral)
+    --tunnel <mode>         Online tunnel: cloudflare | none (default: none)
+    --tunnel-cmd <cmd>      Custom tunnel command template with {port}
+    --install-tunnel        Auto-download repo-local cloudflared if missing
+    --workspace <dir>       Workspace dir for .env literal masking (default: cwd)
+    --json                  Agent-friendly structured JSON output (no TUI; omits hostToken by default)
+    --include-host-token    Explicitly include hostToken and hostUiUrl in --json stdout
+    --no-tui                Disable interactive terminal HUD
+    --demo                  Run with synthetic demo events to preview UI & MCP
+
+  peekfeed note "<text>" [--goal] [--host-file <path>]
+    Send a 1-line live note (or --goal) into the currently running local peekfeed share.
+
+  peekfeed mcp-publish [--host-file <path>] [--workspace <dir>]
+    Expose a local Host-Side Publisher MCP stdio server (peek_publish_status / peek_set_goal / peek_post_update)
+    so any MCP-capable host agent (Antigravity, Cursor, Windsurf, Claude Desktop, T3) can narrate milestones.
+
+  peekfeed tunnel install
+    Download official cloudflared binary into .peekfeed/bin/cloudflared (repo-local).
+
+  peekfeed ingest t3 [--file <path>] [--host-file <path>]
+    Push a T3 thread-read page from a file or stdin using .peekfeed/host.json or
+    PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.
+
+  peekfeed watch <share-url> [--name <guest>] [--agent <agent>] [--json]
+    Knock (or auto-join), wait for approval if manual, and stream redacted live events.
+
+  peekfeed mcp <share-url> [--name <guest>] [--agent <agent>] [--token <guestToken>]
+    Expose a shared session as a Read-only MCP stdio server for any agent.
+`);
+}
+
+export async function knockAndWaitForApproval(
+  baseUrl: string,
+  guestName: string,
+  agentName: string,
+  log: (msg: string) => void,
+  options?: { pollIntervalMs?: number; timeoutMs?: number },
+): Promise<{ guestId: string; guestToken: string }> {
+  const timeoutMs =
+    typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 15_000;
+  const pollIntervalMs =
+    typeof options?.pollIntervalMs === "number" &&
+    Number.isFinite(options.pollIntervalMs) &&
+    options.pollIntervalMs >= 0
+      ? Math.floor(options.pollIntervalMs)
+      : 1000;
+
+  const knockUrl = buildEndpointUrl(baseUrl, "/api/knock");
+  const knockRes = await fetch(knockUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ guestName, agentName }),
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!knockRes.ok) {
+    let errDetail = knockRes.statusText;
+    try {
+      errDetail = await readBoundedResponseText(knockRes, MAX_REMOTE_ERROR_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`Knock failed: ${knockRes.status} response body exceeded size limit`);
+      }
+      // ignore body read failure
+    }
+    throw new Error(`Knock failed: ${knockRes.status} ${sanitizeTerminalText(errDetail)}`);
+  }
+
+  let knockText: string;
+  try {
+    knockText = await readBoundedResponseText(knockRes, MAX_REMOTE_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new Error(`Knock response exceeded size limit (${knockRes.status})`);
+    }
+    throw new Error(`Invalid JSON response from peekfeed host (${knockRes.status})`);
+  }
+
+  let knockBody: unknown;
+  try {
+    knockBody = JSON.parse(knockText);
+  } catch {
+    throw new Error(`Invalid JSON response from peekfeed host (${knockRes.status})`);
+  }
+  if (
+    !knockBody ||
+    typeof knockBody !== "object" ||
+    Array.isArray(knockBody) ||
+    typeof (knockBody as { guestId?: unknown }).guestId !== "string" ||
+    !(knockBody as { guestId: string }).guestId ||
+    typeof (knockBody as { guestToken?: unknown }).guestToken !== "string" ||
+    !(knockBody as { guestToken: string }).guestToken ||
+    typeof (knockBody as { state?: unknown }).state !== "string"
+  ) {
+    throw new Error("Invalid JSON response from peekfeed host");
+  }
+  const { guestId, guestToken, state } = knockBody as {
+    guestId: string;
+    guestToken: string;
+    state: string;
+  };
+  const sanitizeAndScrub = (value: string) => sanitizeAndScrubToken(value, guestToken);
+
+  if (state === "approved") {
+    log(`[peekfeed] Auto-approved! Connected as "${sanitizeTerminalText(guestName)}".`);
+    return { guestId, guestToken };
+  }
+  log(
+    `[peekfeed] Knocked as "${sanitizeTerminalText(guestName)}" (${sanitizeTerminalText(agentName)}). Waiting for host approval...`,
+  );
+
+  const statusUrl = buildEndpointUrl(baseUrl, `/api/knock/${encodeURIComponent(guestId)}/status`);
+  while (true) {
+    let statusRes: Response;
+    try {
+      statusRes = await fetch(statusUrl, {
+        headers: { Authorization: `Bearer ${guestToken}`, Accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (err instanceof Error) {
+        const safeMessage = sanitizeAndScrub(err.message);
+        if (safeMessage !== err.message) {
+          throw new Error(safeMessage);
+        }
+        throw err;
+      }
+      throw new Error(sanitizeAndScrub(String(err)));
+    }
+    if (!statusRes.ok) {
+      try {
+        await readBoundedResponseText(statusRes, MAX_REMOTE_ERROR_BYTES);
+      } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+          throw new Error(
+            `Approval check failed: ${statusRes.status} response body exceeded size limit`,
+          );
+        }
+        // ignore body read failure
+      }
+      throw new Error(`Approval check failed: ${statusRes.status}`);
+    }
+    let statusText: string;
+    try {
+      statusText = await readBoundedResponseText(statusRes, MAX_REMOTE_RESPONSE_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`Approval status response exceeded size limit (${statusRes.status})`);
+      }
+      throw new Error(`Invalid JSON response from peekfeed host (${statusRes.status})`);
+    }
+    let statusBody: unknown;
+    try {
+      statusBody = JSON.parse(statusText);
+    } catch {
+      throw new Error(`Invalid JSON response from peekfeed host (${statusRes.status})`);
+    }
+    if (
+      !statusBody ||
+      typeof statusBody !== "object" ||
+      Array.isArray(statusBody) ||
+      typeof (statusBody as { state?: unknown }).state !== "string" ||
+      typeof (statusBody as { streamState?: unknown }).streamState !== "string"
+    ) {
+      throw new Error("Invalid JSON response from peekfeed host");
+    }
+    const status = statusBody as {
+      state: string;
+      streamState: string;
+      reason?: unknown;
+    };
+    if (status.state === "approved") {
+      log(`[peekfeed] Approved by host!`);
+      return { guestId, guestToken };
+    }
+    if (status.state === "denied" || status.state === "revoked") {
+      const safeReason =
+        typeof status.reason === "string" && status.reason
+          ? sanitizeAndScrub(status.reason)
+          : "";
+      throw new Error(
+        `Access ${sanitizeAndScrub(status.state)}${safeReason ? `: ${safeReason}` : ""}`,
+      );
+    }
+    if (status.streamState !== "active") {
+      throw new Error(`Stream is ${sanitizeAndScrub(status.streamState)}`);
+    }
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+  }
+}
+
+export interface CleanupFailure {
+  resource: string;
+  error: Error;
+}
+
+export interface ShareCleanupTargets {
+  removeHostMetadata?: () => void | Promise<void>;
+  guestSidecar: {
+    stopAndTerminate: (reason: string) => unknown;
+    close: () => Promise<void> | void;
+  };
+  hostServer: {
+    stopAndTerminate: (reason: string) => unknown;
+    close: () => Promise<void> | void;
+  };
+  adapterStops: ReadonlyArray<() => Promise<void> | void>;
+  transportHandle?: { close: () => Promise<void> | void };
+}
+
+export interface ShareShutdownOptions {
+  abortStartup?: () => void;
+  clearExpiryWatcher?: () => void;
+  stopTui?: () => void;
+  cleanup: () => Promise<CleanupFailure[]>;
+  onError?: (message: string) => void;
+  exit?: (code: number) => void;
+  /**
+   * Exit code used once shutdown cleanup succeeds. Can be a number or getter so startup failures
+   * that enter retry-retention still exit non-zero once cleanup eventually succeeds. Defaults to 0.
+   */
+  successExitCode?: number | (() => number);
+  /** Called once cleanup finishes with zero failures, right before `exit(exitCode)`. */
+  onComplete?: (exitCode: number) => void;
+  /**
+   * Called when cleanup fails and the shutdown handle is retained for retry (instead of exiting
+   * immediately and discarding the cleanup handle).
+   */
+  onFailureRetained?: (failures: CleanupFailure[], attempt: number) => void;
+  /**
+   * Optional maximum failed cleanup attempts before forcing `exit(1)`.
+   * Defaults to `Infinity` so failed teardowns always retain the cleanup handle and signal
+   * listeners for retry.
+   */
+  maxFailedAttempts?: number;
+}
+
+function toCleanupError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+export async function cleanupShareResources(
+  targets: ShareCleanupTargets,
+): Promise<CleanupFailure[]> {
+  const failures: CleanupFailure[] = [];
+
+  const runStep = async (resource: string, fn: (() => unknown) | undefined) => {
+    if (!fn) return;
+    try {
+      await fn();
+    } catch (err) {
+      failures.push({ resource, error: toCleanupError(err) });
+    }
+  };
+
+  await runStep("host metadata", targets.removeHostMetadata);
+  await runStep("guest sidecar stop", () =>
+    targets.guestSidecar.stopAndTerminate("stream_stopped"),
+  );
+  await runStep("host server stop", () =>
+    targets.hostServer.stopAndTerminate("stream_stopped"),
+  );
+
+  const adapterResults = await Promise.allSettled(
+    targets.adapterStops.map((stop) => Promise.resolve().then(() => stop())),
+  );
+  for (let i = 0; i < adapterResults.length; i += 1) {
+    const result = adapterResults[i]!;
+    if (result.status === "rejected") {
+      failures.push({ resource: `adapter[${i}]`, error: toCleanupError(result.reason) });
+    }
+  }
+
+  const closeTasks: Array<{ resource: string; run: () => Promise<void> | void }> = [
+    { resource: "tunnel transport", run: () => targets.transportHandle?.close() },
+    { resource: "guest sidecar close", run: () => targets.guestSidecar.close() },
+    { resource: "host server close", run: () => targets.hostServer.close() },
+  ];
+  const closeResults = await Promise.allSettled(
+    closeTasks.map((task) => Promise.resolve().then(() => task.run())),
+  );
+  for (let i = 0; i < closeResults.length; i += 1) {
+    const result = closeResults[i]!;
+    if (result.status === "rejected") {
+      failures.push({
+        resource: closeTasks[i]!.resource,
+        error: toCleanupError(result.reason),
+      });
+    }
+  }
+
+  return failures;
+}
+
+/**
+ * Stateful retry-safe wrapper around `cleanupShareResources`. Steps that already succeeded are
+ * skipped on subsequent retries, while failed steps (such as a rejecting `transportHandle.close()`)
+ * and newly registered resources remain eligible to retry.
+ */
+export function createShareCleanup(
+  getTargets: () => ShareCleanupTargets,
+): () => Promise<CleanupFailure[]> {
+  const completedSteps = new Set<string>();
+
+  return () => {
+    const current = getTargets();
+    return cleanupShareResources({
+      removeHostMetadata:
+        current.removeHostMetadata && !completedSteps.has("host metadata")
+          ? async () => {
+              await current.removeHostMetadata?.();
+              completedSteps.add("host metadata");
+            }
+          : undefined,
+      guestSidecar: {
+        stopAndTerminate: (reason: string) => {
+          if (completedSteps.has("guest sidecar stop")) return;
+          const res = current.guestSidecar.stopAndTerminate(reason);
+          completedSteps.add("guest sidecar stop");
+          return res;
+        },
+        close: async () => {
+          if (completedSteps.has("guest sidecar close")) return;
+          await current.guestSidecar.close();
+          completedSteps.add("guest sidecar close");
+        },
+      },
+      hostServer: {
+        stopAndTerminate: (reason: string) => {
+          if (completedSteps.has("host server stop")) return;
+          const res = current.hostServer.stopAndTerminate(reason);
+          completedSteps.add("host server stop");
+          return res;
+        },
+        close: async () => {
+          if (completedSteps.has("host server close")) return;
+          await current.hostServer.close();
+          completedSteps.add("host server close");
+        },
+      },
+      adapterStops: current.adapterStops.map((stop, idx) => async () => {
+        const key = `adapter[${idx}]`;
+        if (completedSteps.has(key)) return;
+        await stop();
+        completedSteps.add(key);
+      }),
+      transportHandle:
+        current.transportHandle && !completedSteps.has("tunnel transport")
+          ? {
+              close: async () => {
+                await current.transportHandle?.close();
+                completedSteps.add("tunnel transport");
+              },
+            }
+          : undefined,
+    });
+  };
+}
+
+export function createShareShutdown(options: ShareShutdownOptions): () => Promise<void> {
+  const onError = options.onError ?? ((message: string) => console.error(message));
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  const maxFailedAttempts = options.maxFailedAttempts ?? Number.POSITIVE_INFINITY;
+  let inFlight: Promise<void> | undefined;
+  let completedPromise: Promise<void> | undefined;
+  let failedAttempts = 0;
+
+  return () => {
+    if (completedPromise) return completedPromise;
+    if (inFlight) return inFlight;
+
+    const attemptPromise = (async () => {
+      const failures: CleanupFailure[] = [];
+      try {
+        options.abortStartup?.();
+      } catch (err) {
+        failures.push({ resource: "startup abort", error: toCleanupError(err) });
+      }
+      try {
+        options.clearExpiryWatcher?.();
+      } catch (err) {
+        failures.push({ resource: "expiry watcher", error: toCleanupError(err) });
+      }
+      try {
+        options.stopTui?.();
+      } catch (err) {
+        failures.push({ resource: "tui", error: toCleanupError(err) });
+      }
+      try {
+        failures.push(...(await options.cleanup()));
+      } catch (err) {
+        failures.push({ resource: "cleanup", error: toCleanupError(err) });
+      }
+
+      if (failures.length > 0) {
+        failedAttempts += 1;
+        for (const failure of failures) {
+          onError(
+            `[peekfeed] Shutdown cleanup failed (${failure.resource}): ${sanitizeTerminalText(failure.error.message)}`,
+          );
+        }
+        inFlight = undefined;
+        if (failedAttempts >= maxFailedAttempts) {
+          exit(1);
+          return;
+        }
+        onError(
+          "[peekfeed] Retaining cleanup handle; send SIGINT/SIGTERM (Ctrl+C) again to retry shutdown cleanup.",
+        );
+        options.onFailureRetained?.(failures, failedAttempts);
+        return;
+      }
+
+      const resolvedExitCode =
+        typeof options.successExitCode === "function"
+          ? options.successExitCode()
+          : options.successExitCode;
+      const finalExitCode = typeof resolvedExitCode === "number" ? resolvedExitCode : 0;
+
+      completedPromise = attemptPromise;
+      inFlight = undefined;
+      options.onComplete?.(finalExitCode);
+      exit(finalExitCode);
+    })();
+
+    inFlight = attemptPromise;
+    return attemptPromise;
+  };
+}
+
+export async function handleShareStartupFailure(options: {
+  error: unknown;
+  shutdownTriggeredBySignal: boolean;
+  startupAborted: boolean;
+  activeSignalShutdown?: Promise<void>;
+  markStartupError: (error: Error) => void;
+  shutdown: () => Promise<void>;
+  onError?: (message: string) => void;
+}): Promise<void> {
+  if (options.shutdownTriggeredBySignal || options.startupAborted) {
+    // SIGINT/SIGTERM triggered shutdown during startup; let shutdown() own exit or retry retention.
+    await (options.activeSignalShutdown ?? options.shutdown());
+    return;
+  }
+  const startupFailure = toCleanupError(options.error);
+  options.markStartupError(startupFailure);
+  const onError = options.onError ?? ((message: string) => console.error(message));
+  onError(`[peekfeed] Error: ${sanitizeTerminalText(startupFailure.message)}`);
+  await options.shutdown();
+}
+
+export async function runShare(flags: Record<string, string | boolean>): Promise<void> {
+  const explicitAgent = getStringFlag(flags, "agent");
+  let agent = explicitAgent ?? "claude";
+  const levelFlag = getStringFlag(flags, "level") ?? "all";
+  let level: DisclosureLevel;
+  switch (levelFlag) {
+    case "all":
+    case "chat":
+      level = "activity_plus_chat";
+      break;
+    case "chat_only":
+    case "chat-only":
+      level = "chat_only";
+      break;
+    case "activity":
+    case "logs":
+      level = "activity_only";
+      break;
+    default:
+      throw new Error("Invalid --level. Choose all, chat_only, or activity.");
+  }
+  const admissionMode: AdmissionMode = flags.auto === true ? "auto" : "manual";
+  const ttlMs = parseDurationMs(getStringFlag(flags, "ttl"));
+  const portFlag = getStringFlag(flags, "port");
+  const port = portFlag !== undefined ? Number(portFlag) : 0;
+  const workspaceFlag = getStringFlag(flags, "workspace");
+  const workspaceDir = resolve(workspaceFlag ?? process.cwd());
+  const shareAll = flags.all === true;
+  const isDemo = flags.demo === true;
+  const workspaceLiveOnly = flags["workspace-live"] === true;
+  const countsOnly = flags["counts-only"] === true;
+  const withWorkspace = flags["with-workspace"] === true || workspaceLiveOnly;
+  const bindMode = flags.bind === true;
+  const bindTimeoutMs = parseDurationMs(getStringFlag(flags, "bind-timeout"), 60_000);
+  const experimentalT3Runtime = flags["experimental-t3-runtime"] === true;
+  const includeHostToken = flags["include-host-token"] === true;
+  const jsonOutput = flags.json === true;
+  const disableTui = flags["no-tui"] === true || jsonOutput;
+  const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
+  const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
+  const sessionFlag = getStringFlag(flags, "session");
+  let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
+  let autoTitle: string | undefined;
+  let boundWorkspaceDir: string | undefined;
+  const threadId = getStringFlag(flags, "thread");
+  const titleFlag = getStringFlag(flags, "title");
+  const environmentId = getStringFlag(flags, "env");
+  const pollMsFlag = getStringFlag(flags, "poll-ms");
+  const pollMs = pollMsFlag !== undefined ? Number(pollMsFlag) : undefined;
+  const tunnelMode = getStringFlag(flags, "tunnel") ?? "none";
+  const tunnelCmd = getStringFlag(flags, "tunnel-cmd");
+  const installTunnel = flags["install-tunnel"] === true;
+  const explicitSource = getStringFlag(flags, "source");
+  if (
+    workspaceLiveOnly &&
+    (sessionPath || threadId || bindMode || isDemo || explicitAgent || explicitSource)
+  ) {
+    throw new Error(
+      "--workspace-live cannot be combined with --session, --thread, --bind, --demo, --agent, or --source. Use --with-workspace to layer Workspace Live alongside another source.",
+    );
+  }
+  const source = explicitSource ?? (agent === "t3" ? (threadId ? "poll" : "ingest") : "poll");
+  if (source !== "poll" && (source !== "ingest" || agent !== "t3")) {
+    throw new Error("Use --source poll or --source ingest with --agent t3.");
+  }
+  const t3Poll = agent === "t3" && source === "poll";
+  const t3Push = agent === "t3" && source === "ingest";
+  if (t3Poll && !experimentalT3Runtime) {
+    throw new Error(
+      "T3 ACP runtime polling (--agent t3 --source poll) requires --experimental-t3-runtime. Prefer --workspace-live, --bind, or --agent t3 --source ingest.",
+    );
+  }
+
+  // Zero-Patch Nonce Bind: let the host agent echo a random nonce once to auto-pin its exact session log.
+  if (bindMode && !sessionPath && !isDemo && !workspaceLiveOnly) {
+    const nonce = generateBindNonce();
+    const bindCommand = formatBindCommand(nonce);
+    console.error(`[peekfeed] Zero-patch Nonce Bind active (timeout ${Math.ceil(bindTimeoutMs / 1000)}s).`);
+    console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
+    const bound = await waitForBindNonce(nonce, {
+      workspaceDir,
+      antigravityBrainDir,
+      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+      timeoutMs: bindTimeoutMs,
+    });
+    if (!bound) {
+      throw new Error(
+        `Timed out waiting for bind nonce "${nonce}". Run \`${bindCommand}\` inside the target session or use \`--workspace-live\`.`,
+      );
+    }
+    agent = bound.agent;
+    sessionPath = bound.sourceLocation;
+    autoTitle = bound.title;
+    boundWorkspaceDir = bound.resolvedWorkspaceDir;
+    console.error(formatBindAnnouncement(bound));
+  }
+
+  // Zero-arg workspace auto-detection when no explicit session/thread/demo/workspace-live is given.
+  if (!isDemo && !workspaceLiveOnly && !sessionPath && !threadId && !t3Push && agent !== "t3") {
+    const discovered = await discoverSessions({
+      workspaceDir,
+      antigravityBrainDir,
+      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+    });
+    const candidates = explicitAgent
+      ? discovered.filter((s) => s.agent === explicitAgent)
+      : discovered;
+    const best = pickBestWorkspaceSession(candidates);
+    if (best) {
+      agent = best.agent;
+      sessionPath = best.sourceLocation;
+      autoTitle = best.title;
+      boundWorkspaceDir = best.resolvedWorkspaceDir;
+    } else if (!explicitAgent) {
+      throw new Error(
+        `No active session found for workspace "${sanitizeTerminalText(basename(workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
+      );
+    }
+  }
+
+  const now = Date.now();
+  const redactionWorkspace = boundWorkspaceDir ?? workspaceDir;
+  const envLiterals = Array.from(
+    new Set([
+      ...loadEnvLiteralsFromDirectory(workspaceDir),
+      ...(boundWorkspaceDir && boundWorkspaceDir !== workspaceDir
+        ? loadEnvLiteralsFromDirectory(boundWorkspaceDir)
+        : []),
+    ]),
+  );
+  const hostToken = randomBytes(24).toString("hex");
+  const effectiveAgent = workspaceLiveOnly ? "workspace" : agent;
+  const publisherKind = effectiveAgent === "claude" || effectiveAgent === "codex" ? effectiveAgent : "custom";
+  const safeSessionId = threadId ?? (sessionPath ? basename(sessionPath, ".jsonl") : undefined);
+
+  if (!workspaceLiveOnly && agent === "t3" && !t3Push && !threadId) {
+    throw new Error("--thread <threadId> is required when using --agent t3 --source poll");
+  }
+
+  const freshness: StreamFreshness = isDemo
+    ? { mode: "demo", label: "安全デモ", workspaceLive: false, chatLive: false }
+    : workspaceLiveOnly
+      ? {
+          mode: "workspace_live",
+          label: countsOnly
+            ? "Workspace ライブ (件数のみ) · 会話は手動同期"
+            : "Workspace ライブ · 会話は手動同期",
+          workspaceLive: true,
+          chatLive: false,
+        }
+      : t3Push && !withWorkspace
+        ? {
+            mode: "snapshot_push",
+            label: "Push / スナップショット同期",
+            workspaceLive: false,
+            chatLive: false,
+          }
+        : t3Push && withWorkspace
+          ? {
+              mode: "workspace_live",
+              label: "Workspace ライブ · 会話は Push 同期",
+              workspaceLive: true,
+              chatLive: false,
+            }
+          : withWorkspace
+            ? {
+                mode: "hybrid_live",
+                label: "ライブ · 会話＋Workspace",
+                workspaceLive: true,
+                chatLive: true,
+              }
+            : {
+                mode: "transcript_live",
+                label: "ライブ · トランスクリプト",
+                workspaceLive: false,
+                chatLive: true,
+              };
+
+  const session = new SharedStreamSession({
+    title:
+      titleFlag ??
+      (workspaceLiveOnly
+        ? `${basename(workspaceDir)} (Workspace Live)`
+        : (autoTitle ?? `${effectiveAgent} live session`)),
+    publisher: { kind: publisherKind, sessionId: safeSessionId },
+    scope: {
+      kind: workspaceLiveOnly ? "project" : "session",
+      cutoff: shareAll ? { mode: "all" } : { mode: "from_now", sinceTs: now },
+    },
+    disclosure: { level },
+    admissionMode,
+    freshness,
+    ttlMs,
+    // Register the generated hostToken as a redaction literal so it can never leak in guest content.
+    envLiterals: [...envLiterals, hostToken],
+    workspaceRoot: redactionWorkspace,
+  });
+
+  // Physical L1/L2 split (Host UX v3 §3):
+  // - L2 (guestSidecar, listenerMode: "guest_only") is the ONLY port ever exposed to a tunnel.
+  // - L1 (hostServer, 127.0.0.1:0, NEVER tunneled) serves /host, /api/host/*, ingest, and host.json.
+  const guestSidecar = new PeekfeedSidecarServer({
+    session,
+    port,
+    hostToken,
+    listenerMode: "guest_only",
+  });
+  const hostServer = new PeekfeedSidecarServer({
+    session,
+    port: 0,
+    hostToken,
+    t3ThreadId: t3Push ? threadId : undefined,
+    listenerMode: "combined",
+    guestSidecar,
+  });
+  const guestStarted = await guestSidecar.start();
+  const hostStarted = await hostServer.start();
+  hostServer.setPublicBaseUrl(guestStarted.localUrl);
+  const ingestUrl = `${hostStarted.localUrl}/api/host/ingest`;
+  const t3IngestUrl = `${ingestUrl}/t3`;
+
+  const startupAbort = new AbortController();
+  let transportHandle: TransportHandle | undefined;
+  let pendingTransportHandle: { close: () => Promise<void> } | undefined;
+  const adapterStops: Array<() => Promise<void> | void> = [];
+  let removeHostMetadata: (() => void) | undefined;
+  let stopTui: (() => void) | undefined;
+  let expiryWatcher: ReturnType<typeof setInterval> | undefined;
+  let retryKeepAlive: ReturnType<typeof setInterval> | undefined;
+
+  const cleanupResources = createShareCleanup(() => ({
+    removeHostMetadata,
+    guestSidecar,
+    hostServer,
+    adapterStops,
+    transportHandle: transportHandle ?? pendingTransportHandle,
+  }));
+
+  const clearRetryKeepAlive = () => {
+    if (retryKeepAlive) {
+      clearInterval(retryKeepAlive);
+      retryKeepAlive = undefined;
+    }
+  };
+
+  let shutdownTriggeredBySignal = false;
+  let activeSignalShutdown: Promise<void> | undefined;
+  let startupError: Error | undefined;
+  const onSignal = () => {
+    shutdownTriggeredBySignal = true;
+    activeSignalShutdown = shutdown();
+    void activeSignalShutdown;
+  };
+  const detachSignalHandlers = () => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  };
+
+  const shutdown = createShareShutdown({
+    abortStartup: () => {
+      if (!startupAbort.signal.aborted) {
+        startupAbort.abort();
+      }
+    },
+    clearExpiryWatcher: () => {
+      if (expiryWatcher) {
+        clearInterval(expiryWatcher);
+        expiryWatcher = undefined;
+      }
+    },
+    stopTui: () => {
+      const stop = stopTui;
+      stopTui = undefined;
+      stop?.();
+    },
+    cleanup: cleanupResources,
+    successExitCode: () => (startupError ? 1 : 0),
+    onComplete: (exitCode) => {
+      clearRetryKeepAlive();
+      detachSignalHandlers();
+      process.exitCode = exitCode;
+    },
+    onFailureRetained: () => {
+      process.exitCode = 1;
+      if (!retryKeepAlive) {
+        // Keep the event loop alive while retaining the cleanup handle so a subsequent
+        // SIGINT/SIGTERM can retry teardown instead of exiting and losing the handle.
+        retryKeepAlive = setInterval(() => {}, 60_000);
+      }
+    },
+  });
+
+  // Install signal handlers BEFORE spawning any tunnel so Ctrl+C / SIGTERM during startup
+  // aborts and cleans up in-flight detached tunnel processes instead of exiting and orphaning them.
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  let shareUrl: string;
+  let contextUrl: string;
+  let guestAgentPrompt: string;
+  let discordShareText: string;
+
+  try {
+    if (tunnelCmd) {
+      const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
+      transportHandle = await adapter.start({
+        localPort: guestStarted.port,
+        streamId: session.id,
+        signal: startupAbort.signal,
+        onPendingHandle: (handle) => {
+          pendingTransportHandle = handle;
+        },
+      });
+      pendingTransportHandle = undefined;
+    } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
+      // Never auto-execute cloudflared from an untrusted target --workspace directory.
+      let binaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
+      if (!binaryPath && installTunnel) {
+        if (startupAbort.signal.aborted) {
+          throw new Error("Share startup aborted");
+        }
+        binaryPath = await ensureCloudflaredBinary({
+          workspaceDir: TRUSTED_PEEKFEED_ROOT,
+          onLog: (m) => console.error(sanitizeTerminalText(m)),
+        });
+      }
+      if (startupAbort.signal.aborted) {
+        throw new Error("Share startup aborted");
+      }
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath,
+        workspaceDir: TRUSTED_PEEKFEED_ROOT,
+        expectedLocalPort: guestStarted.port,
+      });
+      transportHandle = await adapter.start({
+        localPort: guestStarted.port,
+        streamId: session.id,
+        expectedLocalPort: guestStarted.port,
+        signal: startupAbort.signal,
+        onPendingHandle: (handle) => {
+          pendingTransportHandle = handle;
+        },
+      });
+      pendingTransportHandle = undefined;
+    } else if (tunnelMode !== "none") {
+      throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
+    }
+
+    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+      await (activeSignalShutdown ?? shutdown());
+      return;
+    }
+
+    if (transportHandle) {
+      guestSidecar.setPublicBaseUrl(transportHandle.publicUrl);
+      hostServer.setPublicBaseUrl(transportHandle.publicUrl);
+    }
+
+    // Validate share URL and Discord share formatting BEFORE starting adapters or
+    // publishing host.json so invalid tunnel URLs trigger cleanupResources().
+    shareUrl = guestSidecar.shareUrl;
+    contextUrl = deriveDefaultContextUrl(shareUrl);
+    formatDiscordShareMessage({
+      shareUrl,
+      contextUrl,
+      admissionMode,
+      state: session.getState(),
+    });
+
+    const reportAdapterError = (err: Error) => {
+      console.error(`[peekfeed] adapter error: ${sanitizeTerminalText(err.message)}`);
+    };
+
+    if (!workspaceLiveOnly && agent === "t3" && !t3Push) {
+      const adapter = new T3ThreadAdapter({
+        threadId: threadId!,
+        environmentId,
+        pollIntervalMs: Number.isFinite(pollMs) && pollMs! > 0 ? pollMs : 2000,
+        sinceTs: shareAll ? undefined : now,
+      });
+      const [descriptor] = await adapter.discoverSessions();
+      if (shareAll && descriptor) {
+        const history = await adapter.readHistory(descriptor);
+        for (const ev of history) {
+          session.ingest(ev);
+        }
+      }
+      if (descriptor) {
+        const stopT3 = await adapter.watch(
+          descriptor,
+          (ev) => {
+            session.ingest(ev);
+          },
+          reportAdapterError,
+        );
+        adapterStops.push(stopT3);
+      }
+    } else if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
+      let adapter: PublisherAdapter;
+      let descriptor: SessionDescriptor;
+      if (agent === "claude") {
+        adapter = new ClaudeCodeAdapter();
+        descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
+      } else if (agent === "codex") {
+        adapter = new CodexCliAdapter();
+        descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
+      } else if (agent === "antigravity") {
+        adapter = new AntigravityTranscriptAdapter();
+        descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath);
+      } else {
+        adapter = new GenericJsonlAdapter({ filePath: sessionPath });
+        descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
+      }
+
+      if (shareAll) {
+        const history = await adapter.readHistory(descriptor);
+        for (const ev of history) {
+          session.ingest(ev);
+        }
+      }
+      const stopTranscript = await adapter.watch(
+        descriptor,
+        (ev) => {
+          session.ingest(ev);
+        },
+        reportAdapterError,
+      );
+      adapterStops.push(stopTranscript);
+    }
+
+    if (withWorkspace && !isDemo) {
+      const sensor = new WorkspaceSensorAdapter({
+        workspaceDir,
+        includePaths: !countsOnly,
+      });
+      const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(workspaceDir);
+      if (shareAll) {
+        const dirty = await sensor.readHistory(sensorDescriptor);
+        session.ingestBatch(dirty);
+      }
+      const stopSensor = await sensor.watch(
+        sensorDescriptor,
+        (ev) => {
+          session.ingest(ev);
+        },
+        reportAdapterError,
+      );
+      adapterStops.push(stopSensor);
+    }
+    if (agent !== "t3" && !sessionPath && isDemo) {
+      const demoEvents: RawAgentEvent[] = [
+        {
+          id: "demo-1",
+          ts: now + 1,
+          kind: "goal_update",
+          goal: "共有ストリームの Read-only MCP サーバーと Claude Code アダプタを繋ぐ",
+        },
+        {
+          id: "demo-2",
+          ts: now + 2,
+          kind: "message",
+          role: "user",
+          text: "Claude Code のアダプタから始めて、どのエージェントからでも Read-only MCP で接続できるようにしてほしい。",
+        },
+        {
+          id: "demo-3",
+          ts: now + 3,
+          kind: "file_change",
+          filePath: "src/mcp/server.ts",
+          changeType: "modify",
+          diffSummary: "peek_status / peek_recent_events / peek_diff_summary / peek_search を追加",
+        },
+        {
+          id: "demo-4",
+          ts: now + 4,
+          kind: "subagent_event",
+          parentEventId: "demo-3",
+          childId: "sub-security-audit",
+          title: "Verify secret redaction",
+          status: "done",
+          touchedFiles: ["src/security/scrubber.ts", "tests/redaction.test.ts"],
+          summary: "Bearer・ダミー .env の漏れゼロを確認（生ログ折りたたみ）",
+          rawTranscript: "Internal subagent transcript hidden by default",
+        },
+        {
+          id: "demo-5",
+          ts: now + 5,
+          kind: "message",
+          role: "assistant",
+          text: "接続完了しました。Authorization: Bearer DemoSecretToken123456 は自動で伏せているので、Discord のリンクを開いた相手はそのまま自分のエージェントへ渡せます。",
+        },
+      ];
+      for (const ev of demoEvents) {
+        session.ingest(ev);
+      }
+    }
+
+    guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
+    discordShareText = formatDiscordShareMessage({
+      shareUrl,
+      contextUrl,
+      goal: session.getHostPreviewStatus().currentGoal,
+      admissionMode,
+      state: session.getState(),
+    });
+
+    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+      await (activeSignalShutdown ?? shutdown());
+      return;
+    }
+
+    removeHostMetadata = publishHostMetadata({
+      localUrl: hostStarted.localUrl,
+      hostToken: hostServer.hostToken,
+      ingestUrl,
+      t3IngestUrl,
+      shareUrl,
+      startedAt: now,
+    });
+
+    expiryWatcher = setInterval(() => {
+      if (session.getState() !== "active") {
+        void shutdown();
+      }
+    }, 5000);
+
+    const { mcpCommand, watchCommand } = formatShareCliCommands(shareUrl);
+
+    if (jsonOutput) {
+      console.log(
+        JSON.stringify({
+          shareUrl,
+          localUrl: hostStarted.localUrl,
+          guestLocalUrl: guestStarted.localUrl,
+          tunnelActive: Boolean(transportHandle),
+          contextUrl,
+          ...(includeHostToken
+            ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
+            : {}),
+          hostControlUrl: `${hostStarted.localUrl}/api/host`,
+          ingestUrl,
+          t3IngestUrl,
+          hostMetaPath: DEFAULT_HOST_FILE,
+          admissionMode,
+          disclosureLevel: level,
+          freshness: session.getHostPreviewStatus().freshness,
+          expiresAt: session.getStream().expiresAt,
+          envLiteralsArmed: envLiterals.length,
+          discordShareText,
+          guestAgentPrompt,
+          mcpCommand,
+          watchCommand,
+        }),
+      );
+      return;
+    }
+
+    if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
+      const tui = new HostTerminalTui({
+        session,
+        shareUrl,
+        hostUiUrl: hostStarted.hostUiUrl,
+        onStop: shutdown,
+      });
+      stopTui = tui.start();
+      return;
+    }
+
+    const safeShareUrl = sanitizeTerminalText(shareUrl);
+    const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
+    const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
+    const safeMcpCommand = formatShareCliCommands(safeShareUrl).mcpCommand;
+
+    console.log(`\npeekfeed sidecar running!`);
+    console.log(`  Guest Share URL : ${safeShareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
+    console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
+    console.log(`  Admission       : ${admissionMode}`);
+    console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
+    console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
+    console.log(`  .env literals   : ${envLiterals.length} values armed`);
+    console.log(`\nPass to ANY agent (simplest):`);
+    console.log(`  ${safeGuestAgentPrompt}`);
+    console.log(`\nOr connect via Read-only MCP:`);
+    console.log(`  ${safeMcpCommand}`);
+  } catch (err) {
+    await handleShareStartupFailure({
+      error: err,
+      shutdownTriggeredBySignal,
+      startupAborted: startupAbort.signal.aborted,
+      activeSignalShutdown,
+      markStartupError: (startupFailure) => {
+        startupError = startupFailure;
+      },
+      shutdown,
+    });
+    return;
+  }
+}
+
+async function runHostNote(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  const hostFilePath = getStringFlag(flags, "host-file");
+  const workspaceFlag = getStringFlag(flags, "workspace");
+  const isGoal = flags.goal === true;
+  const textValue = positionals.join(" ").trim();
+  if (!textValue) {
+    throw new Error('Usage: peekfeed note "<text>" [--goal] [--host-file <path>]');
+  }
+  const connection = resolveLocalHostConnection({
+    workspaceDir: workspaceFlag ? resolve(workspaceFlag) : process.cwd(),
+    hostFilePath,
+  });
+  if (!connection) {
+    throw new Error("No active peekfeed share found (.peekfeed/host.json missing). Start peekfeed first.");
+  }
+  const now = Date.now();
+  const payload: RawAgentEvent = isGoal
+    ? { id: `cli-goal-${now}`, ts: now, kind: "goal_update", goal: textValue.slice(0, 500) }
+    : {
+        id: `cli-note-${now}`,
+        ts: now,
+        kind: "message",
+        role: "assistant",
+        speaker: { name: "Host", kind: "human" },
+        text: textValue.slice(0, 4000),
+      };
+  const response = await fetch(`${connection.localUrl}/api/host/ingest`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${connection.hostToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    redirect: "error",
+  });
+  const body = (await response.json()) as { status?: string; reason?: string; error?: string };
+  console.log(JSON.stringify(body));
+  if (!response.ok || body?.status !== "emitted") process.exitCode = 1;
+}
+
+function runPublisherMcp(flags: Record<string, string | boolean>): void {
+  const hostFilePath = getStringFlag(flags, "host-file");
+  const workspaceFlag = getStringFlag(flags, "workspace");
+  console.error("[peekfeed] Host Publisher MCP stdio server ready (peek_publish_status / peek_set_goal / peek_post_update)");
+  servePublisherMcpOverStdio({
+    workspaceDir: workspaceFlag ? resolve(workspaceFlag) : process.cwd(),
+    hostFilePath,
+  });
+}
+
+async function runT3Ingest(flags: Record<string, string | boolean>): Promise<void> {
+  if (flags.file === true || flags["host-file"] === true) {
+    throw new Error("Provide a path for --file or --host-file.");
+  }
+  let localUrl: unknown = process.env.PEEKFEED_HOST_URL;
+  let hostToken: unknown = process.env.PEEKFEED_HOST_TOKEN;
+  if (localUrl === undefined && hostToken === undefined) {
+    const path = typeof flags["host-file"] === "string" ? flags["host-file"] : DEFAULT_HOST_FILE;
+    const metadata = await readFile(path, "utf8");
+    try {
+      ({ localUrl, hostToken } = JSON.parse(metadata));
+    } catch {
+      throw new Error("Invalid peekfeed host metadata");
+    }
+  }
+  if (typeof localUrl !== "string" || typeof hostToken !== "string" || !hostToken.trim()) {
+    throw new Error("Provide localUrl and hostToken in the host file or set both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.");
+  }
+  const invalidHost = "The peekfeed host URL must be an HTTP loopback URL.";
+  let url: URL;
+  try {
+    url = new URL(localUrl);
+  } catch {
+    throw new Error(invalidHost);
+  }
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
+    url.username || url.password
+  ) {
+    throw new Error(invalidHost);
+  }
+  const body = typeof flags.file === "string" ? await readFile(flags.file, "utf8") : await text(process.stdin);
+  const response = await fetch(new URL("/api/host/ingest/t3", url), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${hostToken}`, "Content-Type": "application/json" },
+    body,
+    redirect: "error",
+  });
+  console.log(JSON.stringify(await response.json()));
+  if (!response.ok) process.exitCode = 1;
+}
+
+export async function fetchWatchEvents(
+  baseUrl: string,
+  guestToken: string,
+  options: { afterSeq: number; limit: number; timeoutMs?: number },
+): Promise<ProjectedStreamEvent[]> {
+  if (
+    typeof options.afterSeq !== "number" ||
+    !Number.isSafeInteger(options.afterSeq) ||
+    options.afterSeq < 0
+  ) {
+    throw new Error("afterSeq must be a non-negative safe integer");
+  }
+  const afterSeq = options.afterSeq;
+  const limit =
+    typeof options.limit === "number" && Number.isFinite(options.limit)
+      ? Math.min(200, Math.max(1, Math.floor(options.limit)))
+      : 50;
+  const timeoutMs =
+    typeof options.timeoutMs === "number" &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 15_000;
+  const requestUrl = buildEndpointUrl(baseUrl, "/api/stream/events", {
+    afterSeq: String(afterSeq),
+    limit: String(limit),
+  });
+  const sanitizeAndScrub = (text: string) => sanitizeAndScrubToken(text, guestToken);
+
+  let res: Response;
+  try {
+    res = await fetch(requestUrl, {
+      headers: {
+        Authorization: `Bearer ${guestToken}`,
+        Accept: "application/json",
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err instanceof Error) {
+      const safeMessage = sanitizeAndScrub(err.message);
+      if (safeMessage !== err.message) {
+        throw new Error(safeMessage);
+      }
+      throw err;
+    }
+    throw new Error(sanitizeAndScrub(String(err)));
+  }
+
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const rawErrorText = await readBoundedResponseText(res, MAX_REMOTE_ERROR_BYTES);
+      const body = JSON.parse(rawErrorText) as { error?: unknown };
+      if (typeof body?.error === "string" && body.error) {
+        detail = body.error;
+      }
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`peekfeed remote error (${res.status}): response body exceeded size limit`);
+      }
+      // ignore body parse failure
+    }
+    throw new Error(`peekfeed remote error (${res.status}): ${sanitizeAndScrub(detail)}`);
+  }
+
+  let rawText: string;
+  try {
+    rawText = await readBoundedResponseText(res, MAX_REMOTE_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new Error(`Response from peekfeed host exceeded size limit (${res.status})`);
+    }
+    throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+  }
+
+  let body: unknown;
+  try {
+    body = JSON.parse(rawText);
+  } catch {
+    throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+  }
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
+    !Array.isArray((body as { events?: unknown }).events)
+  ) {
+    throw new Error("Invalid JSON response from peekfeed host");
+  }
+  const scrubValue = createTokenScrubber(guestToken);
+  return (body as { events: unknown[] }).events
+    .slice(0, limit)
+    .map((ev) => parseProjectedStreamEvent(ev, scrubValue));
+}
+
+async function runWatch(
+  shareUrl: string | undefined,
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  if (!shareUrl) {
+    throw new Error("Usage: peekfeed watch <share-url>");
+  }
+  const guestName = getStringFlag(flags, "name") ?? "CLI Watcher";
+  const agentName = getStringFlag(flags, "agent") ?? "peekfeed-cli";
+  const asJson = flags.json === true;
+
+  const { guestToken } = await knockAndWaitForApproval(shareUrl, guestName, agentName, (m) =>
+    console.error(m),
+  );
+  const scrubWatchToken = createTokenScrubber(guestToken);
+
+  let cursor = 0;
+
+  try {
+    while (true) {
+      const events = await fetchWatchEvents(shareUrl, guestToken, { afterSeq: cursor, limit: 50 });
+      for (const ev of events) {
+        if (
+          ev &&
+          typeof ev === "object" &&
+          !Array.isArray(ev) &&
+          isValidWatchSeq((ev as { seq?: unknown }).seq) &&
+          (ev as { seq: number }).seq > cursor
+        ) {
+          cursor = (ev as { seq: number }).seq;
+        }
+        if (asJson) {
+          console.log(stringifySafeJsonLine(ev));
+        } else {
+          console.log(formatWatchEventLine(ev, scrubWatchToken));
+        }
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    throw new Error(sanitizeAndScrubToken(rawMessage, guestToken));
+  }
+}
+
+async function runMcp(
+  shareUrl: string | undefined,
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  if (!shareUrl) {
+    throw new Error("Usage: peekfeed mcp <share-url>");
+  }
+  const guestName = getStringFlag(flags, "name") ?? "MCP Agent";
+  const agentName = getStringFlag(flags, "agent") ?? "mcp-client";
+  let guestToken = getStringFlag(flags, "token");
+
+  if (!guestToken) {
+    const approved = await knockAndWaitForApproval(shareUrl, guestName, agentName, (m) =>
+      console.error(m),
+    );
+    guestToken = approved.guestToken;
+  }
+
+  try {
+    const client = new RemoteHttpStreamClient(shareUrl, guestToken);
+    console.error(
+      `[peekfeed] Read-only MCP stdio server ready for ${sanitizeAndScrubToken(formatRedactedShareUrlForLog(shareUrl), guestToken)}`,
+    );
+    serveMcpOverStdio(client);
+  } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    throw new Error(sanitizeAndScrubToken(rawMessage, guestToken));
+  }
+}
+
+async function runPicker(flags: Record<string, string | boolean>): Promise<void> {
+  const workspaceDir = resolve(getStringFlag(flags, "workspace") ?? process.cwd());
+  const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
+  const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
+  const portFlag = getStringFlag(flags, "port");
+  const port = portFlag !== undefined ? Number(portFlag) : 0;
+  const controlFileFlag = getStringFlag(flags, "control-file");
+  const controlFilePath = controlFileFlag ? resolve(controlFileFlag) : defaultLauncherControlFilePath(workspaceDir);
+  const jsonOutput = flags.json === true;
+  // Never auto-execute cloudflared from an untrusted --workspace directory.
+  const tunnelBinaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
+
+  // Re-entry path (Host UX v3 §4): if a live launcher daemon already owns this workspace,
+  // mint a fresh 60s #bootstrap=<tok> URL into the existing Live Pill without stopping the share.
+  const existing = readLauncherControlFile(controlFilePath);
+  if (existing && (port === 0 || existing.port === port)) {
+    try {
+      const reentryRes = await fetch(`${existing.localUrl}/api/launcher/reentry`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${existing.controlSecret}`,
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(2000),
+      });
+      if (reentryRes.ok) {
+        const data = (await reentryRes.json()) as {
+          launcherUrl: string;
+          expiresAt: number;
+          activeShareId: string | null;
+        };
+        if (jsonOutput) {
+          console.log(
+            JSON.stringify({
+              reentry: true,
+              pickerUrl: data.launcherUrl,
+              launcherUrl: data.launcherUrl,
+              localUrl: existing.localUrl,
+              port: existing.port,
+              activeShareId: data.activeShareId,
+              expiresAt: data.expiresAt,
+              workspaceDir: basename(workspaceDir),
+              tunnelAvailable: Boolean(tunnelBinaryPath),
+            }),
+          );
+        } else {
+          if (process.stdout.isTTY && flags["no-open"] !== true) {
+            openBrowserUrl(data.launcherUrl);
+          }
+          console.log(`\npeekfeed — Re-entering existing Shutter (127.0.0.1 only)`);
+          console.log(`  Open in browser: ${sanitizeTerminalText(data.launcherUrl)}`);
+          console.log(`  Workspace:       ${sanitizeTerminalText(basename(workspaceDir))}`);
+          if (data.activeShareId) {
+            console.log(`  Active share:    ${sanitizeTerminalText(data.activeShareId)} (untouched)`);
+          }
+          console.log("");
+        }
+        return;
+      }
+    } catch {
+      // Stale or unreachable daemon — fall through to start a fresh launcher.
+    }
+  }
+
+  const launcher = new PeekfeedLauncherServer({
+    workspaceDir,
+    port,
+    controlFilePath,
+    tunnelBinaryPath,
+    discoverOptions: {
+      workspaceDir,
+      antigravityBrainDir,
+      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+    },
+    renderHtml: renderLauncherPickerHtml,
+  });
+
+  const started = await launcher.start();
+  if (jsonOutput) {
+    console.log(
+      JSON.stringify({
+        reentry: false,
+        pickerUrl: started.launcherUrl,
+        launcherUrl: started.launcherUrl,
+        localUrl: started.localUrl,
+        port: started.port,
+        workspaceDir: basename(workspaceDir),
+        tunnelAvailable: Boolean(tunnelBinaryPath),
+      }),
+    );
+  } else {
+    if (process.stdout.isTTY && flags["no-open"] !== true) {
+      openBrowserUrl(started.launcherUrl);
+    }
+    console.log(`\npeekfeed — Host Shutter (127.0.0.1 only)`);
+    console.log(`  Open in browser: ${sanitizeTerminalText(started.launcherUrl)}`);
+    console.log(`  Workspace:       ${sanitizeTerminalText(basename(workspaceDir))}`);
+    console.log(`  Online tunnel:   ${tunnelBinaryPath ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
+    console.log(`  Press Ctrl+C to stop.\n`);
+  }
+
+  const shutdown = async () => {
+    try {
+      await launcher.close();
+      process.exit(0);
+    } catch (err) {
+      console.error(
+        `[peekfeed] Shutdown cleanup failed (launcher): ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`,
+      );
+      process.exit(1);
+    }
+  };
+  process.once("SIGINT", () => void shutdown());
+  process.once("SIGTERM", () => void shutdown());
+}
+
+async function main(): Promise<void> {
+  const { command, positionals, flags } = parseCliArgs(process.argv.slice(2));
+  if (command === "picker" || command === "open") {
+    await runPicker(flags);
+  } else if (command === "share") {
+    await runShare(flags);
+  } else if (command === "note") {
+    await runHostNote(positionals, flags);
+  } else if (command === "mcp-publish") {
+    runPublisherMcp(flags);
+  } else if (command === "ingest" && positionals[0] === "t3") {
+    await runT3Ingest(flags);
+  } else if (command === "watch") {
+    await runWatch(positionals[0], flags);
+  } else if (command === "mcp") {
+    await runMcp(positionals[0], flags);
+  } else if (command === "tunnel" && positionals[0] === "install") {
+    const bin = await ensureCloudflaredBinary({
+      workspaceDir: TRUSTED_PEEKFEED_ROOT,
+      onLog: (m) => console.log(sanitizeTerminalText(m)),
+    });
+    console.log(`Installed: ${sanitizeTerminalText(bin)}`);
+  } else {
+    printHelp();
+  }
+}
+
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(`[peekfeed] Error: ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`);
+    process.exit(1);
+  });
+}

@@ -1,0 +1,21 @@
+{
+  "name": "peekfeed",
+  "version": "0.0.1",
+  "description": "Harness-independent, read-only live sharing for AI coding agent sessions (working name)",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "peekfeed": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "share:demo": "bun run src/cli.ts share --agent claude --demo"
+  },
+  "engines": {
+    "bun": ">=1.1.0",
+    "node": ">=22.0.0"
+  }
+}

@@ -1,0 +1,621 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PathSourceBlocklist } from "../src/security/blocklist.ts";
+import {
+  EnvLiteralMasker,
+  loadEnvLiteralsFromDirectory,
+  parseEnvLiterals,
+} from "../src/security/env-masker.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
+import { scrubSecretsAndPii } from "../src/security/scrubber.ts";
+import type { RawAgentEvent } from "../src/core/model.ts";
+
+describe("Stage 1: Path & Source Blocklist", () => {
+  const blocklist = new PathSourceBlocklist({
+    extraDenyPatterns: ["**/private-notes/**"],
+  });
+
+  test("blocks sensitive credential, key, env, ssh, memory, and global agent paths", () => {
+    const blockedPaths = [
+      ".env",
+      "/repo/.env.local",
+      "/repo/.env.production",
+      "~/.ssh/id_ed25519",
+      "/home/dummy/.ssh/config",
+      "/repo/certs/server.pem",
+      "/repo/certs/tls.key",
+      "/repo/credentials.json",
+      "/home/dummy/.aws/credentials",
+      "/home/dummy/.claude/settings.json",
+      "/home/dummy/.codex/auth.json",
+      "/home/dummy/.gemini/config.json",
+      "/repo/MEMORY.md",
+      "/repo/memory/2026-12-06.md",
+      "/repo/private-notes/diary.md",
+    ];
+
+    for (const p of blockedPaths) {
+      expect(blocklist.isBlockedPath(p)).toBe(true);
+    }
+
+    const safePaths = [
+      "/repo/src/index.ts",
+      "/repo/docs/SPEC-v0.md",
+      "/repo/package.json",
+      "/repo/tests/redaction.test.ts",
+    ];
+    for (const p of safePaths) {
+      expect(blocklist.isBlockedPath(p)).toBe(false);
+    }
+  });
+
+  test("drops system/developer prompts and personal memory messages unconditionally", () => {
+    const systemMsg: RawAgentEvent = {
+      id: "m1",
+      ts: 1,
+      kind: "message",
+      role: "system",
+      text: "Internal system prompt",
+    };
+    const devMsg: RawAgentEvent = {
+      id: "m2",
+      ts: 2,
+      kind: "message",
+      role: "developer",
+      text: "Developer policy",
+    };
+    const memMsg: RawAgentEvent = {
+      id: "m3",
+      ts: 3,
+      kind: "message",
+      role: "assistant",
+      text: "Private memory recall",
+      isMemory: true,
+    };
+
+    expect(blocklist.checkEvent(systemMsg)).toEqual({
+      blocked: true,
+      reason: "blocked_source",
+    });
+    expect(blocklist.checkEvent(devMsg)).toEqual({
+      blocked: true,
+      reason: "blocked_source",
+    });
+    expect(blocklist.checkEvent(memMsg)).toEqual({
+      blocked: true,
+      reason: "blocked_source",
+    });
+  });
+
+  test("blocks internal agent handoff and IDE state files by default", () => {
+    const pipeline = new RedactionPipeline();
+    const blockedPaths = [
+      "T3-CONTEXT.md",
+      "handoffs/note.md",
+      ".t3/userdata/x.png",
+      "CLAUDE.local.md",
+      "antigravity-acp/state.json",
+      String.raw`C:\Users\carol\repo\.t3\userdata\x.png`,
+    ];
+
+    for (const filePath of blockedPaths) {
+      expect(pipeline.project({
+        id: "blocked",
+        ts: 1,
+        kind: "file_change",
+        filePath,
+        changeType: "modify",
+      }, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+  });
+});
+
+describe("Stage 2: Synthetic dummy .env literal masker", () => {
+  test("extracts and masks dummy .env secrets from a temporary workspace without touching common flags", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-env-test-"));
+    try {
+      const dummySecret = "DUMMY_SUPER_SECRET_VALUE_987654";
+      const dummyDbUrl = "postgres://demo_user:demo_pass_xyz@db.example.invalid:5432/demo";
+      const dummyEnv = [
+        "# synthetic test env",
+        "NODE_ENV=development",
+        "DEBUG=true",
+        `MY_APP_SECRET="${dummySecret}"`,
+        `export DATABASE_URL='${dummyDbUrl}'`,
+        "SHORT_KEY=ab12",
+      ].join("\n");
+
+      writeFileSync(join(tempDir, ".env"), dummyEnv, "utf8");
+      writeFileSync(join(tempDir, ".env.example"), "MY_APP_SECRET=EXAMPLE_PLACEHOLDER_NOT_REAL\n", "utf8");
+
+      const literals = loadEnvLiteralsFromDirectory(tempDir);
+      expect(literals).toContain(dummySecret);
+      expect(literals).toContain(dummyDbUrl);
+      expect(literals).toContain("ab12");
+      expect(literals).not.toContain("development");
+      expect(literals).not.toContain("true");
+      expect(literals).not.toContain("EXAMPLE_PLACEHOLDER_NOT_REAL");
+
+      const masker = new EnvLiteralMasker(literals);
+      const masked = masker.mask(
+        `Connecting with ${dummyDbUrl} and key ${dummySecret} in development mode`,
+      );
+
+      expect(masked.count).toBe(2);
+      expect(masked.text).not.toContain(dummySecret);
+      expect(masked.text).not.toContain(dummyDbUrl);
+      expect(masked.text).toContain("[REDACTED:ENV]");
+      expect(masked.text).toContain("development mode");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("parseEnvLiterals handles inline comments and quoted values", () => {
+    const parsed = parseEnvLiterals('API_TOKEN="dummy_token_abc123" # comment\nPORT=3000\n');
+    expect(parsed).toEqual(["dummy_token_abc123"]);
+  });
+
+  test("parseEnvLiterals strips unquoted inline #comments like dotenv / util.parseEnv", () => {
+    const parsed = parseEnvLiterals(
+      [
+        "TOKEN=dummy-value#comment",
+        "QUOTED=\"dummy-value#kept\"",
+        "SINGLE='dummy-value#kept'",
+        "BACKTICK=`dummy-back#kept`",
+        "SPACED_TOKEN = dummy-spaced   # trailing comment",
+        "export EXPORTED_SECRET=dummy-exported#c",
+        "export   PADDED_KEY=dummy-padded",
+        "EMPTY_TOKEN=#only-a-comment",
+        "WS_TOKEN=\"        \"",
+        "# FULL_LINE_TOKEN=dummy-commented-out",
+        "   # INDENTED_TOKEN=dummy-indented-comment",
+      ].join("\n"),
+    );
+
+    expect(parsed).toContain("dummy-value");
+    expect(parsed).not.toContain("dummy-value#comment");
+    expect(parsed).toContain("dummy-value#kept");
+    expect(parsed).toContain("dummy-back#kept");
+    expect(parsed).toContain("dummy-spaced");
+    expect(parsed).toContain("dummy-exported");
+    expect(parsed).toContain("dummy-padded");
+    expect(parsed).not.toContain("dummy-exported#c");
+    expect(parsed).not.toContain("only-a-comment");
+    expect(parsed).not.toContain("#only-a-comment");
+    expect(parsed.some((v) => v.trim() === "")).toBe(false);
+    expect(parsed.some((v) => v.includes("commented-out") || v.includes("indented-comment"))).toBe(false);
+
+    // Matches Node's own parser for the shared cases.
+    const nodeUtil = require("node:util") as { parseEnv?: (s: string) => Record<string, string> };
+    if (typeof nodeUtil.parseEnv === "function") {
+      const env = nodeUtil.parseEnv("TOKEN=dummy-value#comment\nQUOTED=\"dummy-value#kept\"\nSINGLE='dummy-value#kept'\n");
+      expect(env.TOKEN).toBe("dummy-value");
+      expect(env.QUOTED).toBe("dummy-value#kept");
+      expect(env.SINGLE).toBe("dummy-value#kept");
+    }
+
+    // The masker now catches the value the app actually sees.
+    const masker = new EnvLiteralMasker(parsed);
+    const masked = masker.mask("app booted with token=dummy-value and quoted=dummy-value#kept");
+    expect(masked.text).not.toContain("dummy-value");
+    expect(masked.count).toBe(2);
+  });
+
+  test("parseEnvLiterals handles CRLF, multiline quotes, escapes and unclosed quotes", () => {
+    const parsed = parseEnvLiterals(
+      [
+        "CRLF_TOKEN=dummy-crlf#c",
+        "MULTI_KEY=\"-----BEGIN DUMMY KEY-----",
+        "dummybody#notacomment",
+        "-----END DUMMY KEY-----\"",
+        "NEWLINE_SECRET=\"dummy-line1\\ndummy-line2\"",
+        "RAW_SECRET='dummy-raw\\nstays'",
+        "ESCAPED_SECRET=\"dummy-esc\\\"aped\" # c",
+        "UNCLOSED_SECRET=\"dummy-unclosed#x",
+        "AFTER_TOKEN=dummy-after",
+      ].join("\r\n"),
+    );
+
+    expect(parsed).toContain("dummy-crlf");
+    expect(parsed).toContain("-----BEGIN DUMMY KEY-----\ndummybody#notacomment\n-----END DUMMY KEY-----");
+    // Both the on-disk form and the expanded form of a double-quoted \\n are masked.
+    expect(parsed).toContain("dummy-line1\\ndummy-line2");
+    expect(parsed).toContain("dummy-line1\ndummy-line2");
+    // Single quotes do not expand escapes.
+    expect(parsed).toContain("dummy-raw\\nstays");
+    expect(parsed).not.toContain("dummy-raw\nstays");
+    // Runtimes disagree on \" escapes (Node stops at the first quote; Bun/dotenv honour it): keep both readings.
+    expect(parsed).toContain("dummy-esc\\");
+    expect(parsed).toContain("dummy-esc\\\"aped");
+    // Unclosed quote: rest of the line verbatim; the next assignment still parses.
+    expect(parsed).toContain("\"dummy-unclosed#x");
+    expect(parsed).toContain("dummy-after");
+  });
+
+  test("parseEnvLiterals does not let a malformed key swallow the next valid assignment", () => {
+    const content = 'SOME BAD KEY="\nTOKEN=dummy-private-value\n# "\n';
+    const parsed = parseEnvLiterals(content);
+    // Bun / dotenv ignore the malformed line and load TOKEN; mask what they expose.
+    expect(parsed).toContain("dummy-private-value");
+    // Node's util.parseEnv keeps the multiline reading under the odd key: still masked too.
+    expect(parsed).toContain("\nTOKEN=dummy-private-value\n# ");
+
+    const masker = new EnvLiteralMasker(parsed);
+    const masked = masker.mask("loaded token dummy-private-value from env");
+    expect(masked.text).not.toContain("dummy-private-value");
+    expect(masked.count).toBe(1);
+
+    // Runtime parity check: whichever runtime runs the tests, its value is in the masked set.
+    const nodeUtil = require("node:util") as { parseEnv?: (s: string) => Record<string, string> };
+    if (typeof nodeUtil.parseEnv === "function") {
+      for (const value of Object.values(nodeUtil.parseEnv(content))) {
+        expect(parsed).toContain(value);
+      }
+    }
+
+    // Other non-identifier keys behave the same way; valid keys still consume multiline values.
+    const more = parseEnvLiterals(
+      [
+        'MY-PRIVATE-KEY="dummy-head',
+        "API_SECRET=dummy-inner-secret",
+        'dummy-tail"',
+        'VALID_KEY="dummy-multi-a',
+        "NOT_A_KEY=dummy-multi-b",
+        '"',
+      ].join("\n"),
+    );
+    expect(more).toContain("dummy-head\nAPI_SECRET=dummy-inner-secret\ndummy-tail");
+    expect(more).toContain("dummy-inner-secret");
+    expect(more).toContain("dummy-multi-a\nNOT_A_KEY=dummy-multi-b\n");
+    expect(more).not.toContain("dummy-multi-b");
+  });
+
+  test("loadEnvLiteralsFromDirectory masks unquoted values with inline #comments", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-env-comment-test-"));
+    try {
+      writeFileSync(
+        join(tempDir, ".env"),
+        "TOKEN=dummy-value#comment\nQUOTED=\"dummy-value#kept\"\nSINGLE='dummy-value#kept'\n",
+        "utf8",
+      );
+      const literals = loadEnvLiteralsFromDirectory(tempDir);
+      expect(literals).toEqual(["dummy-value#kept", "dummy-value"]);
+      const masked = new EnvLiteralMasker(literals).mask("process.env.TOKEN === 'dummy-value'");
+      expect(masked.text).toBe("process.env.TOKEN === '[REDACTED:ENV]'");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
+  test("scrubs Bearer tokens, API keys, JWTs, connection strings, private keys, and JSON password fields", () => {
+    const syntheticJwt =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkdW1teS11c2VyIn0.dummysignature1234567890";
+    const syntheticApiKey = "sk-proj-DummyOpenAiKey1234567890abcd";
+    const syntheticGhToken = "ghp_DummyGitHubToken1234567890abcdef";
+    const syntheticGoogleKey = "AIzaSyDummyGoogleApiKey1234567890abcd";
+    const syntheticBearer = "DummyBearerToken_xyz987654321";
+    const syntheticHighEntropy = "k9QmX7vP2nL8rT4wZ6bY1cH5jF3dS0aE9uV";
+
+    const sample = [
+      `Authorization: Bearer ${syntheticBearer}`,
+      `openai=${syntheticApiKey} github=${syntheticGhToken} gcp=${syntheticGoogleKey}`,
+      `jwt=${syntheticJwt}`,
+      `db=postgres://alice:DummyDbPass123@db.internal:5432/app`,
+      `{"username": "alice", "password": "DummyJsonPassword!99", "refresh_token": "DummyRefresh999"}`,
+      `-----BEGIN RSA PRIVATE KEY-----\nDUMMY_KEY_MATERIAL\n-----END RSA PRIVATE KEY-----`,
+      `raw_blob=${syntheticHighEntropy}`,
+    ].join("\n");
+
+    const result = scrubSecretsAndPii(sample, { redactPii: true });
+
+    expect(result.text).not.toContain(syntheticBearer);
+    expect(result.text).not.toContain(syntheticApiKey);
+    expect(result.text).not.toContain(syntheticGhToken);
+    expect(result.text).not.toContain(syntheticGoogleKey);
+    expect(result.text).not.toContain(syntheticJwt);
+    expect(result.text).not.toContain("DummyDbPass123");
+    expect(result.text).not.toContain("DummyJsonPassword!99");
+    expect(result.text).not.toContain("DummyRefresh999");
+    expect(result.text).not.toContain("DUMMY_KEY_MATERIAL");
+    expect(result.text).not.toContain(syntheticHighEntropy);
+
+    expect(result.text).toContain('"username": "alice"');
+    expect(result.text).toContain('"password": "[REDACTED:SECRET]"');
+    expect(result.text).toContain("Bearer [REDACTED:BEARER]");
+    expect(result.categories).toContain("bearer_token");
+    expect(result.categories).toContain("api_key");
+    expect(result.categories).toContain("jwt");
+    expect(result.categories).toContain("connection_string");
+    expect(result.categories).toContain("secret_field");
+    expect(result.categories).toContain("private_key");
+    expect(result.categories).toContain("high_entropy");
+  });
+
+  test("scrubs PII when enabled without false-positiving ISO dates, UUIDs, or file paths", () => {
+    const input =
+      "Contact test.user@example.com or 090-1234-5678 on 2026-12-06 about src/security/scrubber.ts (id 550e8400-e29b-41d4-a716-446655440000)";
+
+    const withPii = scrubSecretsAndPii(input, { redactPii: true });
+    expect(withPii.text).not.toContain("test.user@example.com");
+    expect(withPii.text).not.toContain("090-1234-5678");
+    expect(withPii.text).toContain("[REDACTED:EMAIL]");
+    expect(withPii.text).toContain("[REDACTED:PHONE]");
+    expect(withPii.text).toContain("2026-12-06");
+    expect(withPii.text).toContain("src/security/scrubber.ts");
+    expect(withPii.text).toContain("550e8400-e29b-41d4-a716-446655440000");
+
+    const withoutPii = scrubSecretsAndPii(input, { redactPii: false });
+    expect(withoutPii.text).toContain("test.user@example.com");
+    expect(withoutPii.text).toContain("090-1234-5678");
+  });
+
+  test.each([
+    ["/home/alice/src/app/index.ts", "[REDACTED:HOME]/src/app/index.ts"],
+    ["/Users/bob/project/a.ts", "[REDACTED:HOME]/project/a.ts"],
+    [String.raw`C:\Users\carol\repo\b.ts`, "[REDACTED:HOME]/repo/b.ts"],
+    ["C:/Users/carol/repo/b.ts", "[REDACTED:HOME]/repo/b.ts"],
+    [String.raw`"C:\Users\Carol Smith\repo\b.ts"`, '"[REDACTED:HOME]/repo/b.ts"'],
+    ["/home/alice", "[REDACTED:HOME]"],
+    ["/Users/bob", "[REDACTED:HOME]"],
+    [String.raw`C:\Users\carol`, "[REDACTED:HOME]"],
+    ["[source](file:///home/alice/src/a.ts:3)", "[source]([REDACTED:HOME]/src/a.ts:3)"],
+  ])("redacts a local home path in %s", (input, expected) => {
+    expect(scrubSecretsAndPii(input, { redactPii: false })).toEqual({
+      text: expected,
+      count: 1,
+      categories: ["local_path"],
+    });
+  });
+
+  test("makes repeated workspace paths relative before masking other home paths", () => {
+    const workspaceRoot = "/home/alice/repo.v2/";
+    const input = "Read /home/alice/repo.v2/src/a.ts and /home/alice/repo.v2/tests/a.ts. " +
+      "Compare /home/alice/repo.v20/src/a.ts with src/home/alice/src/a.ts.";
+    expect(scrubSecretsAndPii(input, { workspaceRoot })).toEqual({
+      text: "Read src/a.ts and tests/a.ts. " +
+        "Compare [REDACTED:HOME]/repo.v20/src/a.ts with src/home/alice/src/a.ts.",
+      count: 3,
+      categories: ["local_path"],
+    });
+  });
+
+  test("matches workspace roots with either separator and treats regex punctuation literally", () => {
+    expect(scrubSecretsAndPii(
+      String.raw`C:/Users/carol/repo.v2\src\a.ts C:/Users/carol/repoXv2/src/b.ts`,
+      { workspaceRoot: String.raw`C:\Users\carol\repo.v2` },
+    )).toEqual({
+      text: "src/a.ts [REDACTED:HOME]/repoXv2/src/b.ts",
+      count: 2,
+      categories: ["local_path"],
+    });
+  });
+
+  test("can disable local-path redaction, including workspace conversion", () => {
+    const input = "/home/alice/repo/src/a.ts /Users/bob/src/b.ts src/security/scrubber.ts";
+    expect(scrubSecretsAndPii(input, {
+      workspaceRoot: "/home/alice/repo",
+      redactLocalPaths: false,
+    })).toEqual({ text: input, count: 0, categories: [] });
+  });
+
+  test("preserves home masking when the workspace contains home directories", () => {
+    expect(scrubSecretsAndPii("/home/alice/src/a.ts", { workspaceRoot: "/home" })).toEqual({
+      text: "[REDACTED:HOME]/src/a.ts",
+      count: 1,
+      categories: ["local_path"],
+    });
+  });
+
+  test("sanitizes projected tool and file change paths and workspace paths in text", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/home/alice/repo" });
+    const tool = pipeline.project({
+      id: "tool",
+      ts: 1,
+      kind: "tool_call",
+      toolName: "Read",
+      summary: "Read /home/alice/repo/src/a.ts",
+      filePath: "/Users/bob/project/a.ts",
+    }, 1);
+    const change = pipeline.project({
+      id: "change",
+      ts: 2,
+      kind: "file_change",
+      filePath: "/home/alice/repo/src/a.ts",
+      changeType: "modify",
+    }, 2);
+
+    expect(tool).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "activity",
+        payload: { filePath: "[REDACTED:HOME]/project/a.ts", summary: "Read src/a.ts" },
+        redactions: { count: 2, categories: ["local_path"] },
+      },
+    });
+    expect(change).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "file_change",
+        payload: { filePath: "src/a.ts" },
+        redactions: { count: 1, categories: ["local_path"] },
+      },
+    });
+  });
+
+  test("sanitizes subagent touched file paths after dropping internal artifacts", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/home/alice/repo" });
+    const result = pipeline.project({
+      id: "subagent",
+      ts: 1,
+      kind: "subagent_event",
+      parentEventId: "tool",
+      childId: "child",
+      title: "Checked source files",
+      status: "done",
+      touchedFiles: [
+        "/home/alice/repo/src/a.ts",
+        String.raw`C:\Users\carol\repo\b.ts`,
+        "src/c.ts",
+        "/home/alice/repo/handoffs/note.md",
+      ],
+    }, 1);
+
+    expect(result).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "subagent_summary",
+        payload: { touchedFiles: ["src/a.ts", "[REDACTED:HOME]/repo/b.ts", "src/c.ts"] },
+        redactions: { count: 3, categories: ["local_path", "blocked_path"] },
+      },
+    });
+  });
+
+  test("runs full redaction pipeline synchronously well under 5ms per event", () => {
+    const pipeline = new RedactionPipeline({
+      envLiterals: ["DUMMY_ENV_LITERAL_SECRET_12345"],
+      workspaceRoot: "/home/alice/repo",
+    });
+    const event: RawAgentEvent = {
+      id: "perf-1",
+      ts: 1_000,
+      kind: "message",
+      role: "assistant",
+      text: "Updated /home/alice/repo/src/config.ts with DUMMY_ENV_LITERAL_SECRET_12345 " +
+        "and Bearer DummyToken1234567890. Compared with /Users/bob/src/config.ts.",
+    };
+
+    const iterations = 100;
+    const start = performance.now();
+    for (let i = 0; i < iterations; i += 1) {
+      const res = pipeline.project(event, i + 1);
+      expect(res.status).toBe("emitted");
+    }
+    const avgMs = (performance.now() - start) / iterations;
+    expect(avgMs).toBeLessThan(5);
+  });
+
+  test("enforces denied-directory precedence over env templates, blocks command artifact reads, and redacts secrets in filenames and quoted paths", () => {
+    const blocklist = new PathSourceBlocklist({ allowEnvTemplates: true });
+    expect(blocklist.isBlockedPath("/repo/.env.example")).toBe(false);
+    expect(blocklist.isBlockedPath("/repo/handoffs/.env.example")).toBe(true);
+    expect(blocklist.isBlockedPath("/repo/.t3/.env.example")).toBe(true);
+
+    const cmdCheck = blocklist.checkEvent({
+      id: "cmd-block",
+      ts: 1,
+      kind: "tool_call",
+      toolName: "Bash",
+      summary: "Inspect instructions",
+      command: "cat CLAUDE.local.md",
+    });
+    expect(cmdCheck).toEqual({ blocked: true, reason: "blocked_path" });
+
+    // Quoted POSIX home paths with spaces/apostrophes and bare workspace roots
+    const quoted = scrubSecretsAndPii(
+      `Read "/home/alice smith/repo/a.ts" and '/Users/o'neil/b.ts' in /srv/work/project`,
+      { workspaceRoot: "/srv/work/project" },
+    );
+    expect(quoted.text).not.toContain("alice smith");
+    expect(quoted.text).not.toContain("o'neil");
+    expect(quoted.text).not.toContain("/srv/work/project");
+    expect(quoted.text).toContain("[REDACTED:HOME]/repo/a.ts");
+
+    // Secrets / env literals inside accepted filenames get fully redacted
+    const pipeline = new RedactionPipeline({
+      envLiterals: ["DUMMY_FILE_SECRET_77"],
+    });
+    const res = pipeline.project(
+      {
+        id: "f-secret",
+        ts: 2,
+        kind: "file_change",
+        filePath: "reports/DUMMY_FILE_SECRET_77-owner@example.com.md",
+        changeType: "create",
+      },
+      1,
+    );
+    expect(res.status).toBe("emitted");
+    if (res.status === "emitted" && res.event.kind === "file_change") {
+      expect(res.event.payload.filePath).not.toContain("DUMMY_FILE_SECRET_77");
+      expect(res.event.payload.filePath).not.toContain("owner@example.com");
+      expect(res.event.payload.filePath).toContain("[REDACTED:ENV]");
+      expect(res.event.payload.filePath).toContain("[REDACTED:EMAIL]");
+    }
+  });
+
+  test("allows project files under .t3/worktrees while still blocking internal .t3 metadata, traversal, and secrets", () => {
+    const blocklist = new PathSourceBlocklist();
+    expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/myrepo/feat-demo/src/app.ts")).toBe(false);
+    expect(blocklist.isBlockedPath("/home/alice/.t3/userdata/providers/auth.json")).toBe(true);
+    expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/myrepo/feat-demo/.env")).toBe(true);
+    expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/myrepo/feat-demo/T3-CONTEXT.md")).toBe(true);
+    expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/../userdata/providers/state.json")).toBe(true);
+    expect(blocklist.isBlockedPath(".peekfeed/host.json")).toBe(true);
+    expect(blocklist.isBlockedPath("/home/alice/repo/.peekfeed/host.json")).toBe(true);
+  });
+
+  test("redacts unterminated quoted secret values through end of line without leaking trailing words", () => {
+    for (const input of [
+      'password="alpha beta gamma',
+      "password='alpha beta gamma",
+      'db_password: "alpha beta gamma\nnext_key: visible',
+    ]) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toContain("[REDACTED:SECRET]");
+      for (const word of ["alpha", "beta", "gamma"]) {
+        expect(res.text).not.toContain(word);
+      }
+    }
+    // A following line is never consumed by the unterminated-quote branch.
+    const multi = scrubSecretsAndPii('db_password: "alpha beta gamma\nnext_key: visible', {
+      redactHighEntropy: false,
+    });
+    expect(multi.text).toBe('db_password: "[REDACTED:SECRET]\nnext_key: visible');
+    // Properly closed quotes still keep surrounding text intact.
+    const closed = scrubSecretsAndPii('password="alpha beta" mode=fast', { redactHighEntropy: false });
+    expect(closed.text).toBe('password="[REDACTED:SECRET]" mode=fast');
+  });
+
+  test("redacts every credential URL in comma- and semicolon-separated lists", () => {
+    const input =
+      "https://user:dummy-pass-1@a.example,redis://default:dummy-secret-2@b.example;postgres://svc:dummy-pass-3@c.example:5432/db";
+    const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+    expect(res.text).not.toContain("dummy-pass-1");
+    expect(res.text).not.toContain("dummy-secret-2");
+    expect(res.text).not.toContain("dummy-pass-3");
+    expect(res.text).toBe(
+      "https://[REDACTED:CREDENTIALS]@a.example,redis://[REDACTED:CREDENTIALS]@b.example;postgres://[REDACTED:CREDENTIALS]@c.example:5432/db",
+    );
+    expect(res.categories).toContain("connection_string");
+  });
+
+  test("redacts YAML-style indented secret values on the next line without swallowing the next key", () => {
+    const yaml = scrubSecretsAndPii("password:\n  dummy-yaml-secret\nuser: alice", {
+      redactHighEntropy: false,
+    });
+    expect(yaml.text).toBe("password:\n  [REDACTED:SECRET]\nuser: alice");
+
+    const crlf = scrubSecretsAndPii("api_key:\r\n    dummy-yaml-key\r\n", { redactHighEntropy: false });
+    expect(crlf.text).not.toContain("dummy-yaml-key");
+
+    const unindented = scrubSecretsAndPii("password:\nnormal_key: ok", { redactHighEntropy: false });
+    expect(unindented.text).toBe("password:\nnormal_key: ok");
+
+    const blankLine = scrubSecretsAndPii("password:\n\n  later_key: ok", { redactHighEntropy: false });
+    expect(blankLine.text).toBe("password:\n\n  later_key: ok");
+
+    const multiWord = scrubSecretsAndPii("password:\n  dummy alpha beta\nnext_key: visible", {
+      redactHighEntropy: false,
+    });
+    expect(multiWord.text).not.toContain("dummy");
+    expect(multiWord.text).not.toContain("alpha");
+    expect(multiWord.text).not.toContain("beta");
+    expect(multiWord.text).toContain("[REDACTED:SECRET]");
+    expect(multiWord.text).toContain("next_key: visible");
+  });
+});
