@@ -1,0 +1,387 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync,
+  type Stats,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
+import { stripSystemReminders } from "./claude.ts";
+import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
+
+export interface AntigravityAdapterOptions {
+  /** Opt-in directory of conversation folders and/or direct JSONL transcript files. */
+  brainDir?: string;
+  pollIntervalMs?: number;
+}
+
+// Capture recognized tag prefixes even when their attributes or closing ">" are truncated.
+// A bracketed identifier such as RULE[/path/with>chars.md] is consumed as a unit so ">" or "/"
+// inside it is never mistaken for the tag end or a self-closing "/>". An unterminated "[" stops
+// the match without a ">" so callers fail closed.
+const INTERNAL_TAG = /<\s*(\/?)\s*(ADDITIONAL_METADATA|CONTEXT_SUMMARY|t3_context|t3_code_instructions|runtime_info|RULE|user_rules|USER_SETTINGS_CHANGE|system-reminder|SYSTEM_MESSAGE)(?=[\s/\[>]|$)\s*(\[[^\]]*\])?(?:(?:[^<>"'\[]|"[^"]*"|'[^']*'|\[[^\]]*\])*(>))?/gi;
+const USER_REQUEST_TAG = /<\s*(\/?)\s*USER_REQUEST\s*>/gi;
+const DELEGATED_TASK = /^Delegated task (\S+) \(([^\r\n]*?)\) \[([^\]\r\n]+)\]:/;
+
+function cleanWhitespace(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function stripInternalBlocks(text: string): string {
+  const openTags: string[] = [];
+  const visible: string[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(INTERNAL_TAG)) {
+    if (openTags.length === 0) visible.push(text.slice(cursor, match.index));
+    // Treat malformed tags and mismatched closes conservatively.
+    if (!match[4]) return visible.join("");
+    // Track the exact bracketed identifier so only an identical closing tag pops the block.
+    const key = match[2]!.toLowerCase() + (match[3] ?? "");
+    if (!match[1]) {
+      if (!/\/\s*>$/.test(match[0])) openTags.push(key);
+    } else if (openTags.at(-1) === key) {
+      openTags.pop();
+    }
+    cursor = match.index + match[0].length;
+  }
+  if (openTags.length === 0) visible.push(text.slice(cursor));
+  return visible.join("");
+}
+
+function scrubText(value: unknown): string {
+  return typeof value === "string"
+    ? cleanWhitespace(stripSystemReminders(stripInternalBlocks(value)))
+    : "";
+}
+
+export function sanitizeAntigravityUserContent(raw: string): string {
+  const visible = scrubText(raw);
+  const requests: string[] = [];
+  let depth = 0;
+  let cursor = 0;
+  let request = "";
+  for (const match of visible.matchAll(USER_REQUEST_TAG)) {
+    if (depth > 0) request += visible.slice(cursor, match.index);
+    cursor = match.index + match[0].length;
+    if (!match[1]) {
+      depth += 1;
+    } else if (depth > 0 && --depth === 0) {
+      requests.push(cleanWhitespace(request));
+      request = "";
+    }
+  }
+  if (depth > 0) requests.push(cleanWhitespace(request + visible.slice(cursor)));
+  return requests.length > 0 ? requests.filter(Boolean).join("\n\n") : visible;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function unwrapArgString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  let text = value;
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed === "string") text = parsed;
+    } catch {
+      // Keep original string if not valid JSON string literal.
+    }
+  }
+  return text.trim() ? text : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return unwrapArgString(value);
+}
+
+function parseTimestamp(value: unknown, fallback: number): number {
+  const ts = typeof value === "string" ? Date.parse(value) : value;
+  return typeof ts === "number" && Number.isFinite(ts) ? ts : fallback;
+}
+
+function childIdForTask(taskId: string): string {
+  return `agy-task-${createHash("sha256").update(taskId).digest("hex").slice(0, 32)}`;
+}
+
+function parseToolCall(
+  call: unknown,
+  id: string,
+  ts: number,
+  parentEventId: string,
+): RawAgentEvent | undefined {
+  const tool = asRecord(call);
+  const name = scrubText(tool?.name);
+  if (!name) return undefined;
+  const args = asRecord(tool?.args);
+  const filePath = nonEmptyString(args?.Path);
+  const cwd = nonEmptyString(args?.Cwd ?? args?.cwd);
+  const summary = scrubText(unwrapArgString(args?.toolSummary));
+  const context = cwd ? { repoPath: cwd } : undefined;
+
+  switch (name) {
+    case "edit_file":
+    case "write_file":
+      if (!filePath) return undefined;
+      return {
+        id, ts, kind: "file_change", filePath,
+        ...(context ? { context } : {}),
+        changeType: name === "write_file" ? "create" : "modify",
+        diffSummary: name,
+      };
+    case "run_command": {
+      const command = nonEmptyString(args?.CommandLine);
+      const shortCommand = scrubText(command).slice(0, 80);
+      return {
+        id, ts, kind: "tool_call", toolName: name, command,
+        ...(context ? { context } : {}),
+        summary: summary || shortCommand || "run_command call",
+      };
+    }
+    case "read_file":
+      return {
+        id, ts, kind: "tool_call", toolName: name, filePath,
+        ...(context ? { context } : {}),
+        summary: filePath ? `Read ${filePath}` : "read_file call",
+      };
+    case "update_steps": {
+      let rawSteps: unknown = args?.steps;
+      if (typeof rawSteps === "string") {
+        try { rawSteps = JSON.parse(rawSteps); } catch { rawSteps = undefined; }
+      }
+      if (!Array.isArray(rawSteps)) break;
+      const steps = rawSteps.map(asRecord);
+      const goal = scrubText(steps.find((step) => step?.status === "in_progress")?.title);
+      if (goal) return { id, ts, kind: "goal_update", goal, ...(context ? { context } : {}) };
+      const done = steps.filter((step) => step?.status === "done" || step?.status === "completed").length;
+      return { id, ts, kind: "tool_call", toolName: name, ...(context ? { context } : {}), summary: `${done}/${steps.length} steps done` };
+    }
+    case "mcp_t3-code_delegate_task":
+    case "invoke_subagent": {
+      const role = scrubText(unwrapArgString(args?.Role));
+      const taskId = nonEmptyString(args?.taskId);
+      return {
+        id, ts, kind: "subagent_event", parentEventId,
+        childId: taskId ? childIdForTask(taskId) : id,
+        ...(context ? { context } : {}),
+        title: (scrubText(unwrapArgString(args?.title)) || role || "Subagent task").slice(0, 80),
+        status: "running",
+        summary: summary || role,
+      };
+    }
+  }
+  return { id, ts, kind: "tool_call", toolName: name, summary: summary || `${name} call`, filePath, ...(context ? { context } : {}) };
+}
+
+export class AntigravitySessionParser {
+  private readonly unindexedPrefix = `agy-unindexed-${randomUUID()}`;
+  private unindexedSequence = 0;
+
+  parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+    let record: Record<string, unknown> | undefined;
+    try {
+      record = asRecord(JSON.parse(rawLine));
+    } catch {
+      return [];
+    }
+    if (!record || (record.type !== "USER_INPUT" && record.type !== "PLANNER_RESPONSE")) return [];
+
+    const baseId = Number.isSafeInteger(record.step_index)
+      ? `agy-${record.step_index}`
+      : `${this.unindexedPrefix}-${++this.unindexedSequence}`;
+    const ts = parseTimestamp(record.created_at, fallbackTs);
+    if (record.type === "USER_INPUT") {
+      const cleaned = typeof record.content === "string" ? sanitizeAntigravityUserContent(record.content) : "";
+      if (!cleaned) return [];
+      const delegation = DELEGATED_TASK.exec(cleaned);
+      if (delegation) {
+        const [, taskId, title, status] = delegation;
+        const event: RawSubagentEvent = {
+          id: `${baseId}-subagent`,
+          ts,
+          kind: "subagent_event",
+          parentEventId: baseId,
+          childId: childIdForTask(taskId!),
+          title: scrubText(title).slice(0, 80) || "Subagent task",
+          status: status === "completed" ? "done" : status === "failed" ? "failed" : "running",
+          summary: scrubText(cleaned.slice(delegation[0].length)).slice(0, 280),
+        };
+        return [event];
+      }
+      return [{ id: `${baseId}-user`, ts, kind: "message", role: "user", text: cleaned }];
+    }
+
+    const events: RawAgentEvent[] = [];
+    const text = scrubText(record.content);
+    const messageId = `${baseId}-assistant`;
+    if (text) events.push({ id: messageId, ts, kind: "message", role: "assistant", text });
+    if (Array.isArray(record.tool_calls)) {
+      record.tool_calls.forEach((call, i) => {
+        const id = `${baseId}-${i}`;
+        const event = parseToolCall(call, id, ts, text ? messageId : id);
+        if (event) events.push(event);
+      });
+    }
+    return events;
+  }
+}
+
+function isWithin(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function sameFile(actual: Stats, expected: Stats): boolean {
+  return actual.isFile() && actual.dev === expected.dev && actual.ino === expected.ino;
+}
+
+function checkedSource(filePath: string, root?: string): { path: string; stat: Stats } {
+  const stat = lstatSync(filePath);
+  if (!stat.isFile()) throw new Error("Antigravity transcript must be a regular file");
+  const path = realpathSync(filePath);
+  if (root !== undefined && !isWithin(root, path)) {
+    throw new Error("Antigravity transcript is outside brainDir");
+  }
+  if (!sameFile(lstatSync(path), stat)) {
+    throw new Error("Antigravity transcript changed during path validation");
+  }
+  return { path, stat };
+}
+
+function describeFile(filePath: string, title?: string, updatedAt?: number): SessionDescriptor {
+  const logDir = dirname(filePath);
+  const generatedDir = dirname(logDir);
+  const nestedTranscript = basename(filePath) === "transcript.jsonl" &&
+    basename(logDir) === "logs" && basename(generatedDir) === ".system_generated";
+  const sessionId = nestedTranscript ? basename(dirname(generatedDir)) : basename(filePath, ".jsonl");
+  return {
+    kind: "custom",
+    sessionId,
+    title: title ?? `Antigravity (${sessionId})`,
+    sourceLocation: filePath,
+    updatedAt,
+  };
+}
+
+export class AntigravityTranscriptAdapter implements PublisherAdapter {
+  readonly kind = "custom" as const;
+  private readonly brainDir?: string;
+  private readonly pollIntervalMs: number;
+
+  constructor(options: AntigravityAdapterOptions = {}) {
+    this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
+    this.pollIntervalMs = options.pollIntervalMs ?? 200;
+  }
+
+  static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
+    let updatedAt: number | undefined;
+    try {
+      const stat = lstatSync(filePath);
+      if (stat.isFile()) updatedAt = stat.mtimeMs;
+    } catch {
+      // A descriptor can be created before its source exists.
+    }
+    return describeFile(filePath, title, updatedAt);
+  }
+
+  private canonicalBrainDir(): string | undefined {
+    if (this.brainDir === undefined) return undefined;
+    if (!lstatSync(this.brainDir).isDirectory()) {
+      throw new Error("Antigravity brainDir must be a directory");
+    }
+    return realpathSync(this.brainDir);
+  }
+
+  async discoverSessions(): Promise<SessionDescriptor[]> {
+    const sessions: SessionDescriptor[] = [];
+    try {
+      const root = this.canonicalBrainDir();
+      if (root === undefined) return [];
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        try {
+          let filePath = join(root, entry.name);
+          if (entry.isDirectory()) {
+            const generated = join(filePath, ".system_generated");
+            const logs = join(generated, "logs");
+            if (!lstatSync(generated).isDirectory() || !lstatSync(logs).isDirectory()) continue;
+            filePath = join(logs, "transcript.jsonl");
+          } else if (!entry.isFile() || !entry.name.endsWith(".jsonl")) {
+            continue;
+          }
+          const { stat } = checkedSource(filePath, root);
+          sessions.push(describeFile(filePath, undefined, stat.mtimeMs));
+        } catch {
+          // Skip incomplete, inaccessible, or unsafe transcript paths.
+        }
+      }
+    } catch {
+      return [];
+    }
+    return sessions.sort((a, b) => b.updatedAt! - a.updatedAt!);
+  }
+
+  async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
+    const { path, stat } = checkedSource(session.sourceLocation, this.canonicalBrainDir());
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    let raw: string;
+    try {
+      if (!sameFile(fstatSync(fd), stat)) throw new Error("Antigravity transcript changed before history read");
+      raw = readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    const parser = new AntigravitySessionParser();
+    return raw.split(/\r?\n/).flatMap((line) => line.trim() ? parser.parseLine(line) : []);
+  }
+
+  async watch(
+    session: SessionDescriptor,
+    onEvent: (event: RawAgentEvent) => void,
+    onError?: (error: Error) => void,
+  ): Promise<() => void> {
+    const root = this.canonicalBrainDir();
+    const source = resolve(session.sourceLocation);
+    const { path, stat } = checkedSource(source, root);
+    const parser = new AntigravitySessionParser();
+    const tailer = new JsonlFileTailer(path, {
+      startFrom: "end",
+      pollIntervalMs: this.pollIntervalMs,
+      pinnedDev: session.pinnedDev ?? stat.dev,
+      pinnedIno: session.pinnedIno ?? stat.ino,
+      startOffset: session.startOffset,
+    });
+    if (!sameFile(lstatSync(path), stat)) throw new Error("Antigravity transcript changed before live tailing");
+    let stopped = false;
+    const fail = (error: Error) => {
+      if (stopped) return;
+      stopped = true;
+      tailer.stop();
+      onError?.(error);
+    };
+    const stop = tailer.start((line) => {
+      if (stopped) return;
+      try {
+        const current = checkedSource(source, root);
+        if (current.path !== path || !sameFile(current.stat, stat)) {
+          throw new Error("Antigravity transcript changed during live tailing");
+        }
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      for (const event of parser.parseLine(line)) {
+        if (stopped) break;
+        onEvent(event);
+      }
+    }, fail);
+    // start() may detect a change in its synchronous first drain.
+    if (stopped) stop();
+    return () => {
+      stopped = true;
+      stop();
+    };
+  }
+}

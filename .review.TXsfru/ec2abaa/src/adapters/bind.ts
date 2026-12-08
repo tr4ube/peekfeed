@@ -1,0 +1,2091 @@
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import {
+  discoverSessions,
+  type DiscoveredAgentKind,
+  type DiscoveredSession,
+  type DiscoverSessionsOptions,
+} from "./discover.ts";
+
+/**
+ * Zero-Patch Nonce Bind.
+ *
+ * The host asks the agent it wants to share to run `echo pf-bind-<hex>`. The agent harness writes
+ * that command into its own session log as a structured tool/command-execution record, and peekfeed
+ * binds to the one local session file containing such a record — no harness patches, hooks, or
+ * session-id plumbing required.
+ *
+ * Security: only structured *command execution* records count (Claude `tool_use`, Codex
+ * `function_call` / `local_shell_call` / `exec_command_begin`, generic shell `tool_call.command`). Tool
+ * output, user messages, and assistant prose never match, so the launcher's own stderr hint
+ * (`Ask your agent to run once: echo pf-bind-…`) landing in *its* `tool_result` cannot hijack the
+ * bind. If more than one session executed the nonce, binding fails closed.
+ */
+export const BIND_NONCE_PREFIX = "pf-bind-";
+
+const BIND_NONCE_PATTERN = /^pf-bind-[0-9a-f]{8,32}$/;
+const DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
+const DEFAULT_MAX_CANDIDATES = 40;
+const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_POLL_INTERVAL_MS = 400;
+
+type CommandValueKind = "string" | "argv" | "string-or-argv";
+
+interface ToolCommandSchema {
+  readonly field: string;
+  readonly valueKind: CommandValueKind;
+  readonly validateShellOverride?: boolean;
+}
+
+const CLAUDE_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
+  bash: { field: "command", valueKind: "string" },
+  shell: { field: "command", valueKind: "string" },
+};
+
+const CODEX_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
+  exec_command: { field: "cmd", valueKind: "string", validateShellOverride: true },
+  shell_command: { field: "command", valueKind: "string" },
+  shell: { field: "command", valueKind: "string-or-argv" },
+  local_shell: { field: "command", valueKind: "string-or-argv" },
+  "container.exec": { field: "cmd", valueKind: "string-or-argv" },
+  bash: { field: "command", valueKind: "string" },
+};
+
+const GENERIC_COMMAND_SCHEMA: ToolCommandSchema = { field: "command", valueKind: "string-or-argv" };
+
+const GENERIC_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
+  sh: GENERIC_COMMAND_SCHEMA,
+  bash: GENERIC_COMMAND_SCHEMA,
+  zsh: GENERIC_COMMAND_SCHEMA,
+  dash: GENERIC_COMMAND_SCHEMA,
+  ksh: GENERIC_COMMAND_SCHEMA,
+  shell: GENERIC_COMMAND_SCHEMA,
+  shell_command: GENERIC_COMMAND_SCHEMA,
+  local_shell: GENERIC_COMMAND_SCHEMA,
+  exec_command: GENERIC_COMMAND_SCHEMA,
+  run_command: GENERIC_COMMAND_SCHEMA,
+  run_shell_command: GENERIC_COMMAND_SCHEMA,
+  command_execution: GENERIC_COMMAND_SCHEMA,
+  "container.exec": GENERIC_COMMAND_SCHEMA,
+};
+
+/** Thrown when more than one candidate session executed the same bind nonce. */
+export class AmbiguousBindNonceError extends Error {
+  constructor() {
+    super("Ambiguous bind nonce: matched multiple sessions");
+    this.name = "AmbiguousBindNonceError";
+  }
+}
+
+/**
+ * Thrown when a bind-nonce scan matched a session but omitted additional eligible candidates
+ * (due to `maxCandidates` or discovery `limit`) or could not inspect one or more candidates
+ * (due to identity changes or I/O errors), so uniqueness across all eligible sessions cannot
+ * be proven.
+ */
+export class IncompleteBindScanError extends Error {
+  readonly scannedCandidates: number;
+  readonly omittedCandidates: number;
+  readonly discoveryTruncated: boolean;
+  readonly unreadableCandidates: number;
+
+  constructor(details: {
+    scannedCandidates: number;
+    omittedCandidates: number;
+    discoveryTruncated: boolean;
+    unreadableCandidates?: number;
+  }) {
+    const unreadableCandidates = details.unreadableCandidates ?? 0;
+    const reasons: string[] = [];
+    if (details.omittedCandidates > 0) {
+      reasons.push(
+        `${details.omittedCandidates} eligible candidate(s) exceeded maxCandidates (${details.scannedCandidates})`,
+      );
+    }
+    if (details.discoveryTruncated) {
+      reasons.push("session discovery was truncated by limit");
+    }
+    if (unreadableCandidates > 0) {
+      reasons.push(`${unreadableCandidates} candidate(s) could not be read or changed identity during scan`);
+    }
+    super(
+      `Incomplete bind nonce scan: cannot prove uniqueness (${reasons.join("; ") || "eligible candidates omitted"})`,
+    );
+    this.name = "IncompleteBindScanError";
+    this.scannedCandidates = details.scannedCandidates;
+    this.omittedCandidates = details.omittedCandidates;
+    this.discoveryTruncated = details.discoveryTruncated;
+    this.unreadableCandidates = unreadableCandidates;
+  }
+}
+
+export interface BindScanFsOps {
+  realpathSync?: typeof realpathSync;
+  lstatSync?: typeof lstatSync;
+  openSync?: typeof openSync;
+  fstatSync?: typeof fstatSync;
+  readSync?: typeof readSync;
+  closeSync?: typeof closeSync;
+}
+
+export interface BindSearchOptions extends DiscoverSessionsOptions {
+  /**
+   * Default `false`: only sessions verified to belong to `workspaceDir` are scanned.
+   * When `true`, foreign-workspace sessions are scanned too, but still only those whose
+   * workspace was verified on disk (`resolvedWorkspaceDir`).
+   */
+  allowAnyWorkspace?: boolean;
+  /** Tail bytes scanned per candidate file (default 256 KiB). */
+  maxScanBytes?: number;
+  /** Maximum number of (newest) candidate files scanned per search (default 40). */
+  maxCandidates?: number;
+  /**
+   * Test seam: invoked after discovery pinned each candidate's `(dev, ino)` and before any file
+   * is scanned, so tests can swap a file and prove the pinned identity is enforced.
+   */
+  onCandidatesDiscovered?: (candidates: readonly DiscoveredSession[]) => void | Promise<void>;
+  /**
+   * Test seam: override filesystem operations used when scanning candidate file tails.
+   */
+  fsOps?: BindScanFsOps;
+}
+
+export interface BindWaitOptions extends BindSearchOptions {
+  /** Give up after this many ms (default 60s). */
+  timeoutMs?: number;
+  /** Delay between scans (default 400ms). */
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+}
+
+function assertBindNonce(nonce: string): void {
+  if (typeof nonce !== "string" || !BIND_NONCE_PATTERN.test(nonce)) {
+    throw new Error("Invalid bind nonce format");
+  }
+}
+
+function positiveInt(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+export function generateBindNonce(): string {
+  return `${BIND_NONCE_PREFIX}${randomBytes(6).toString("hex")}`;
+}
+
+export function formatBindCommand(nonce: string): string {
+  assertBindNonce(nonce);
+  return `echo ${nonce}`;
+}
+
+type JsonObject = Record<string, unknown>;
+
+function asObject(value: unknown): JsonObject | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : undefined;
+}
+
+function unwrapJsonQuotedString(value: unknown): unknown {
+  if (typeof value === "string" && value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // Keep original string if not a valid JSON string literal.
+    }
+  }
+  return value;
+}
+
+/** Trusted executable path prefix shared by shell-text and direct-argv bind matching. */
+const TRUSTED_BIN_PREFIX = String.raw`(?:(?:\/usr)?\/bin\/)?`;
+const TRUSTED_SHELL_EXECUTABLE_PATTERN = new RegExp(`^${TRUSTED_BIN_PREFIX}(?:ba|z|da|k)?sh$`);
+const TRUSTED_ECHO_EXECUTABLE_PATTERN = new RegExp(`^${TRUSTED_BIN_PREFIX}echo$`);
+const TRUSTED_PRINTF_EXECUTABLE_PATTERN = new RegExp(`^${TRUSTED_BIN_PREFIX}printf$`);
+
+/** A command from a structured execution record: shell text, or a direct `echo` argv (boundaries kept). */
+type BindCommand = { kind: "shell"; text: string } | { kind: "direct-echo"; arg: string };
+
+function commandText(value: unknown): BindCommand | undefined {
+  if (typeof value === "string") return { kind: "shell", text: value };
+  if (Array.isArray(value) && value.every((part) => typeof part === "string")) {
+    const parts = value as string[];
+    // `["bash", "-lc", "<script>"]`: the script is the shell command string, not an argument list.
+    // Only `-c` / `-lc` count: other flag clusters (e.g. `-nc`, which disables execution) never do.
+    if (
+      parts.length >= 3 &&
+      TRUSTED_SHELL_EXECUTABLE_PATTERN.test(parts[0]!) &&
+      (parts[1] === "-c" || parts[1] === "-lc")
+    ) {
+      return { kind: "shell", text: parts[2]! };
+    }
+    // Any other argv keeps its boundaries: only a direct `echo <nonce>` or `printf '%s\n' <nonce>`
+    // invocation counts, and its nonce argument is compared as-is (never re-joined into a shell string).
+    if (parts.length === 2 && TRUSTED_ECHO_EXECUTABLE_PATTERN.test(parts[0]!)) {
+      return { kind: "direct-echo", arg: parts[1]! };
+    }
+    if (
+      parts.length === 3 &&
+      TRUSTED_PRINTF_EXECUTABLE_PATTERN.test(parts[0]!) &&
+      (parts[1] === "%s\\n" || parts[1] === "%s")
+    ) {
+      return { kind: "direct-echo", arg: parts[2]! };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function isTrustedShellOverride(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (typeof value !== "string") return false;
+  return value === "" || TRUSTED_SHELL_EXECUTABLE_PATTERN.test(value);
+}
+
+function commandFromSchema(obj: JsonObject | undefined, schema: ToolCommandSchema): BindCommand | undefined {
+  if (!obj) return undefined;
+  if (schema.validateShellOverride) {
+    const shell = Object.prototype.hasOwnProperty.call(obj, "shell") ? obj.shell : undefined;
+    if (!isTrustedShellOverride(shell)) return undefined;
+  }
+  const raw = obj[schema.field];
+  if (schema.valueKind === "string") {
+    return typeof raw === "string" ? { kind: "shell", text: raw } : undefined;
+  }
+  if (schema.valueKind === "argv") {
+    return Array.isArray(raw) ? commandText(raw) : undefined;
+  }
+  return commandText(raw);
+}
+
+function lookupToolSchema(
+  schemas: Readonly<Record<string, ToolCommandSchema>>,
+  name: unknown,
+): ToolCommandSchema | undefined {
+  if (typeof name !== "string") return undefined;
+  const key = name.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(schemas, key) ? schemas[key] : undefined;
+}
+
+function parseArguments(value: unknown): JsonObject | undefined {
+  if (typeof value === "string") {
+    try {
+      return asObject(JSON.parse(value));
+    } catch {
+      return undefined;
+    }
+  }
+  return asObject(value);
+}
+
+function matchesStandaloneBindLine(line: string, nonce: string): boolean {
+  // Nonce is validated as `pf-bind-[0-9a-f]+`, so it contains no regex metacharacters except `-`.
+  // Matches ONLY a standalone `echo <nonce>` or `printf '%s\n' <nonce>` (with optional balanced
+  // single/double quotes and optional trailing `#` comment separated by horizontal whitespace).
+  // Compound/conditional chains (`&&`, `||`, `;`, `|`, `&`), subshells, redirections, control
+  // flow (`if`/`while`/`case`), extra arguments, and bare `\r` never match.
+  const trailing = String.raw`(?:[ \t]+#.*|[ \t]*)$`;
+  const echoPattern = new RegExp(
+    String.raw`^[ \t]*${TRUSTED_BIN_PREFIX}echo[ \t]+(['"]?)${nonce}\1${trailing}`,
+  );
+  const printfPattern = new RegExp(
+    String.raw`^[ \t]*${TRUSTED_BIN_PREFIX}printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?")[ \t]+(['"]?)${nonce}\1${trailing}`,
+  );
+  return echoPattern.test(line) || printfPattern.test(line);
+}
+
+/**
+ * Advances past the `'...'` body of a bash/zsh/ksh ANSI-C quoted string `$'...'`, starting at the
+ * opening `'` (`quoteIndex`). Inside `$'...'`, backslash escapes the next character (so `\'` and
+ * `\\` stay inside the string, while `\\'` closes it). Returns the index immediately after the
+ * closing `'`, or `command.length` if unclosed.
+ */
+function scanAnsiCQuoteEnd(command: string, quoteIndex: number): number {
+  const n = command.length;
+  let i = quoteIndex + 1;
+  while (i < n) {
+    const c = command[i]!;
+    if (c === "\\") {
+      i = i + 1 < n ? i + 2 : n;
+    } else if (c === "'") {
+      return i + 1;
+    } else {
+      i++;
+    }
+  }
+  return n;
+}
+
+/**
+ * Removes backslash-newline (LF) line continuations outside single quotes, which POSIX shells
+ * delete before operator recognition (so `<\<newline><EOF` is `<<EOF`). Single-quoted strings,
+ * ANSI-C `$'...'` strings, and comments are copied verbatim; an escaped backslash (`\\`) never
+ * starts a continuation.
+ *
+ * Returns `undefined` (fail closed) on an unquoted backslash-CRLF: Bash does not treat it as a
+ * continuation (the backslash quotes the `\r` and the `\n` ends the command), so stripping it
+ * could manufacture a match such as `ec\<CR><LF>ho <nonce>`.
+ *
+ * A `#` only starts a comment at a word boundary (tracked in `atWordBoundary`): after unescaped
+ * whitespace or an operator character, never after a word character, quote or escaped character
+ * such as `\ `. A removed continuation leaves the boundary state unchanged.
+ */
+function collapseLineContinuations(command: string): string | undefined {
+  const n = command.length;
+  let out = "";
+  let i = 0;
+  let inDouble = false;
+  let atWordBoundary = true;
+  while (i < n) {
+    const c = command[i]!;
+    if (c === "\\") {
+      if (command[i + 1] === "\n") {
+        i += 2;
+      } else if (command[i + 1] === "\r" && command[i + 2] === "\n") {
+        return undefined;
+      } else {
+        out += command.slice(i, i + 2);
+        i += 2;
+        atWordBoundary = false;
+      }
+    } else if (c === "$" && !inDouble) {
+      let j = i + 1;
+      while (command[j] === "\\" && command[j + 1] === "\n") j += 2;
+      if (command[j] === "'") {
+        const end = scanAnsiCQuoteEnd(command, j);
+        out += "$" + command.slice(j, end);
+        i = end;
+        atWordBoundary = false;
+      } else {
+        out += c;
+        i++;
+        atWordBoundary = false;
+      }
+    } else if (c === "'" && !inDouble) {
+      const close = command.indexOf("'", i + 1);
+      const end = close === -1 ? n : close + 1;
+      out += command.slice(i, end);
+      i = end;
+      atWordBoundary = false;
+    } else if (c === '"') {
+      inDouble = !inDouble;
+      out += c;
+      i++;
+      atWordBoundary = false;
+    } else if (c === "#" && !inDouble && atWordBoundary) {
+      const nl = command.indexOf("\n", i);
+      const end = nl === -1 ? n : nl;
+      out += command.slice(i, end);
+      i = end;
+    } else {
+      out += c;
+      i++;
+      if (!inDouble) atWordBoundary = /[ \t\n;&|()<>]/.test(c);
+    }
+  }
+  return out;
+}
+
+/**
+ * True when `rawCommand` runs ONLY a standalone bind execution command (`echo <nonce>` or
+ * `printf '%s\n' <nonce>`), optionally surrounded by blank or `#` comment-only lines.
+ * Compound or conditional shell chains (`&&`, `||`, `;`, `|`, `&`, subshells, `if ...; then ...`,
+ * multi-command scripts, here-documents, redirections, quoted/commented text) always fail closed
+ * so unexecuted or short-circuited branches can never hijack binding.
+ */
+function commandRunsBindEcho(rawCommand: string, nonce: string): boolean {
+  const command = collapseLineContinuations(rawCommand);
+  if (command === undefined) return false;
+  const executableLines = command
+    .split("\n")
+    .filter((line) => !/^[ \t]*(?:#.*)?$/.test(line));
+  if (executableLines.length !== 1) return false;
+  return matchesStandaloneBindLine(executableLines[0]!, nonce);
+}
+
+const FAILED_TOOL_STATUS_RE = /^(?:error|denied|rejected|aborted|cancelled|canceled|failed|timeout|timed_out)$/i;
+const COMPLETED_TOOL_STATUS_RE = /^(?:done|completed|succeeded|ok)$/i;
+const CODEX_NON_ZERO_EXIT_BANNER_RE =
+  /^(?:Process exited with code|Command exited with code|Exit code:)\s*(?!0(?:\.|\s|$))-?\d+/im;
+const CODEX_DENIAL_TEXT_RE =
+  /\b(?:rejected|denied|aborted|cancelled|canceled|permission denied|not approved|(?:doesn't|does not) want to proceed)\b/i;
+
+function nonEmptyTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isFailedToolStatus(value: unknown): boolean {
+  return typeof value === "string" && FAILED_TOOL_STATUS_RE.test(value.trim());
+}
+
+function isCompletedToolStatus(value: unknown): boolean {
+  return typeof value === "string" && COMPLETED_TOOL_STATUS_RE.test(value.trim());
+}
+
+function inspectExitCode(obj: JsonObject): "zero" | "nonzero" | "absent" {
+  const candidates: unknown[] = [];
+  if (Object.prototype.hasOwnProperty.call(obj, "exitCode") && obj.exitCode !== undefined) {
+    candidates.push(obj.exitCode);
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, "exit_code") && obj.exit_code !== undefined) {
+    candidates.push(obj.exit_code);
+  }
+  const meta = asObject(obj.metadata);
+  if (meta) {
+    if (Object.prototype.hasOwnProperty.call(meta, "exitCode") && meta.exitCode !== undefined) {
+      candidates.push(meta.exitCode);
+    }
+    if (Object.prototype.hasOwnProperty.call(meta, "exit_code") && meta.exit_code !== undefined) {
+      candidates.push(meta.exit_code);
+    }
+  }
+  if (candidates.length === 0) return "absent";
+  return candidates.every((value) => value === 0) ? "zero" : "nonzero";
+}
+
+function hasExplicitErrorField(obj: JsonObject): boolean {
+  if (
+    obj.is_error === true ||
+    obj.isError === true ||
+    obj.denied === true ||
+    isFailedToolStatus(obj.status) ||
+    obj.error === true ||
+    (typeof obj.error === "string" && obj.error.trim().length > 0) ||
+    asObject(obj.error) !== undefined ||
+    (Array.isArray(obj.error) && obj.error.length > 0)
+  ) {
+    return true;
+  }
+  const meta = asObject(obj.metadata);
+  if (meta) {
+    return (
+      meta.is_error === true ||
+      meta.isError === true ||
+      meta.denied === true ||
+      isFailedToolStatus(meta.status) ||
+      meta.error === true ||
+      (typeof meta.error === "string" && meta.error.trim().length > 0) ||
+      asObject(meta.error) !== undefined ||
+      (Array.isArray(meta.error) && meta.error.length > 0)
+    );
+  }
+  return false;
+}
+
+function hasNonCompletedStatus(obj: JsonObject): boolean {
+  if (obj.status !== undefined && !isCompletedToolStatus(obj.status)) {
+    return true;
+  }
+  const meta = asObject(obj.metadata);
+  return meta !== undefined && meta.status !== undefined && !isCompletedToolStatus(meta.status);
+}
+
+function commandMatchesBindNonce(command: BindCommand, nonce: string): boolean {
+  return command.kind === "direct-echo" ? command.arg === nonce : commandRunsBindEcho(command.text, nonce);
+}
+
+function outputContainsStandaloneNonceLine(text: string, nonce: string): boolean {
+  return text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .some((line) => line.trim() === nonce);
+}
+
+/**
+ * True when normalized command output contains ONLY the expected bind nonce
+ * (ignoring benign surrounding whitespace / blank lines and rejecting any extra lines or text).
+ */
+function outputIsCleanBindNonce(text: string, nonce: string): boolean {
+  const nonEmptyLines = text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return nonEmptyLines.length === 1 && nonEmptyLines[0] === nonce;
+}
+
+/**
+ * True when an Antigravity `run_command` output is either clean nonce output or the exact
+ * `Command exited with code 0.\n\nCommand output:\n<nonce>` wrapper with no extra lines.
+ */
+function outputIsCleanAntigravityBindNonce(text: string, nonce: string): boolean {
+  if (outputIsCleanBindNonce(text, nonce)) return true;
+  const nonEmptyLines = text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return (
+    nonEmptyLines.length === 3 &&
+    /^Command exited with code 0\.?$/.test(nonEmptyLines[0]!) &&
+    nonEmptyLines[1] === "Command output:" &&
+    nonEmptyLines[2] === nonce
+  );
+}
+
+function extractTextContent(content: unknown): string | undefined {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const item of content) {
+    const obj = asObject(item);
+    if (!obj) return undefined;
+    if (obj.type !== undefined && obj.type !== "text") return undefined;
+    if (typeof obj.text !== "string") return undefined;
+    parts.push(obj.text);
+  }
+  return parts.join("\n");
+}
+
+interface AntigravityResponseCandidate {
+  readonly resp: JsonObject;
+  readonly ancestors: readonly JsonObject[];
+}
+
+const ANTIGRAVITY_NESTED_RESPONSE_KEYS = [
+  "toolResponse",
+  "tool_response",
+  "functionResponse",
+  "function_response",
+  "toolResult",
+  "tool_result",
+] as const;
+
+const ANTIGRAVITY_RESPONSE_TYPES = new Set([
+  "tool_response",
+  "tool_result",
+  "tool_output",
+  "function_response",
+  "toolresponse",
+  "functionresponse",
+]);
+
+function pushAntigravityResponseOrNested(
+  obj: JsonObject,
+  ancestors: readonly JsonObject[],
+  out: AntigravityResponseCandidate[],
+  depth = 0,
+): void {
+  if (depth < 4) {
+    const childAncestors = [...ancestors, obj];
+    let hadNested = false;
+    for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
+      const nested = asObject(obj[key]);
+      if (nested) {
+        hadNested = true;
+        pushAntigravityResponseOrNested(nested, childAncestors, out, depth + 1);
+      }
+    }
+    if (hadNested) return;
+  }
+  out.push({ resp: obj, ancestors });
+}
+
+function pushAntigravityPartResponses(
+  items: readonly unknown[],
+  baseAncestors: readonly JsonObject[],
+  out: AntigravityResponseCandidate[],
+): void {
+  for (const item of items) {
+    const obj = asObject(item);
+    if (!obj) continue;
+    const itemAncestors = [...baseAncestors, obj];
+    let hadNested = false;
+    for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
+      const nested = asObject(obj[key]);
+      if (nested) {
+        hadNested = true;
+        pushAntigravityResponseOrNested(nested, itemAncestors, out);
+      }
+    }
+    if (!hadNested && typeof obj.type === "string") {
+      const itemType = obj.type.trim().toLowerCase();
+      if (ANTIGRAVITY_RESPONSE_TYPES.has(itemType)) {
+        out.push({ resp: obj, ancestors: baseAncestors });
+      }
+    }
+  }
+}
+
+function extractAntigravityResponseObjects(record: JsonObject): AntigravityResponseCandidate[] {
+  const out: AntigravityResponseCandidate[] = [];
+  for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
+    const nested = asObject(record[key]);
+    if (nested) pushAntigravityResponseOrNested(nested, [record], out);
+  }
+  for (const key of [
+    "toolResponses",
+    "tool_responses",
+    "functionResponses",
+    "function_responses",
+    "toolResults",
+    "tool_results",
+  ]) {
+    const arr = record[key];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        const obj = asObject(item);
+        if (obj) pushAntigravityResponseOrNested(obj, [record], out);
+      }
+    }
+  }
+  for (const key of ["parts", "content"]) {
+    const arr = record[key];
+    if (Array.isArray(arr)) {
+      pushAntigravityPartResponses(arr, [record], out);
+    }
+  }
+  const contentObj = asObject(record.content);
+  if (contentObj && Array.isArray(contentObj.parts)) {
+    pushAntigravityPartResponses(contentObj.parts, [record, contentObj], out);
+  }
+  // Emit the enclosing envelope on its own only when it has no nested response child objects;
+  // otherwise evaluate each nested response together with its ancestors as a single candidate
+  // so a completed outer envelope can never independently confirm a pending/denied child.
+  if (out.length === 0) {
+    const typeLower = typeof record.type === "string" ? record.type.trim().toLowerCase() : "";
+    if (ANTIGRAVITY_RESPONSE_TYPES.has(typeLower)) {
+      out.push({ resp: record, ancestors: [] });
+    }
+  }
+  return out;
+}
+
+const ANTIGRAVITY_OUTPUT_FIELDS = [
+  "output",
+  "stdout",
+  "rawStdout",
+  "aggregated_output",
+  "formatted_output",
+  "content",
+  "text",
+  "result",
+] as const;
+
+const ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS = [
+  ...ANTIGRAVITY_OUTPUT_FIELDS,
+  "response",
+  "payload",
+] as const;
+
+const ANTIGRAVITY_DIRECT_OUTPUT_FIELDS = new Set<string>([
+  "output",
+  "stdout",
+  "rawStdout",
+  "aggregated_output",
+  "formatted_output",
+]);
+
+function isAntigravityNestedOrTypedResponse(obj: JsonObject): boolean {
+  for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
+    if (asObject(obj[key]) !== undefined) return true;
+  }
+  const typeLower = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "";
+  return ANTIGRAVITY_RESPONSE_TYPES.has(typeLower);
+}
+
+function hasNonEmptyStderr(container: JsonObject): boolean {
+  const meta = asObject(container.metadata);
+  for (const target of meta ? [container, meta] : [container]) {
+    for (const s of [target.stderr, target.rawStderr]) {
+      if (typeof s === "string" ? s.trim().length > 0 : (extractTextContent(s)?.trim().length ?? 0) > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function valueHasFailureBanner(
+  value: unknown,
+  options: { skipObjects?: ReadonlySet<JsonObject>; skipAntigravityResponseItems?: boolean } = {},
+): boolean {
+  if (typeof value === "string") {
+    return value.trim().length > 0 && textHasCodexFailureBanner(value);
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") {
+        if (item.trim().length > 0 && textHasCodexFailureBanner(item)) return true;
+        continue;
+      }
+      const obj = asObject(item);
+      if (!obj) continue;
+      if (options.skipObjects?.has(obj)) continue;
+      if (options.skipAntigravityResponseItems && isAntigravityNestedOrTypedResponse(obj)) continue;
+      if (obj.type === "error" || hasExplicitErrorField(obj) || inspectExitCode(obj) === "nonzero") {
+        return true;
+      }
+      if (typeof obj.text === "string" && obj.text.trim().length > 0 && textHasCodexFailureBanner(obj.text)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+const MAX_NESTED_CONTAINER_DEPTH = 8;
+const NESTED_RESULT_OBJECT_FIELDS = ["output", "result", "response", "payload"] as const;
+const DIRECT_OUTPUT_OBJECT_FIELDS = [
+  "aggregated_output",
+  "formatted_output",
+  "stdout",
+  "rawStdout",
+  "content",
+  "text",
+] as const;
+
+interface CollectedContainers {
+  readonly containers: JsonObject[];
+  readonly depthExceeded: boolean;
+}
+
+function collectNestedContainers(
+  roots: readonly (JsonObject | undefined)[],
+  jsonFields: readonly string[] = NESTED_RESULT_OBJECT_FIELDS,
+  directObjectFields: readonly string[] = DIRECT_OUTPUT_OBJECT_FIELDS,
+  maxDepth: number = MAX_NESTED_CONTAINER_DEPTH,
+): CollectedContainers {
+  const containers: JsonObject[] = [];
+  const seen = new Set<JsonObject>();
+  const queue: Array<{ obj: JsonObject; depth: number }> = [];
+  let depthExceeded = false;
+
+  for (const root of roots) {
+    if (!root || seen.has(root)) continue;
+    seen.add(root);
+    queue.push({ obj: root, depth: 0 });
+  }
+
+  for (let i = 0; i < queue.length; i += 1) {
+    const { obj, depth } = queue[i]!;
+    containers.push(obj);
+    for (const field of jsonFields) {
+      const nested = tryParseJsonObject(obj[field]);
+      if (!nested || seen.has(nested)) continue;
+      if (depth >= maxDepth) {
+        depthExceeded = true;
+        continue;
+      }
+      seen.add(nested);
+      queue.push({ obj: nested, depth: depth + 1 });
+    }
+    for (const field of directObjectFields) {
+      const nested = asObject(obj[field]);
+      if (!nested || seen.has(nested)) continue;
+      if (depth >= maxDepth) {
+        depthExceeded = true;
+        continue;
+      }
+      seen.add(nested);
+      queue.push({ obj: nested, depth: depth + 1 });
+    }
+  }
+
+  return { containers, depthExceeded };
+}
+
+function inspectNestedAntigravityObject(
+  obj: JsonObject,
+): "denied" | "nonfinal" | "ok" {
+  const { containers, depthExceeded } = collectNestedContainers([obj]);
+  if (depthExceeded) return "denied";
+  let hasNonFinal = false;
+  for (const container of containers) {
+    if (
+      hasExplicitErrorField(container) ||
+      inspectExitCode(container) === "nonzero" ||
+      hasNonEmptyStderr(container)
+    ) {
+      return "denied";
+    }
+    for (const field of ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(container, field) || container[field] === undefined) continue;
+      const raw = container[field];
+      if ((NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(field) && tryParseJsonObject(raw) !== undefined) {
+        continue;
+      }
+      if (asObject(raw) !== undefined) continue;
+      if (valueHasFailureBanner(raw)) return "denied";
+    }
+    if (hasNonCompletedStatus(container)) {
+      hasNonFinal = true;
+    }
+  }
+  return hasNonFinal ? "nonfinal" : "ok";
+}
+
+function evaluateAntigravityToolResponse(
+  resp: JsonObject,
+  nonce: string,
+  ancestors: readonly JsonObject[] = [],
+): { callId?: string; verdict: "confirmed" | "denied" | "none" } {
+  const inner = asObject(resp.response) ?? asObject(resp.result) ?? asObject(resp.payload);
+  let callId =
+    nonEmptyTrimmedString(resp.tool_call_id) ??
+    nonEmptyTrimmedString(resp.toolCallId) ??
+    nonEmptyTrimmedString(resp.call_id) ??
+    nonEmptyTrimmedString(resp.callId) ??
+    nonEmptyTrimmedString(resp.tool_use_id) ??
+    nonEmptyTrimmedString(resp.id) ??
+    (inner
+      ? nonEmptyTrimmedString(inner.tool_call_id) ??
+        nonEmptyTrimmedString(inner.toolCallId) ??
+        nonEmptyTrimmedString(inner.call_id) ??
+        nonEmptyTrimmedString(inner.callId) ??
+        nonEmptyTrimmedString(inner.id)
+      : undefined);
+  if (!callId) {
+    for (let i = ancestors.length - 1; i >= 0; i -= 1) {
+      const ancestor = ancestors[i]!;
+      callId =
+        nonEmptyTrimmedString(ancestor.tool_call_id) ??
+        nonEmptyTrimmedString(ancestor.toolCallId) ??
+        nonEmptyTrimmedString(ancestor.call_id) ??
+        nonEmptyTrimmedString(ancestor.callId) ??
+        nonEmptyTrimmedString(ancestor.tool_use_id);
+      if (callId) break;
+    }
+  }
+  if (!callId) return { verdict: "none" };
+
+  const respName = nonEmptyTrimmedString(resp.name) ?? (inner ? nonEmptyTrimmedString(inner.name) : undefined);
+  if (respName !== undefined && respName !== "run_command") {
+    return { callId, verdict: "none" };
+  }
+
+  const outerExit = inspectExitCode(resp);
+  const innerExit = inner ? inspectExitCode(inner) : "absent";
+  const allContainers: JsonObject[] = [...ancestors, resp, ...(inner ? [inner] : [])];
+  const containerSet = new Set<JsonObject>(allContainers);
+
+  for (const container of allContainers) {
+    if (
+      hasExplicitErrorField(container) ||
+      inspectExitCode(container) === "nonzero" ||
+      hasNonEmptyStderr(container)
+    ) {
+      return { callId, verdict: "denied" };
+    }
+  }
+
+  // Inspect output/text fields on ancestor envelopes so an outer TOOL_RESPONSE (or other ancestor)
+  // carrying a denial/error in `output`/`stdout`/`content`/`text`/`result` is preserved even when
+  // its nested response contains a clean nonce for the same call.
+  let ancestorNonFinal = false;
+  let ancestorOutputConflict = false;
+  for (const ancestor of ancestors) {
+    const ancestorType = typeof ancestor.type === "string" ? ancestor.type.trim().toLowerCase() : "";
+    const isAncestorResponseEnvelope = ANTIGRAVITY_RESPONSE_TYPES.has(ancestorType);
+    for (const field of ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(ancestor, field) || ancestor[field] === undefined) continue;
+      const raw = ancestor[field];
+      const rawObj = asObject(raw);
+      if (rawObj && containerSet.has(rawObj)) continue;
+      const parsed = tryParseJsonObject(raw);
+      if (parsed) {
+        if (field === "content" && Array.isArray(parsed.parts)) continue;
+        const nestedVerdict = inspectNestedAntigravityObject(parsed);
+        if (nestedVerdict === "denied") {
+          return { callId, verdict: "denied" };
+        }
+        if (nestedVerdict === "nonfinal") {
+          ancestorNonFinal = true;
+        }
+        if (ANTIGRAVITY_DIRECT_OUTPUT_FIELDS.has(field) || isAncestorResponseEnvelope) {
+          ancestorOutputConflict = true;
+        }
+        continue;
+      }
+      if (
+        valueHasFailureBanner(raw, {
+          skipObjects: containerSet,
+          skipAntigravityResponseItems: true,
+        })
+      ) {
+        return { callId, verdict: "denied" };
+      }
+      if (ANTIGRAVITY_DIRECT_OUTPUT_FIELDS.has(field) || isAncestorResponseEnvelope) {
+        if (Array.isArray(raw)) {
+          for (const item of raw) {
+            if (typeof item === "string") {
+              if (item.trim().length > 0 && !outputIsCleanAntigravityBindNonce(item, nonce)) {
+                ancestorOutputConflict = true;
+              }
+              continue;
+            }
+            const itemObj = asObject(item);
+            if (!itemObj) {
+              ancestorOutputConflict = true;
+              continue;
+            }
+            if (containerSet.has(itemObj) || isAntigravityNestedOrTypedResponse(itemObj)) continue;
+            if (
+              typeof itemObj.text !== "string" ||
+              (itemObj.text.trim().length > 0 && !outputIsCleanAntigravityBindNonce(itemObj.text, nonce))
+            ) {
+              ancestorOutputConflict = true;
+            }
+          }
+        } else {
+          const text = extractTextContent(raw);
+          if (text === undefined || (text.trim().length > 0 && !outputIsCleanAntigravityBindNonce(text, nonce))) {
+            ancestorOutputConflict = true;
+          }
+        }
+      }
+    }
+  }
+
+  const outputCandidates: unknown[] = [];
+  for (const container of inner ? [inner, resp] : [resp]) {
+    for (const field of ANTIGRAVITY_OUTPUT_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(container, field) && container[field] !== undefined) {
+        if (container === resp && field === "result" && container[field] === inner) continue;
+        outputCandidates.push(container[field]);
+      }
+    }
+    if (container === resp) {
+      for (const extraField of ["response", "payload"] as const) {
+        const extraVal = container[extraField];
+        if (extraVal !== undefined && extraVal !== inner) {
+          outputCandidates.push(extraVal);
+        }
+      }
+    }
+  }
+
+  let allOutputsClean = outputCandidates.length > 0;
+  for (const raw of outputCandidates) {
+    const parsed = tryParseJsonObject(raw);
+    if (parsed) {
+      const nestedVerdict = inspectNestedAntigravityObject(parsed);
+      if (nestedVerdict === "denied") {
+        return { callId, verdict: "denied" };
+      }
+      allOutputsClean = false;
+      continue;
+    }
+    if (valueHasFailureBanner(raw)) {
+      return { callId, verdict: "denied" };
+    }
+    const text = extractTextContent(raw);
+    if (text === undefined) {
+      allOutputsClean = false;
+      continue;
+    }
+    if (textHasCodexFailureBanner(text)) {
+      return { callId, verdict: "denied" };
+    }
+    if (!outputIsCleanAntigravityBindNonce(text, nonce)) {
+      allOutputsClean = false;
+    }
+  }
+
+  if (ancestorNonFinal || allContainers.some((container) => hasNonCompletedStatus(container))) {
+    return { callId, verdict: "none" };
+  }
+
+  if (ancestorOutputConflict) {
+    return { callId, verdict: "none" };
+  }
+
+  if (outputCandidates.length > 0) {
+    return { callId, verdict: allOutputsClean ? "confirmed" : "none" };
+  }
+
+  const ownStatusValues = [
+    resp.status,
+    asObject(resp.metadata)?.status,
+    inner?.status,
+    inner ? asObject(inner.metadata)?.status : undefined,
+  ].filter((v) => v !== undefined);
+  const hasCompletedStatus = ownStatusValues.length > 0 && ownStatusValues.every((v) => isCompletedToolStatus(v));
+  const hasZeroExit = outerExit === "zero" || innerExit === "zero";
+
+  if (hasCompletedStatus && hasZeroExit) {
+    return { callId, verdict: "confirmed" };
+  }
+  return { callId, verdict: "none" };
+}
+
+const CODEX_STDERR_FIELDS = ["stderr", "rawStderr"] as const;
+const CODEX_OUTPUT_FIELDS = [
+  "aggregated_output",
+  "formatted_output",
+  "stdout",
+  "rawStdout",
+  "output",
+  "result",
+] as const;
+const CODEX_FAILURE_TEXT_FIELDS = [
+  ...CODEX_OUTPUT_FIELDS,
+  "response",
+  "payload",
+  "content",
+  "text",
+] as const;
+
+function tryParseJsonObject(value: unknown): JsonObject | undefined {
+  const direct = asObject(value);
+  if (direct) return direct;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        return asObject(JSON.parse(trimmed));
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function textHasCodexFailureBanner(text: string): boolean {
+  return CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text);
+}
+
+function collectCodexContainers(record: JsonObject | undefined, payload: JsonObject): CollectedContainers {
+  return collectNestedContainers(
+    [record, payload],
+    NESTED_RESULT_OBJECT_FIELDS,
+    DIRECT_OUTPUT_OBJECT_FIELDS,
+  );
+}
+
+function codexContainersHaveFailure(containers: readonly JsonObject[]): boolean {
+  for (const container of containers) {
+    if (hasExplicitErrorField(container) || inspectExitCode(container) === "nonzero") {
+      return true;
+    }
+    const meta = asObject(container.metadata);
+    for (const target of meta ? [container, meta] : [container]) {
+      for (const field of CODEX_STDERR_FIELDS) {
+        if (valueHasFailureBanner(target[field])) {
+          return true;
+        }
+      }
+    }
+    for (const field of CODEX_FAILURE_TEXT_FIELDS) {
+      const raw = container[field];
+      if (raw === undefined) continue;
+      // When output/result is an object or JSON-encoded object, collectCodexContainers has already
+      // recursively collected it into `containers` (or set `depthExceeded = true` to fail closed),
+      // so inspecting it structurally avoids false positives on benign keys like `"denied":false`.
+      if ((NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(field) && tryParseJsonObject(raw) !== undefined) {
+        continue;
+      }
+      if (asObject(raw) !== undefined) {
+        continue;
+      }
+      if (valueHasFailureBanner(raw)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function evaluateCodexCallOutput(
+  payload: JsonObject,
+  nonce: string,
+  record?: JsonObject,
+): "confirmed" | "denied" | "none" {
+  const rawOutput = payload.output;
+  const parsedObj = tryParseJsonObject(rawOutput);
+  const { containers, depthExceeded } = collectCodexContainers(record, payload);
+
+  if (depthExceeded || codexContainersHaveFailure(containers)) {
+    return "denied";
+  }
+
+  if (containers.some((container) => hasNonCompletedStatus(container))) {
+    return "none";
+  }
+
+  let outputText: string | undefined;
+  if (parsedObj) {
+    outputText =
+      typeof parsedObj.output === "string"
+        ? parsedObj.output
+        : typeof parsedObj.stdout === "string"
+          ? parsedObj.stdout
+          : "";
+  } else if (typeof rawOutput === "string") {
+    outputText = rawOutput;
+  }
+
+  if (outputText !== undefined && outputContainsStandaloneNonceLine(outputText, nonce)) {
+    return "confirmed";
+  }
+  return "none";
+}
+
+function evaluateCodexExecCommandEnd(
+  payload: JsonObject,
+  nonce: string,
+  record?: JsonObject,
+): "confirmed" | "denied" | "none" {
+  const { containers, depthExceeded } = collectCodexContainers(record, payload);
+  if (depthExceeded || codexContainersHaveFailure(containers)) {
+    return "denied";
+  }
+  if (containers.some((container) => hasNonCompletedStatus(container))) {
+    return "none";
+  }
+  const outputContainers: JsonObject[] = [payload];
+  for (const field of ["output", "result"] as const) {
+    const parsed = tryParseJsonObject(payload[field]);
+    if (parsed) outputContainers.push(parsed);
+  }
+  for (const container of outputContainers) {
+    for (const field of CODEX_OUTPUT_FIELDS) {
+      const raw = container[field];
+      if ((NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(field) && tryParseJsonObject(raw) !== undefined) {
+        continue;
+      }
+      const text = extractTextContent(raw);
+      if (text !== undefined && outputContainsStandaloneNonceLine(text, nonce)) {
+        return "confirmed";
+      }
+    }
+  }
+  return "none";
+}
+
+/** Commands from structured command-execution records only (never tool output or prose). */
+function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindCommand[] {
+  if (agent === "claude") {
+    if (record.type !== "assistant") return [];
+    const content = asObject(record.message)?.content;
+    if (!Array.isArray(content)) return [];
+    const out: BindCommand[] = [];
+    for (const block of content) {
+      const b = asObject(block);
+      if (b?.type !== "tool_use") continue;
+      if (b.is_error === true || isFailedToolStatus(b.status)) continue;
+      const schema = lookupToolSchema(CLAUDE_TOOL_SCHEMAS, b.name);
+      if (!schema) continue;
+      const cmd = commandFromSchema(asObject(b.input), schema);
+      if (cmd !== undefined) out.push(cmd);
+    }
+    return out;
+  }
+  if (agent === "codex") {
+    const payload = asObject(record.payload);
+    if (!payload) return [];
+    if (record.type === "response_item") {
+      if (
+        hasExplicitErrorField(record) ||
+        hasExplicitErrorField(payload) ||
+        inspectExitCode(record) === "nonzero" ||
+        inspectExitCode(payload) === "nonzero"
+      ) {
+        return [];
+      }
+      if (payload.type === "function_call" || payload.type === "custom_tool_call") {
+        const schema = lookupToolSchema(CODEX_TOOL_SCHEMAS, payload.name);
+        if (!schema) return [];
+        const rawArgs = payload.type === "function_call" ? payload.arguments : payload.input;
+        const cmd = commandFromSchema(parseArguments(rawArgs), schema);
+        return cmd !== undefined ? [cmd] : [];
+      }
+      if (payload.type === "local_shell_call") {
+        const action = asObject(payload.action);
+        if (!action || (action.type !== undefined && action.type !== "exec")) return [];
+        const cmd = commandFromSchema(action, { field: "command", valueKind: "argv" });
+        return cmd !== undefined ? [cmd] : [];
+      }
+      return [];
+    }
+    if (record.type === "event_msg" && payload.type === "exec_command_begin") {
+      if (
+        hasExplicitErrorField(record) ||
+        hasExplicitErrorField(payload) ||
+        inspectExitCode(record) === "nonzero" ||
+        inspectExitCode(payload) === "nonzero"
+      ) {
+        return [];
+      }
+      const cmd = commandFromSchema(payload, { field: "command", valueKind: "argv" });
+      return cmd !== undefined ? [cmd] : [];
+    }
+    return [];
+  }
+  if (agent === "antigravity") {
+    if (record.type !== "PLANNER_RESPONSE" || !Array.isArray(record.tool_calls)) return [];
+    const out: BindCommand[] = [];
+    for (const call of record.tool_calls) {
+      const c = asObject(call);
+      if (c?.name !== "run_command") continue;
+      if (hasExplicitErrorField(c) || inspectExitCode(c) === "nonzero") continue;
+      const args = asObject(c.args);
+      if (typeof args?.CommandLine !== "string") continue;
+      const unwrapped = unwrapJsonQuotedString(args.CommandLine);
+      if (typeof unwrapped === "string") {
+        out.push({ kind: "shell", text: unwrapped });
+      }
+    }
+    return out;
+  }
+  // generic RawAgentEvent JSONL
+  if (record.kind === "tool_call") {
+    if (hasExplicitErrorField(record) || inspectExitCode(record) === "nonzero") return [];
+    const schema = lookupToolSchema(GENERIC_TOOL_SCHEMAS, record.toolName);
+    if (!schema) return [];
+    const command = commandFromSchema(record, schema);
+    return command !== undefined ? [command] : [];
+  }
+  return [];
+}
+
+/**
+ * True when `line` is a structured command-execution record (for `agent`'s log format) whose
+ * command runs `echo <nonce>`. Tool results, user/assistant text, and stdout never match.
+ */
+export function isStructuredBindExecutionLine(line: string, agent: DiscoveredAgentKind, nonce: string): boolean {
+  if (typeof nonce !== "string" || !BIND_NONCE_PATTERN.test(nonce)) return false;
+  if (typeof line !== "string" || !line.includes(nonce)) return false;
+  let record: JsonObject | undefined;
+  try {
+    record = asObject(JSON.parse(line));
+  } catch {
+    return false;
+  }
+  if (!record) return false;
+  return executedCommands(record, agent).some((command) => commandMatchesBindNonce(command, nonce));
+}
+
+/**
+ * Scans a transcript's JSONL lines and correlates tool call requests with execution evidence so
+ * denied, aborted, or pending unapproved tool requests can never bind a session.
+ */
+export function transcriptLinesHaveBindExecution(
+  lines: readonly string[],
+  agent: DiscoveredAgentKind,
+  nonce: string,
+): boolean {
+  if (typeof nonce !== "string" || !BIND_NONCE_PATTERN.test(nonce)) return false;
+
+  if (agent === "claude") {
+    const requestedBindIds = new Set<string>();
+    const confirmedBindIds = new Set<string>();
+    const deniedIds = new Set<string>();
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (!trimmed.includes(nonce) && !trimmed.includes("tool_result")) continue;
+      let record: JsonObject | undefined;
+      try {
+        record = asObject(JSON.parse(trimmed));
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+
+      if (record.type === "assistant") {
+        const message = asObject(record.message);
+        const content = message?.content;
+        if (!Array.isArray(content)) continue;
+        for (const block of content) {
+          const b = asObject(block);
+          if (b?.type !== "tool_use") continue;
+          const id = nonEmptyTrimmedString(b.id);
+          if (!id) continue;
+          if (
+            hasExplicitErrorField(record) ||
+            hasExplicitErrorField(message!) ||
+            hasExplicitErrorField(b) ||
+            inspectExitCode(record) === "nonzero" ||
+            inspectExitCode(message!) === "nonzero" ||
+            inspectExitCode(b) === "nonzero"
+          ) {
+            deniedIds.add(id);
+            continue;
+          }
+          const schema = lookupToolSchema(CLAUDE_TOOL_SCHEMAS, b.name);
+          if (!schema) continue;
+          const cmd = commandFromSchema(asObject(b.input), schema);
+          if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
+            requestedBindIds.add(id);
+          }
+        }
+        continue;
+      }
+
+      if (record.type === "user") {
+        const message = asObject(record.message);
+        const content = message?.content;
+        if (!Array.isArray(content)) continue;
+        for (const block of content) {
+          const b = asObject(block);
+          if (b?.type !== "tool_result") continue;
+          const toolUseId = nonEmptyTrimmedString(b.tool_use_id);
+          if (!toolUseId) continue;
+
+          const rawToolUseResults = [
+            record.toolUseResult,
+            record.tool_use_result,
+            b.toolUseResult,
+            b.tool_use_result,
+          ].filter((value) => value !== undefined);
+          const toolUseResultObjects: JsonObject[] = [];
+          const toolUseResultNonObjects: unknown[] = [];
+          for (const value of rawToolUseResults) {
+            const parsed = tryParseJsonObject(value);
+            if (parsed) {
+              toolUseResultObjects.push(parsed);
+            } else {
+              toolUseResultNonObjects.push(value);
+            }
+          }
+          const nestedToolUseResults = collectNestedContainers(toolUseResultObjects);
+          if (nestedToolUseResults.depthExceeded) {
+            deniedIds.add(toolUseId);
+            continue;
+          }
+
+          const containers: JsonObject[] = [record, message!, b, ...nestedToolUseResults.containers];
+          if (
+            containers.some(
+              (container) =>
+                hasExplicitErrorField(container) ||
+                inspectExitCode(container) === "nonzero" ||
+                container.interrupted === true ||
+                asObject(container.metadata)?.interrupted === true ||
+                hasNonEmptyStderr(container),
+            ) ||
+            toolUseResultNonObjects.some((value) => valueHasFailureBanner(value))
+          ) {
+            deniedIds.add(toolUseId);
+            continue;
+          }
+
+          let toolUseResultDenied = false;
+          let toolUseResultOutputConflict = false;
+          for (const container of nestedToolUseResults.containers) {
+            for (const field of ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS) {
+              if (!Object.prototype.hasOwnProperty.call(container, field) || container[field] === undefined) continue;
+              const raw = container[field];
+              if (
+                (NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(field) &&
+                tryParseJsonObject(raw) !== undefined
+              ) {
+                continue;
+              }
+              if (asObject(raw) !== undefined) continue;
+              if (valueHasFailureBanner(raw)) {
+                toolUseResultDenied = true;
+                break;
+              }
+              const fieldText = extractTextContent(raw);
+              if (
+                fieldText !== undefined &&
+                fieldText.trim().length > 0 &&
+                !outputIsCleanBindNonce(fieldText, nonce)
+              ) {
+                toolUseResultOutputConflict = true;
+              }
+            }
+            if (toolUseResultDenied) break;
+          }
+          if (!toolUseResultDenied) {
+            for (const field of ["stdout", "rawStdout", "output", "aggregated_output", "formatted_output", "text", "result", "response", "payload"] as const) {
+              if (!Object.prototype.hasOwnProperty.call(b, field) || b[field] === undefined) continue;
+              const raw = b[field];
+              const parsed = tryParseJsonObject(raw);
+              if (parsed) {
+                const nestedBlock = collectNestedContainers([parsed]);
+                if (
+                  nestedBlock.depthExceeded ||
+                  nestedBlock.containers.some(
+                    (c) =>
+                      hasExplicitErrorField(c) ||
+                      inspectExitCode(c) === "nonzero" ||
+                      c.interrupted === true ||
+                      asObject(c.metadata)?.interrupted === true ||
+                      hasNonEmptyStderr(c) ||
+                      ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS.some((f) => {
+                        const v = c[f];
+                        if (v === undefined) return false;
+                        if ((NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(f) && tryParseJsonObject(v) !== undefined) {
+                          return false;
+                        }
+                        if (asObject(v) !== undefined) return false;
+                        return valueHasFailureBanner(v);
+                      }),
+                  )
+                ) {
+                  toolUseResultDenied = true;
+                  break;
+                }
+                continue;
+              }
+              if (valueHasFailureBanner(raw)) {
+                toolUseResultDenied = true;
+                break;
+              }
+            }
+          }
+          if (toolUseResultDenied || valueHasFailureBanner(b.content)) {
+            deniedIds.add(toolUseId);
+            continue;
+          }
+
+          const text = extractTextContent(b.content);
+          // When status (or metadata.status) is explicitly present on the tool_result or its
+          // enclosing record/message, require an affirmative completed status while preserving
+          // ordinary status-less Claude tool_result blocks.
+          if (containers.some((container) => hasNonCompletedStatus(container))) {
+            continue;
+          }
+          if (toolUseResultOutputConflict) {
+            continue;
+          }
+          if (!requestedBindIds.has(toolUseId)) continue;
+          if (text !== undefined && outputIsCleanBindNonce(text, nonce)) {
+            confirmedBindIds.add(toolUseId);
+          }
+        }
+      }
+    }
+
+    for (const id of confirmedBindIds) {
+      if (!deniedIds.has(id)) return true;
+    }
+    return false;
+  }
+
+  if (agent === "codex") {
+    const requestedBindCallIds = new Set<string>();
+    const confirmedCallIds = new Set<string>();
+    const deniedCallIds = new Set<string>();
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (
+        !trimmed.includes(nonce) &&
+        !trimmed.includes("exec_command_begin") &&
+        !trimmed.includes("exec_command_end") &&
+        !trimmed.includes("_call_output")
+      ) {
+        continue;
+      }
+      let record: JsonObject | undefined;
+      try {
+        record = asObject(JSON.parse(trimmed));
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+      const payload = asObject(record.payload);
+      if (!payload) continue;
+
+      if (record.type === "response_item") {
+        if (payload.type === "function_call" || payload.type === "custom_tool_call") {
+          const callId = nonEmptyTrimmedString(payload.call_id);
+          if (!callId) continue;
+          if (
+            hasExplicitErrorField(record) ||
+            hasExplicitErrorField(payload) ||
+            inspectExitCode(record) === "nonzero" ||
+            inspectExitCode(payload) === "nonzero"
+          ) {
+            deniedCallIds.add(callId);
+            continue;
+          }
+          const schema = lookupToolSchema(CODEX_TOOL_SCHEMAS, payload.name);
+          if (!schema) continue;
+          const rawArgs = payload.type === "function_call" ? payload.arguments : payload.input;
+          const cmd = commandFromSchema(parseArguments(rawArgs), schema);
+          if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
+            requestedBindCallIds.add(callId);
+          }
+          continue;
+        }
+        if (payload.type === "local_shell_call") {
+          const callId = nonEmptyTrimmedString(payload.call_id) ?? nonEmptyTrimmedString(payload.id);
+          if (!callId) continue;
+          if (
+            hasExplicitErrorField(record) ||
+            hasExplicitErrorField(payload) ||
+            inspectExitCode(record) === "nonzero" ||
+            inspectExitCode(payload) === "nonzero"
+          ) {
+            deniedCallIds.add(callId);
+            continue;
+          }
+          const action = asObject(payload.action);
+          if (!action || (action.type !== undefined && action.type !== "exec")) continue;
+          const cmd = commandFromSchema(action, { field: "command", valueKind: "argv" });
+          if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
+            requestedBindCallIds.add(callId);
+          }
+          continue;
+        }
+        if (
+          payload.type === "function_call_output" ||
+          payload.type === "custom_tool_call_output" ||
+          payload.type === "local_shell_call_output"
+        ) {
+          const callId = nonEmptyTrimmedString(payload.call_id) ?? nonEmptyTrimmedString(payload.id);
+          if (!callId) continue;
+          const verdict = evaluateCodexCallOutput(payload, nonce, record);
+          if (verdict === "denied") {
+            deniedCallIds.add(callId);
+          } else if (verdict === "confirmed" && requestedBindCallIds.has(callId)) {
+            confirmedCallIds.add(callId);
+          }
+        }
+        continue;
+      }
+
+      if (record.type === "event_msg") {
+        if (payload.type === "exec_command_begin") {
+          const callId = nonEmptyTrimmedString(payload.call_id);
+          if (!callId) continue;
+          if (
+            hasExplicitErrorField(record) ||
+            hasExplicitErrorField(payload) ||
+            inspectExitCode(record) === "nonzero" ||
+            inspectExitCode(payload) === "nonzero"
+          ) {
+            deniedCallIds.add(callId);
+            continue;
+          }
+          if (payload.command !== undefined) {
+            const cmd = commandFromSchema(payload, { field: "command", valueKind: "argv" });
+            if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
+              requestedBindCallIds.add(callId);
+            }
+          }
+          continue;
+        }
+        if (payload.type === "exec_command_end") {
+          const callId = nonEmptyTrimmedString(payload.call_id);
+          if (!callId) continue;
+          const verdict = evaluateCodexExecCommandEnd(payload, nonce, record);
+          if (verdict === "denied") {
+            deniedCallIds.add(callId);
+          } else if (verdict === "confirmed" && requestedBindCallIds.has(callId)) {
+            confirmedCallIds.add(callId);
+          }
+        }
+      }
+    }
+
+    for (const callId of confirmedCallIds) {
+      if (!deniedCallIds.has(callId)) return true;
+    }
+    return false;
+  }
+
+  if (agent === "antigravity") {
+    const requestedBindIds = new Set<string>();
+    const confirmedBindIds = new Set<string>();
+    const deniedIds = new Set<string>();
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || !trimmed.startsWith("{")) continue;
+      let record: JsonObject | undefined;
+      try {
+        record = asObject(JSON.parse(trimmed));
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+
+      if (record.type === "PLANNER_RESPONSE" && Array.isArray(record.tool_calls)) {
+        const recordFailed = hasExplicitErrorField(record) || inspectExitCode(record) === "nonzero";
+        for (const call of record.tool_calls) {
+          const c = asObject(call);
+          if (c?.name !== "run_command") continue;
+          const id =
+            nonEmptyTrimmedString(c.id) ??
+            nonEmptyTrimmedString(c.call_id) ??
+            nonEmptyTrimmedString(c.callId) ??
+            nonEmptyTrimmedString(c.tool_call_id) ??
+            nonEmptyTrimmedString(c.toolCallId);
+          if (!id) continue;
+          if (recordFailed || hasExplicitErrorField(c) || inspectExitCode(c) === "nonzero") {
+            deniedIds.add(id);
+            continue;
+          }
+          const args = asObject(c.args);
+          if (typeof args?.CommandLine !== "string") continue;
+          const unwrapped = unwrapJsonQuotedString(args.CommandLine);
+          if (typeof unwrapped === "string" && commandMatchesBindNonce({ kind: "shell", text: unwrapped }, nonce)) {
+            requestedBindIds.add(id);
+          }
+        }
+      }
+
+      const responses = extractAntigravityResponseObjects(record);
+      const recordVerdicts = new Map<string, Set<"confirmed" | "denied" | "none">>();
+      for (const { resp, ancestors } of responses) {
+        const { callId, verdict } = evaluateAntigravityToolResponse(resp, nonce, ancestors);
+        if (!callId) continue;
+        let verdicts = recordVerdicts.get(callId);
+        if (!verdicts) {
+          verdicts = new Set();
+          recordVerdicts.set(callId, verdicts);
+        }
+        verdicts.add(verdict);
+      }
+      for (const [callId, verdicts] of recordVerdicts) {
+        if (verdicts.has("denied")) {
+          deniedIds.add(callId);
+        } else if (verdicts.has("confirmed") && !verdicts.has("none") && requestedBindIds.has(callId)) {
+          confirmedBindIds.add(callId);
+        }
+      }
+    }
+
+    for (const id of confirmedBindIds) {
+      if (!deniedIds.has(id)) return true;
+    }
+    return false;
+  }
+
+  if (agent === "generic") {
+    const requestedBindIds = new Set<string>();
+    const confirmedBindIds = new Set<string>();
+    const deniedIds = new Set<string>();
+    let anonymousConfirmSeq = 0;
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || !trimmed.startsWith("{")) continue;
+      let record: JsonObject | undefined;
+      try {
+        record = asObject(JSON.parse(trimmed));
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+
+      const kind = typeof record.kind === "string" ? record.kind : "";
+
+      if (kind === "tool_call") {
+        const callId =
+          nonEmptyTrimmedString(record.call_id) ??
+          nonEmptyTrimmedString(record.callId) ??
+          nonEmptyTrimmedString(record.tool_call_id) ??
+          nonEmptyTrimmedString(record.toolCallId) ??
+          nonEmptyTrimmedString(record.id);
+
+        const exitState = inspectExitCode(record);
+        const failed =
+          hasExplicitErrorField(record) ||
+          exitState === "nonzero" ||
+          (typeof record.stderr === "string" && record.stderr.trim().length > 0) ||
+          (typeof record.rawStderr === "string" && record.rawStderr.trim().length > 0);
+        if (failed) {
+          if (callId) deniedIds.add(callId);
+          continue;
+        }
+
+        const schema = lookupToolSchema(GENERIC_TOOL_SCHEMAS, record.toolName);
+        const command = schema ? commandFromSchema(record, schema) : undefined;
+        const matchesCommand = command !== undefined && commandMatchesBindNonce(command, nonce);
+
+        if (matchesCommand && callId) {
+          requestedBindIds.add(callId);
+        }
+        const isKnownBindRequest =
+          matchesCommand ||
+          (callId !== undefined &&
+            requestedBindIds.has(callId) &&
+            (record.toolName === undefined || schema !== undefined) &&
+            record.command === undefined);
+        if (!isKnownBindRequest) continue;
+
+        // Pending/running/in_progress/unknown statuses NEVER confirm.
+        if (hasNonCompletedStatus(record)) {
+          continue;
+        }
+
+        const outputCandidates: unknown[] = [];
+        for (const field of ["rawStdout", "stdout", "output"]) {
+          if (Object.prototype.hasOwnProperty.call(record, field) && record[field] !== undefined) {
+            outputCandidates.push(record[field]);
+          }
+        }
+        let hasCleanInlineOutput = false;
+        let inlineOutputInvalid = false;
+        for (const raw of outputCandidates) {
+          const text = extractTextContent(raw);
+          if (text === undefined) {
+            inlineOutputInvalid = true;
+            break;
+          }
+          if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) {
+            if (callId) deniedIds.add(callId);
+            inlineOutputInvalid = true;
+            break;
+          }
+          if (!outputIsCleanBindNonce(text, nonce)) {
+            inlineOutputInvalid = true;
+            break;
+          }
+          hasCleanInlineOutput = true;
+        }
+        if (inlineOutputInvalid) continue;
+
+        const hasAffirmativeCompletion =
+          isCompletedToolStatus(record.status) || exitState === "zero" || hasCleanInlineOutput;
+        if (hasAffirmativeCompletion) {
+          const confirmKey = callId ?? `__generic_anon_${++anonymousConfirmSeq}`;
+          confirmedBindIds.add(confirmKey);
+        }
+        continue;
+      }
+
+      if (kind === "tool_result") {
+        const callId =
+          nonEmptyTrimmedString(record.tool_call_id) ??
+          nonEmptyTrimmedString(record.toolCallId) ??
+          nonEmptyTrimmedString(record.call_id) ??
+          nonEmptyTrimmedString(record.callId) ??
+          nonEmptyTrimmedString(record.tool_use_id) ??
+          nonEmptyTrimmedString(record.toolUseId) ??
+          nonEmptyTrimmedString(record.id);
+        if (!callId) continue;
+
+        if (record.toolName !== undefined && !lookupToolSchema(GENERIC_TOOL_SCHEMAS, record.toolName)) {
+          continue;
+        }
+
+        const exitState = inspectExitCode(record);
+        if (
+          hasExplicitErrorField(record) ||
+          exitState === "nonzero" ||
+          (typeof record.stderr === "string" && record.stderr.trim().length > 0) ||
+          (typeof record.rawStderr === "string" && record.rawStderr.trim().length > 0)
+        ) {
+          deniedIds.add(callId);
+          continue;
+        }
+
+        if (hasNonCompletedStatus(record)) {
+          continue;
+        }
+
+        const outputCandidates: unknown[] = [];
+        for (const field of ["rawStdout", "stdout", "output", "content", "text", "result"]) {
+          if (Object.prototype.hasOwnProperty.call(record, field) && record[field] !== undefined) {
+            outputCandidates.push(record[field]);
+          }
+        }
+        let hasCleanOutput = false;
+        let outputInvalid = false;
+        for (const raw of outputCandidates) {
+          const text = extractTextContent(raw);
+          if (text === undefined) {
+            outputInvalid = true;
+            break;
+          }
+          if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) {
+            deniedIds.add(callId);
+            outputInvalid = true;
+            break;
+          }
+          if (!outputIsCleanBindNonce(text, nonce)) {
+            outputInvalid = true;
+            break;
+          }
+          hasCleanOutput = true;
+        }
+        if (outputInvalid) continue;
+        if (!requestedBindIds.has(callId)) continue;
+
+        if (hasCleanOutput || (isCompletedToolStatus(record.status) && exitState === "zero")) {
+          confirmedBindIds.add(callId);
+        }
+      }
+    }
+
+    for (const id of confirmedBindIds) {
+      if (!deniedIds.has(id)) return true;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+type TailBindScanResult = "match" | "no_match" | "unreadable";
+
+/**
+ * Inspect the last `maxScanBytes` of a regular, non-symlinked candidate file for a bind execution record.
+ * Returns `"unreadable"` whenever pre-read or post-read path/inode identity verification fails or an I/O /
+ * premature-EOF error prevents inspecting the planned window, so callers never mistake an unreadable or
+ * replaced candidate for a proven match or non-match.
+ */
+function scanFileTailForBindExecution(
+  sourceLocation: string,
+  agent: DiscoveredAgentKind,
+  nonce: string,
+  maxScanBytes: number,
+  expectedIdentity?: { dev?: number; ino?: number },
+  fsOps?: BindScanFsOps,
+): TailBindScanResult {
+  const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
+  const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
+  const fsOpenSync = fsOps?.openSync ?? openSync;
+  const fsFstatSync = fsOps?.fstatSync ?? fstatSync;
+  const fsReadSync = fsOps?.readSync ?? readSync;
+  const fsCloseSync = fsOps?.closeSync ?? closeSync;
+  let fd: number | undefined;
+  try {
+    // discoverSessions already canonicalises sourceLocation; refuse anything that no longer is.
+    if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+    fd = fsOpenSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    const stat = fsFstatSync(fd);
+    if (!stat.isFile() || stat.nlink === 0 || !Number.isFinite(stat.size) || stat.size < 0) return "unreadable";
+    if (expectedIdentity?.dev !== undefined && stat.dev !== expectedIdentity.dev) return "unreadable";
+    if (expectedIdentity?.ino !== undefined && stat.ino !== expectedIdentity.ino) return "unreadable";
+
+    const verifyPostReadPathIdentity = (): boolean => {
+      const pathStat = fsLstatSync(sourceLocation);
+      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0) return false;
+      if (pathStat.dev !== stat.dev || pathStat.ino !== stat.ino) return false;
+      if (expectedIdentity?.dev !== undefined && pathStat.dev !== expectedIdentity.dev) return false;
+      if (expectedIdentity?.ino !== undefined && pathStat.ino !== expectedIdentity.ino) return false;
+      if (fsRealpathSync(sourceLocation) !== sourceLocation) return false;
+      return true;
+    };
+
+    if (stat.size === 0) {
+      return verifyPostReadPathIdentity() ? "no_match" : "unreadable";
+    }
+
+    const length = Math.min(stat.size, maxScanBytes);
+    const start = stat.size - length;
+    const hasPrecedingByte = start > 0;
+    const readStart = hasPrecedingByte ? start - 1 : 0;
+    const readLength = length + (hasPrecedingByte ? 1 : 0);
+    const buffer = Buffer.alloc(readLength);
+
+    let totalRead = 0;
+    while (totalRead < readLength) {
+      const remaining = readLength - totalRead;
+      const bytesRead = fsReadSync(fd, buffer, totalRead, remaining, readStart + totalRead);
+      if (bytesRead <= 0 || bytesRead > remaining) return "unreadable";
+      totalRead += bytesRead;
+    }
+
+    // Recheck candidate pathname identity while fd is still open so an unlinked, symlink-swapped,
+    // or replaced transcript mid-read is never accepted as either `"match"` or `"no_match"`.
+    if (!verifyPostReadPathIdentity()) return "unreadable";
+
+    const startsAtLineBoundary = !hasPrecedingByte || buffer[0] === 0x0a;
+    let haystack = hasPrecedingByte ? buffer.subarray(1, readLength) : buffer.subarray(0, readLength);
+    if (!startsAtLineBoundary) {
+      // Window starts mid-line; discard only the incomplete leading line fragment.
+      const firstNewline = haystack.indexOf(0x0a);
+      if (firstNewline === -1) return "no_match";
+      haystack = haystack.subarray(firstNewline + 1);
+    }
+
+    if (haystack.indexOf(nonce) === -1) return "no_match";
+    const lines = haystack.toString("utf8").split("\n");
+    return transcriptLinesHaveBindExecution(lines, agent, nonce) ? "match" : "no_match";
+  } catch {
+    return "unreadable";
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fsCloseSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
+ * Returns the single matching candidate, `undefined` when none match, throws
+ * {@link AmbiguousBindNonceError} when more than one candidate matched, and throws
+ * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate.
+ */
+export function scanCandidatesForBindNonce<
+  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
+>(
+  nonce: string,
+  candidates: readonly T[],
+  maxScanBytes?: number,
+  fsOps?: BindScanFsOps,
+): T | undefined {
+  assertBindNonce(nonce);
+  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const matches = new Map<string, T>();
+  let unreadableCandidates = 0;
+  for (const candidate of candidates) {
+    const outcome = scanFileTailForBindExecution(
+      candidate.sourceLocation,
+      candidate.agent,
+      nonce,
+      scanBytes,
+      {
+        dev: candidate.dev,
+        ino: candidate.ino,
+      },
+      fsOps,
+    );
+    if (outcome === "match") {
+      matches.set(candidate.sourceLocation, candidate);
+    } else if (outcome === "unreadable") {
+      unreadableCandidates += 1;
+    }
+  }
+  if (matches.size > 1) throw new AmbiguousBindNonceError();
+  if (matches.size === 1 && unreadableCandidates > 0) {
+    throw new IncompleteBindScanError({
+      scannedCandidates: candidates.length,
+      omittedCandidates: 0,
+      discoveryTruncated: false,
+      unreadableCandidates,
+    });
+  }
+  const [match] = matches.values();
+  return match;
+}
+
+/**
+ * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did,
+ * throws {@link AmbiguousBindNonceError} when several did, and throws
+ * {@link IncompleteBindScanError} when a match is found but eligible candidates were omitted
+ * (by `maxCandidates` or discovery `limit`) or unreadable/changed identity so uniqueness cannot
+ * be proven (fail closed — never guess).
+ */
+export async function findSessionByBindNonce(
+  nonce: string,
+  options: BindSearchOptions = {},
+): Promise<DiscoveredSession | undefined> {
+  assertBindNonce(nonce);
+  const { allowAnyWorkspace = false, maxScanBytes, maxCandidates, onCandidatesDiscovered, fsOps, ...discoverOptions } =
+    options;
+  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const candidateCap = positiveInt(maxCandidates, DEFAULT_MAX_CANDIDATES);
+  const requestedLimit =
+    typeof discoverOptions.limit === "number" && Number.isFinite(discoverOptions.limit)
+      ? Math.max(0, Math.floor(discoverOptions.limit))
+      : discoverOptions.limit === Infinity
+        ? Infinity
+        : Math.max(candidateCap * 4, 200);
+  const probeLimit =
+    Number.isFinite(requestedLimit) && requestedLimit < Number.MAX_SAFE_INTEGER
+      ? requestedLimit + 1
+      : requestedLimit;
+
+  const rawSessions = await discoverSessions({
+    ...discoverOptions,
+    // Discovery sorts workspace matches first; fetch one extra slot so truncation of eligible
+    // sessions is detected rather than silently dropping candidates beyond the limit.
+    limit: probeLimit,
+  });
+
+  const discoveryOverflow = Number.isFinite(requestedLimit) && rawSessions.length > requestedLimit;
+  const sessions = discoveryOverflow ? rawSessions.slice(0, requestedLimit) : rawSessions;
+  // Because discoverSessions orders matchesWorkspace=true before matchesWorkspace=false, an
+  // overflow when allowAnyWorkspace is false omits an eligible session iff the first dropped
+  // entry still matches the workspace. When allowAnyWorkspace is true, non-workspace sessions
+  // are ordered by updatedAt regardless of resolvedWorkspaceDir, so any overflow may have
+  // omitted an eligible session.
+  const discoveryTruncated =
+    discoveryOverflow && (allowAnyWorkspace || Boolean(rawSessions[requestedLimit]?.matchesWorkspace));
+
+  const eligible = sessions
+    .filter((session) =>
+      session.matchesWorkspace ||
+      (allowAnyWorkspace && typeof session.resolvedWorkspaceDir === "string" && session.resolvedWorkspaceDir !== ""),
+    )
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const candidates = eligible.slice(0, candidateCap);
+  const omittedCandidates = eligible.length - candidates.length;
+
+  await onCandidatesDiscovered?.(candidates);
+
+  // Scan every candidate (no early return) so a second match or unreadable candidate is detected and binding fails closed.
+  const matches = new Map<string, DiscoveredSession>();
+  let unreadableCandidates = 0;
+  for (const session of candidates) {
+    const outcome = scanFileTailForBindExecution(
+      session.sourceLocation,
+      session.agent,
+      nonce,
+      scanBytes,
+      {
+        dev: session.dev,
+        ino: session.ino,
+      },
+      fsOps,
+    );
+    if (outcome === "match") {
+      matches.set(session.sourceLocation, session);
+    } else if (outcome === "unreadable") {
+      unreadableCandidates += 1;
+    }
+  }
+  if (matches.size > 1) throw new AmbiguousBindNonceError();
+  if (matches.size === 1 && (omittedCandidates > 0 || discoveryTruncated || unreadableCandidates > 0)) {
+    throw new IncompleteBindScanError({
+      scannedCandidates: candidates.length,
+      omittedCandidates,
+      discoveryTruncated,
+      unreadableCandidates,
+    });
+  }
+  const [match] = matches.values();
+  return match;
+}
+
+function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolveDelay) => {
+    if (signal?.aborted) {
+      resolveDelay();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolveDelay();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * Polls {@link findSessionByBindNonce}; ambiguity ({@link AmbiguousBindNonceError}) and
+ * incomplete-scan ({@link IncompleteBindScanError}) errors are thrown immediately, not retried.
+ */
+export async function waitForBindNonce(
+  nonce: string,
+  options: BindWaitOptions = {},
+): Promise<DiscoveredSession | undefined> {
+  assertBindNonce(nonce);
+  const { timeoutMs, pollIntervalMs, signal, ...searchOptions } = options;
+  const timeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 0
+    ? timeoutMs
+    : DEFAULT_TIMEOUT_MS;
+  const interval = positiveInt(pollIntervalMs, DEFAULT_POLL_INTERVAL_MS);
+  const deadline = Date.now() + timeout;
+
+  while (!signal?.aborted) {
+    const found = await findSessionByBindNonce(nonce, searchOptions);
+    if (found) return found;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || signal?.aborted) return undefined;
+    await abortableDelay(Math.min(interval, remaining), signal);
+  }
+  return undefined;
+}

@@ -1,0 +1,1918 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
+import { scrubSecretsAndPii } from "../security/scrubber.ts";
+import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
+
+const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:[/?][^\s"<>`\x00-\x1f\x7f#]*)?/i;
+const URL_AUTHORITY_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s"<>`\x00-\x1f\x7f/?#]*@/gi;
+// Redact incomplete/unterminated URL authorities containing userinfo (e.g. "https://user:pass" paused before "@host")
+// while leaving normal host:port and IPv6 literals intact.
+const INCOMPLETE_URL_CREDENTIALS_RE =
+  /([a-z][a-z0-9+.-]*:\/\/)(?!\[REDACTED:CREDENTIALS\])(?!\[[0-9a-f:.]+\](?::\d+)?(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#@:]*:(?!\d+(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#]*/gi;
+const SECRET_KEY_CORE =
+  "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
+const SECRET_KEY_SUFFIX_RE =
+  /(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)$/i;
+const KEY_WORD_CHAR_RE = /[A-Za-z0-9_-]/;
+const PEM_HEADER_CHAR_RE = /[A-Z0-9 -]/;
+const MAX_KEY_TAIL_CHARS = 32;
+const PEM_TAIL_CHARS = 16;
+const SECRET_KEY_ONLY_LINE_RE = new RegExp(
+  `(?<![A-Za-z0-9_-])(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*[:=][ \\t]*(?:#.*)?$`,
+  "i",
+);
+const QUOTED_SECRET_OPEN_RE = new RegExp(
+  `(?<![A-Za-z0-9_-])(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*[:=][ \\t]*(["'])`,
+  "gi",
+);
+const JSON_KEY_AT_RE = /"[A-Za-z0-9_.$@-]+"\s*:/y;
+const YAML_BLOCK_SCALAR_SECRET_RE = new RegExp(
+  `^(([ \\t]*(?:-[ \\t]+)?)(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*:[ \\t]*)(?:(?:![^\\s]*|&[^\\s]+)[ \\t]+)*[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?[ \\t]*(?:#.*)?$`,
+  "i",
+);
+const LEADING_INDENT_RE = /^([ \t]*)/;
+const LEADING_KEY_PREFIX_RE = /^([ \t]*(?:-[ \t]+)?)/;
+const BLANK_LINE_RE = /^[ \t]*$/;
+const PRIVATE_KEY_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const PRIVATE_KEY_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+const SINGLE_QUOTE_PREFIX_BOUNDARY_RE = /[=:(\[{,]$/;
+const MAX_PENDING_TOKEN_CHARS = 8_192;
+const MAX_DIAGNOSTIC_LOG_CHARS = 4_000;
+const MAX_PENDING_LOG_LINE_CHARS = 16_384;
+const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
+const MAX_STREAM_ID_LENGTH = 128;
+const WRAPPING_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ["(", ")"],
+  ["[", "]"],
+  ["{", "}"],
+];
+
+function isHardDelimiterChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  if (code <= 0x20 || code === 0x7f) return true;
+  if (ch === '"' || ch === "<" || ch === ">" || ch === "`") return true;
+  return /\s/.test(ch);
+}
+
+function sanitizeDiagnosticLine(line: string): string {
+  const withoutFullCreds = line.replace(URL_AUTHORITY_CREDENTIALS_RE, "$1[REDACTED:CREDENTIALS]@");
+  const withoutIncompleteCreds = withoutFullCreds.replace(
+    INCOMPLETE_URL_CREDENTIALS_RE,
+    "$1[REDACTED:CREDENTIALS]",
+  );
+  return scrubSecretsAndPii(withoutIncompleteCreds, {
+    redactPii: true,
+    redactHighEntropy: true,
+    redactLocalPaths: true,
+  }).text;
+}
+
+function measureIndent(prefix: string): number {
+  let cols = 0;
+  for (let i = 0; i < prefix.length; i += 1) {
+    cols += prefix[i] === "\t" ? 4 - (cols % 4) : 1;
+  }
+  return cols;
+}
+
+function isJsonKeyStartAt(line: string, index: number): boolean {
+  JSON_KEY_AT_RE.lastIndex = index;
+  return JSON_KEY_AT_RE.test(line);
+}
+
+function findUnescapedQuote(line: string, start: number, quote: '"' | "'"): number {
+  let i = start;
+  while (i < line.length) {
+    const ch = line[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findQuotedSecretOpenEndingAt(line: string, quoteIdx: number, quote: '"' | "'"): number {
+  QUOTED_SECRET_OPEN_RE.lastIndex = 0;
+  let match = QUOTED_SECRET_OPEN_RE.exec(line);
+  while (match) {
+    const openQuotePos = match.index + match[0].length - 1;
+    if (openQuotePos === quoteIdx && match[1] === quote) {
+      return match.index;
+    }
+    if (openQuotePos > quoteIdx) {
+      break;
+    }
+    match = QUOTED_SECRET_OPEN_RE.exec(line);
+  }
+  return -1;
+}
+
+function detectUnterminatedQuotedSecret(line: string): '"' | "'" | null {
+  QUOTED_SECRET_OPEN_RE.lastIndex = 0;
+  let match = QUOTED_SECRET_OPEN_RE.exec(line);
+  while (match) {
+    const quote = match[1] as '"' | "'";
+    const valueStart = match.index + match[0].length;
+    const closeIdx = findUnescapedQuote(line, valueStart, quote);
+    if (closeIdx === -1) {
+      return quote;
+    }
+    if (quote === '"' && isJsonKeyStartAt(line, closeIdx)) {
+      QUOTED_SECRET_OPEN_RE.lastIndex = closeIdx;
+    } else {
+      QUOTED_SECRET_OPEN_RE.lastIndex = closeIdx + 1;
+    }
+    match = QUOTED_SECRET_OPEN_RE.exec(line);
+  }
+  return null;
+}
+
+function isSecretKeyTail(tail: string, overflowed: boolean): boolean {
+  if (!tail) return false;
+  return SECRET_KEY_SUFFIX_RE.test(overflowed ? `x${tail}` : tail);
+}
+
+interface DiagnosticMultilineState {
+  inPrivateKeyBlock: boolean;
+  openQuotedSecretQuote: '"' | "'" | null;
+  yamlSecretBlockIndent: number | null;
+  pendingSecretKeyIndent: number | null;
+}
+
+/**
+ * O(1)-memory streaming state tracker for oversized diagnostic lines (>16 KiB).
+ * Continues tracking PEM private keys, multiline quoted secrets, YAML block scalars,
+ * and secret-key-only lines across the discarded suffix so no multiline secret opened
+ * past the buffer cap can leak on subsequent lines.
+ */
+function createOverflowLineTracker(initial: DiagnosticMultilineState) {
+  let pemTail = "";
+  let pemHeaderKind: "begin" | "end" | null = null;
+  let openedPemOnThisLine = false;
+
+  let overflowOpenQuote: '"' | "'" | null = null;
+  let overflowEscaped = false;
+  let kvStage: "idle" | "in_key" | "after_key_ws" | "after_sep" = "idle";
+  let keyTail = "";
+  let keyOverflowed = false;
+  let tailKeyOnly: "none" | "after_sep" | "comment" = "none";
+
+  let inLeadingWs = true;
+  let leadingIndent = 0;
+  let dashIndent = 0;
+  let sawDashSpace = false;
+  let keyIndent = 0;
+  let lineStartStage:
+    | "leading_ws"
+    | "after_dash"
+    | "in_key"
+    | "after_key_ws"
+    | "after_sep"
+    | "yaml_tag_or_anchor"
+    | "yaml_block_header"
+    | "yaml_block_trailing_ws"
+    | "yaml_block_comment"
+    | "failed" = "leading_ws";
+  let lineKeyTail = "";
+  let lineKeyOverflowed = false;
+  let yamlSawSign = false;
+  let yamlSawDigit = false;
+  let sawListDash = false;
+
+  const advanceIndent = (cols: number, ch: string): number =>
+    ch === "\t" ? cols + (4 - (cols % 4)) : cols + 1;
+
+  const feedPemChar = (ch: string) => {
+    if (initial.inPrivateKeyBlock) {
+      return;
+    }
+    pemTail = pemTail.length >= PEM_TAIL_CHARS ? pemTail.slice(1) + ch : pemTail + ch;
+    if (pemHeaderKind !== null) {
+      if (pemTail.endsWith("PRIVATE KEY-----")) {
+        openedPemOnThisLine = pemHeaderKind === "begin";
+        pemHeaderKind = null;
+      } else if (!PEM_HEADER_CHAR_RE.test(ch)) {
+        pemHeaderKind = null;
+      }
+    }
+    if (pemTail.endsWith("-----BEGIN ")) {
+      pemHeaderKind = "begin";
+    } else if (pemTail.endsWith("-----END ")) {
+      pemHeaderKind = "end";
+    }
+  };
+
+  const feedLineStartChar = (ch: string) => {
+    if (lineStartStage === "failed" || lineStartStage === "yaml_block_comment") {
+      return;
+    }
+    if (lineStartStage === "leading_ws") {
+      if (ch === " " || ch === "\t") {
+        leadingIndent = advanceIndent(leadingIndent, ch);
+        return;
+      }
+      inLeadingWs = false;
+      keyIndent = leadingIndent;
+      if (ch === "-") {
+        dashIndent = leadingIndent + 1;
+        sawDashSpace = false;
+        lineStartStage = "after_dash";
+        return;
+      }
+      if (ch === '"' || ch === "'") {
+        lineKeyTail = "";
+        lineKeyOverflowed = false;
+        lineStartStage = "in_key";
+        return;
+      }
+      if (KEY_WORD_CHAR_RE.test(ch)) {
+        lineKeyTail = ch;
+        lineKeyOverflowed = false;
+        lineStartStage = "in_key";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "after_dash") {
+      if (ch === " " || ch === "\t") {
+        dashIndent = advanceIndent(dashIndent, ch);
+        sawDashSpace = true;
+        return;
+      }
+      if (!sawDashSpace) {
+        lineStartStage = "failed";
+        return;
+      }
+      sawListDash = true;
+      keyIndent = dashIndent;
+      if (ch === '"' || ch === "'") {
+        lineKeyTail = "";
+        lineKeyOverflowed = false;
+        lineStartStage = "in_key";
+        return;
+      }
+      if (KEY_WORD_CHAR_RE.test(ch)) {
+        lineKeyTail = ch;
+        lineKeyOverflowed = false;
+        lineStartStage = "in_key";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "in_key") {
+      if (KEY_WORD_CHAR_RE.test(ch)) {
+        if (lineKeyTail.length >= MAX_KEY_TAIL_CHARS) {
+          lineKeyTail = lineKeyTail.slice(1) + ch;
+          lineKeyOverflowed = true;
+        } else {
+          lineKeyTail += ch;
+        }
+        return;
+      }
+      if (!isSecretKeyTail(lineKeyTail, lineKeyOverflowed)) {
+        lineStartStage = "failed";
+        return;
+      }
+      if (ch === '"' || ch === "'" || ch === " " || ch === "\t") {
+        lineStartStage = "after_key_ws";
+        return;
+      }
+      if (ch === ":") {
+        lineStartStage = "after_sep";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "after_key_ws") {
+      if (ch === " " || ch === "\t") {
+        return;
+      }
+      if (ch === ":") {
+        lineStartStage = "after_sep";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "after_sep") {
+      if (ch === " " || ch === "\t") {
+        return;
+      }
+      if (ch === "!" || ch === "&") {
+        lineStartStage = "yaml_tag_or_anchor";
+        return;
+      }
+      if (ch === "|" || ch === ">") {
+        yamlSawSign = false;
+        yamlSawDigit = false;
+        lineStartStage = "yaml_block_header";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "yaml_tag_or_anchor") {
+      if (ch === " " || ch === "\t") {
+        lineStartStage = "after_sep";
+      }
+      return;
+    }
+    if (lineStartStage === "yaml_block_header") {
+      if ((ch === "+" || ch === "-") && !yamlSawSign) {
+        yamlSawSign = true;
+        return;
+      }
+      if (ch >= "1" && ch <= "9" && !yamlSawDigit) {
+        yamlSawDigit = true;
+        return;
+      }
+      if (ch === " " || ch === "\t") {
+        lineStartStage = "yaml_block_trailing_ws";
+        return;
+      }
+      if (ch === "#") {
+        lineStartStage = "yaml_block_comment";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "yaml_block_trailing_ws") {
+      if (ch === " " || ch === "\t") {
+        return;
+      }
+      if (ch === "#") {
+        lineStartStage = "yaml_block_comment";
+        return;
+      }
+      lineStartStage = "failed";
+    }
+  };
+
+  const feedQuotedSecretChar = (ch: string, wasLeadingWs: boolean) => {
+    if (initial.openQuotedSecretQuote !== null) {
+      return;
+    }
+    // Indented quoted value on the line following a secret-key-only line (e.g. `password:\n  "secret...`).
+    if (
+      wasLeadingWs &&
+      ch !== " " &&
+      ch !== "\t" &&
+      initial.pendingSecretKeyIndent !== null &&
+      leadingIndent > initial.pendingSecretKeyIndent &&
+      (ch === '"' || ch === "'")
+    ) {
+      overflowOpenQuote = ch;
+      overflowEscaped = false;
+      kvStage = "idle";
+      tailKeyOnly = "none";
+      return;
+    }
+
+    if (overflowOpenQuote !== null) {
+      if (overflowEscaped) {
+        overflowEscaped = false;
+        return;
+      }
+      if (ch === "\\") {
+        overflowEscaped = true;
+        return;
+      }
+      if (ch === overflowOpenQuote) {
+        overflowOpenQuote = null;
+        kvStage = "idle";
+        tailKeyOnly = "none";
+      }
+      return;
+    }
+
+    if (tailKeyOnly === "after_sep") {
+      if (ch === "#") {
+        tailKeyOnly = "comment";
+      } else if (ch !== " " && ch !== "\t") {
+        tailKeyOnly = "none";
+      }
+    }
+
+    if (KEY_WORD_CHAR_RE.test(ch)) {
+      if (kvStage === "in_key") {
+        if (keyTail.length >= MAX_KEY_TAIL_CHARS) {
+          keyTail = keyTail.slice(1) + ch;
+          keyOverflowed = true;
+        } else {
+          keyTail += ch;
+        }
+      } else {
+        kvStage = "in_key";
+        keyTail = ch;
+        keyOverflowed = false;
+      }
+      return;
+    }
+
+    if (ch === '"' || ch === "'") {
+      if (kvStage === "after_sep") {
+        overflowOpenQuote = ch;
+        overflowEscaped = false;
+        kvStage = "idle";
+        tailKeyOnly = "none";
+        return;
+      }
+      if (kvStage === "in_key" && isSecretKeyTail(keyTail, keyOverflowed)) {
+        kvStage = "after_key_ws";
+        return;
+      }
+      kvStage = "idle";
+      return;
+    }
+
+    if (ch === ":" || ch === "=") {
+      if (
+        (kvStage === "in_key" && isSecretKeyTail(keyTail, keyOverflowed)) ||
+        kvStage === "after_key_ws"
+      ) {
+        kvStage = "after_sep";
+        tailKeyOnly = "after_sep";
+        return;
+      }
+      kvStage = "idle";
+      return;
+    }
+
+    if (ch === " " || ch === "\t") {
+      if (kvStage === "in_key") {
+        kvStage = isSecretKeyTail(keyTail, keyOverflowed) ? "after_key_ws" : "idle";
+      }
+      return;
+    }
+
+    kvStage = "idle";
+  };
+
+  const feedChar = (ch: string) => {
+    const wasLeadingWs = inLeadingWs;
+    feedPemChar(ch);
+    feedLineStartChar(ch);
+    feedQuotedSecretChar(ch, wasLeadingWs);
+  };
+
+  return {
+    feed(str: string) {
+      for (let i = 0; i < str.length; i += 1) {
+        feedChar(str[i]!);
+      }
+    },
+    feedChar,
+    finish(): DiagnosticMultilineState {
+      const next: DiagnosticMultilineState = { ...initial };
+
+      if (!next.inPrivateKeyBlock && openedPemOnThisLine) {
+        next.inPrivateKeyBlock = true;
+      }
+      if (next.openQuotedSecretQuote === null && overflowOpenQuote !== null) {
+        next.openQuotedSecretQuote = overflowOpenQuote;
+      }
+
+      if (next.yamlSecretBlockIndent !== null && !inLeadingWs && leadingIndent <= next.yamlSecretBlockIndent) {
+        next.yamlSecretBlockIndent = null;
+      }
+
+      if (
+        !initial.inPrivateKeyBlock &&
+        initial.openQuotedSecretQuote === null &&
+        next.yamlSecretBlockIndent === null
+      ) {
+        const isYamlBlock =
+          lineStartStage === "yaml_block_header" ||
+          lineStartStage === "yaml_block_trailing_ws" ||
+          lineStartStage === "yaml_block_comment";
+        const isSecretKeyOnly = tailKeyOnly === "after_sep" || tailKeyOnly === "comment";
+
+        if (next.inPrivateKeyBlock || next.openQuotedSecretQuote !== null) {
+          next.pendingSecretKeyIndent = null;
+        } else if (isYamlBlock) {
+          next.yamlSecretBlockIndent = keyIndent;
+          next.pendingSecretKeyIndent = null;
+        } else if (isSecretKeyOnly) {
+          next.pendingSecretKeyIndent = sawListDash ? keyIndent : leadingIndent;
+        } else if (next.pendingSecretKeyIndent !== null) {
+          if (inLeadingWs || leadingIndent <= next.pendingSecretKeyIndent) {
+            next.pendingSecretKeyIndent = null;
+          }
+        }
+      }
+
+      return next;
+    },
+  };
+}
+
+function createDiagnosticLogBuffer() {
+  const sanitizedLines: string[] = [];
+  let sanitizedChars = 0;
+  let pendingLine = "";
+  let overflowTracker: ReturnType<typeof createOverflowLineTracker> | null = null;
+  let pendingCr = false;
+  let inPrivateKeyBlock = false;
+  let openQuotedSecretQuote: '"' | "'" | null = null;
+  let yamlSecretBlockIndent: number | null = null;
+  let pendingSecretKeyIndent: number | null = null;
+
+  const pushSanitizedLine = (cleanLine: string) => {
+    let entry = cleanLine;
+    if (entry.length > MAX_DIAGNOSTIC_LOG_CHARS) {
+      // Entry is already fully redacted; drop leading excess to stay within budget.
+      entry = entry.slice(-MAX_DIAGNOSTIC_LOG_CHARS);
+      sanitizedLines.length = 0;
+      sanitizedChars = 0;
+    }
+    sanitizedLines.push(entry);
+    sanitizedChars += entry.length + (sanitizedLines.length > 1 ? 1 : 0);
+    while (sanitizedChars > MAX_DIAGNOSTIC_LOG_CHARS && sanitizedLines.length > 1) {
+      const removed = sanitizedLines.shift()!;
+      sanitizedChars -= removed.length + 1;
+    }
+  };
+
+  const processLine = (rawLine: string): string | null => {
+    let line = rawLine;
+
+    if (inPrivateKeyBlock) {
+      const endMatch = PRIVATE_KEY_END_RE.exec(line);
+      if (!endMatch) {
+        return null;
+      }
+      inPrivateKeyBlock = false;
+      pendingSecretKeyIndent = null;
+      line = line.slice(endMatch.index + endMatch[0].length);
+      if (!line) {
+        return null;
+      }
+    }
+
+    if (openQuotedSecretQuote !== null) {
+      const closeIdx = findUnescapedQuote(line, 0, openQuotedSecretQuote);
+      if (closeIdx === -1) {
+        return null;
+      }
+      const activeQuote = openQuotedSecretQuote;
+      openQuotedSecretQuote = null;
+      pendingSecretKeyIndent = null;
+      if (activeQuote === '"' && isJsonKeyStartAt(line, closeIdx)) {
+        line = line.slice(closeIdx);
+      } else {
+        const kvStart = findQuotedSecretOpenEndingAt(line, closeIdx, activeQuote);
+        line = kvStart !== -1 ? line.slice(kvStart) : line.slice(closeIdx + 1);
+      }
+      if (!line) {
+        return null;
+      }
+    }
+
+    if (yamlSecretBlockIndent !== null) {
+      if (BLANK_LINE_RE.test(line)) {
+        return null;
+      }
+      const lineIndent = measureIndent(LEADING_INDENT_RE.exec(line)?.[1] ?? "");
+      if (lineIndent > yamlSecretBlockIndent) {
+        return null;
+      }
+      yamlSecretBlockIndent = null;
+    }
+
+    const beginMatch = PRIVATE_KEY_BEGIN_RE.exec(line);
+    if (beginMatch) {
+      const afterBegin = line.slice(beginMatch.index + beginMatch[0].length);
+      if (!PRIVATE_KEY_END_RE.test(afterBegin)) {
+        const prefix = line.slice(0, beginMatch.index);
+        const sanitizedPrefix = prefix ? sanitizeDiagnosticLine(prefix) : "";
+        inPrivateKeyBlock = true;
+        const unterminatedQuote = detectUnterminatedQuotedSecret(line);
+        if (unterminatedQuote !== null) {
+          openQuotedSecretQuote = unterminatedQuote;
+        }
+        pendingSecretKeyIndent = null;
+        return `${sanitizedPrefix}[REDACTED:PRIVATE_KEY]`;
+      }
+    }
+
+    const yamlBlockMatch = YAML_BLOCK_SCALAR_SECRET_RE.exec(line);
+    if (yamlBlockMatch) {
+      pendingSecretKeyIndent = null;
+      yamlSecretBlockIndent = measureIndent(yamlBlockMatch[2] ?? "");
+      const sanitizedPrefix = sanitizeDiagnosticLine(yamlBlockMatch[1]!);
+      return `${sanitizedPrefix}[REDACTED:SECRET]`;
+    }
+
+    if (pendingSecretKeyIndent !== null) {
+      if (!BLANK_LINE_RE.test(line)) {
+        const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
+        if (measureIndent(leadingWs) > pendingSecretKeyIndent) {
+          const trimmed = line.slice(leadingWs.length);
+          if (
+            (trimmed[0] === '"' || trimmed[0] === "'") &&
+            findUnescapedQuote(trimmed, 1, trimmed[0]) === -1
+          ) {
+            openQuotedSecretQuote = trimmed[0];
+            pendingSecretKeyIndent = null;
+          }
+          return `${leadingWs}[REDACTED:SECRET]`;
+        }
+      }
+      pendingSecretKeyIndent = null;
+    }
+
+    const sanitized = sanitizeDiagnosticLine(line);
+    const unterminatedQuote = detectUnterminatedQuotedSecret(line);
+    if (unterminatedQuote !== null) {
+      openQuotedSecretQuote = unterminatedQuote;
+      pendingSecretKeyIndent = null;
+    } else if (SECRET_KEY_ONLY_LINE_RE.test(line)) {
+      pendingSecretKeyIndent = measureIndent(LEADING_KEY_PREFIX_RE.exec(line)?.[1] ?? "");
+    }
+    return sanitized;
+  };
+
+  const commitPendingLine = () => {
+    if (overflowTracker !== null) {
+      const nextState = overflowTracker.finish();
+      inPrivateKeyBlock = nextState.inPrivateKeyBlock;
+      openQuotedSecretQuote = nextState.openQuotedSecretQuote;
+      yamlSecretBlockIndent = nextState.yamlSecretBlockIndent;
+      pendingSecretKeyIndent = nextState.pendingSecretKeyIndent;
+      overflowTracker = null;
+      pendingLine = "";
+      return;
+    }
+    const line = pendingLine;
+    pendingLine = "";
+    const sanitized = processLine(line);
+    if (sanitized !== null) {
+      pushSanitizedLine(sanitized);
+    }
+  };
+
+  const handleOversizedPendingLine = () => {
+    const line = pendingLine;
+    pendingLine = "";
+    overflowTracker = createOverflowLineTracker({
+      inPrivateKeyBlock,
+      openQuotedSecretQuote,
+      yamlSecretBlockIndent,
+      pendingSecretKeyIndent,
+    });
+    overflowTracker.feed(line);
+  };
+
+  return {
+    append(text: string) {
+      for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i]!;
+        if (pendingCr) {
+          pendingCr = false;
+          if (ch === "\n") {
+            continue;
+          }
+        }
+        if (ch === "\r" || ch === "\n") {
+          if (ch === "\r") {
+            pendingCr = true;
+          }
+          commitPendingLine();
+          continue;
+        }
+        if (overflowTracker !== null) {
+          overflowTracker.feedChar(ch);
+          continue;
+        }
+        pendingLine += ch;
+        if (pendingLine.length > MAX_PENDING_LOG_LINE_CHARS) {
+          // Drop the entire oversized unredacted line rather than slicing into a secret key or URL,
+          // while continuing to track multiline secret state across the discarded suffix.
+          handleOversizedPendingLine();
+        }
+      }
+    },
+    getSanitized(): string {
+      // Only return completed (newline-terminated) lines; never flush unfinished trailing lines
+      // that may have been cut off mid-credential or mid-JSON string.
+      return sanitizedLines.join("\n");
+    },
+  };
+}
+
+function isSingleQuoteBoundaryPrefix(beforeQuote: string): boolean {
+  return beforeQuote.length === 0 || SINGLE_QUOTE_PREFIX_BOUNDARY_RE.test(beforeQuote);
+}
+
+function stripMatchedWrappers(prefix: string, candidate: string): string {
+  let c = candidate;
+  const openers: string[] = [];
+  for (let i = prefix.length - 1; i >= 0; i -= 1) {
+    const ch = prefix[i]!;
+    if (ch === "'") {
+      if (isSingleQuoteBoundaryPrefix(prefix.slice(0, i))) {
+        openers.unshift(ch);
+        continue;
+      }
+      break;
+    }
+    if (WRAPPING_PAIRS.some(([o]) => o === ch)) {
+      openers.unshift(ch);
+      continue;
+    }
+    break;
+  }
+  for (const open of openers) {
+    if (c.length === 0) break;
+    const close = c[c.length - 1];
+    const matched =
+      (open === "'" && close === "'") ||
+      WRAPPING_PAIRS.some(([o, cl]) => o === open && cl === close);
+    if (!matched) break;
+    c = c.slice(0, -1);
+  }
+  return c;
+}
+
+function stripSurroundingDelimiters(prefix: string, candidate: string): string {
+  if (prefix.endsWith("'") && isSingleQuoteBoundaryPrefix(prefix.slice(0, -1))) {
+    const structuredFieldEnd = /'(?=[,;]+(?:[A-Za-z0-9_-]+=|'[A-Za-z0-9_-]+':))/.exec(candidate);
+    if (structuredFieldEnd) {
+      return candidate.slice(0, structuredFieldEnd.index);
+    }
+    const closingQuoteMatch = /^([\s\S]*)'[,;.)\]}]*$/.exec(candidate);
+    if (closingQuoteMatch) {
+      return closingQuoteMatch[1]!;
+    }
+  }
+  return stripMatchedWrappers(prefix, candidate);
+}
+
+function extractValidatedTunnelUrl(token: string, urlPattern: RegExp): string | undefined {
+  const schemeMatch = /https?:\/\//i.exec(token);
+  if (!schemeMatch) {
+    return undefined;
+  }
+  const prefix = token.slice(0, schemeMatch.index);
+  const candidate = stripSurroundingDelimiters(prefix, token.slice(schemeMatch.index));
+
+  const schemeIdx = candidate.indexOf("://");
+  if (schemeIdx === -1) {
+    return undefined;
+  }
+  const afterScheme = candidate.slice(schemeIdx + 3);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const rawAuthority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (!rawAuthority || rawAuthority.includes("@") || rawAuthority.includes("\\")) {
+    return undefined;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return undefined;
+  }
+  if (parsed.username || parsed.password) {
+    return undefined;
+  }
+  if (parsed.hash || candidate.includes("#")) {
+    return undefined;
+  }
+  if (!parsed.hostname) {
+    return undefined;
+  }
+
+  const nonGlobalPattern = new RegExp(urlPattern.source, urlPattern.flags.replace(/[gy]/g, ""));
+  const match = nonGlobalPattern.exec(candidate);
+  if (!match || match.index !== 0 || match[0] !== candidate) {
+    return undefined;
+  }
+
+  const strippedPath = parsed.pathname.replace(/\/+$/, "");
+  const pathPart = strippedPath || (parsed.search ? "/" : "");
+  return `${parsed.origin}${pathPart}${parsed.search}`;
+}
+
+export type ProcessKillFn = (pid: number, signal?: NodeJS.Signals | number) => unknown;
+
+export interface WindowsProcessTreeHandle {
+  /**
+   * Returns `true` ONLY when the Windows process tree (leader + all descendants) is confirmed empty.
+   * Returns `false` if any descendant may still be alive or emptiness cannot be confirmed.
+   */
+  isTreeEmpty: () => boolean | Promise<boolean>;
+  /**
+   * Terminates the entire Windows process tree (including surviving descendants after shell exit)
+   * and confirms emptiness before resolving. Must preserve the handle for retry on rejection.
+   */
+  terminateTree: () => Promise<void>;
+}
+
+export interface CommandTunnelOptions {
+  /**
+   * Shell command template containing `{port}`, e.g.:
+   * `ngrok http {port}` or `ssh -R 80:127.0.0.1:{port} nokey@localhost.run`
+   */
+  commandTemplate: string;
+  /** Optional custom regex to extract the public HTTPS URL from stdout/stderr. */
+  urlPattern?: RegExp;
+  /** Timeout in ms waiting for public URL. Defaults to 20000ms. */
+  startupTimeoutMs?: number;
+  spawnImpl?: typeof spawn;
+  /** Optional custom signal function for POSIX process-group teardown (for deterministic unit tests). */
+  killImpl?: ProcessKillFn;
+  /** Override platform detection (for deterministic cross-platform Windows teardown tests). */
+  isWindows?: boolean;
+  /** Optional custom taskkill runner for Windows fallback teardown tests. */
+  taskkillImpl?: (pid: number) => Promise<TaskkillResult>;
+  /**
+   * Optional Windows process-tree handle factory (for deterministic tests or custom supervision).
+   * On Windows with the default spawner, CommandTunnelAdapter automatically uses a Job Object supervisor.
+   */
+  createWindowsTreeHandle?: (child: ChildProcess) => WindowsProcessTreeHandle;
+  /** Override SIGTERM grace window in ms for teardown (defaults to 2000ms). */
+  termGraceMs?: number;
+  /** Override post-SIGKILL reap/probe window in ms for teardown (defaults to 1000ms). */
+  killWaitMs?: number;
+  /** Optional custom teardown implementation (for deterministic unit tests). */
+  terminateImpl?: (child: ChildProcess, groupKnownGone: () => boolean) => Promise<void>;
+}
+
+const IS_WINDOWS = process.platform === "win32";
+const TERM_GRACE_MS = 2000;
+const KILL_WAIT_MS = 1000;
+const POLL_MS = 25;
+const EARLY_EXIT_DRAIN_MS = 50;
+const PINNED_IDLE_GRACE_MS = 50;
+
+/**
+ * Lightweight POSIX group-leader supervisor.
+ *
+ * Spawned with `detached: true` so its PID === PGID === SID. It launches the user shell command
+ * inside the same process group, closes its own stdout/stderr and fd 4 (descendant sentinel pipe)
+ * so EOF reflects the inner command and its descendants, ignores SIGTERM after forking so PGID
+ * remains pinned across graceful shutdown, reports the inner shell's exit code on fd 3, and then
+ * blocks on stdin (fd 0) until teardown sends SIGKILL to `-pgid` (or the parent dies and closes
+ * stdin). This prevents the kernel from ever reusing the PGID between inner-shell/descendant exit
+ * and a delayed `close()`.
+ */
+const POSIX_SUPERVISOR_SCRIPT = [
+  'trap ":" TERM',
+  '"/bin/sh" -c "$1" </dev/null 3>&- &',
+  "cmd_pid=$!",
+  "exec >/dev/null 2>&1 4>&-",
+  'trap "" TERM',
+  'wait "$cmd_pid"',
+  "code=$?",
+  'printf "%s\\n" "$code" >&3 2>/dev/null || true',
+  "exec 3>&-",
+  "while IFS= read -r _; do :; done",
+  'exit "$code"',
+].join("\n");
+
+/**
+ * Lightweight Windows Job Object supervisor (zero external dependencies).
+ *
+ * Launches `cmd.exe /d /s /c <command>` suspended, assigns it to a kernel Job Object configured
+ * with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and resumes it. Because the Job Object owns the
+ * entire process tree by kernel handle (never by a recyclable PID):
+ * - When `cmd.exe` exits with zero active processes remaining in the job (`ActiveProcesses == 0`),
+ *   the supervisor closes the job and exits immediately with `cmd.exe`'s exit code.
+ * - If any descendant survives `cmd.exe`, the supervisor stays alive holding the Job Object open
+ *   until either all descendants exit or the parent writes `"TERMINATE\n"` to stdin, triggering
+ *   `TerminateJobObject` and waiting for `ActiveProcesses == 0` before exiting.
+ */
+const WINDOWS_JOB_SUPERVISOR_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+$cmdB64 = $env:PEEKFEED_TUNNEL_CMD_B64
+[Environment]::SetEnvironmentVariable('PEEKFEED_TUNNEL_CMD_B64', $null)
+if (-not $cmdB64) { exit 2 }
+$cmdText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($cmdB64))
+$killWaitMs = 1000
+if ($env:PEEKFEED_KILL_WAIT_MS) {
+  [int]::TryParse($env:PEEKFEED_KILL_WAIT_MS, [ref]$killWaitMs) | Out-Null
+  [Environment]::SetEnvironmentVariable('PEEKFEED_KILL_WAIT_MS', $null)
+}
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class PeekfeedWinJob {
+  public const uint CREATE_SUSPENDED = 0x00000004;
+  public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+  public const int JobObjectBasicAccountingInformation = 1;
+  public const int JobObjectExtendedLimitInformation = 9;
+  public const uint STILL_ACTIVE = 259;
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct STARTUPINFO {
+    public uint cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public uint dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public ushort wShowWindow, cbReserved2;
+    public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION {
+    public IntPtr hProcess, hThread;
+    public uint dwProcessId, dwThreadId;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass, SchedulingClass;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct IO_COUNTERS {
+    public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+    public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+    public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+    public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+    public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+  }
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbLength);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbLength, out uint lpReturnLength);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern bool CreateProcessW(
+    string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+    bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory,
+    ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern uint ResumeThread(IntPtr hThread);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool CloseHandle(IntPtr hObject);
+
+  public static uint GetActiveProcesses(IntPtr hJob) {
+    int size = Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+    IntPtr buf = Marshal.AllocHGlobal(size);
+    try {
+      uint retLen;
+      if (!QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation, buf, (uint)size, out retLen)) {
+        return 1;
+      }
+      var info = (JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)Marshal.PtrToStructure(buf, typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+      return info.ActiveProcesses;
+    } finally {
+      Marshal.FreeHGlobal(buf);
+    }
+  }
+}
+"@
+
+$hJob = [PeekfeedWinJob]::CreateJobObjectW([IntPtr]::Zero, $null)
+if ($hJob -eq [IntPtr]::Zero) { exit 2 }
+
+$ext = New-Object PeekfeedWinJob+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+$ext.BasicLimitInformation.LimitFlags = [PeekfeedWinJob]::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+$extSize = [System.Runtime.InteropServices.Marshal]::SizeOf($ext)
+$extPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($extSize)
+try {
+  [System.Runtime.InteropServices.Marshal]::StructureToPtr($ext, $extPtr, $false)
+  if (-not [PeekfeedWinJob]::SetInformationJobObject($hJob, [PeekfeedWinJob]::JobObjectExtendedLimitInformation, $extPtr, [uint32]$extSize)) {
+    [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+    exit 2
+  }
+} finally {
+  [System.Runtime.InteropServices.Marshal]::FreeHGlobal($extPtr)
+}
+
+$si = New-Object PeekfeedWinJob+STARTUPINFO
+$si.cb = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($si)
+$pi = New-Object PeekfeedWinJob+PROCESS_INFORMATION
+$comspec = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+$cmdLine = '"' + $comspec + '" /d /s /c "' + $cmdText + '"'
+if (-not [PeekfeedWinJob]::CreateProcessW($comspec, $cmdLine, [IntPtr]::Zero, [IntPtr]::Zero, $true, [PeekfeedWinJob]::CREATE_SUSPENDED, [IntPtr]::Zero, $null, [ref]$si, [ref]$pi)) {
+  [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+  exit 2
+}
+
+if (-not [PeekfeedWinJob]::AssignProcessToJobObject($hJob, $pi.hProcess)) {
+  [PeekfeedWinJob]::TerminateJobObject($hJob, 1) | Out-Null
+  [PeekfeedWinJob]::CloseHandle($pi.hThread) | Out-Null
+  [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+  [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+  exit 2
+}
+[PeekfeedWinJob]::ResumeThread($pi.hThread) | Out-Null
+[PeekfeedWinJob]::CloseHandle($pi.hThread) | Out-Null
+
+$readTask = [Console]::In.ReadLineAsync()
+$childExited = $false
+$childCode = 0
+
+while ($true) {
+  if ($readTask.IsCompleted) {
+    $line = $null
+    try { $line = $readTask.Result } catch { $line = $null }
+    if ($null -eq $line -or $line.Trim() -eq 'TERMINATE') {
+      [PeekfeedWinJob]::TerminateJobObject($hJob, 1) | Out-Null
+      $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(50, $killWaitMs))
+      while ([PeekfeedWinJob]::GetActiveProcesses($hJob) -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 25
+      }
+      if ([PeekfeedWinJob]::GetActiveProcesses($hJob) -eq 0) {
+        [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+        [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+        exit 0
+      }
+      if ($null -eq $line) {
+        [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+        [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+        exit 1
+      }
+    }
+    $readTask = [Console]::In.ReadLineAsync()
+  }
+
+  if (-not $childExited) {
+    $wait = [PeekfeedWinJob]::WaitForSingleObject($pi.hProcess, 25)
+    if ($wait -eq 0) {
+      $code = [uint32]0
+      [PeekfeedWinJob]::GetExitCodeProcess($pi.hProcess, [ref]$code) | Out-Null
+      $childCode = [int]$code
+      $childExited = $true
+    }
+  } else {
+    Start-Sleep -Milliseconds 25
+  }
+
+  if ($childExited -and [PeekfeedWinJob]::GetActiveProcesses($hJob) -eq 0) {
+    [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+    [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+    exit $childCode
+  }
+}
+`;
+
+function createWindowsJobSupervisorHandle(
+  child: ChildProcess,
+  killWaitMs: number,
+): WindowsProcessTreeHandle {
+  const isGone = () => child.exitCode !== null || !!child.signalCode;
+  return {
+    isTreeEmpty: () => isGone(),
+    terminateTree: async () => {
+      if (isGone()) {
+        return;
+      }
+      try {
+        if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+          child.stdin.write("TERMINATE\n");
+        }
+      } catch {
+        // Ignore broken-pipe write errors if supervisor is already exiting.
+      }
+      await waitForExit(child, killWaitMs);
+      if (!isGone()) {
+        throw new Error("Failed to confirm Windows tunnel process tree termination");
+      }
+    },
+  };
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function isEsrchError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "ESRCH"
+  );
+}
+
+/**
+ * Signal or probe the whole POSIX process group led by `pid`.
+ * Returns `true` when the signal/probe succeeded, `false` ONLY when the OS reports `ESRCH`
+ * (process group confirmed absent). Re-throws `EPERM` and any other unexpected error.
+ */
+export function signalGroup(
+  pid: number,
+  signal: NodeJS.Signals | 0,
+  killFn: ProcessKillFn = process.kill,
+): boolean {
+  try {
+    killFn(-pid, signal);
+    return true;
+  } catch (err) {
+    if (isEsrchError(err)) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+async function waitForGroupGone(
+  pid: number,
+  timeoutMs: number,
+  killFn: ProcessKillFn = process.kill,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (signalGroup(pid, 0, killFn)) {
+    if (Date.now() >= deadline) return false;
+    await sleep(POLL_MS);
+  }
+  return true;
+}
+
+function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+  return new Promise((resolveDone) => {
+    if (child.exitCode !== null || child.signalCode) {
+      resolveDone();
+      return;
+    }
+    const onExit = () => {
+      clearTimeout(timer);
+      resolveDone();
+    };
+    const timer = setTimeout(() => {
+      child.off?.("exit", onExit);
+      resolveDone();
+    }, timeoutMs);
+    child.once("exit", onExit);
+  });
+}
+
+/** taskkill exit code when the target PID does not exist (already gone). */
+const TASKKILL_NOT_FOUND = 128;
+
+export interface TaskkillResult {
+  code: number | null;
+  error?: Error;
+}
+
+/** Run `taskkill /PID <pid> /T /F`. Never throws; reports exit code or spawn error. */
+export function runTaskkill(pid: number, spawnImpl: typeof spawn = spawn): Promise<TaskkillResult> {
+  return new Promise((resolveDone) => {
+    try {
+      const killer = spawnImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.once("error", (error) => resolveDone({ code: null, error }));
+      killer.once("exit", (code) => resolveDone({ code }));
+    } catch (error) {
+      resolveDone({ code: null, error: error instanceof Error ? error : new Error(String(error)) });
+    }
+  });
+}
+
+function destroyStdio(child: ChildProcess): void {
+  const streams = new Set<unknown>([
+    child.stdout,
+    child.stderr,
+    child.stdin,
+    ...(Array.isArray(child.stdio) ? child.stdio : []),
+  ]);
+  for (const stream of streams) {
+    try {
+      if (stream && typeof (stream as { destroy?: () => void }).destroy === "function") {
+        (stream as { destroy: () => void }).destroy();
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export interface TerminateOptions {
+  isWindows?: boolean;
+  taskkill?: (pid: number) => Promise<TaskkillResult>;
+  /** Custom kill implementation for POSIX process-group signaling (defaults to `process.kill`). */
+  killImpl?: ProcessKillFn;
+  /** Override SIGTERM grace window in ms (defaults to 2000ms). */
+  termGraceMs?: number;
+  /** Override post-SIGKILL reap/probe window in ms (defaults to 1000ms). */
+  killWaitMs?: number;
+  /**
+   * True when `child` is the POSIX PGID-pinning supervisor (ignores SIGTERM so PGID remains
+   * pinned through graceful shutdown until atomic SIGKILL of `-pgid`).
+   */
+  pinnedPosixSupervisor?: boolean;
+  /**
+   * Waits for tracked descendants (sentinel pipe / inner shell) to exit after SIGTERM so a
+   * pinned POSIX supervisor can escalate to SIGKILL immediately once cooperative children exit.
+   */
+  waitForDescendantsGone?: (timeoutMs: number) => Promise<void>;
+  /**
+   * True (default) when `child` is a shell wrapper (`shell: true`) that may have spawned
+   * descendant processes. On Windows, if the shell leader has already exited before tree kill
+   * starts (or exits before `taskkill /T /F` finds it), descendant termination cannot be
+   * confirmed without risking a recycled PID — so teardown fails closed unless `shellWrapped`
+   * is explicitly `false` or a `windowsTree` handle confirms emptiness / terminates the tree.
+   */
+  shellWrapped?: boolean;
+  /**
+   * Optional Windows process-tree handle (e.g. backed by a Windows Job Object) that tracks
+   * process-tree emptiness after shell exit and terminates surviving descendants safely without
+   * relying on a potentially recycled shell PID.
+   */
+  windowsTree?: WindowsProcessTreeHandle;
+}
+
+/** Tears down the tunnel process tree. Rejects if teardown could not be confirmed. */
+export async function terminate(
+  child: ChildProcess,
+  groupKnownGone: () => boolean,
+  opts: TerminateOptions = {},
+): Promise<void> {
+  const isWindows = opts.isWindows ?? IS_WINDOWS;
+  const taskkill = opts.taskkill ?? ((p: number) => runTaskkill(p));
+  const killFn = opts.killImpl ?? process.kill;
+  const termGraceMs = opts.termGraceMs ?? TERM_GRACE_MS;
+  const killWaitMs = opts.killWaitMs ?? KILL_WAIT_MS;
+  const pinnedPosixSupervisor = opts.pinnedPosixSupervisor ?? false;
+  const shellWrapped = opts.shellWrapped ?? true;
+  const windowsTree = opts.windowsTree;
+  const pid = child.pid;
+  const leaderGoneAtStart = child.exitCode !== null || !!child.signalCode;
+  let confirmedTerminated = false;
+
+  try {
+    if (isWindows && windowsTree) {
+      if (leaderGoneAtStart && (await windowsTree.isTreeEmpty())) {
+        confirmedTerminated = true;
+        return;
+      }
+      await windowsTree.terminateTree();
+      await waitForExit(child, killWaitMs);
+      if (!(await windowsTree.isTreeEmpty())) {
+        throw new Error("Failed to confirm Windows tunnel process tree termination");
+      }
+      confirmedTerminated = true;
+      return;
+    } else if (isWindows && pid !== undefined) {
+      if (leaderGoneAtStart) {
+        // Windows can reuse a PID immediately after the leader exits, so never call taskkill
+        // on an already-exited PID (it could terminate an unrelated process tree).
+        if (shellWrapped && !groupKnownGone()) {
+          throw new Error(
+            "Failed to confirm tunnel process tree termination (shell leader already exited before tree kill; refusing to run taskkill on a potentially recycled PID)",
+          );
+        }
+        confirmedTerminated = true;
+        return;
+      }
+      const res = await taskkill(pid);
+      if (res.code !== 0) {
+        const taskkillDetail = res.error ? `error: ${res.error.message}` : `exit code ${res.code}`;
+        // Re-read leader state: it may have exited while taskkill was running.
+        const leaderGone = child.exitCode !== null || !!child.signalCode;
+        if (!leaderGone) {
+          // Tree kill failed while the shell leader is still alive: never call child.kill()
+          // here, because killing the shell alone while descendants survive would drop the
+          // leader PID and trap every subsequent retry in the already-exited-leader guard.
+          throw new Error(
+            `Failed to terminate tunnel process tree (taskkill ${taskkillDetail}); preserving live leader for retry`,
+          );
+        } else if (res.code !== TASKKILL_NOT_FOUND || (shellWrapped && !groupKnownGone())) {
+          // For a shell-wrapped command on Windows, exit code 128 ("not found") only proves the
+          // shell PID was absent when taskkill ran; descendant tunnel processes may still be alive.
+          throw new Error(
+            res.code === TASKKILL_NOT_FOUND
+              ? `Failed to confirm tunnel process tree termination (taskkill ${taskkillDetail}; shell leader exited before tree kill could confirm descendants)`
+              : `Failed to terminate tunnel process tree (taskkill ${taskkillDetail})`,
+          );
+        }
+      } else {
+        await waitForExit(child, killWaitMs);
+      }
+    } else if (!isWindows && pid !== undefined) {
+      if (leaderGoneAtStart) {
+        if (groupKnownGone() || !signalGroup(pid, 0, killFn)) {
+          confirmedTerminated = true;
+          return;
+        }
+        // Once the POSIX group leader has exited and been reaped, the OS may reuse its PGID for
+        // an unrelated process group. Never send destructive signals to an unpinned PGID.
+        throw new Error(
+          "Failed to confirm tunnel process group termination (process group leader already exited before teardown; refusing to signal a potentially reused PGID)",
+        );
+      }
+
+      if (pinnedPosixSupervisor) {
+        // The supervisor leader is alive (pinning PGID === pid) and ignores SIGTERM so PGID
+        // ownership stays guaranteed across the graceful SIGTERM window through atomic SIGKILL.
+        const termSignaled = signalGroup(pid, "SIGTERM", killFn);
+        if (!termSignaled) {
+          // ESRCH: entire group (including leader) is already confirmed absent.
+          await waitForExit(child, killWaitMs);
+          confirmedTerminated = true;
+          return;
+        }
+
+        if (opts.waitForDescendantsGone) {
+          await opts.waitForDescendantsGone(termGraceMs);
+        } else {
+          await sleep(termGraceMs);
+        }
+
+        // Re-verify the pinning leader is still alive before sending SIGKILL to `-pid`.
+        if (child.exitCode !== null || !!child.signalCode) {
+          if (!signalGroup(pid, 0, killFn)) {
+            confirmedTerminated = true;
+            return;
+          }
+          throw new Error(
+            "Failed to confirm tunnel process group termination (process group leader exited during teardown; refusing to send SIGKILL to a potentially reused PGID)",
+          );
+        }
+
+        const killSignaled = signalGroup(pid, "SIGKILL", killFn);
+        const gone = killSignaled ? await waitForGroupGone(pid, killWaitMs, killFn) : true;
+        if (!gone) {
+          throw new Error("Failed to terminate tunnel process group");
+        }
+        await waitForExit(child, killWaitMs);
+      } else {
+        // Unpinned POSIX group leader: safe to send SIGTERM while leader is alive, then wait
+        // for confirmed ESRCH. Never escalate to SIGKILL if the leader exited in the meantime.
+        const termSignaled = signalGroup(pid, "SIGTERM", killFn);
+        if (!termSignaled) {
+          await waitForExit(child, killWaitMs);
+          confirmedTerminated = true;
+          return;
+        }
+        if (!(await waitForGroupGone(pid, termGraceMs, killFn))) {
+          if (child.exitCode !== null || !!child.signalCode) {
+            if (!signalGroup(pid, 0, killFn)) {
+              confirmedTerminated = true;
+              return;
+            }
+            throw new Error(
+              "Failed to confirm tunnel process group termination (process group leader exited during teardown; refusing to send SIGKILL to a potentially reused PGID)",
+            );
+          }
+          const killSignaled = signalGroup(pid, "SIGKILL", killFn);
+          const gone = killSignaled ? await waitForGroupGone(pid, killWaitMs, killFn) : true;
+          if (!gone) {
+            throw new Error("Failed to terminate tunnel process group");
+          }
+          await waitForExit(child, killWaitMs);
+        } else {
+          await waitForExit(child, killWaitMs);
+        }
+      }
+    } else if (!leaderGoneAtStart) {
+      // No pid (e.g. injected spawn stub): fall back to signalling the child directly.
+      const exited = waitForExit(child, termGraceMs);
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      await exited;
+      if (child.exitCode === null && !child.signalCode) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }
+    confirmedTerminated = true;
+  } finally {
+    // Preserve control/stdio pipes across retryable failures while a pinning supervisor or live
+    // Windows leader/tree handle is still alive so subsequent retries remain possible.
+    const preserveLiveSupervisorStdio =
+      !confirmedTerminated &&
+      child.exitCode === null &&
+      !child.signalCode &&
+      (pinnedPosixSupervisor || isWindows);
+    if (!preserveLiveSupervisorStdio) {
+      destroyStdio(child);
+    }
+  }
+}
+
+const stopping = new WeakMap<ChildProcess, Promise<void>>();
+
+/**
+ * Shared teardown: concurrent callers get the exact same in-flight promise, and once teardown
+ * succeeds every subsequent caller receives that resolved promise. If an attempt rejects, the
+ * cache entry is cleared before rejecting so a later caller can retry cleanup.
+ */
+function stopProcess(
+  child: ChildProcess,
+  groupKnownGone: () => boolean,
+  terminateImpl: (child: ChildProcess, groupKnownGone: () => boolean) => Promise<void> = terminate,
+): Promise<void> {
+  let p = stopping.get(child);
+  if (!p) {
+    let raw: Promise<void>;
+    try {
+      raw = terminateImpl(child, groupKnownGone);
+    } catch (err) {
+      raw = Promise.reject(err);
+    }
+    const attempt: Promise<void> = raw.catch((err) => {
+      if (stopping.get(child) === attempt) {
+        stopping.delete(child);
+      }
+      throw err;
+    });
+    stopping.set(child, attempt);
+    p = attempt;
+  }
+  return p;
+}
+
+/**
+ * Generic pluggable command tunnel adapter so any CLI tunnel tool (ngrok, bore,
+ * localhost.run, tailscale funnel, corporate tunnel) works without modifying peekfeed.
+ */
+export class CommandTunnelAdapter implements StreamTransportAdapter {
+  readonly mode = "local_tunnel" as const;
+  private readonly options: CommandTunnelOptions;
+
+  constructor(options: CommandTunnelOptions) {
+    if (!options.commandTemplate.trim()) {
+      throw new Error("commandTemplate is required");
+    }
+    this.options = options;
+  }
+
+  async start(params: {
+    localPort: number;
+    streamId: string;
+    signal?: AbortSignal;
+    onPendingHandle?: (handle: { close: () => Promise<void> }) => void;
+  }): Promise<TransportHandle> {
+    if (
+      !Number.isInteger(params.localPort) ||
+      params.localPort < 1 ||
+      params.localPort > 65535
+    ) {
+      throw new Error("Invalid localPort for command tunnel: expected an integer in 1..65535");
+    }
+    if (
+      typeof params.streamId !== "string" ||
+      params.streamId.length === 0 ||
+      params.streamId.length > MAX_STREAM_ID_LENGTH ||
+      !SAFE_STREAM_ID_RE.test(params.streamId)
+    ) {
+      throw new Error(
+        `Invalid streamId for command tunnel: must be 1..${MAX_STREAM_ID_LENGTH} characters matching /^[A-Za-z0-9._-]+$/`,
+      );
+    }
+    if (params.signal?.aborted) {
+      throw new Error("Tunnel startup aborted");
+    }
+
+    const command = this.options.commandTemplate
+      .replaceAll("{port}", String(params.localPort))
+      .replaceAll("{streamId}", params.streamId);
+    const urlPattern = this.options.urlPattern ?? GENERIC_HTTPS_URL_RE;
+    const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
+    const spawnFn = this.options.spawnImpl ?? spawn;
+    const killFn = this.options.killImpl ?? process.kill;
+    const effectiveIsWindows = this.options.isWindows ?? IS_WINDOWS;
+    const usePosixSupervisor = !effectiveIsWindows && !this.options.spawnImpl;
+    const useWindowsJobSupervisor =
+      effectiveIsWindows && !this.options.spawnImpl && !this.options.createWindowsTreeHandle;
+
+    const child = usePosixSupervisor
+      ? spawnFn("/bin/sh", ["-c", POSIX_SUPERVISOR_SCRIPT, "_", command], {
+          detached: true,
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
+        })
+      : useWindowsJobSupervisor
+        ? spawnFn(
+            "powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", WINDOWS_JOB_SUPERVISOR_SCRIPT],
+            {
+              detached: false,
+              windowsHide: true,
+              stdio: ["pipe", "pipe", "pipe"],
+              env: {
+                ...process.env,
+                PEEKFEED_TUNNEL_CMD_B64: Buffer.from(command, "utf8").toString("base64"),
+                PEEKFEED_KILL_WAIT_MS: String(this.options.killWaitMs ?? KILL_WAIT_MS),
+              },
+            },
+          )
+        : spawnFn(command, {
+            shell: true,
+            // POSIX: own process group so close()/failure can signal the shell AND its children.
+            detached: !effectiveIsWindows,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+
+    const windowsTree: WindowsProcessTreeHandle | undefined = this.options.createWindowsTreeHandle
+      ? this.options.createWindowsTreeHandle(child)
+      : useWindowsJobSupervisor
+        ? createWindowsJobSupervisorHandle(child, this.options.killWaitMs ?? KILL_WAIT_MS)
+        : undefined;
+    if (useWindowsJobSupervisor) {
+      child.stdin?.on("error", () => {
+        // Ignore broken-pipe errors if the Windows Job supervisor exits early.
+      });
+    }
+
+    let groupGone = false;
+    const groupKnownGone = () => groupGone;
+
+    // POSIX supervisor tracking: fd 3 reports inner-shell exit code; fd 4 stays open until
+    // the inner shell and all descendants inheriting fd 4 have exited.
+    let innerExited = false;
+    let innerExitCode: number | null = null;
+    let descendantPipeClosed = false;
+    const innerExitWaiters = new Set<() => void>();
+    const descendantPipeWaiters = new Set<() => void>();
+    let onInnerEarlyExit: ((code: number | null) => void) | undefined;
+
+    if (usePosixSupervisor) {
+      child.stdin?.on("error", () => {
+        // Ignore broken-pipe errors if the supervisor exits unexpectedly.
+      });
+      const exitPipe = child.stdio[3] as NodeJS.ReadableStream | null | undefined;
+      const sentinelPipe = child.stdio[4] as NodeJS.ReadableStream | null | undefined;
+
+      if (exitPipe) {
+        let exitCodeBuf = "";
+        exitPipe.on("error", () => {
+          // ignore
+        });
+        exitPipe.on("data", (chunk: Buffer | string) => {
+          exitCodeBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        });
+        const markInnerExited = () => {
+          if (innerExited) return;
+          innerExited = true;
+          const parsed = Number.parseInt(exitCodeBuf.trim(), 10);
+          innerExitCode = Number.isFinite(parsed) ? parsed : null;
+          for (const notify of innerExitWaiters) notify();
+          innerExitWaiters.clear();
+          onInnerEarlyExit?.(innerExitCode);
+        };
+        exitPipe.once("end", markInnerExited);
+        exitPipe.once("close", markInnerExited);
+      } else {
+        innerExited = true;
+      }
+
+      if (sentinelPipe) {
+        sentinelPipe.on("error", () => {
+          // ignore
+        });
+        const markDescendantsClosed = () => {
+          if (descendantPipeClosed) return;
+          descendantPipeClosed = true;
+          for (const notify of descendantPipeWaiters) notify();
+          descendantPipeWaiters.clear();
+        };
+        sentinelPipe.once("end", markDescendantsClosed);
+        sentinelPipe.once("close", markDescendantsClosed);
+        sentinelPipe.resume();
+      } else {
+        descendantPipeClosed = true;
+      }
+    } else {
+      child.once("exit", () => {
+        if (!effectiveIsWindows && child.pid !== undefined) {
+          try {
+            if (!signalGroup(child.pid, 0, killFn)) {
+              groupGone = true;
+            }
+          } catch {
+            // EPERM or other error is NOT proof that the group is gone.
+          }
+        }
+      });
+    }
+
+    const waitForConditionOrExit = (
+      isDone: () => boolean,
+      waiters: Set<() => void>,
+      timeoutMs: number,
+    ): Promise<void> =>
+      new Promise((resolveDone) => {
+        if (isDone() || child.exitCode !== null || child.signalCode) {
+          resolveDone();
+          return;
+        }
+        const done = () => {
+          clearTimeout(timer);
+          waiters.delete(done);
+          child.off?.("exit", done);
+          resolveDone();
+        };
+        const timer = setTimeout(done, timeoutMs);
+        waiters.add(done);
+        child.once("exit", done);
+      });
+
+    const effectiveTerminateImpl =
+      this.options.terminateImpl ??
+      ((targetChild: ChildProcess, knownGone: () => boolean) => {
+        if (!usePosixSupervisor) {
+          return terminate(targetChild, knownGone, {
+            isWindows: effectiveIsWindows,
+            taskkill: this.options.taskkillImpl,
+            windowsTree,
+            killImpl: killFn,
+            termGraceMs: this.options.termGraceMs,
+            killWaitMs: this.options.killWaitMs,
+          });
+        }
+        const pipeAlreadyClosed = descendantPipeClosed;
+        const innerAlreadyExited = innerExited;
+        return terminate(targetChild, knownGone, {
+          killImpl: killFn,
+          termGraceMs: this.options.termGraceMs,
+          killWaitMs: this.options.killWaitMs,
+          pinnedPosixSupervisor: true,
+          waitForDescendantsGone: (graceMs: number) => {
+            if (!pipeAlreadyClosed) {
+              return waitForConditionOrExit(() => descendantPipeClosed, descendantPipeWaiters, graceMs);
+            }
+            if (!innerAlreadyExited) {
+              return waitForConditionOrExit(() => innerExited, innerExitWaiters, graceMs);
+            }
+            return waitForExit(targetChild, Math.min(PINNED_IDLE_GRACE_MS, graceMs));
+          },
+        });
+      });
+
+    const closeTransport = () => stopProcess(child, groupKnownGone, effectiveTerminateImpl);
+    params.onPendingHandle?.({ close: closeTransport });
+
+    const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      let settled = false;
+      let stdoutEnded = !child.stdout;
+      let stderrEnded = !child.stderr;
+      let earlyExitTimer: ReturnType<typeof setTimeout> | undefined;
+      let pendingInnerExitCode: number | null | undefined;
+
+      const createStreamScanner = () => {
+        const decoder = new StringDecoder("utf8");
+        const diagnosticLogs = createDiagnosticLogBuffer();
+        let pending = "";
+        let discardUntilDelimiter = false;
+
+        const emitPendingToken = (): boolean => {
+          if (!pending) return false;
+          const token = pending;
+          pending = "";
+          const validUrl = extractValidatedTunnelUrl(token, urlPattern);
+          if (validUrl) {
+            finish(null, validUrl);
+            return true;
+          }
+          return false;
+        };
+
+        const consumeText = (text: string, flushRemaining: boolean) => {
+          if (settled) return;
+          if (text) {
+            diagnosticLogs.append(text);
+          }
+
+          for (let i = 0; i < text.length; i += 1) {
+            if (settled) return;
+            const ch = text[i]!;
+
+            if (isHardDelimiterChar(ch)) {
+              if (discardUntilDelimiter) {
+                discardUntilDelimiter = false;
+                pending = "";
+              } else if (emitPendingToken()) {
+                return;
+              }
+              continue;
+            }
+
+            if (discardUntilDelimiter) {
+              continue;
+            }
+
+            pending += ch;
+            if (pending.length > MAX_PENDING_TOKEN_CHARS) {
+              const schemeMatch = /https?:\/\//i.exec(pending);
+              if (schemeMatch) {
+                const keepFrom = Math.max(0, schemeMatch.index - 8);
+                const urlTail = pending.slice(keepFrom);
+                if (urlTail.length > MAX_PENDING_TOKEN_CHARS) {
+                  discardUntilDelimiter = true;
+                  pending = "";
+                } else {
+                  pending = urlTail;
+                }
+              } else {
+                // Keep enough tail to preserve any partial scheme prefix and quote/wrapper prefix.
+                pending = pending.slice(-16);
+              }
+            }
+          }
+
+          if (flushRemaining && !settled) {
+            // Never flush unfinished (non-newline-terminated) diagnostic lines on stream EOF.
+            if (discardUntilDelimiter) {
+              discardUntilDelimiter = false;
+              pending = "";
+            } else {
+              emitPendingToken();
+            }
+          }
+        };
+
+        return {
+          onData: (chunk: Buffer | string) => {
+            const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+            if (text) consumeText(text, false);
+          },
+          onEnd: () => {
+            const remaining = decoder.end();
+            consumeText(remaining, true);
+          },
+          getSanitizedLogs: () => diagnosticLogs.getSanitized(),
+        };
+      };
+
+      const stdoutScanner = createStreamScanner();
+      const stderrScanner = createStreamScanner();
+      const getDiagnosticOutput = () =>
+        [stdoutScanner.getSanitizedLogs(), stderrScanner.getSanitizedLogs()]
+          .filter((part) => part.length > 0)
+          .join("\n");
+
+      const reportEarlyExit = (code: number | null) => {
+        finish(
+          new Error(
+            `Tunnel command exited early (code=${code ?? "null"}). Output:\n${getDiagnosticOutput()}`,
+          ),
+        );
+      };
+
+      const maybeFinishPendingInnerExit = () => {
+        if (settled || pendingInnerExitCode === undefined) return;
+        if (stdoutEnded && stderrEnded) {
+          const code = pendingInnerExitCode;
+          pendingInnerExitCode = undefined;
+          reportEarlyExit(code);
+        }
+      };
+
+      const onStdoutEnd = () => {
+        stdoutEnded = true;
+        stdoutScanner.onEnd();
+        maybeFinishPendingInnerExit();
+      };
+
+      const onStderrEnd = () => {
+        stderrEnded = true;
+        stderrScanner.onEnd();
+        maybeFinishPendingInnerExit();
+      };
+
+      const onAbort = () => {
+        finish(new Error("Tunnel startup aborted"));
+      };
+
+      const finish = (err: Error | null, url?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (earlyExitTimer) {
+          clearTimeout(earlyExitTimer);
+          earlyExitTimer = undefined;
+        }
+        onInnerEarlyExit = undefined;
+        params.signal?.removeEventListener("abort", onAbort);
+        child.stdout?.off("data", stdoutScanner.onData);
+        child.stdout?.off("end", onStdoutEnd);
+        child.stderr?.off("data", stderrScanner.onData);
+        child.stderr?.off("end", onStderrEnd);
+        if (err) {
+          // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
+          void closeTransport().then(
+            () => rejectUrl(err),
+            (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
+          );
+        } else {
+          // Keep stdio draining so long-lived tunnel processes cannot block on full pipe buffers.
+          child.stdout?.resume();
+          child.stderr?.resume();
+          if (usePosixSupervisor) {
+            (child.stdio[3] as NodeJS.ReadableStream | null | undefined)?.resume?.();
+            child.unref?.();
+          }
+          resolveUrl(url!);
+        }
+      };
+
+      const timer = setTimeout(() => {
+        finish(
+          new Error(
+            `Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${getDiagnosticOutput()}`,
+          ),
+        );
+      }, timeoutMs);
+
+      if (usePosixSupervisor) {
+        onInnerEarlyExit = (code: number | null) => {
+          if (settled) return;
+          pendingInnerExitCode = code;
+          if (stdoutEnded && stderrEnded) {
+            maybeFinishPendingInnerExit();
+            return;
+          }
+          // Give buffered stdout/stderr from the exited inner shell a brief window to flush
+          // before failing startup (a surviving background child may keep stdout/stderr open).
+          earlyExitTimer = setTimeout(() => {
+            if (!settled && pendingInnerExitCode !== undefined) {
+              const exitCode = pendingInnerExitCode;
+              pendingInnerExitCode = undefined;
+              reportEarlyExit(exitCode);
+            }
+          }, EARLY_EXIT_DRAIN_MS);
+        };
+        if (innerExited) {
+          onInnerEarlyExit(innerExitCode);
+        }
+      }
+
+      if (params.signal) {
+        if (params.signal.aborted) {
+          onAbort();
+          return;
+        }
+        params.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      child.stdout?.on("data", stdoutScanner.onData);
+      child.stdout?.once("end", onStdoutEnd);
+      child.stderr?.on("data", stderrScanner.onData);
+      child.stderr?.once("end", onStderrEnd);
+      child.once("error", (err) => finish(err));
+      child.once("exit", (code) => {
+        reportEarlyExit(code);
+      });
+    });
+
+    return {
+      mode: "local_tunnel",
+      publicUrl,
+      // Not `async`: concurrent callers share the in-flight promise, succeeded teardowns stay cached,
+      // and failed attempts clear the cache in stopProcess() so subsequent close() calls can retry.
+      close: closeTransport,
+    };
+  }
+}
